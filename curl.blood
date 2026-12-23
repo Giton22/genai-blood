@@ -1,0 +1,56 @@
+namespace genai
+
+/// Send the entire request via stdin. Neither prompts nor API keys appear in argv.
+/// Disable curlrc, URL globbing and redirects. Keep curl's certificate checks enabled.
+pub layer Curl: Transport needs { std.sys.Process } {
+    fn post(request: Request) -> Response fails { Error } {
+        let config = curl_config(request)?
+        let output = try {
+            run_curl(config)?
+        } catch {
+            std.sys.IoError { .. } | std.os.Errno { .. } => fail .TransportFailed(.None),
+        }
+        read_output(output)?
+    }
+}
+
+priv fn curl_config(request: Request) -> str fails { Error } {
+    let config = "url = ${std.json.encode(request.url)}\n"
+    for header in request.headers {
+        if header.starts_with("@") || header.contains("\r") || header.contains("\n") {
+            fail .InvalidInput("header")
+        }
+        config.push("header = ${std.json.encode(header)}\n")
+    }
+    config.push("data-raw = ${std.json.encode(request.body)}\n")
+    config
+}
+
+priv fn run_curl(config: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    let cmd = std.sys.command("curl")
+    cmd.args = [
+        "-q", "--silent", "--globoff", "--proto", "=https,http",
+        "--connect-timeout", "10", "--max-time", "120", "--max-filesize", "16777216",
+        "--write-out", "%{http_code}", "--config", "-",
+    ]
+    let guard = std.sys.ignore_sigpipe_scoped()?
+    defer guard.restore()
+    let child = std.sys.spawn_stdin(cmd)?
+    child.write_all(config) catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    child.close()?
+}
+
+priv fn read_output(output: std.sys.Output) -> Response fails { Error } {
+    let .Code(code) = output.status else { fail .TransportFailed(.None) }
+    if code != 0 { fail .TransportFailed(.Some(code)) }
+    let size = output.stdout.len()
+    if size < 3 || !output.stdout.is_char_boundary(size - 3) { fail .InvalidResponse }
+    let status = std.num.parse_u64(output.stdout[size - 3..size]) ?? 0
+    if status < 100 || status > 599 { fail .InvalidResponse }
+    Response { status, body: output.stdout[0..size - 3].clone() }
+}

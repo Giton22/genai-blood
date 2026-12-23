@@ -1,0 +1,74 @@
+namespace genai
+
+/// Decode one complete JSON document. Errors never echo the request or response body.
+pub fn parse(provider: Provider, response: Response) -> Generation fails { Error } {
+    if response.status < 200 || response.status >= 300 { fail .Http(response.status) }
+    let result = try {
+        let stream = std.json.Cursor.new(response.body)
+        let .Some(root) = stream.next_doc()? else { fail .InvalidResponse }
+        let decoded = match provider {
+            .OpenAI | .Compatible { .. } => read_chat(root)?,
+            .Anthropic => read_anthropic(root)?,
+            .Gemini => read_gemini(root)?,
+        }
+        if !stream.at_end() { fail .InvalidResponse }
+        decoded
+    } catch {
+        std.json.Bad { .. } => fail .InvalidResponse,
+        _ => ?,
+    }
+    if result.text.is_empty() { fail .NoText(result.finish_reason.clone()) }
+    result
+}
+
+priv fn read_chat(root: std.json.Cursor) -> Generation fails { std.json.Bad } {
+    let choice = root.field("choices")?.index(0)?
+    let message = choice.field("message")?
+    let result = Generation {
+        text: message.opt_str("content")? ?? "",
+        finish_reason: choice.opt_str("finish_reason")?,
+    }
+    if root.opt_field("usage")? is .Some(usage) {
+        result.input_tokens = usage.opt_u64("prompt_tokens")?
+        result.output_tokens = usage.opt_u64("completion_tokens")?
+    }
+    result
+}
+
+priv fn read_anthropic(root: std.json.Cursor) -> Generation fails { std.json.Bad } {
+    let blocks = root.field("content")?
+    let result = Generation { text: "", finish_reason: root.opt_str("stop_reason")? }
+    while blocks.next_elem()? is .Some(block) {
+        if block.field("type")?.as_str()? == "text" {
+            result.text.push(block.field("text")?.as_str()?)
+        }
+    }
+    if root.opt_field("usage")? is .Some(usage) {
+        result.input_tokens = usage.opt_u64("input_tokens")?
+        result.output_tokens = usage.opt_u64("output_tokens")?
+    }
+    result
+}
+
+priv fn read_gemini(root: std.json.Cursor) -> Generation fails { std.json.Bad } {
+    if root.opt_field("promptFeedback")? is .Some(feedback) {
+        if feedback.opt_str("blockReason")? is .Some(reason) {
+            return Generation { text: "", finish_reason: .Some(reason) }
+        }
+    }
+    let candidate = root.field("candidates")?.index(0)?
+    let result = Generation { text: "", finish_reason: candidate.opt_str("finishReason")? }
+    if candidate.opt_field("content")? is .Some(content) {
+        let parts = content.field("parts")?
+        while parts.next_elem()? is .Some(part) {
+            if !part.bool_or("thought", false)? {
+                if part.opt_str("text")? is .Some(text) { result.text.push(text) }
+            }
+        }
+    }
+    if root.opt_field("usageMetadata")? is .Some(usage) {
+        result.input_tokens = usage.opt_u64("promptTokenCount")?
+        result.output_tokens = usage.opt_u64("candidatesTokenCount")?
+    }
+    result
+}

@@ -1,0 +1,199 @@
+namespace genai
+
+test "build OpenAI request" {
+    let model = Model { provider: .OpenAI, id: "gpt-test", api_key: "test-key" }
+    let request = prepare(model, [Message { role: .User, text: "hello" }], Options {})?
+    assert request.headers[1] == "Authorization: Bearer test-key"
+    assert !request.body.contains("temperature")
+    assert request.body.contains("max_completion_tokens")
+}
+
+priv layer Fake: Transport {
+    fn post(request: Request) -> Response {
+        assert request.url == "https://api.openai.com/v1/chat/completions"
+        assert request.body.contains("gpt-test")
+        assert !request.body.contains("test-key")
+        Response { status: 200, body: r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":1}}"# }
+    }
+}
+
+test "generate text with injected transport" {
+    provide { Fake } {
+        let model = Model { provider: .OpenAI, id: "gpt-test", api_key: "test-key" }
+        let result = generate_text(model, "hello")?
+        assert result.text == "hi"
+        assert result.finish_reason == .Some("stop")
+        assert result.input_tokens == .Some(12)
+        assert result.output_tokens == .Some(1)
+    }
+}
+
+test "Anthropic joins only text blocks" {
+    let result = parse(.Anthropic, Response {
+        status: 200,
+        body: r#"{"content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"one\n"},{"type":"tool_use","id":"a"},{"type":"text","text":"two"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}"#,
+    })?
+    assert result.text == "one\ntwo"
+    assert result.input_tokens == .Some(10)
+    assert result.output_tokens == .Some(5)
+    assert result.finish_reason == .Some("end_turn")
+}
+
+test "Gemini skips thoughts, nontext parts and later candidates" {
+    let result = parse(.Gemini, Response {
+        status: 200,
+        body: r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"private"},{"text":"A"},{"functionCall":{}},{"text":"B"}]},"finishReason":"STOP"},{"content":{"parts":[{"text":"other"}]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3}}"#,
+    })?
+    assert result.text == "AB"
+    assert result.finish_reason == .Some("STOP")
+    assert result.input_tokens == .Some(4)
+    assert result.output_tokens == .Some(3)
+}
+
+priv fn history() -> Vec<Message> {
+    [
+        Message { role: .User, text: "Hello" },
+        Message { role: .Assistant, text: "Hello back" },
+        Message { role: .User, text: "Explain \"hello\"\n🌍" },
+    ]
+}
+
+priv fn settings() -> Options {
+    Options { system: "Be concise", temperature: .Some(0.5), max_tokens: 50 }
+}
+
+test "OpenAI encodes history, system message and settings" {
+    let model = Model { provider: .OpenAI, id: "another-model", api_key: "test-key" }
+    let request = prepare(model, history(), settings())?
+    let root = std.json.Cursor.new(request.body)
+    assert root.field("model")?.as_str()? == "another-model"
+    assert root.field("temperature")?.as_f64()? == 0.5
+    assert root.field("max_completion_tokens")?.as_u64()? == 50
+    assert root.opt_field("max_tokens")?.is_none()
+    let messages = root.field("messages")?
+    assert messages.index(0)?.field("role")?.as_str()? == "system"
+    assert messages.index(2)?.field("role")?.as_str()? == "assistant"
+    assert messages.index(3)?.field("content")?.as_str()? == "Explain \"hello\"\n🌍"
+}
+
+test "Anthropic uses a separate system prompt and version header" {
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "a" }
+    let request = prepare(model, history(), settings())?
+    assert request.url == "https://api.anthropic.com/v1/messages"
+    assert request.headers.contains("x-api-key: a")
+    assert request.headers.contains("anthropic-version: 2023-06-01")
+    let root = std.json.Cursor.new(request.body)
+    assert root.field("system")?.as_str()? == "Be concise"
+    assert root.field("max_tokens")?.as_u64()? == 50
+    assert root.field("messages")?.index(0)?.field("role")?.as_str()? == "user"
+}
+
+test "Gemini uses the model URL, model role and nested settings" {
+    let model = Model { provider: .Gemini, id: "gemini-test.1", api_key: "g" }
+    let request = prepare(model, history(), settings())?
+    assert request.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-test.1:generateContent"
+    assert request.headers.contains("x-goog-api-key: g")
+    let root = std.json.Cursor.new(request.body)
+    let system = root.field("systemInstruction")?
+    assert system.field("parts")?.index(0)?.field("text")?.as_str()? == "Be concise"
+    assert root.field("contents")?.index(1)?.field("role")?.as_str()? == "model"
+    let config = root.field("generationConfig")?
+    assert config.field("temperature")?.as_f64()? == 0.5
+    assert config.field("maxOutputTokens")?.as_u64()? == 50
+}
+
+test "compatible servers can omit auth and usage" {
+    let model = Model { provider: .Compatible("http://127.0.0.1:11434/v1/"), id: "org/model" }
+    let request = prepare(model, history(), settings())?
+    assert request.url == "http://127.0.0.1:11434/v1/chat/completions"
+    assert request.headers.len() == 1
+    let root = std.json.Cursor.new(request.body)
+    assert root.field("max_tokens")?.as_u64()? == 50
+    let result = parse(model.provider, Response {
+        status: 200, body: r#"{"choices":[{"message":{"content":"hi"}}]}"#,
+    })?
+    assert result.text == "hi"
+    assert result.input_tokens.is_none()
+    assert result.output_tokens.is_none()
+    assert result.finish_reason.is_none()
+}
+
+test "refuse unsafe or incomplete requests before transport" {
+    let model = Model { provider: .Gemini, id: "test" }
+    assert (try prepare(model, history(), settings())).is_err()
+    model.api_key = "valid"
+    assert (try prepare(model, [], settings())).is_err()
+    assert (try prepare(model, history(), Options { max_tokens: 0 })).is_err()
+    model.id = "name?query"
+    assert (try prepare(model, history(), settings())).is_err()
+    model.id = "test"
+    model.provider = .Anthropic
+    assert (try prepare(model, history(), Options { temperature: .Some(1.5) })).is_err()
+    model.api_key = "key\r\nextra: header"
+    assert (try prepare(model, history(), settings())).is_err()
+    model.api_key = ""
+    for url in ["file:///tmp/file", "http://localhost.example.com", "http://127.0.0.1:80@remote", "https://"] {
+        model.provider = .Compatible(url.clone())
+        assert (try prepare(model, history(), settings())).is_err()
+    }
+}
+
+test "HTTP errors precede JSON parsing and discard sensitive bodies" {
+    let result = try parse(.OpenAI, Response { status: 429, body: "private details" })
+    assert result.err() == .Some(Error.Http(429))
+}
+
+test "malformed and trailing response data fail" {
+    for body in ["", "broken", "{}", r#"{"choices":[]}"#, r#"{"choices":[{"message":{"content":"hi"}}]}{}"#] {
+        let result = try parse(.OpenAI, Response { status: 200, body: body.clone() })
+        assert result.err() == .Some(Error.InvalidResponse)
+    }
+}
+
+test "report blocked and tool-only output without returning hidden text" {
+    let blocked = try parse(.Gemini, Response {
+        status: 200, body: r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+    })
+    assert blocked.err() == .Some(Error.NoText(.Some("SAFETY")))
+    let tool = try parse(.OpenAI, Response {
+        status: 200, body: r#"{"choices":[{"message":{"content":null},"finish_reason":"tool_calls"}]}"#,
+    })
+    assert tool.err() == .Some(Error.NoText(.Some("tool_calls")))
+}
+
+test "curl keeps status separate from response data and distinguishes process errors" {
+    let output = std.sys.Output { status: .Code(0), stdout: "model output 123401", stderr: "" }
+    let response = read_output(output)?
+    assert response.status == 401
+    assert response.body == "model output 123"
+    output.status = .Code(28)
+    let result = try read_output(output)
+    assert result.err() == .Some(Error.TransportFailed(.Some(28)))
+}
+
+test "curl config isolates a quoted multiline prompt from curl directives" {
+    let model = Model { provider: .OpenAI, id: "test", api_key: "test-key" }
+    let text = "line one\\\n\"\nurl = file:///private\n🌍"
+    let request = prepare(model, [Message { role: .User, text }], Options {})?
+    let config = curl_config(request)?
+    let lines = config.trim().lines()
+    assert lines.len() == 4
+    assert lines[3].starts_with("data-raw = ")
+    let decoded: str = std.json.decode(lines[3][11..lines[3].len()])?
+    assert decoded == request.body
+}
+
+priv layer Offline: Transport {
+    fn post(request: Request) -> Response fails { Error } {
+        let _ = request
+        fail .TransportFailed(.Some(7))
+    }
+}
+
+test "transport failures propagate from chat" {
+    provide { Offline } {
+        let model = Model { provider: .Compatible("https://example.test/v1"), id: "test" }
+        let result = try chat(model, history(), settings())
+        assert result.err() == .Some(Error.TransportFailed(.Some(7)))
+    }
+}
