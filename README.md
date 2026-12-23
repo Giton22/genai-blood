@@ -26,6 +26,7 @@ From the repository root, set the relevant API key in the environment. Replace `
 
 ```sh
 blood run chat.main -- openai MODEL_ID "Explain rainbows in one sentence."
+blood run chat.main -- responses MODEL_ID "Explain rainbows in one sentence." --stream
 blood run chat.main -- anthropic MODEL_ID "Explain rainbows in one sentence."
 blood run chat.main -- gemini MODEL_ID "Explain rainbows in one sentence."
 blood run chat.main -- compatible MODEL_ID "Explain rainbows in one sentence."
@@ -34,6 +35,7 @@ blood run chat.main -- compatible MODEL_ID "Explain rainbows in one sentence."
 | Provider | Example CLI reads | Protocol |
 | --- | --- | --- |
 | `.OpenAI` | `OPENAI_API_KEY` | [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) |
+| `.Responses` | `OPENAI_API_KEY` | [OpenAI Responses](https://developers.openai.com/api/docs/guides/streaming-responses) |
 | `.Anthropic` | `ANTHROPIC_API_KEY` | [Messages](https://platform.claude.com/docs/en/api/messages/create) |
 | `.Gemini` | `GEMINI_API_KEY` | [generateContent](https://ai.google.dev/api/generate-content) with a bare model ID, without the `models/` prefix |
 | `.Compatible(base_url)` | `COMPATIBLE_BASE_URL` and optional `COMPATIBLE_API_KEY` | Chat Completions using `max_tokens` |
@@ -48,7 +50,7 @@ $env:Path = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\Blo
 
 ## Add to a Blood project
 
-Include this package and your application as members of the same Blood workspace. Add `Dep { name: "genai", caps: [.Process] }` to your application's `deps`. See [workspace.blood](workspace.blood), the [example manifest](examples/chat/package.blood), and the [complete CLI](examples/chat/main.blood).
+Include this package and your application as members of the same Blood workspace. Add `Dep { name: "genai", caps: [.Process, .Clock] }` to your application's `deps`. See [workspace.blood](workspace.blood), the [example manifest](examples/chat/package.blood), and the [complete CLI](examples/chat/main.blood).
 
 ## Chat with history
 
@@ -68,13 +70,73 @@ let answer = genai.chat(model, history, genai.Options {
 
 The default output limit is 1,024 tokens. Temperature is omitted unless you set it, for example `temperature: .Some(0.5)`. Individual models can restrict these settings.
 
-`Generation.text` contains the first candidate's visible text. `finish_reason` preserves the provider's label. `input_tokens` and `output_tokens` are optional provider counts. Missing counts remain `.None`. This version supports complete text replies only. It does not stream, execute tools, or send media.
+`Generation.text` contains the first candidate's visible text. `finish_reason` preserves the provider's label. `input_tokens` and `output_tokens` are optional provider counts. Missing counts remain `.None`. The normalized `finish` is one of `.Stop`, `.Length`, `.ContentFilter`, `.ToolCalls`, `.Error` or `.Other`. When available, results also carry `response_id`, `model_id`, `cached_tokens`, `reasoning_tokens`, `raw_usage` and `warnings`. Tool execution is outside the current scope.
+
+## Streaming
+
+Append `--stream` to any of the example commands. In an application, supply an observer with the streaming transport.
+
+```blood
+priv layer Print: genai.Observer needs { std.sys.Stdio } {
+    fn on_event(event: genai.Event) fails { genai.Error } {
+        if event is .Delta(text) {
+            std.sys.Stdio.write_out(text) catch {
+                std.sys.IoError { .. } => fail .ConsumerFailed,
+            }
+        }
+    }
+}
+```
+
+Inside `main`, with a model and message history in scope, use the following block.
+
+```blood
+provide { std.sys.Host, Print, genai.StreamCurl } {
+    let result = genai.stream_text(model, history, genai.Options {
+        max_retries: 1,
+        timeouts: genai.Timeouts { first_chunk_ms: 15000, idle_ms: 10000 },
+    })?
+    let _ = result
+}
+```
+
+The observer receives `.Start`, optional `.Retry(attempt)`, `.Delta(text)` and a successful `.Finish(generation)`. Each callback finishes before the next delta. The return value also contains the assembled text. Fail with `.Cancelled` to stop, or implement `fn cancelled() -> bool` on your observer to request cancellation between reads. Errors propagate to the caller. A custom `StreamTransport` should check HTTP status, call `stream.feed(bytes)?` on each body chunk and release its resources on every exit.
+
+## Images and provider options
+
+Supply either plain `text` or ordered `parts`. An image part takes raw bytes from the application. The selected codec handles base64 encoding.
+
+```blood
+let message = genai.Message { role: .User, parts: [
+    .Text("Describe the diagram."),
+    .Image { media_type: "image/png", data: png_bytes },
+] }
+let answer = genai.chat(model, [message], genai.Options {
+    provider_options: .OpenAI(false),
+})?
+```
+
+The typed provider settings are `.OpenAI(store)`, `.Anthropic(user_id)` and `.Gemini(response_mime_type)`. Settings must match the provider. Check the selected model's image and format support.
+
+## Registry and custom adapters
+
+```blood
+let models = genai.Registry.new()
+models.register("summary", move model)?
+let answer = genai.generate_text(models.resolve("summary")?, "Summarize this paragraph.")?
+```
+
+Aliases are local to the registry. Resolution borrows the stored model. For a new protocol, supply named `encode` and `decode` functions in a `genai.Adapter` and select `.Custom(adapter)`. For streaming, set the adapter's `wire` to one of the supported SSE formats. See the [independent codec example](registry_tests.blood).
 
 ## Transport and errors
 
 Implement `genai.Transport.post` in a Blood layer and provide it in place of `genai.Curl` to use your own HTTP client. See the fake layer in [lib_tests.blood](lib_tests.blood). You can also call `genai.prepare(model, messages, options)` and `genai.parse(model.provider, response)` separately.
 
-The curl layer sends headers and JSON through stdin, disables curl configuration files and URL globbing, and does not follow redirects. It sets a 10-second connection timeout, a 120-second total timeout, and a 16 MiB response limit. Avoid logging models, request headers, or prompt bodies. The example CLI takes the prompt as an argument, which may appear in shell history.
+The curl layer sends headers and JSON through stdin, disables curl configuration files and URL globbing, and does not follow redirects. Each attempt defaults to a 10-second connect timeout and a 120-second total timeout, with a 16 MiB response limit. Streaming also defaults to 60 seconds for the first body bytes and 30 seconds between chunks. Set `Options.timeouts` in milliseconds.
+
+Requests are sent once by default. `max_retries` accepts 0–10. Curl retries transient connection errors, timeouts and HTTP 408, 409, 429 and 5xx with exponential delays from 250 ms to 8 seconds. Streaming never retries after a visible delta. A retry can incur additional provider charges.
+
+Avoid logging models, request headers, or prompt bodies. The example CLI takes the prompt as an argument, which may appear in shell history.
 
 | `genai.Error` | Meaning |
 | --- | --- |
@@ -82,7 +144,10 @@ The curl layer sends headers and JSON through stdin, disables curl configuration
 | `TransportFailed(exit_code)` | Curl failed. The code is absent for launch or I/O failures. |
 | `Http(status)` | The provider returned a non-2xx response. The body is discarded. |
 | `InvalidResponse` | Malformed JSON or an unexpected response shape. |
-| `NoText(reason)` | The reply contained no visible text, for example a blocked prompt or tool-only response. |
+| `NoText(reason)` | No visible text. Use `Options { allow_empty: true }` to retain the result for a filtered response. |
+| `Timeout` | A streaming deadline elapsed. Buffered curl timeouts report exit code 28. |
+| `Cancelled` / `ConsumerFailed` | The stream was cancelled or its consumer failed. |
+| `StreamFailed` | The provider sent a stream error. |
 
 ## Development
 
@@ -95,4 +160,9 @@ blood lint
 blood build chat.main -o chat
 ```
 
-The tests run offline with fixture responses and injected transports. They need no credentials.
+The Blood tests need no credentials. The optional [cross-SDK tests](docs/parity.md) use Node, pinned reference packages and a temporary loopback HTTP server. Run them from the repository root.
+
+```sh
+npm ci --prefix parity --ignore-scripts
+npm test --prefix parity
+```
