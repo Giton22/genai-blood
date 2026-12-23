@@ -2,11 +2,13 @@ namespace genai
 
 /// Send the entire request via stdin. Neither prompts nor API keys appear in argv.
 /// Disable curlrc, URL globbing and redirects. Keep curl's certificate checks enabled.
-pub layer Curl: Transport needs { std.sys.Process } {
+pub layer Curl: Transport needs { std.sys.Process, std.sys.Clock } {
+    fn pause(ms: u64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
     fn post(request: Request) -> Response fails { Error } {
         let config = curl_config(request)?
         let output = try {
-            run_curl(config)?
+            run_curl(config, request.timeouts)?
         } catch {
             std.sys.IoError { .. } | std.os.Errno { .. } => fail .TransportFailed(.None),
         }
@@ -26,13 +28,32 @@ priv fn curl_config(request: Request) -> str fails { Error } {
     config
 }
 
-priv fn run_curl(config: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+priv fn seconds(ms: u64) -> str {
+    let units = ms / 1000
+    let fraction = std.text.show(1000 + ms % 1000)
+    "$units.${fraction[1..4]}"
+}
+
+priv fn curl_command(t: Timeouts, streaming: bool) -> std.sys.Command {
     let cmd = std.sys.command("curl")
     cmd.args = [
         "-q", "--silent", "--globoff", "--proto", "=https,http",
-        "--connect-timeout", "10", "--max-time", "120", "--max-filesize", "16777216",
-        "--write-out", "%{http_code}", "--config", "-",
+        "--connect-timeout", seconds(t.connect_ms), "--max-time", seconds(t.total_ms), "--max-filesize", "16777216",
+        "--config", "-",
     ]
+    if streaming {
+        cmd.args.push("--include")
+        cmd.args.push("--suppress-connect-headers")
+        cmd.args.push("--no-buffer")
+    } else {
+        cmd.args.push("--write-out")
+        cmd.args.push("%{http_code}")
+    }
+    cmd
+}
+
+priv fn run_curl(config: str, t: Timeouts) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    let cmd = curl_command(t, false)
     let guard = std.sys.ignore_sigpipe_scoped()?
     defer guard.restore()
     let child = std.sys.spawn_stdin(cmd)?

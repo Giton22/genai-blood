@@ -44,6 +44,19 @@ priv fn endpoint(model: Model) -> str fails { Error } {
 }
 
 pub fn prepare(model: Model, messages: Vec<Message>, options: Options) -> Request fails { Error } {
+    build_request(model, messages, options, false)?
+}
+
+pub fn prepare_stream(model: Model, messages: Vec<Message>, options: Options) -> Request fails { Error } {
+    build_request(model, messages, options, true)?
+}
+
+priv fn build_request(model: Model, messages: Vec<Message>, options: Options, streaming: bool) -> Request fails { Error } {
+    if options.max_retries > 10 { fail .InvalidInput("max_retries") }
+    let t = options.timeouts
+    for ms in [t.connect_ms, t.total_ms, t.first_chunk_ms, t.idle_ms] {
+        if ms == 0 || ms > 86400000 { fail .InvalidInput("timeouts") }
+    }
     if model.id.is_empty() || !is_visible(model.id) { fail .InvalidInput("id") }
     if !is_visible(model.api_key) || (model.api_key.is_empty() && !(model.provider is .Compatible { .. } | .Custom { .. })) {
         fail .InvalidInput("api_key")
@@ -60,8 +73,8 @@ pub fn prepare(model: Model, messages: Vec<Message>, options: Options) -> Reques
 
     if model.provider is .Custom(adapter) {
         let encode = adapter.encode
-        return match move encode(model.id, model.api_key, messages, options, false) {
-            .Ok(request) => request.clone(),
+        return match move encode(model.id, model.api_key, messages, options, streaming) {
+            .Ok(request) => Request { timeouts: t, ..request.clone() },
             .Err(err) => fail err.clone(),
         }
     }
@@ -73,6 +86,9 @@ pub fn prepare(model: Model, messages: Vec<Message>, options: Options) -> Reques
     }
     if !supported { fail .InvalidInput("provider_options") }
     let url = endpoint(model)?
+    if streaming && (model.provider is .Gemini) {
+        url = url.replace(":generateContent", ":streamGenerateContent?alt=sse")
+    }
     let headers: Vec<str> = ["Content-Type: application/json"]
     match model.provider {
         .Gemini => headers.push("x-goog-api-key: ${model.api_key}"),
@@ -93,6 +109,15 @@ pub fn prepare(model: Model, messages: Vec<Message>, options: Options) -> Reques
     } else {
         write_chat(mut w, model, messages, options)
     }
+    if streaming && !(model.provider is .Gemini) {
+        w.field_bool("stream", true)
+        if model.provider is .OpenAI {
+            w.key("stream_options")
+            w.begin_object()
+            w.field_bool("include_usage", true)
+            w.end_object()
+        }
+    }
     w.end_object()
-    Request { url, headers, body: w.finish() }
+    Request { url, headers, body: w.finish(), timeouts: t }
 }

@@ -1,0 +1,125 @@
+namespace genai
+
+/// A callback runs synchronously. Return from Delta to accept the next chunk,
+/// or fail with Cancelled or ConsumerFailed to stop the transport immediately.
+pub enum Event {
+    Start,
+    Retry { attempt: u64 },
+    Delta { text: str },
+    Finish { generation: Generation },
+}
+
+pub service Observer {
+    fn on_event(event: Event) fails { Error }
+    fn cancelled() -> bool { false }
+}
+
+pub service StreamTransport {
+    /// Check the HTTP status first, then feed only response body bytes.
+    fn send(request: Request, mut stream: Stream) fails { Error }
+    fn pause(_ms: u64) {}
+}
+
+@derive(Copy, Eq)
+pub enum Wire { Chat, Anthropic, Gemini, Responses }
+
+priv fn wire(provider: Provider) -> Wire fails { Error } {
+    match provider {
+        .OpenAI | .Compatible { .. } => .Chat,
+        .Anthropic => .Anthropic,
+        .Gemini => .Gemini,
+        .Responses => .Responses,
+        .Custom(adapter) => {
+            let .Some(format) = adapter.wire else { fail .InvalidInput("stream") }
+            format
+        },
+    }
+}
+
+pub struct Stream {
+    priv format: Wire,
+    priv result: Generation = Generation { text: "" },
+    priv line: std.bytes.Bytes,
+    priv data: str = "",
+    priv after_cr: bool = false,
+    priv done: bool = false,
+    priv emitted: bool = false,
+    priv received: u64 = 0,
+}
+
+priv fn new_stream(format: Wire) -> Stream {
+    Stream { format, line: std.bytes.Bytes.new() }
+}
+
+pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Generation
+    needs { StreamTransport, Observer } fails { Error }
+{
+    let request = prepare_stream(model, messages, options)?
+    let format = wire(model.provider)?
+    if Observer.cancelled() { fail .Cancelled }
+    Observer.on_event(.Start)?
+    loop (attempt: u64 = 0) {
+        if Observer.cancelled() { fail .Cancelled }
+        let stream = new_stream(format)
+        let outcome = try StreamTransport.send(request, mut stream)
+        if outcome is .Err(err) {
+            if stream.emitted || attempt >= options.max_retries || !retryable(err) { fail err.clone() }
+            Observer.on_event(.Retry(attempt + 1))?
+            StreamTransport.pause(backoff_ms(attempt))
+            continue(attempt + 1)
+        }
+        if Observer.cancelled() { fail .Cancelled }
+        if !stream.done { fail .InvalidResponse }
+        let result = finalize(stream.result.clone())?
+        Observer.on_event(.Finish(result.clone()))?
+        return result
+    }
+}
+
+/// Keep bytes across reads until a complete line, including split UTF-8.
+/// CR, LF and CRLF delimit lines. Multiple data fields form one SSE event.
+pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { Error } {
+    if chunk.len() > 16777216 - stream.received { fail .InvalidResponse }
+    stream.received += chunk.len()
+    for b in chunk {
+        if stream.after_cr {
+            stream.after_cr = false
+            if b == '\n' { continue }
+        }
+        if b == '\r' || b == '\n' {
+            stream.after_cr = b == '\r'
+            let line = stream.line.to_str() catch {
+                std.Malformed { .. } => fail .InvalidResponse,
+            }
+            stream.line.clear()
+            stream.accept_line(line)?
+        } else {
+            stream.line.push_byte(b)
+        }
+    }
+}
+
+priv fn Stream.accept_line(mut stream: Stream, line: str) needs { Observer } fails { Error } {
+    if line.starts_with("data:") {
+        if !stream.data.is_empty() { stream.data.push("\n") }
+        let start: u64 = if line.starts_with("data: ") { 6 } else { 5 }
+        stream.data.push(line[start..line.len()])
+    } else if line.is_empty() && !stream.data.is_empty() {
+        let data: str = std.mem.take(mut stream.data)
+        if Observer.cancelled() { fail .Cancelled }
+        if stream.done { fail .InvalidResponse }
+        if stream.format == .Chat && data == "[DONE]" {
+            stream.done = true
+            return
+        }
+        let delta: str = try { decode_event(mut stream, data)? } catch {
+            std.json.Bad { .. } => fail .InvalidResponse,
+            _ => ?,
+        }
+        if !delta.is_empty() {
+            stream.emitted = true
+            stream.result.text.push(delta)
+            Observer.on_event(.Delta(move delta))?
+        }
+    }
+}

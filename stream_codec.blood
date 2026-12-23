@@ -1,0 +1,91 @@
+namespace genai
+
+/// Extract only incremental visible text. Completion frames may repeat
+/// everything generated so far. They contribute metadata only.
+priv fn decode_event(mut stream: Stream, data: str) -> str fails { std.json.Bad, Error } {
+    let source = std.json.Cursor.new(data)
+    let .Some(root) = source.next_doc()? else { fail .InvalidResponse }
+    if root.opt_field("error")?.is_some() { fail .StreamFailed }
+    let text = match stream.format {
+        .Chat => stream.chat_delta(root)?,
+        .Anthropic => stream.anthropic_delta(root)?,
+        .Responses => stream.responses_delta(root)?,
+        .Gemini => stream.gemini_delta(root)?,
+    }
+    if !source.at_end() { fail .InvalidResponse }
+    text
+}
+
+priv fn Stream.chat_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad } {
+    chat_metadata(mut stream.result, root)?
+    let choices = root.field("choices")?
+    let .Some(choice) = choices.next_elem()? else { return "" }
+    if choice.opt_str("finish_reason")? is .Some(reason) { stream.result.finish_reason = .Some(reason) }
+    if choice.opt_field("delta")? is .Some(delta) {
+        return delta.opt_str("content")? ?? ""
+    }
+    ""
+}
+
+priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+    match root.field("type")?.as_str()? {
+        "response.output_text.delta" => root.field("delta")?.as_str()?,
+        "response.refusal.delta" => {
+            stream.result.finish = .ContentFilter
+            root.field("delta")?.as_str()?
+        },
+        "response.completed" | "response.incomplete" => {
+            responses_metadata(mut stream.result, root.field("response")?)?
+            stream.done = true
+            ""
+        },
+        "response.failed" | "error" => fail .StreamFailed,
+        _ => "",
+    }
+}
+
+priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+    let kind = root.field("type")?.as_str()?
+    if kind == "error" { fail .StreamFailed }
+    if kind == "message_start" {
+        let message = root.field("message")?
+        read_metadata(mut stream.result, message)?
+        if message.opt_field("usage")? is .Some(usage) {
+            stream.result.input_tokens = usage.opt_u64("input_tokens")?
+            stream.result.cached_tokens = usage.opt_u64("cache_read_input_tokens")?
+        }
+    } else if kind == "content_block_start" {
+        let block = root.field("content_block")?
+        if block.field("type")?.as_str()? == "text" { return block.str_or("text", "")? }
+    } else if kind == "content_block_delta" {
+        let delta = root.field("delta")?
+        if delta.field("type")?.as_str()? == "text_delta" { return delta.field("text")?.as_str()? }
+    } else if kind == "message_delta" {
+        stream.result.finish_reason = root.field("delta")?.opt_str("stop_reason")?
+        if root.opt_field("usage")? is .Some(usage) {
+            stream.result.output_tokens = usage.opt_u64("output_tokens")?
+            stream.result.raw_usage = .Some(std.text.from_utf8_lossy(usage.raw()?))
+        }
+    } else if kind == "message_stop" {
+        stream.done = true
+    }
+    ""
+}
+
+priv fn Stream.gemini_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad } {
+    let chunk = read_gemini(root)?
+    if chunk.finish_reason.is_some() {
+        stream.done = true
+        stream.result.finish_reason = chunk.finish_reason.clone()
+    }
+    if chunk.response_id.is_some() { stream.result.response_id = chunk.response_id.clone() }
+    if chunk.model_id.is_some() { stream.result.model_id = chunk.model_id.clone() }
+    if chunk.raw_usage.is_some() {
+        stream.result.input_tokens = chunk.input_tokens
+        stream.result.output_tokens = chunk.output_tokens
+        stream.result.cached_tokens = chunk.cached_tokens
+        stream.result.reasoning_tokens = chunk.reasoning_tokens
+        stream.result.raw_usage = chunk.raw_usage.clone()
+    }
+    chunk.text.clone()
+}

@@ -38,7 +38,17 @@ pub enum ProviderOptions {
     Gemini { response_mime_type: str },
 }
 
+@derive(Copy)
+pub struct Timeouts {
+    pub connect_ms: u64 = 10000,
+    pub total_ms: u64 = 120000,
+    pub first_chunk_ms: u64 = 60000,
+    pub idle_ms: u64 = 30000,
+}
+
 pub struct Options {
+    pub timeouts: Timeouts = Timeouts {},
+    pub max_retries: u64 = 0,
     pub provider_options: ProviderOptions = .Default,
     pub system: str = "",
     pub max_tokens: u64 = 1024,
@@ -68,10 +78,15 @@ pub enum Error {
     TransportFailed { exit_code: Option<u8> },
     Http { status: u64 },
     InvalidResponse,
+    Timeout,
+    Cancelled,
+    ConsumerFailed,
+    StreamFailed,
     NoText { reason: Option<str> },
 }
 
 pub struct Request {
+    pub timeouts: Timeouts = Timeouts {},
     pub url: str,
     pub headers: Vec<str>,
     pub body: str,
@@ -85,6 +100,7 @@ pub struct Response {
 /// Implement this service to substitute your own HTTP client.
 pub service Transport {
     fn post(request: Request) -> Response fails { Error }
+    fn pause(_ms: u64) {}
 }
 
 pub fn generate_text(model: Model, prompt: str) -> Generation needs { Transport } fails { Error } {
@@ -93,6 +109,40 @@ pub fn generate_text(model: Model, prompt: str) -> Generation needs { Transport 
 
 pub fn chat(model: Model, messages: Vec<Message>, options: Options) -> Generation needs { Transport } fails { Error } {
     let request = prepare(model, messages, options)?
+    loop (attempt: u64 = 0) {
+        let outcome = try send_once(request)
+        match move outcome {
+            .Ok(response) => return parse(model.provider, response)?,
+            .Err(err) => {
+                if attempt >= options.max_retries || !retryable(err) { fail err }
+                Transport.pause(backoff_ms(attempt))
+                continue(attempt + 1)
+            },
+        }
+    }
+}
+
+priv fn send_once(request: Request) -> Response needs { Transport } fails { Error } {
     let response = Transport.post(request)?
-    parse(model.provider, response)?
+    check_status(response.status)?
+    response
+}
+
+priv fn check_status(status: u64) fails { Error } {
+    if status < 200 || status >= 300 { fail .Http(status) }
+}
+
+priv fn retryable(err: Error) -> bool {
+    match err {
+        .Http(status) => status == 408 || status == 409 || status == 429 || (status >= 500 && status < 600),
+        .TransportFailed(.Some(code)) => code == 6 || code == 7 || code == 28 || code == 52 || code == 56,
+        .Timeout => true,
+        _ => false,
+    }
+}
+
+priv fn backoff_ms(attempt: u64) -> u64 {
+    let ms: u64 = 250
+    for _ in 0..attempt { ms = std.num.min(ms * 2, 8000) }
+    ms
 }
