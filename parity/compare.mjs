@@ -61,14 +61,8 @@ for (const test of fixtures.cases) {
   const actual = blood(test.status, body);
   assert.deepEqual(sdk.result, test.expected, test.name);
   assert.equal(sdk.requests.length, 1);
-  // Baseline differences are exact assertions so new differences fail the suite.
-  const baseline = structuredClone(sdk.requests);
-  const payload = baseline[0].body;
-  assert.equal(payload.max_tokens, 1024);
-  payload.max_completion_tokens = payload.max_tokens;
-  delete payload.max_tokens;
-  assert.deepEqual(actual.requests, baseline);
+  assert.deepEqual(actual.requests, sdk.requests);
   assert.deepEqual(actual.result, test.bloodExpected ?? sdk.result);
-  console.log(test.name, 'known difference: token limit key',
-    test.bloodExpected ? 'and ' + JSON.stringify({sdk:sdk.result, blood:actual.result}) : '');
+  console.log(test.name, test.bloodExpected ? 'known difference ' +
+    JSON.stringify({sdk:sdk.result, blood:actual.result}) : 'matched');
 }

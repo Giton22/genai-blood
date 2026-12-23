@@ -1,0 +1,79 @@
+namespace genai
+
+priv fn write_message(mut w: std.json.Writer, role: str, text: str) {
+    w.begin_object()
+    w.field_str("role", role)
+    w.field_str("content", text)
+    w.end_object()
+}
+
+priv fn write_chat(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options) {
+    w.field_str("model", model.id)
+    if options.provider_options is .OpenAI(store) { w.field_bool("store", store) }
+    if options.provider_options is .Anthropic(user_id) {
+        w.key("metadata")
+        w.begin_object()
+        w.field_str("user_id", user_id)
+        w.end_object()
+    }
+    let limit = if (model.provider is .OpenAI) && !model.id.starts_with("gpt-4") { "max_completion_tokens" } else { "max_tokens" }
+    w.field_u64(limit, options.max_tokens)
+    w.field_opt("temperature", options.temperature)
+    let separate_system = model.provider is .Anthropic
+    if separate_system && !options.system.is_empty() { w.field_str("system", options.system) }
+    w.key("messages")
+    w.begin_array()
+    if !separate_system && !options.system.is_empty() {
+        write_message(mut w, "system", options.system)
+    }
+    for message in messages {
+        let role = if message.role == .User { "user" } else { "assistant" }
+        w.begin_object()
+        w.field_str("role", role)
+        write_content(mut w, model.provider, message)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn read_chat(root: std.json.Cursor) -> Generation fails { std.json.Bad } {
+    let choice = root.field("choices")?.index(0)?
+    let message = choice.field("message")?
+    let result = Generation {
+        text: message.opt_str("content")? ?? "",
+        finish_reason: choice.opt_str("finish_reason")?,
+    }
+    read_metadata(mut result, root)?
+    if root.opt_field("usage")? is .Some(usage) {
+        result.raw_usage = .Some(std.text.from_utf8_lossy(usage.raw()?))
+        if usage.opt_field("prompt_tokens_details")? is .Some(details) {
+            result.cached_tokens = details.opt_u64("cached_tokens")?
+        }
+        if usage.opt_field("completion_tokens_details")? is .Some(details) {
+            result.reasoning_tokens = details.opt_u64("reasoning_tokens")?
+        }
+        result.input_tokens = usage.opt_u64("prompt_tokens")?
+        result.output_tokens = usage.opt_u64("completion_tokens")?
+    }
+    result
+}
+
+priv fn read_anthropic(root: std.json.Cursor) -> Generation fails { std.json.Bad } {
+    let blocks = root.field("content")?
+    let result = Generation { text: "", finish_reason: root.opt_str("stop_reason")? }
+    while blocks.next_elem()? is .Some(block) {
+        if block.field("type")?.as_str()? == "text" {
+            result.text.push(block.field("text")?.as_str()?)
+        } else {
+            result.warnings.push("Skipped non-text content")
+        }
+    }
+    read_metadata(mut result, root)?
+    if root.opt_field("usage")? is .Some(usage) {
+        result.raw_usage = .Some(std.text.from_utf8_lossy(usage.raw()?))
+        result.cached_tokens = usage.opt_u64("cache_read_input_tokens")?
+        result.input_tokens = usage.opt_u64("input_tokens")?
+        result.output_tokens = usage.opt_u64("output_tokens")?
+    }
+    result
+}

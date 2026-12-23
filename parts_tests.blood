@@ -1,0 +1,53 @@
+namespace genai
+
+priv fn multimodal() -> Vec<Message> {
+    [Message { role: .User, parts: [
+        .Text("What is here?"),
+        .Image { media_type: "image/png", data: [1, 2, 3] },
+    ] }]
+}
+
+test "text and image parts use the selected wire format" {
+    let model = Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
+    let openai = prepare(model, multimodal(), Options { provider_options: .OpenAI(false) })?
+    let root = std.json.Cursor.new(openai.body)
+    assert !root.field("store")?.as_bool()?
+    let parts = root.field("messages")?.index(0)?.field("content")?
+    assert parts.index(0)?.field("text")?.as_str()? == "What is here?"
+    assert parts.index(1)?.field("image_url")?.field("url")?.as_str()? == "data:image/png;base64,AQID"
+    model.provider = .Anthropic
+    let anthropic = prepare(model, multimodal(), Options { provider_options: .Anthropic("abc") })?
+    assert anthropic.body.contains(r#""user_id":"abc""#)
+    assert anthropic.body.contains(r#""source":{"type":"base64","media_type":"image/png","data":"AQID"}"#)
+    model.provider = .Gemini
+    let google = prepare(model, multimodal(), Options { provider_options: .Gemini("application/json") })?
+    assert google.body.contains(r#""responseMimeType":"application/json""#)
+    assert google.body.contains(r#""inlineData":{"mimeType":"image/png","data":"AQID"}"#)
+    assert (try prepare(model, multimodal(), Options { provider_options: .OpenAI(true) })).is_err()
+}
+
+test "messages reject ambiguous content and assistant images" {
+    let model = Model { provider: .Gemini, id: "test", api_key: "fake" }
+    let mixed = Message { role: .User, text: "two", parts: [.Text("one")] }
+    assert (try prepare(model, [mixed], Options {})).is_err()
+    let assistant = Message { role: .Assistant, parts: [.Image { media_type: "image/png", data: [1] }] }
+    assert (try prepare(model, [assistant], Options {})).is_err()
+}
+
+test "results retain raw finish, metadata, detailed usage and warnings" {
+    let answer = parse(.OpenAI, Response {
+        status: 200, body: r#"{"id":"abc","model":"test","choices":[{"message":{"content":"hi"},"finish_reason":"length"}],"usage":{"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":4}}}"#,
+    })?
+    assert answer.finish == .Length
+    assert answer.finish_reason == .Some("length")
+    assert answer.cached_tokens == .Some(3)
+    assert answer.reasoning_tokens == .Some(4)
+    assert answer.response_id == .Some("abc")
+    assert answer.model_id == .Some("test")
+    assert answer.raw_usage.is_some()
+    let claude = parse(.Anthropic, Response {
+        status: 200, body: r#"{"content":[{"type":"tool_use"},{"type":"text","text":"hi"}],"stop_reason":"tool_use"}"#,
+    })?
+    assert claude.warnings.len() == 1
+    assert claude.finish == .ToolCalls
+}
