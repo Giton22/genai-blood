@@ -79,3 +79,45 @@ test "malformed SSE, upstream errors and invalid UTF-8 fail" {
         assert (try s.feed(invalid)).is_err()
     }
 }
+
+test "streaming requests and timeouts are independent from buffered calls" {
+    let model = Model { provider: .OpenAI, id: "gpt-test", api_key: "test" }
+    let stream = prepare_stream(model, history(), settings())?
+    assert stream.body.contains(r#""stream_options":{"include_usage":true}"#)
+    assert !prepare(model, history(), settings())?.body.contains("stream")
+    assert seconds(105) == "0.105"
+    assert seconds(30000) == "30.000"
+    assert seconds(12001) == "12.001"
+    assert (try prepare(model, history(), Options { max_retries: 11 })).is_err()
+    assert (try prepare_stream(model, history(), Options { timeouts: Timeouts { idle_ms: 0 } })).is_err()
+    assert retryable(.Http(503))
+    assert !retryable(.Http(403))
+    assert !retryable(.Cancelled)
+    assert backoff_ms(0) == 250
+    assert backoff_ms(9) == 8000
+}
+
+test "Responses supports image input, incomplete output and cached usage" {
+    let model = Model { provider: .Responses, id: "gpt-test", api_key: "test" }
+    let req = prepare_stream(model, multimodal(), settings())?
+    assert req.url.ends_with("/responses")
+    assert req.body.contains(r#""type":"input_image""#)
+    assert req.body.contains(r#""stream":true"#)
+    let answer = parse(.Responses, Response {
+        status: 200,
+        body: r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"a"},{"type":"output_text","text":"b"}]}],"usage":{"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":8}}}"#,
+    })?
+    assert answer.text == "ab"
+    assert answer.finish == .Length
+    assert answer.cached_tokens == .Some(3)
+    assert answer.reasoning_tokens == .Some(8)
+}
+
+test "stream keeps metadata from earlier frames" {
+    provide { Silent } {
+        let s = new_stream(.Chat)
+        s.feed("data: {\"id\":\"demo\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")?
+        s.feed("data: {\"choices\":[],\"usage\":{\"completion_tokens\":1}}\n\n")?
+        assert s.result.response_id == .Some("demo")
+    }
+}
