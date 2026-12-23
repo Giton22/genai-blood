@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { streamText } from 'ai';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+
+const frame = (text, finish_reason = null) =>
+  'data: ' + JSON.stringify({choices:[{index:0, delta:{content:text}, finish_reason}]}) + '\r\n\r\n';
+const first = frame('🌍');
+const final = frame('!', 'stop') + 'data: [DONE]\n\n';
+const headers = {'Content-Type':'text/event-stream'};
+const modelId = 'gpt-4.1-mini';
+const prompt = 'Hello';
+
+export async function testStream(cwd, runner) {
+  let sdkRequest;
+  const provider = createOpenAICompatible({name:'demo', apiKey:'synthetic',
+    baseURL:'http://127.0.0.1/v1', fetch:async (url, init) => {
+      sdkRequest = JSON.parse(init.body);
+      return new Response(first + final, {headers});
+    }});
+  const sdk = streamText({model:provider(modelId), prompt, maxRetries:0, maxOutputTokens:1024});
+  const deltas = [];
+  for await (const delta of sdk.textStream) deltas.push(delta);
+  assert.deepEqual(deltas, ['🌍','!']);
+
+  async function scenario(mode, expected, count, error) {
+    const attempts = [];
+    let release, closed = false, firstBeforeEnd = false;
+    const server = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      attempts.push({path:req.url, auth:req.headers.authorization,
+        body:JSON.parse(Buffer.concat(chunks).toString())});
+      res.on('close', () => { closed = true; });
+      if ((mode === 'retry' || mode === 'buffered') && attempts.length === 1) {
+        res.writeHead(429).end('busy');
+      } else if (mode === 'unauthorized') {
+        res.writeHead(401).end('private');
+      } else if (mode === 'buffered') {
+        res.end(JSON.stringify({choices:[{message:{content:'ok'},finish_reason:'stop'}]}));
+      } else {
+        res.writeHead(200,headers);
+        res.flushHeaders();
+        if (mode === 'timeout') return;
+        const bytes = Buffer.from(first);
+        const cut = bytes.indexOf(Buffer.from('🌍')) + 1;
+        res.write(bytes.subarray(0,cut));
+        setTimeout(() => res.write(bytes.subarray(cut)), 15);
+        if (mode === 'success' || mode === 'retry') {
+          // Deliberately withhold the next frame until the application emits stdout.
+          release = () => { firstBeforeEnd = true; res.end(final); };
+        } else if (mode === 'truncated') {
+          setTimeout(() => res.end(), 50);
+        }
+        // Keep the response open on cancel, callback failure and idle timeout.
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const base = 'http://127.0.0.1:' + server.address().port + '/v1';
+    const child = spawn(runner, [base, mode], {cwd, timeout:8000, windowsHide:true,
+      env:{...process.env, NO_PROXY:'127.0.0.1', no_proxy:'127.0.0.1'}});
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8').on('data', data => {
+      stdout += data;
+      if (stdout === deltas[0] && release) { release(); release = null; }
+    });
+    child.stderr.setEncoding('utf8').on('data', data => { stderr += data; });
+    try {
+      const [code] = await once(child, 'close');
+      assert.equal(code, error ? 1 : 0, mode + ' ' + stderr);
+      assert.equal(stdout, expected, mode + ' ' + stderr);
+      if (error) assert.match(stderr, error, mode);
+      assert.equal(attempts.length, count, mode);
+      for (const a of attempts) {
+        assert.equal(a.auth,'Bearer synthetic');
+        assert.equal(a.path,'/v1/chat/completions');
+        const body = {...sdkRequest};
+        if (mode === 'buffered') delete body.stream;
+        assert.deepEqual(a.body, body);
+      }
+      if (!error && mode !== 'buffered') assert.ok(firstBeforeEnd);
+      if (count) assert.ok(closed, mode + ' socket still open');
+      console.log(mode, 'passed, attempts', count);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+
+  const text = deltas.join('');
+  await scenario('success', text + '\n' + text, 1);
+  await scenario('retry', text + '\n' + text, 2);
+  await scenario('buffered', 'ok', 2);
+  await scenario('unauthorized', '', 1, /401/);
+  await scenario('pre-cancel', '', 0, /Cancelled/);
+  await scenario('cancel', '🌍', 1, /Cancelled/);
+  await scenario('fail', '🌍', 1, /ConsumerFailed/);
+  await scenario('truncated', '🌍', 1, /InvalidResponse/);
+  await scenario('idle', '🌍', 1, /Timeout/);
+  await scenario('timeout', '', 2, /Timeout/);
+}

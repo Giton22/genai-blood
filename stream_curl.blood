@@ -1,0 +1,127 @@
+namespace genai
+
+/// Headers precede the body on stdout. Curl's --write-out runs after EOF
+/// and cannot supply status early enough for streaming.
+pub layer StreamCurl: StreamTransport needs { std.sys.Process, std.sys.Clock, Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let config = curl_config(request)?
+        try {
+            stream_curl(config, request.timeouts, mut stream)?
+        } catch {
+            std.sys.IoError { kind, .. } if kind == .TimedOut => fail .Timeout,
+            std.sys.IoError { .. } | std.os.Errno { .. } => fail .TransportFailed(.None),
+            _ => ?,
+        }
+    }
+
+    fn pause(ms: u64) {
+        let remaining = ms
+        while remaining > 0 && !Observer.cancelled() {
+            let duration = std.num.min(100, remaining)
+            std.sys.Clock.sleep(std.time.millis(duration.to_i64()))
+            remaining -= duration
+        }
+    }
+}
+
+priv struct Headers {
+    line: std.bytes.Bytes,
+    status: u64 = 0,
+    size: u64 = 0,
+    complete: bool = false,
+}
+
+priv fn Headers.consume(mut headers: Headers, chunk: [u8]) -> u64 fails { Error } {
+    let i: u64 = 0
+    while i < chunk.len() && !headers.complete {
+        let b = chunk[i]
+        i += 1
+        headers.size += 1
+        if headers.size > 65536 { fail .InvalidResponse }
+        if b == '\n' {
+            let bytes = headers.line.view_of()
+            if bytes.len() == 0 {
+                if headers.status == 0 { fail .InvalidResponse }
+                if headers.status < 200 {
+                    headers.status = 0
+                } else {
+                    check_status(headers.status)?
+                    headers.complete = true
+                }
+            } else if headers.status == 0 {
+                let status_line = headers.line.to_str() ?? ""
+                let fields = status_line.split(" ")
+                if fields.len() < 2 || !fields[0].starts_with("HTTP/") { fail .InvalidResponse }
+                headers.status = std.num.parse_u64(fields[1]) ?? 0
+                if headers.status < 100 || headers.status > 599 { fail .InvalidResponse }
+            }
+            headers.line.clear()
+        } else if b != '\r' {
+            headers.line.push_byte(b)
+        }
+    }
+    i
+}
+
+priv fn pump(mut child: std.sys.PipeChild, t: Timeouts, mut stream: Stream)
+    needs { std.sys.Process, std.sys.Clock, Observer } fails { Error, std.sys.IoError }
+{
+    let headers = Headers { line: std.bytes.Bytes.new() }
+    let bytes = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    let last = started
+    while !stream.done {
+        if Observer.cancelled() { fail .Cancelled }
+        let now = std.sys.Clock.now()
+        let limit = if stream.received == 0 { t.first_chunk_ms } else { t.idle_ms }
+        if now - started >= t.total_ms * 1000000 || now - last >= limit * 1000000 { fail .Timeout }
+        let wait_ns = std.num.min(100000000, limit * 1000000 - (now - last))
+        bytes.clear()
+        let count = child.read_within(mut bytes, wait_ns) catch {
+            std.sys.IoError { kind, .. } if kind == .TimedOut => continue,
+            _ => ?,
+        }
+        if count == 0 { return }
+        let chunk = bytes.view_of()
+        let offset = headers.consume(chunk)?
+        if offset < count {
+            last = std.sys.Clock.now()
+            stream.feed(chunk[offset..count])?
+        }
+    }
+}
+
+priv fn stream_curl(config: str, t: Timeouts, mut stream: Stream)
+    needs { std.sys.Process, std.sys.Clock, Observer } fails { Error, std.sys.IoError, std.os.Errno }
+{
+    let guard = std.sys.ignore_sigpipe_scoped()?
+    defer guard.restore()
+    let child = std.sys.spawn_stdin(curl_command(t, true))?
+    let result = try transfer(mut child, config, t, mut stream)
+    if result is .Err(err) {
+        child.abort()
+        fail err.clone()
+    }
+    if stream.done {
+        child.abort()
+        return
+    }
+    let output = child.close()?
+    let .Code(code) = output.status else { fail .TransportFailed(.None) }
+    if code == 28 { fail .Timeout }
+    if code != 0 { fail .TransportFailed(.Some(code)) }
+    fail .InvalidResponse
+}
+
+priv fn transfer(mut child: std.sys.PipeChild, config: str, t: Timeouts, mut stream: Stream)
+    needs { std.sys.Process, std.sys.Clock, Observer } fails { Error }
+{
+    try {
+        child.write_all(config)?
+        child.close_stdin()
+        pump(mut child, t, mut stream)?
+    } catch {
+        std.sys.IoError { .. } => fail .TransportFailed(.None),
+        _ => ?,
+    }
+}

@@ -1,3 +1,4 @@
+import { testStream } from './stream.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -66,3 +67,5 @@ for (const test of fixtures.cases) {
   console.log(test.name, test.bloodExpected ? 'known difference ' +
     JSON.stringify({sdk:sdk.result, blood:actual.result}) : 'matched');
 }
+
+await testStream(cwd, runner);
