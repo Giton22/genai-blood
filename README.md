@@ -1,6 +1,6 @@
 # genai-blood
 
-Inspired by the [Vercel AI SDK](https://ai-sdk.dev/). genai-blood is an independent Blood project, unaffiliated with Vercel.
+**Experimental.** genai-blood is an independent Blood project inspired by the [Vercel AI SDK](https://ai-sdk.dev/). It is unaffiliated with Vercel. APIs may change.
 
 A Blood library for text generation across OpenAI, Anthropic, Google Gemini, and OpenAI-compatible servers. Choose a provider and a model ID at the call site. The same code handles the response.
 
