@@ -27,13 +27,14 @@ export async function testStream(cwd, runner) {
 
   async function scenario(mode, expected, count, error) {
     const attempts = [];
-    let release, closed = false, firstBeforeEnd = false;
+    let release, firstBeforeEnd = false;
+    const closed = [];
     const server = createServer(async (req, res) => {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       attempts.push({path:req.url, auth:req.headers.authorization,
         body:JSON.parse(Buffer.concat(chunks).toString())});
-      res.on('close', () => { closed = true; });
+      closed.push(new Promise(resolve => res.on('close', resolve)));
       if ((mode === 'retry' || mode === 'buffered') && attempts.length === 1) {
         res.writeHead(429).end('busy');
       } else if (mode === 'unauthorized') {
@@ -82,7 +83,12 @@ export async function testStream(cwd, runner) {
         assert.deepEqual(a.body, body);
       }
       if (!error && mode !== 'buffered') assert.ok(firstBeforeEnd);
-      if (count) assert.ok(closed, mode + ' socket still open');
+      // Child exit and the socket close notification can arrive in either order.
+      await Promise.race([
+        Promise.all(closed),
+        new Promise((_, reject) => setTimeout(() => reject(
+          new Error(mode + ' socket still open')), 1000).unref()),
+      ]);
       console.log(mode, 'passed, attempts', count);
     } finally {
       server.closeAllConnections();
