@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { generateText } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 import { createOpenAI } from '@ai-sdk/openai';
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import fixtures from './fixtures.json' with { type: 'json' };
 
 const cwd = fileURLToPath(new URL('../', import.meta.url));
@@ -14,10 +16,12 @@ execFileSync('blood', ['build', 'parity.main', '--dev', '-o', runner], {cwd, std
 function request(url, method, headers, body) {
   const values = new Headers(headers);
   return {url, method, contentType: values.get('content-type'),
-    auth: values.get('authorization'), body: JSON.parse(body)};
+    auth: values.get('authorization'), anthropicKey: values.get('x-api-key'),
+    version: values.get('anthropic-version'), googleKey: values.get('x-goog-api-key'),
+    body: JSON.parse(body)};
 }
 
-const {id, prompt} = fixtures;
+const {prompt} = fixtures;
 const settings = {prompt, maxOutputTokens: 1024, maxRetries: 0};
 const mock = new MockLanguageModelV4({doGenerate: {
   content: [{type: 'text', text: 'hello'}],
@@ -28,14 +32,16 @@ const sample = await generateText({...settings, model: mock});
 assert.equal(sample.text, fixtures.cases[0].expected.text);
 assert.equal(mock.doGenerateCalls.length, 1);
 
-async function reference(status, body, provider) {
+async function reference(status, body, provider = 'chat', id = fixtures.id) {
   const requests = [];
-  const api = createOpenAI({apiKey: 'synthetic', fetch: async (url, init) => {
+  const create = {chat:createOpenAI, responses:createOpenAI,
+    anthropic:createAnthropic, gemini:createGoogleGenerativeAI}[provider];
+  const api = create({apiKey: 'synthetic', fetch: async (url, init) => {
     requests.push(request(url, init.method, init.headers, init.body));
     return new Response(body, {status, headers: {'Content-Type': 'application/json'}});
   }});
   try {
-    const r = await generateText({...settings, model: provider === "responses" ? api(id) : api.chat(id)});
+    const r = await generateText({...settings, model: provider === 'chat' ? api.chat(id) : api(id)});
     const result = {text: r.text, finishReason: r.finishReason, rawFinishReason: r.rawFinishReason,
       inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens};
     return {requests, result: JSON.parse(JSON.stringify(result))};
@@ -45,7 +51,7 @@ async function reference(status, body, provider) {
   }
 }
 
-function blood(status, body, provider) {
+function blood(status, body, provider = 'chat', id = fixtures.id) {
   const lines = execFileSync(runner, [id, prompt, String(status), body, provider ?? "chat"],
     {cwd, encoding:'utf8'}).trim().split(/\r?\n/).map(line => JSON.parse(line));
   const result = lines.pop();
@@ -58,14 +64,13 @@ function blood(status, body, provider) {
 
 for (const test of fixtures.cases) {
   const body = typeof test.body === 'string' ? test.body : JSON.stringify(test.body);
-  const sdk = await reference(test.status, body, test.provider);
-  const actual = blood(test.status, body, test.provider);
+  const sdk = await reference(test.status, body, test.provider, test.id);
+  const actual = blood(test.status, body, test.provider, test.id);
   assert.deepEqual(sdk.result, test.expected, test.name);
   assert.equal(sdk.requests.length, 1);
   assert.deepEqual(actual.requests, sdk.requests);
-  assert.deepEqual(actual.result, test.bloodExpected ?? sdk.result);
-  console.log(test.name, test.bloodExpected ? 'known difference ' +
-    JSON.stringify({sdk:sdk.result, blood:actual.result}) : 'matched');
+  assert.deepEqual(actual.result, sdk.result);
+  console.log(test.name, 'matched');
 }
 
 await testStream(cwd, runner);
