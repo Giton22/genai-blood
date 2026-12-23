@@ -1,0 +1,69 @@
+namespace genai
+
+/// A connected MCP session supplies JSON-RPC payloads, with framing handled by the transport.
+pub service MCPTransport {
+    fn exchange(payload: str) -> str fails { Error }
+    fn notify(payload: str) fails { Error }
+}
+
+pub struct MCPClient {
+    priv rpc: jsonrpc.Client,
+    priv ready: bool = false,
+}
+
+priv fn rpc_call(mut client: MCPClient, method: str, params: str) -> str
+    needs { MCPTransport } fails { Error }
+{
+    let out = std.bytes.Bytes.new()
+    let id = client.rpc.call_raw_into(method, .Some(params.clone()), mut out) catch {
+        jsonrpc.Error { .. } => fail .ProtocolError,
+    }
+    let payload = out.to_str() ?? ""
+    let exchange = try MCPTransport.exchange(payload)
+    if exchange is .Err(err) {
+        let _ = client.rpc.cancel(id)
+        fail err.clone()
+    }
+    let .Ok(reply) = exchange else { fail .ProtocolError }
+    let messages = client.rpc.receive(reply) catch {
+        jsonrpc.Error { .. } => {
+            let _ = client.rpc.cancel(id)
+            fail .ProtocolError
+        },
+    }
+    if messages.len() != 1 || messages[0].id != id { fail .ProtocolError }
+    let .Result(raw) = messages[0].outcome else { fail .ProtocolError }
+    raw.clone()
+}
+
+pub fn MCPClient.connect() -> MCPClient needs { MCPTransport } fails { Error } {
+    let c = MCPClient { rpc: jsonrpc.Client.new() }
+    let greeting = rpc_call(mut c, "initialize", r#"{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"genai-blood","version":"0.1.0"}}"#)?
+    let root = std.json.Cursor.new(greeting)
+    let version = try { root.field("protocolVersion")?.as_str()? } catch {
+        std.json.Bad { .. } => fail .ProtocolError,
+    }
+    if version != "2025-11-25" { fail .ProtocolError }
+    MCPTransport.notify(c.rpc.notify_no_params("notifications/initialized"))?
+    c.ready = true
+    c
+}
+
+pub fn MCPClient.list(mut c: MCPClient, cursor: Option<str>) -> str needs { MCPTransport } fails { Error } {
+    if !c.ready { fail .ProtocolError }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_opt("cursor", cursor)
+    w.end_object()
+    rpc_call(mut c, "tools/list", w.finish())?
+}
+
+pub fn MCPClient.call(mut c: MCPClient, name: str, arguments: str) -> str needs { MCPTransport } fails { Error } {
+    if !c.ready || name.is_empty() { fail .InvalidInput("tool") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    ui_json(mut w, "arguments", arguments)?
+    w.end_object()
+    rpc_call(mut c, "tools/call", w.finish())?
+}
