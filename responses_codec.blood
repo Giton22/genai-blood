@@ -1,0 +1,64 @@
+namespace genai
+
+priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options) {
+    w.field_str("model", model.id)
+    w.field_u64("max_output_tokens", options.max_tokens)
+    w.field_opt("temperature", options.temperature)
+    if options.provider_options is .OpenAI(store) { w.field_bool("store", store) }
+    w.key("input")
+    w.begin_array()
+    if !options.system.is_empty() { write_message(mut w, "system", options.system) }
+    for message in messages {
+        w.begin_object()
+        w.field_str("role", if message.role == .User { "user" } else { "assistant" })
+        write_content(mut w, .Responses, message)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn responses_metadata(mut result: Generation, root: std.json.Cursor) fails { std.json.Bad } {
+    read_metadata(mut result, root)?
+    if root.opt_field("incomplete_details")? is .Some(details) {
+        result.finish_reason = details.opt_str("reason")?
+    }
+    if root.str_or("status", "completed")? == "completed" && result.finish == .Other {
+        result.finish = .Stop
+    }
+    if root.opt_field("usage")? is .Some(usage) {
+        result.raw_usage = .Some(std.text.from_utf8_lossy(usage.raw()?))
+        result.input_tokens = usage.opt_u64("input_tokens")?
+        result.output_tokens = usage.opt_u64("output_tokens")?
+        if usage.opt_field("input_tokens_details")? is .Some(details) {
+            result.cached_tokens = details.opt_u64("cached_tokens")?
+        }
+        if usage.opt_field("output_tokens_details")? is .Some(details) {
+            result.reasoning_tokens = details.opt_u64("reasoning_tokens")?
+        }
+    }
+}
+
+priv fn read_responses(root: std.json.Cursor) -> Generation fails { std.json.Bad } {
+    let output = root.field("output")?
+    let result = Generation { text: "" }
+    while output.next_elem()? is .Some(item) {
+        let kind = item.field("type")?.as_str()?
+        if kind == "message" {
+            let parts = item.field("content")?
+            while parts.next_elem()? is .Some(part) {
+                let part_type = part.field("type")?.as_str()?
+                if part_type == "output_text" {
+                    result.text.push(part.field("text")?.as_str()?)
+                } else if part_type == "refusal" {
+                    result.text.push(part.field("refusal")?.as_str()?)
+                    result.finish = .ContentFilter
+                }
+            }
+        } else if kind == "function_call" {
+            result.finish = .ToolCalls
+            result.warnings.push("Skipped tool call")
+        }
+    }
+    responses_metadata(mut result, root)?
+    result
+}

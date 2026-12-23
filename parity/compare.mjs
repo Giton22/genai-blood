@@ -27,15 +27,15 @@ const sample = await generateText({...settings, model: mock});
 assert.equal(sample.text, fixtures.cases[0].expected.text);
 assert.equal(mock.doGenerateCalls.length, 1);
 
-async function reference(status, body) {
+async function reference(status, body, provider) {
   const requests = [];
   const api = createOpenAI({apiKey: 'synthetic', fetch: async (url, init) => {
     requests.push(request(url, init.method, init.headers, init.body));
     return new Response(body, {status, headers: {'Content-Type': 'application/json'}});
   }});
   try {
-    const r = await generateText({...settings, model: api.chat(id)});
-    const result = {text: r.text, rawFinishReason: r.rawFinishReason,
+    const r = await generateText({...settings, model: provider === "responses" ? api(id) : api.chat(id)});
+    const result = {text: r.text, finishReason: r.finishReason, rawFinishReason: r.rawFinishReason,
       inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens};
     return {requests, result: JSON.parse(JSON.stringify(result))};
   } catch (e) {
@@ -44,8 +44,8 @@ async function reference(status, body) {
   }
 }
 
-function blood(status, body) {
-  const lines = execFileSync(runner, [id, prompt, String(status), body],
+function blood(status, body, provider) {
+  const lines = execFileSync(runner, [id, prompt, String(status), body, provider ?? "chat"],
     {cwd, encoding:'utf8'}).trim().split(/\r?\n/).map(line => JSON.parse(line));
   const result = lines.pop();
   const requests = lines.map(r => request(r.url, 'POST', r.headers.map(h => {
@@ -57,8 +57,8 @@ function blood(status, body) {
 
 for (const test of fixtures.cases) {
   const body = typeof test.body === 'string' ? test.body : JSON.stringify(test.body);
-  const sdk = await reference(test.status, body);
-  const actual = blood(test.status, body);
+  const sdk = await reference(test.status, body, test.provider);
+  const actual = blood(test.status, body, test.provider);
   assert.deepEqual(sdk.result, test.expected, test.name);
   assert.equal(sdk.requests.length, 1);
   assert.deepEqual(actual.requests, sdk.requests);
