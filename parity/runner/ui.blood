@@ -1,0 +1,42 @@
+namespace parity
+
+// Single-request loopback fixture. The library itself is HTTP-server agnostic.
+priv fn ui_server() needs { std.sys.Stdio, std.sys.Net } fails { genai.Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close(move listener)?
+    print_line(std.text.show(std.sys.Net.local_port(listener)?))?
+    let socket = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close(move socket)?
+    let payload = std.bytes.Bytes.new()
+    while std.sys.Net.recv(socket, mut payload)? > 0 {
+        if payload.len() > 65536 { fail .InvalidInput("size") }
+        let text = payload.to_str() ?? ""
+        let end = text.find("\r\n\r\n") ?? 0
+        if end == 0 { continue }
+        let headers = std.text.ascii_lower_str(text[0..end].clone())
+        let length: u64 = 0
+        for line in headers.lines() {
+            if line.starts_with("content-length:") {
+                length = std.num.parse_u64(line[15..line.len()].trim()) ?? 0
+            }
+        }
+        if length == 0 || length > 65536 { fail .InvalidInput("length") }
+        if text.len() < end + 4 + length { continue }
+        let messages = genai.ui_messages(text[end + 4..text.len()].clone())?
+        let last = messages[messages.len() - 1].text
+        let stream = genai.UIStream.new("assistant-1", headers.starts_with("post /plain "))
+        std.sys.Net.send(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n${stream.headers()}\r\n")?
+        let offset = stream.position()
+        std.sys.Net.send(socket, stream.resume(0)?)?
+        stream.push(.Metadata(r#"{"model":"demo"}"#))?
+        stream.push(.Data { name: "progress", json: "42" })?
+        stream.push(.Text("Echo "))?
+        std.sys.Net.send(socket, stream.resume(offset)?)?
+        offset = stream.position()
+        stream.push(.Text(last.clone()))?
+        stream.push(.Finish(.Stop))?
+        std.sys.Net.send(socket, stream.resume(offset)?)?
+        return
+    }
+    fail .InvalidInput("body")
+}

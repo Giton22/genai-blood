@@ -1,3 +1,4 @@
+import { testUI } from './ui.mjs';
 import { testStream } from './stream.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -74,3 +75,4 @@ for (const test of fixtures.cases) {
 }
 
 await testStream(cwd, runner);
+await testUI(cwd, runner);

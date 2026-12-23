@@ -1,0 +1,166 @@
+namespace genai
+
+/// A replayable per-message SSE log. Serve only to the owner of the chat.
+pub struct UIStream {
+    priv id: str,
+    priv plain: bool,
+    priv closed: bool = false,
+    priv chunks: Vec<str> = [],
+}
+
+pub fn UIStream.new(id: str, plain: bool) -> UIStream {
+    let s = UIStream { id: id.clone(), plain }
+    if !plain {
+        s.chunks.push("data: {\"type\":\"start\",\"messageId\":${std.json.encode(id)}}\n\n")
+        s.chunks.push("data: {\"type\":\"start-step\"}\n\ndata: {\"type\":\"text-start\",\"id\":\"t0\"}\n\n")
+    }
+    s
+}
+
+pub fn UIStream.headers(s: UIStream) -> str {
+    if s.plain { return "Content-Type: text/plain; charset=utf-8\r\n" }
+    "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nx-vercel-ai-ui-message-stream: v1\r\n"
+}
+
+pub fn UIStream.position(s: UIStream) -> u64 { s.chunks.len() }
+
+pub fn UIStream.resume(s: UIStream, offset: u64) -> str fails { Error } {
+    if offset > s.position() { fail .InvalidInput("offset") }
+    let bytes = ""
+    for i in offset..s.position() { bytes.push(s.chunks[i]) }
+    bytes
+}
+
+pub enum UIEvent {
+    Text { delta: str },
+    Data { name: str, json: str },
+    Metadata { json: str },
+    ToolInput { id: str, name: str, json: str },
+    ToolOutput { id: str, json: str },
+    Approval { id: str, approval_id: str },
+    Error { message: str },
+    Abort,
+    Finish { reason: Finish },
+}
+
+pub fn finish_label(reason: Finish) -> str {
+    match reason {
+        .Stop => "stop",
+        .Length => "length",
+        .ContentFilter => "content-filter",
+        .ToolCalls => "tool-calls",
+        .Error => "error",
+        .Other => "other",
+    }
+}
+
+priv fn ui_json(mut w: std.json.Writer, key: str, json: str) fails { Error } {
+    let value = std.json.Value.parse(json) catch { std.json.Bad { .. } => fail .InvalidInput("json") }
+    w.field_raw(key, value.encode()) catch { std.json.Bad { .. } => fail .InvalidInput("json") }
+}
+
+pub fn UIStream.push(mut s: UIStream, event: UIEvent) fails { Error } {
+    if s.closed { fail .InvalidInput("closed") }
+    let terminal = event is .Finish { .. } | .Abort | .Error { .. }
+    if s.plain {
+        if event is .Text(delta) { s.chunks.push(delta.clone()) }
+        s.closed = terminal
+        return
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match event {
+        .Text(delta) => {
+            w.field_str("type", "text-delta")
+            w.field_str("id", "t0")
+            w.field_str("delta", delta)
+        },
+        .Data { name, json } => {
+            if name.is_empty() { fail .InvalidInput("name") }
+            w.field_str("type", "data-$name")
+            ui_json(mut w, "data", json)?
+        },
+        .Metadata(json) => {
+            w.field_str("type", "message-metadata")
+            ui_json(mut w, "messageMetadata", json)?
+        },
+        .ToolInput { id, name, json } => {
+            w.field_str("type", "tool-input-available")
+            w.field_str("toolCallId", id)
+            w.field_str("toolName", name)
+            ui_json(mut w, "input", json)?
+        },
+        .ToolOutput { id, json } => {
+            w.field_str("type", "tool-output-available")
+            w.field_str("toolCallId", id)
+            ui_json(mut w, "output", json)?
+        },
+        .Approval { id, approval_id } => {
+            w.field_str("type", "tool-approval-request")
+            w.field_str("toolCallId", id)
+            w.field_str("approvalId", approval_id)
+        },
+        .Error(message) => {
+            w.field_str("type", "error")
+            w.field_str("errorText", message)
+        },
+        .Abort => w.field_str("type", "abort"),
+        .Finish(reason) => {
+            w.field_str("type", "finish")
+            w.field_str("finishReason", finish_label(reason))
+        },
+    }
+    w.end_object()
+    if terminal {
+        s.chunks.push("data: {\"type\":\"text-end\",\"id\":\"t0\"}\n\ndata: {\"type\":\"finish-step\"}\n\n")
+    }
+    s.chunks.push("data: ${w.finish()}\n\n")
+    if terminal {
+        s.chunks.push("data: [DONE]\n\n")
+        s.closed = true
+    }
+}
+
+pub fn UIStream.accept(mut s: UIStream, event: Event) fails { Error } {
+    match event {
+        .Delta(text) => s.push(.Text(text.clone()))?,
+        .Finish(generation) => s.push(.Finish(generation.finish))?,
+        _ => (),
+    }
+}
+
+/// Convert the text conversation only. System instructions and credentials
+/// are always supplied by the server, never by the client.
+pub fn ui_messages(body: str) -> Vec<Message> fails { Error } {
+    try {
+        let source = std.json.Cursor.new(body)
+        let .Some(root) = source.next_doc()? else { fail .InvalidInput("json") }
+        let items = root.field("messages")?
+        let messages: Vec<Message> = []
+        while items.next_elem()? is .Some(item) {
+            if item.field("id")?.as_str()?.is_empty() { fail .InvalidInput("id") }
+            let role: Role = match item.field("role")?.as_str()? {
+                "user" => .User,
+                "assistant" => .Assistant,
+                _ => fail .InvalidInput("role"),
+            }
+            let parts = item.field("parts")?
+            let text = ""
+            while parts.next_elem()? is .Some(part) {
+                let kind = part.field("type")?.as_str()?
+                if kind == "text" {
+                    text.push(part.field("text")?.as_str()?)
+                } else if !(kind.starts_with("data-") || kind == "step-start" || kind == "reasoning") {
+                    fail .InvalidInput("part")
+                }
+            }
+            if text.trim().is_empty() { fail .InvalidInput("text") }
+            messages.push(Message { role, text })
+        }
+        if !source.at_end() || messages.is_empty() { fail .InvalidInput("messages") }
+        messages
+    } catch {
+        std.json.Bad { .. } => fail .InvalidInput("json"),
+        _ => ?,
+    }
+}
