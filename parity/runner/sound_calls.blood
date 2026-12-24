@@ -1,0 +1,99 @@
+namespace parity
+
+/// Scripted replies for speech, transcription and skill uploads.
+priv layer SoundReplies(move input: std.json.Value, move halted: std.sync.Atomic<bool>): genai.MediaModel needs { std.sys.Stdio } {
+    fn do_speech(_endpoint: genai.Endpoint, call: genai.MediaCall) -> std.json.Value fails { genai.SDKError } { sound_reply(input,halted,call)? }
+    fn do_transcribe(_endpoint: genai.Endpoint, call: genai.MediaCall) -> std.json.Value fails { genai.SDKError } { sound_reply(input,halted,call)? }
+    fn upload_skill(_endpoint: genai.Endpoint, params: std.json.Value) -> std.json.Value fails { genai.SDKError } {
+        sound_reply(input,halted,genai.MediaCall { params: params.clone() })?
+    }
+    fn cancelled() -> bool { halted.load(.Acquire) }
+    fn pause(ms: u64) {
+        completion_event("wait",.Number(std.json.Number { text: "$ms" }))
+        if gap_text(input,"abort") == "waiting" { halted.store(true,.Release) }
+    }
+}
+
+priv fn sound_reply(input: std.json.Value, halted: std.sync.Atomic<bool>, call: genai.MediaCall) -> std.json.Value
+    needs { std.sys.Stdio } fails { genai.SDKError }
+{
+    completion_event("call",call.params)
+    let abort = gap_text(input,"abort")
+    let number = call.attempt + 1
+    if abort == "during-$number" || abort == "after-$number" { halted.store(true,.Release) }
+    if abort == "during-$number" { fail genai.SDKError.abort() }
+    let reply = (input.get("replies") ?? .Null).at(call.attempt) ?? .Null
+    if reply.get_view("error") is .Some(raw) { fail media_refusal(raw.to_owned()) }
+    reply
+}
+
+priv fn sound_result(input: std.json.Value, options: std.json.Value) -> std.json.Value
+    needs { genai.MediaModel } fails { genai.Error, genai.SDKError }
+{
+    let model = genai.Endpoint { provider: "mock", model: "m" }
+    let retries = (options.get("maxRetries") ?? .Null).as_u64() ?? 2
+    let headers = options.get("headers") ?? .Null
+    let provider_options = options.get("providerOptions") ?? .Null
+    let family = gap_text(input,"family")
+    if family == "speech" {
+        let settings = genai.SpeechOptions {
+            voice: (options.get("voice") ?? .Null).as_str(), output_format: (options.get("outputFormat") ?? .Null).as_str(),
+            instructions: (options.get("instructions") ?? .Null).as_str(), speed: (options.get("speed") ?? .Null).as_f64(),
+            language: (options.get("language") ?? .Null).as_str(), max_retries: retries, headers, provider_options,
+        }
+        return genai.generate_speech_checked(model,gap_text(options,"text"),settings)?.json()
+    }
+    if family == "transcription" {
+        let settings = genai.TranscriptionOptions { max_retries: retries, headers, provider_options }
+        if options.get_view("timestampGranularities") is .Some(wanted) {
+            settings.timestamp_granularities = .Some(std.json.decode<Vec<str>>(wanted.encode()) ?? [])
+        }
+        let audio = genai.Media { media_type: gap_text(input,"contentType"), bytes: gap_base64(gap_text(input,"audio"))? }
+        return genai.transcribe_checked(model,audio,settings)?.json()
+    }
+    let files: Vec<genai.SkillFile> = []
+    let source = options.get("files") ?? .Null
+    for i in 0..source.len() {
+        let row = source.at(i) ?? .Null
+        files.push(genai.SkillFile { path: gap_text(row,"path"), bytes: gap_base64(gap_text(row.get("data") ?? .Null,"data"))? })
+    }
+    genai.upload_skill_checked(model,files,(options.get("displayTitle") ?? .Null).as_str(),provider_options)?
+}
+
+priv fn gap_sound_call(input: std.json.Value) needs { std.sys.Stdio } fails { genai.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("[\"sound\"")?
+    provide { SoundReplies(input.clone(),std.sync.Atomic.new<bool>(gap_text(input,"abort") == "before")) } {
+        let failed: Option<genai.SDKError> = .None
+        let value = sound_result(input,input.get("options") ?? .Null) catch {
+            genai.SDKError { name, kind, message, details } => {
+                failed = .Some(genai.SDKError { name, kind, message, details })
+                .Null
+            },
+            _ => ?,
+        }
+        if failed is .Some(issue) { completion_event("error",issue.json()) } else { completion_event("result",value) }
+    }
+    print_line("]")?
+}
+
+priv layer SkillReplyTape(move input: std.json.Value): genai.Transport {
+    fn post_bytes(_request: genai.Request, _bytes: [u8]) -> genai.Response { genai.Response { status: 200, body: (input.get("reply") ?? .Null).encode() } }
+    fn get(_request: genai.Request) -> genai.Response { genai.Response { status: 200, body: (input.get("version") ?? .Null).encode() } }
+    fn post(_request: genai.Request) -> genai.Response fails { genai.Error } { fail .Unsupported("post") }
+}
+
+priv fn gap_skill_reply(input: std.json.Value) needs { std.sys.Stdio } fails { genai.Error, std.sys.IoError } {
+    let provider = gap_text(input,"provider")
+    let endpoint = genai.Endpoint { provider: provider.clone(), model: "skills" }
+    std.sys.Stdio.write_out("[\"skill-reply\",")?
+    provide { SkillReplyTape(input.clone()), genai.Native(provider,"synthetic") } {
+        let outcome = if fixture_flag(input,"file") { try genai.upload_file(endpoint,"a.txt",genai.Media { media_type: "text/plain", bytes: [104,105] }) }
+            else { try genai.upload_skill(endpoint,"T",[genai.SkillFile { path: "SKILL.md", bytes: [104,105] }]) }
+        let result = match outcome {
+            .Ok(reply) => reply,
+            .Err(genai.Error.InvalidResponse) => "\"invalid\"",
+            .Err(issue) => fail issue.clone(),
+        }
+        print_line("$result]")?
+    }
+}

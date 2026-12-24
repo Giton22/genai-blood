@@ -177,12 +177,153 @@ async function downloadFailure(input) {
   return trace;
 }
 
+const soundCallNames = { speech: 'doGenerate', transcription: 'doGenerate', skill: 'uploadSkill' };
+
+/** generateSpeech, transcribe or uploadSkill over a provider that returns `replies[attempt]`. Audio is base64 text on both sides. */
+async function soundCall(input) {
+  const { family } = input;
+  const trace = ['sound'];
+  const stop = new AbortController();
+  const abort = () => stop.abort(new DOMException('The operation was aborted.', 'AbortError'));
+  if (input.abort === 'before') abort();
+  let sent = 0;
+  const call = async ({ abortSignal, ...params }) => {
+    abortSignal?.throwIfAborted();
+    const reply = input.replies[sent++];
+    trace.push(['call', plain({ ...params, ...(params.audio ? { audio: Buffer.from(params.audio).toString('base64') } : {}) })]);
+    if (input.abort === `during-${sent}` || input.abort === `after-${sent}`) abort();
+    if (input.abort === `during-${sent}`) abortSignal.throwIfAborted();
+    if (reply.error) throw new ai.APICallError({ url: 'mock', requestBodyValues: {}, ...reply.error });
+    return structuredClone(reply);
+  };
+  const model = { specificationVersion: 'v4', provider: 'mock', modelId: 'm', [soundCallNames[family]]: call };
+  return withRetryClock(0, async waits => {
+    const push = waits.push.bind(waits);
+    waits.push = ms => {
+      trace.push(['wait', ms]);
+      if (input.abort === 'waiting') queueMicrotask(abort);
+      return push(ms);
+    };
+    try {
+      const options = { ...input.options, ...(family === 'skill' ? { api: model } : { model, abortSignal: stop.signal }) };
+      if (family === 'speech') {
+        const { audio, ...result } = await ai.generateSpeech(options);
+        trace.push(['result', plain({ audio: { base64: audio.base64, mediaType: audio.mediaType, format: audio.format }, ...result })]);
+      } else if (family === 'transcription') {
+        const audio = Buffer.from(input.audio, 'base64');
+        const download = async () => ({ data: new Uint8Array(audio), mediaType: input.contentType });
+        trace.push(['result', plain(await ai.transcribe({ ...options,
+          ...(input.contentType === undefined ? { audio: new Uint8Array(audio) } : { audio: new URL('https://example.com/a'), download }) }))]);
+      } else {
+        trace.push(['result', plain(await ai.uploadSkill(options))]);
+      }
+    } catch (error) {
+      trace.push(['error', plain(failure(error))]);
+    }
+    return trace;
+  });
+}
+
+function soundCallCases() {
+  const cases = [];
+  const busy = refused(429), bad = refused(400, 'bad');
+  const response = { timestamp: '1970-01-01T00:00:00.000Z', modelId: 'm-1', headers: { 'x-id': '1' }, body: { ok: true } };
+  const base64 = bytes => Buffer.from(bytes).toString('base64');
+  const warning = { type: 'unsupported', feature: 'speed', details: 'not here' };
+  const spoken = { audio: base64([1, 2, 3]), warnings: [], response };
+  const heard = { text: 'hi', segments: [], language: undefined, durationInSeconds: undefined, warnings: [], response };
+  const speech = (reply, extra = {}) => cases.push({ op: 'sound-call', family: 'speech', options: { text: 'Hi' }, replies: [reply], ...extra });
+  const transcription = (reply, extra = {}) => cases.push({ op: 'sound-call', family: 'transcription', audio: base64([1, 2]), options: {}, replies: [reply], ...extra });
+
+  for (const audio of ['', null, undefined]) for (const extra of [{}, { response: { timestamp: response.timestamp, modelId: 'm' } }, { warnings: [warning] }]) speech({ ...spoken, audio, ...extra });
+  for (const text of ['', null, undefined]) for (const extra of [{}, { response: { timestamp: response.timestamp, modelId: 'm' } }, { warnings: [warning] }]) transcription({ ...heard, text, ...extra });
+  for (const extra of [{ warnings: [warning, { type: 'other', message: 'x' }] }, { providerMetadata: null }, { providerMetadata: {} }, { providerMetadata: { mock: { id: 1, none: null } } },
+    { usage: { inputTokens: 3 } }, { extra: 1 }, { response: { ...response, headers: undefined } }]) {
+    speech({ ...spoken, ...extra });
+    transcription({ ...heard, ...extra });
+  }
+  const part = { text: 'hi', startSecond: 0, endSecond: 1.5 };
+  for (const extra of [{ segments: [part, { ...part, text: '', extra: null }] }, { words: [] }, { words: [part] }, { language: 'en' }, { language: '' }, { durationInSeconds: 0 }, { durationInSeconds: 1.25 }]) transcription({ ...heard, ...extra });
+
+  // The audio's own signature comes first, then the response header, then the requested format.
+  const headers = [undefined, {}, { 'content-type': 'audio/ogg' }, { 'Content-Type': ' Audio/WAV ; codecs=1' }, { 'content-type': 'application/json' }, { 'content-type': '' },
+    { 'content-type': 'audio/' }, { 'content-type': 'audio/a/b' }, { 'content-type': 'audio/mpeg' }];
+  for (const bytes of [[1, 2, 3], [255, 251, 1], [...ascii('RIFF'), 1, 2, 3, 4, ...ascii('WAVE')]]) for (const header of headers) for (const outputFormat of [undefined, 'wav']) {
+    speech({ ...spoken, audio: base64(bytes), response: { ...response, headers: header } }, { options: { text: 'Hi', outputFormat } });
+  }
+  for (const outputFormat of ['mp3', 'MP3', ' PCM ', 'audio/pcm', 'audio/L16', 'l16', 'audio/mulaw', 'alaw', 'audio/alaw', 'opus', 'aac', 'flac', 'pcm', 'pcm_16000', 'mp3_44100_128', 'ulaw_8000', 'audio/ogg', 'audio/', 'x', '', 'wav_1', 'linear16', 'mulaw', 'webm', 'm4a', 'ogg']) {
+    speech(spoken, { options: { text: 'Hi', outputFormat } });
+  }
+  for (const audio of [[], [1, 2], [255, 251, 1], ascii('OggS'), [...ascii('RIFF'), 1, 2, 3, 4, ...ascii('WAVE')]]) {
+    for (const contentType of [undefined, 'audio/ogg', 'Audio/FLAC; x=1', 'audio/*', 'audio/', 'audio', 'application/octet-stream', '', 'audio/a/b']) transcription(heard, { audio: base64(audio), contentType });
+  }
+
+  for (const extra of [{ voice: 'alloy', instructions: 'slow', speed: 1.25, language: 'en', outputFormat: 'wav' }, { voice: '', instructions: '', speed: 0, language: '' }, { text: '' },
+    { headers: { 'X-One': '1', 'user-agent': 'mine' } }, { providerOptions: { mock: { a: [1, null] } } }]) speech(spoken, { options: { text: 'Hi', ...extra } });
+  for (const options of [{ timestampGranularities: [] }, { timestampGranularities: ['word', 'segment'] }, { headers: { 'X-One': '1', 'user-agent': 'mine' } }, { providerOptions: { mock: { a: [1, null] } } }]) transcription(heard, { options });
+
+  for (const abort of [undefined, 'before', 'during-1', 'during-2', 'after-1', 'after-2', 'waiting']) for (const maxRetries of [0, 2]) {
+    for (const start of [[], [busy], [busy, busy, busy], [bad]]) {
+      speech(spoken, { abort, options: { text: 'Hi', maxRetries }, replies: [...start, spoken] });
+      transcription(heard, { abort, options: { maxRetries }, replies: [...start, heard] });
+    }
+    speech(spoken, { abort, options: { text: 'Hi', maxRetries }, replies: [busy, { ...spoken, audio: '' }, spoken] });
+    transcription(heard, { abort, options: { maxRetries }, replies: [busy, { ...heard, text: null }, heard] });
+  }
+
+  // A skill is uploaded once, and the provider's result is returned as it is.
+  const stored = { providerReference: { mock: 's' }, warnings: [] };
+  const files = [{ path: 'SKILL.md', data: { type: 'data', data: base64(ascii('hello')) } }];
+  for (const [options, reply] of [
+    [{}, stored], [{ displayTitle: 'T' }, stored], [{ displayTitle: '' }, stored], [{ files: [] }, stored], [{ providerOptions: { mock: { a: 1 } } }, stored],
+    [{ files: [...files, { path: 'ref/a.txt', data: { type: 'data', data: '' } }] }, stored],
+    [{}, { ...stored, displayTitle: 'T', name: 'n', description: '', latestVersion: '1', warnings: [warning], providerMetadata: { mock: { createdAt: null, updatedAt: null } } }],
+    [{}, { ...stored, displayTitle: null, name: null, description: null, latestVersion: null, providerMetadata: null }], [{}, busy], [{}, bad],
+  ]) cases.push({ op: 'sound-call', family: 'skill', options: { files, ...options }, replies: [reply] });
+  return cases;
+}
+
+/** uploadSkill or uploadFile through a provider whose reply lacks fields or has the wrong types. A rejected reply has no result. */
+async function skillReply(input) {
+  const fetch = async (url, init) => new Response(JSON.stringify(init?.body ? input.reply : input.version), { headers: { 'content-type': 'application/json' } });
+  const api = input.provider === 'openai' ? createOpenAI({ apiKey: 'synthetic', fetch }) : createAnthropic({ apiKey: 'synthetic', fetch });
+  try {
+    if (input.file) return ['skill-reply', plain(await ai.uploadFile({ api, data: Uint8Array.from([104, 105]), mediaType: 'text/plain', filename: 'a.txt' }))];
+    return ['skill-reply', plain(await ai.uploadSkill({ api, displayTitle: 'T', files: [{ path: 'SKILL.md', data: Uint8Array.from([104, 105]) }] }))];
+  } catch (error) {
+    if (!ai.APICallError.isInstance(error) || !ai.TypeValidationError.isInstance(error.cause)) throw error;
+    return ['skill-reply', 'invalid'];
+  }
+}
+
+function skillReplyCases() {
+  const values = [undefined, null, '', 'x', '2024-01-02T03:04:05Z', 0, 1700000000, 1.5, true, [], {}];
+  const openai = { id: 's', name: 'n', description: 'd', default_version: '1', latest_version: '2', created_at: 1700000000, updated_at: 1700000100 };
+  const anthropic = { id: 's', display_title: 't', name: 'n', description: 'd', latest_version: '1', source: 'custom', created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06Z' };
+  const version = { type: 'skill_version', skill_id: 's', name: 'vn', description: 'vd' };
+  const openaiFile = { id: 'f', object: 'file', bytes: 2, created_at: 1700000000, filename: 's.txt', purpose: 'assistants', status: 'processed', expires_at: 1700086400 };
+  const anthropicFile = { id: 'f', type: 'file', filename: 's.txt', mime_type: 'text/plain', size_bytes: 2, created_at: '2024-01-02T03:04:05Z', downloadable: true, expires_at: '2024-01-03T04:05:06Z' };
+  const each = (row, make) => Object.keys(row).flatMap(key => values.map(value => make({ ...row, [key]: value })));
+  return [
+    ...each(openaiFile, reply => ({ op: 'skill-reply', file: true, provider: 'openai', reply })),
+    ...each(anthropicFile, reply => ({ op: 'skill-reply', file: true, provider: 'anthropic', reply })),
+    ...each(openai, reply => ({ op: 'skill-reply', provider: 'openai', reply })),
+    ...each(anthropic, reply => ({ op: 'skill-reply', provider: 'anthropic', reply, version })),
+    ...each(version, version => ({ op: 'skill-reply', provider: 'anthropic', reply: anthropic, version })),
+    ...[[], null, 'x', 1].flatMap(reply => [{ op: 'skill-reply', provider: 'openai', reply }, { op: 'skill-reply', provider: 'anthropic', reply, version },
+      { op: 'skill-reply', provider: 'anthropic', reply: anthropic, version: reply }]),
+  ];
+}
+
 export async function testMediaGaps(compareAsync) {
   const old = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;
   try {
     const calls = mediaCallCases();
     for (let i = 0; i < calls.length; i += 80) await compareAsync('model-gaps', calls.slice(i, i + 80), mediaCall);
+    const sounds = soundCallCases();
+    for (let i = 0; i < sounds.length; i += 80) await compareAsync('model-gaps', sounds.slice(i, i + 80), soundCall);
+    await compareAsync('model-gaps', skillReplyCases(), skillReply);
     await compareAsync('model-gaps', ['openai', 'anthropic'].flatMap(provider => signatures.flatMap(bytes =>
       [undefined, null].map(mediaType => ({ op: 'upload-type', provider, bytes, mediaType })))), uploadType);
     const image = (bytes, format, outputFormat) => ({ op: 'image-type', outputFormat,

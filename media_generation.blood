@@ -1,0 +1,234 @@
+namespace genai
+
+/// One provider attempt. Attempts start at zero.
+pub struct MediaCall {
+    pub attempt: u64 = 0,
+    /// The SDK call options as JSON. Audio and files are base64 text.
+    pub params: std.json.Value,
+}
+
+/// A provider returns the V4 result of its call as JSON, with audio as base64.
+pub shareable service MediaModel {
+    fn do_speech(endpoint: Endpoint, _call: MediaCall) -> std.json.Value fails { SDKError } { fail missing_media(endpoint,"speech") }
+    fn do_transcribe(endpoint: Endpoint, _call: MediaCall) -> std.json.Value fails { SDKError } { fail missing_media(endpoint,"transcription") }
+    fn upload_skill(_endpoint: Endpoint, _params: std.json.Value) -> std.json.Value fails { SDKError } {
+        fail SDKError { name: "Error", message: "The provider does not support skills. Make sure it exposes a skills() method." }
+    }
+    fn cancelled() -> bool { false }
+    fn pause(_ms: u64) {}
+    fn wall_ms() -> i64 { 0 }
+    fn offset_seconds() -> i64 { 0 }
+}
+
+priv fn missing_media(endpoint: Endpoint, family: str) -> SDKError {
+    SDKError { name: "Error", message: "The provider ${endpoint.provider} has no $family model." }
+}
+
+pub struct SpeechOptions {
+    pub voice: Option<str> = .None,
+    pub output_format: Option<str> = .None,
+    pub instructions: Option<str> = .None,
+    pub speed: Option<f64> = .None,
+    pub language: Option<str> = .None,
+    pub max_retries: u64 = 2,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+}
+
+pub struct SpeechResult {
+    pub audio: GeneratedFile,
+    /// Audio format such as mp3 or wav.
+    pub format: str,
+    pub warnings: Vec<std.json.Value> = [],
+    pub responses: Vec<std.json.Value> = [],
+    pub provider_metadata: std.json.Value = .Null,
+}
+
+pub struct TranscriptionOptions {
+    pub timestamp_granularities: Option<Vec<str>> = .None,
+    pub max_retries: u64 = 2,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+}
+
+pub struct TranscriptionResult {
+    pub text: str,
+    pub segments: Vec<std.json.Value> = [],
+    pub words: Option<Vec<std.json.Value>> = .None,
+    pub language: Option<str> = .None,
+    pub duration_seconds: Option<f64> = .None,
+    pub warnings: Vec<std.json.Value> = [],
+    pub responses: Vec<std.json.Value> = [],
+    pub provider_metadata: std.json.Value = .Null,
+}
+
+pub fn SpeechResult.json(result: SpeechResult) -> std.json.Value {
+    let audio = std.json.object()
+    audio.push("base64",.Str(result.audio.data.base64()))
+    audio.push("mediaType",.Str(result.audio.media_type.clone()))
+    audio.push("format",.Str(result.format.clone()))
+    let output = std.json.object()
+    output.push("audio",audio.finish())
+    finish_media(mut output,result.warnings,result.responses,result.provider_metadata)
+    output.finish()
+}
+
+pub fn TranscriptionResult.json(result: TranscriptionResult) -> std.json.Value {
+    let output = std.json.object()
+    output.push("text",.Str(result.text.clone()))
+    output.push("segments",.List(result.segments.clone().items))
+    if result.words is .Some(words) { output.push("words",.List(words.clone().items)) }
+    if result.language is .Some(language) { output.push("language",.Str(language.clone())) }
+    if result.duration_seconds is .Some(seconds) { output.push("durationInSeconds",.Number(std.json.Number { text: "$seconds" })) }
+    finish_media(mut output,result.warnings,result.responses,result.provider_metadata)
+    output.finish()
+}
+
+priv fn finish_media(mut output: std.json.ObjectBuilder, warnings: Vec<std.json.Value>, responses: Vec<std.json.Value>, metadata: std.json.Value) {
+    output.push("warnings",.List(warnings.clone().items))
+    output.push("responses",.List(responses.clone().items))
+    output.push("providerMetadata",metadata)
+}
+
+priv fn media_params(endpoint: Endpoint, headers: std.json.Value, provider_options: std.json.Value) -> std.json.Value fails { Error } {
+    let options = provider_options.clone()
+    if options.is_null() {
+        options = std.json.Value.parse(endpoint.provider_options) catch { _ => fail .InvalidInput("provider_options") }
+    }
+    let params = with_field(.Null,"headers",sdk_operation_headers(headers)?)
+    with_field(params,"providerOptions",options)
+}
+
+priv fn retried_media(endpoint: Endpoint, params: std.json.Value, retries: u64, speech: bool) -> std.json.Value
+    needs { MediaModel } fails { SDKError }
+{
+    let call = MediaCall { params: params.clone() }
+    let retry = RetryState.new(retries)
+    loop {
+        if MediaModel.cancelled() { fail SDKError.abort() }
+        let outcome = if speech { try MediaModel.do_speech(endpoint,call) } else { try MediaModel.do_transcribe(endpoint,call) }
+        let delay = match move outcome {
+            .Ok(result) => return result,
+            .Err(issue) => retry.failed_at(issue,MediaModel.wall_ms(),MediaModel.offset_seconds())?,
+        }
+        if MediaModel.cancelled() { fail SDKError.abort("Delay was aborted") }
+        // Node replaces a delay that its timer cannot hold with a millisecond.
+        MediaModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+        if MediaModel.cancelled() { fail SDKError.abort("Delay was aborted") }
+        call.attempt += 1
+    }
+}
+
+priv fn json_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let .List(items) = value else { return [] }
+    let output: Vec<std.json.Value> = []
+    for i in 0..items.len() { output.push(items[i].clone()) }
+    output
+}
+
+priv fn response_context(result: std.json.Value) -> std.json.Value {
+    let responses: Vec<std.json.Value> = [result.get("response") ?? .Null]
+    with_field(.Null,"responses",.List(responses.items))
+}
+
+priv fn result_metadata(result: std.json.Value) -> std.json.Value {
+    let metadata = result.get("providerMetadata") ?? .Null
+    if metadata.is_null() { std.json.object().finish() } else { metadata }
+}
+
+/// Generate speech with the SDK's retries, media type rules and errors. An
+/// answer without audio fails with AI_NoSpeechGeneratedError.
+pub fn generate_speech_checked(endpoint: Endpoint, text: str, options: SpeechOptions = SpeechOptions {}) -> SpeechResult
+    needs { MediaModel } fails { Error, SDKError }
+{
+    let params = media_params(endpoint,options.headers,options.provider_options)?
+    params = with_field(params,"text",.Str(text.clone()))
+    if options.voice is .Some(voice) { params = with_field(params,"voice",.Str(voice.clone())) }
+    if options.output_format is .Some(format) { params = with_field(params,"outputFormat",.Str(format.clone())) }
+    if options.instructions is .Some(note) { params = with_field(params,"instructions",.Str(note.clone())) }
+    if options.speed is .Some(speed) { params = with_field(params,"speed",.Number(std.json.Number { text: "$speed" })) }
+    if options.language is .Some(language) { params = with_field(params,"language",.Str(language.clone())) }
+    let result = retried_media(endpoint,params,options.max_retries,true)?
+    let audio = json_text(result,"audio")
+    if audio.is_empty() { fail SDKError.no_speech_generated(response_context(result)) }
+    let media_type = sniff_media(audio,"audio")?
+    if media_type.is_none() { media_type = response_audio_type((result.get("response") ?? .Null).get("headers") ?? .Null) }
+    if media_type.is_none() { media_type = output_format_audio_type(params.get("outputFormat") ?? .Null) }
+    let resolved = media_type ?? "audio/mp3"
+    SpeechResult {
+        format: audio_format(resolved)?,
+        audio: GeneratedFile { data: .Base64(audio), media_type: resolved },
+        warnings: json_items(result.get("warnings") ?? .Null),
+        responses: [result.get("response") ?? .Null],
+        provider_metadata: result_metadata(result),
+    }
+}
+
+priv fn audio_format(media_type: str) -> str fails { SDKError } {
+    let parts = media_type.split("/")
+    if parts.len() != 2 || media_type == "audio/mpeg" { return "mp3" }
+    if parts[1].is_empty() {
+        fail SDKError.invalid_response_data(.Str(media_type.clone()),.Some("Could not determine audio format from media type: $media_type"))
+    }
+    parts[1].clone()
+}
+
+// Only a complete audio type from the audio's source is used.
+priv fn declared_audio_type(source: str) -> Option<str> {
+    let media_type = source.split(";")[0].trim().lower()
+    if media_type.starts_with("audio/") && media_type != "audio/" && media_type != "audio/*" { return .Some(media_type) }
+    .None
+}
+
+/// Transcribe audio with the SDK's retries and errors. Set the media type to
+/// the Content-Type of downloaded audio, or leave it empty to detect it.
+pub fn transcribe_checked(endpoint: Endpoint, audio: Media, options: TranscriptionOptions = TranscriptionOptions {}) -> TranscriptionResult
+    needs { MediaModel } fails { Error, SDKError }
+{
+    let data = std.enc.base64_str(audio.bytes,.Standard)
+    let media_type = declared_audio_type(audio.media_type)
+    if media_type.is_none() { media_type = sniff_media(data,"audio")? }
+    let params = media_params(endpoint,options.headers,options.provider_options)?
+    if options.timestamp_granularities is .Some(wanted) {
+        params = with_field(params,"timestampGranularities",.List(wanted.map { item => std.json.Value.Str(item.clone()) }.items))
+    }
+    params = with_field(params,"audio",.Str(data))
+    params = with_field(params,"mediaType",.Str(media_type ?? "audio/wav"))
+    let result = retried_media(endpoint,params,options.max_retries,false)?
+    let .Some(text) = (result.get("text") ?? .Null).as_str() else {
+        fail SDKError.no_transcript_generated(response_context(result))
+    }
+    let words = result.get("words") ?? .Null
+    TranscriptionResult {
+        text,
+        segments: json_items(result.get("segments") ?? .Null),
+        words: if words.is_null() { .None } else { .Some(json_items(words)) },
+        language: (result.get("language") ?? .Null).as_str(),
+        duration_seconds: (result.get("durationInSeconds") ?? .Null).as_f64(),
+        warnings: json_items(result.get("warnings") ?? .Null),
+        responses: [result.get("response") ?? .Null],
+        provider_metadata: result_metadata(result),
+    }
+}
+
+/// Upload a skill once and return the provider's result unchanged, with its
+/// warnings, metadata and null fields.
+pub fn upload_skill_checked(endpoint: Endpoint, files: Vec<SkillFile>, title: Option<str> = .None, provider_options: std.json.Value = .Null)
+    -> std.json.Value needs { MediaModel } fails { Error, SDKError }
+{
+    let listed: Vec<std.json.Value> = []
+    for file in files {
+        check_skill_path(file.path)?
+        let data = with_field(with_field(.Null,"type",.Str("data")),"data",.Str(std.enc.base64_str(file.bytes,.Standard)))
+        listed.push(with_field(with_field(.Null,"path",.Str(file.path.clone())),"data",data))
+    }
+    let params = with_field(.Null,"files",.List(listed.items))
+    if title is .Some(name) { params = with_field(params,"displayTitle",.Str(name.clone())) }
+    if !provider_options.is_null() { params = with_field(params,"providerOptions",provider_options) }
+    MediaModel.upload_skill(endpoint,params)?
+}
+
+// The same rule as upload_skill: a path stays inside the skill.
+priv fn check_skill_path(path: str) fails { Error } {
+    if path.is_empty() || path.starts_with("/") || path.contains("..") || path.contains("\\") { fail .InvalidInput("path") }
+}

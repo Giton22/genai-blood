@@ -1,0 +1,129 @@
+namespace genai
+
+// Refuses the first attempts, then returns the reply.
+priv layer SoundTape(move reply: str, move refusals: u64, move stop_waiting: bool): MediaModel needs { OutputAudit } {
+    fn do_speech(_endpoint: Endpoint, call: MediaCall) -> std.json.Value fails { SDKError } { sound_answer(reply,refusals,call)? }
+    fn do_transcribe(_endpoint: Endpoint, call: MediaCall) -> std.json.Value fails { SDKError } { sound_answer(reply,refusals,call)? }
+    fn upload_skill(_endpoint: Endpoint, params: std.json.Value) -> std.json.Value fails { SDKError } {
+        sound_answer(reply,refusals,MediaCall { params: params.clone() })?
+    }
+    fn cancelled() -> bool { stop_waiting && OutputAudit.live() > 0 }
+    fn pause(_ms: u64) { OutputAudit.open() }
+}
+
+priv fn sound_answer(reply: str, refusals: u64, call: MediaCall) -> std.json.Value needs { OutputAudit } fails { SDKError } {
+    OutputAudit.delivered()
+    if call.attempt < refusals {
+        fail SDKError.api_call("busy",std.json.Value.parse(r#"{"url":"mock","requestBodyValues":{},"statusCode":429}"#) ?? .Null)
+    }
+    std.json.Value.parse(reply) ?? .Null
+}
+
+priv fn speech_failure(options: SpeechOptions) -> str needs { MediaModel } fails { Error } {
+    let _ = generate_speech_checked(Endpoint { provider: "mock", model: "m" },"Hi",options) catch {
+        SDKError { name, details, .. } => return "$name ${(details.get("responses") ?? .Null).encode()}",
+        _ => ?,
+    }
+    ""
+}
+
+test "speech without audio fails with its response and is not retried" {
+    let reply = r#"{"audio":"","warnings":[],"response":{"modelId":"m-1"}}"#
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), SoundTape(reply,1,false) } {
+        assert speech_failure(SpeechOptions {})? == r#"AI_NoSpeechGeneratedError [{"modelId":"m-1"}]"#
+        assert OutputAudit.count() == 2 && OutputAudit.live() == 1
+    }
+}
+
+test "speech stops when it is aborted during a retry delay" {
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), SoundTape("{}",9,true) } {
+        assert speech_failure(SpeechOptions {})? == "AbortError null"
+        assert OutputAudit.count() == 1
+    }
+}
+
+test "speech takes its media type from the audio, the response or the requested format" {
+    let endpoint = Endpoint { provider: "mock", model: "m" }
+    let plain = r#"{"audio":"AQID","warnings":[{"type":"other","message":"x"}],"response":{},"providerMetadata":null}"#
+    let labelled = r#"{"audio":"AQID","warnings":[],"response":{"headers":{"Content-Type":"Audio/OGG; codecs=opus"}}}"#
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)) } {
+        provide { SoundTape(plain,0,false) } {
+            let result = generate_speech_checked(endpoint,"Hi",SpeechOptions { output_format: .Some(" PCM") })?
+            assert result.audio.media_type == "audio/pcm" && result.format == "pcm"
+            assert result.warnings.len() == 1 && result.provider_metadata.encode() == "{}"
+            assert generate_speech_checked(endpoint,"Hi")?.format == "mp3"
+        }
+        provide { SoundTape(labelled,0,false) } { assert generate_speech_checked(endpoint,"Hi")?.audio.media_type == "audio/ogg" }
+    }
+}
+
+test "transcription keeps an empty text and fails without one" {
+    let endpoint = Endpoint { provider: "mock", model: "m" }
+    let audio = Media { media_type: "application/octet-stream", bytes: [1,2] }
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)) } {
+        provide { SoundTape(r#"{"text":"","segments":[],"warnings":[],"response":{},"durationInSeconds":1.5}"#,0,false) } {
+            let result = transcribe_checked(endpoint,audio)?
+            assert result.text.is_empty() && result.duration_seconds == .Some(1.5) && result.words.is_none()
+        }
+        provide { SoundTape(r#"{"text":null,"response":{"modelId":"m-1"}}"#,0,false) } {
+            let failed = ""
+            let _ = transcribe_checked(endpoint,audio) catch {
+                SDKError { name, details, .. } => {
+                    failed = "$name ${(details.get("responses") ?? .Null).encode()}"
+                    TranscriptionResult { text: "" }
+                },
+                _ => ?,
+            }
+            assert failed == r#"AI_NoTranscriptGeneratedError [{"modelId":"m-1"}]"#
+        }
+    }
+}
+
+test "a skill keeps the provider's null fields, and its paths stay inside it" {
+    let endpoint = Endpoint { provider: "mock", model: "m" }
+    let reply = r#"{"providerReference":{"mock":"s"},"name":null,"providerMetadata":{"mock":{"updatedAt":null}},"warnings":[]}"#
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), SoundTape(reply.clone(),0,false) } {
+        assert upload_skill_checked(endpoint,[SkillFile { path: "SKILL.md", bytes: [1] }])?.encode() == reply
+        for path in ["","/etc/x","../x","a\\b"] {
+            let refused = false
+            let _ = upload_skill_checked(endpoint,[SkillFile { path: path.clone(), bytes: [1] }]) catch {
+                Error.InvalidInput { .. } => { refused = true; .Null },
+                _ => ?,
+            }
+            assert refused
+        }
+        assert OutputAudit.count() == 1
+    }
+}
+
+priv layer StoredSkill(move body: str): Transport {
+    fn post(_req: Request) -> Response { Response { status: 200, body: body.clone() } }
+    fn post_bytes(_req: Request, _bytes: [u8]) -> Response { Response { status: 200, body: body.clone() } }
+}
+
+test "a stored skill may lack its update time but not have a wrong one" {
+    let endpoint = Endpoint { provider: "openai", model: "skills" }
+    let files: Vec<SkillFile> = [SkillFile { path: "SKILL.md", bytes: [1] }]
+    provide { StoredSkill(r#"{"id":"s","name":null,"created_at":5,"updated_at":null}"#), Native("openai","key") } {
+        assert upload_skill(endpoint,"",files)?.contains(r#""providerMetadata":{"openai":{"createdAt":5}}"#)
+    }
+    for body in [r#"{"id":"s","created_at":null}"#,r#"{"id":"s","created_at":5,"updated_at":"now"}"#,r#"{"id":"s","created_at":5,"name":3}"#] {
+        provide { StoredSkill(body.clone()), Native("openai","key") } {
+            assert (try upload_skill(endpoint,"",files)).err() == .Some(Error.InvalidResponse)
+        }
+    }
+}
+
+test "an uploaded file may lack its dates but not have wrong ones" {
+    let media = Media { media_type: "text/plain", bytes: [104,105] }
+    for provider in ["openai","anthropic"] {
+        let endpoint = Endpoint { provider: provider.clone(), model: "files" }
+        provide { StoredSkill(r#"{"id":"f","created_at":null,"expires_at":null}"#), Native(provider.clone(),"key") } {
+            let reply = upload_file(endpoint,"a.txt",media)?
+            assert !reply.contains("createdAt") && !reply.contains("expiresAt")
+        }
+        provide { StoredSkill(r#"{"id":"f","created_at":true}"#), Native(provider.clone(),"key") } {
+            assert (try upload_file(endpoint,"a.txt",media)).err() == .Some(Error.InvalidResponse)
+        }
+    }
+}

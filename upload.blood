@@ -115,6 +115,7 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
     let reply = std.json.Value.parse(response.body) catch { _ => fail .InvalidResponse }
     if !string_fields(reply, ["id"]) { fail .InvalidResponse }
     let id = json_text(reply, "id")
+    if op == "skill" { check_skill_reply(provider, reply)? } else { check_file_reply(provider, reply)? }
     let reference = std.json.object()
     reference.push(provider, .Str(id.clone()))
     let result = with_field(std.json.object().finish(), "providerReference", reference.finish())
@@ -172,8 +173,6 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
     mapped_field(mut result, reply, "description", "description")
     let warnings: Vec<std.json.Value> = []
     if provider == "openai" {
-        let .Some(created) = reply.get_view("created_at") else { fail .InvalidResponse }
-        if created.as_f64().is_none() { fail .InvalidResponse }
         mapped_field(mut metadata, reply, "default_version", "defaultVersion")
         if input.get_view("displayTitle").is_some() {
             let warning = std.json.object()
@@ -182,7 +181,6 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
             warnings.push(warning.finish())
         }
     } else {
-        if !string_fields(reply, ["source","created_at","updated_at"]) { fail .InvalidResponse }
         copy_json_field(mut metadata, reply, "source")
         mapped_field(mut result, reply, "display_title", "displayTitle")
         if reply.get_view("latest_version") is .Some(latest) && !latest.is_null() {
@@ -195,7 +193,7 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
             let details = Transport.get(Request { url, headers, body: "" })?
             check_status(details.status)?
             let info = std.json.Value.parse(details.body) catch { _ => fail .InvalidResponse }
-            if !string_fields(info, ["type","skill_id"]) { fail .InvalidResponse }
+            if !string_fields(info, ["type","skill_id"]) || !nullable_strings(info, ["name","description"]) { fail .InvalidResponse }
             mapped_field(mut result, info, "name", "name")
             mapped_field(mut result, info, "description", "description")
         }
@@ -203,6 +201,39 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
     let nested = with_field(std.json.object().finish(), provider, metadata)
     result = with_field(result, "providerMetadata", nested)
     with_field(result, "warnings", .List(warnings.items)).encode()
+}
+
+priv fn nullable_strings(value: std.json.Value, keys: Vec<str>) -> bool {
+    for key in keys {
+        if value.get_view(key) is .Some(child) && !child.is_null() && !child.is_str() { return false }
+    }
+    true
+}
+
+priv fn check_file_reply(provider: str, reply: std.json.Value) fails { Error } {
+    let valid = nullable_strings(reply, ["filename"])
+    if provider == "anthropic" {
+        let kind = reply.get("type") ?? .Null
+        let downloadable = reply.get("downloadable") ?? .Null
+        valid = valid && (kind.is_null() || kind.as_str() == .Some("file")) && (downloadable.is_null() || downloadable.as_bool().is_some()) &&
+            nullable_strings(reply, ["mime_type","created_at","expires_at"]) && optional_nullable_number(reply, "size_bytes")
+    } else if provider == "openai" {
+        valid = valid && nullable_strings(reply, ["object","purpose","status"]) && optional_nullable_number(reply, "bytes") &&
+            optional_nullable_number(reply, "created_at") && optional_nullable_number(reply, "expires_at")
+    }
+    if !valid { fail .InvalidResponse }
+}
+
+priv fn check_skill_reply(provider: str, reply: std.json.Value) fails { Error } {
+    let valid = nullable_strings(reply, ["name","description","latest_version"])
+    if provider == "openai" {
+        let created = reply.get("created_at") ?? .Null
+        valid = valid && nullable_strings(reply, ["default_version"]) && !created.is_null() &&
+            optional_nullable_number(reply, "created_at") && optional_nullable_number(reply, "updated_at")
+    } else {
+        valid = valid && nullable_strings(reply, ["display_title"]) && string_fields(reply, ["source","created_at","updated_at"])
+    }
+    if !valid { fail .InvalidResponse }
 }
 
 priv fn upload_time(value: std.json.Value) -> std.json.Value {
