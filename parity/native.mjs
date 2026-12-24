@@ -270,6 +270,7 @@ await compareAsync('mocks',mockCases,async input=>{
 });
 
 (await import('./generated-files.mjs')).testGeneratedFiles(compare);
+(await import('./data-urls.mjs')).testDataUrls(compare);
 compare('files',['','YWJj','AP8=','8J+Mjg==','77u/YWJj'],data=>{
   const file = new ai.DefaultGeneratedFile({data,mediaType:'text/plain'});
   return {encoded:ai.convertDataContentToBase64String(file.uint8Array),

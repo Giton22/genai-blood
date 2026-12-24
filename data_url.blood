@@ -1,0 +1,120 @@
+namespace genai
+
+// Extract the first charset assignment using the same boundaries as the
+// reference regular expression. A quoted label can contain whitespace.
+priv fn data_charset(header: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(header)
+    let i: u64 = 0
+    while i < header.len() {
+        let start = i
+        while i < header.len() && header.byte(i) != 59 { i += 1 }
+        i += 1
+        let key = start + skip_js_space(header[start..header.len()])
+        if !lower[key..lower.len()].starts_with("charset") { continue }
+        let after = key + 7
+        let equals = after + skip_js_space(header[after..header.len()])
+        if equals == header.len() || header.byte(equals) != 61 { continue }
+        let value = equals + 1 + skip_js_space(header[equals+1..header.len()])
+        if value == header.len() { continue }
+        let end = value
+        if header.byte(value) == 34 {
+            end += 1
+            while end < header.len() && header.byte(end) != 34 { end += 1 }
+            if end > value + 1 && end < header.len() { return .Some(lower[value+1..end].clone()) }
+        }
+        end = value
+        for c in header[value..header.len()].chars() {
+            if c == 59 || whitespace(c) { break }
+            end += scalar_bytes(c)
+        }
+        if end > value { return .Some(lower[value..end].clone()) }
+    }
+    .None
+}
+
+priv fn encoding_space(c: u8) -> bool { c == 9 || c == 10 || c == 12 || c == 13 || c == 32 }
+
+priv fn decoder_label(label: str) -> str {
+    let start: u64 = 0
+    let end = label.len()
+    while start < end && encoding_space(label.byte(start)) { start += 1 }
+    while end > start && encoding_space(label.byte(end - 1)) { end -= 1 }
+    encoding_name(label[start..end])
+}
+
+priv fn decode_utf16(data: Vec<u8>, little: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    let high: u32 = 0
+    while i + 1 < data.len() {
+        let a = data[i].to_u32()
+        let b = data[i+1].to_u32()
+        let unit = if little { a + 256 * b } else { 256 * a + b }
+        i += 2
+        if i == 2 && unit == 65279 { continue }
+        if high != 0 {
+            if unit >= 56320 && unit <= 57343 {
+                out.push(std.text.from_scalar(65536 + (high - 55296) * 1024 + unit - 56320))
+                high = 0
+                continue
+            }
+            out.push("�")
+            high = 0
+        }
+        if unit >= 55296 && unit <= 56319 { high = unit }
+        else if unit >= 56320 && unit <= 57343 { out.push("�") }
+        else { out.push(std.text.from_scalar(unit)) }
+    }
+    if i < data.len() || high != 0 { out.push("�") }
+    out
+}
+
+priv fn decode_one_byte(data: Vec<u8>, table: str) -> str {
+    let out = ""
+    for byte in data {
+        if byte < 128 || table.is_empty() { out.push(std.text.from_scalar(byte.to_u32())); continue }
+        let start = (byte.to_u64() - 128) * 4
+        let scalar: u32 = 0
+        for j in start..start + 4 {
+            let digit = table.byte(j).to_u32()
+            scalar = scalar * 16 + (if digit <= 57 { digit - 48 } else { digit - 87 })
+        }
+        out.push(std.text.from_scalar(scalar))
+    }
+    out
+}
+
+priv fn decode_url_text(bytes: Vec<u8>, label: Option<str>) -> str fails { Error } {
+    let .Some(charset) = label else { return decode_one_byte(bytes, "") }
+    let name = decoder_label(charset)
+    if name == "utf-8" { return decoded_text(bytes) }
+    if name == "utf-16le" || name == "utf-16be" { return decode_utf16(bytes, name == "utf-16le") }
+    let table = single_byte_mapping(name)
+    if table.is_empty() { fail .Unsupported("charset") }
+    decode_one_byte(bytes, table)
+}
+
+pub fn get_text_from_data_url(url: str) -> str fails { Error } {
+    let comma: u64 = 0
+    let media = true
+    let colon = false
+    while comma < url.len() && url.byte(comma) != 44 {
+        if url.byte(comma) == 59 { media = false }
+        if media && url.byte(comma) == 58 { colon = true }
+        comma += 1
+    }
+    if !colon || comma == url.len() { fail .InvalidInput("dataUrl") }
+    let end = comma + 1
+    while end < url.len() && url.byte(end) != 44 { end += 1 }
+    let bytes = sdk_atob(url[comma+1..end], false) catch { _ => fail .InvalidInput("base64") }
+    decode_url_text(bytes, data_charset(url[0..comma].clone()))?
+}
+
+pub fn get_text_from_data_url_checked(url: str) -> str fails { SDKError } {
+    get_text_from_data_url(url) catch {
+        err => {
+            let reason = if err == .InvalidInput("dataUrl") { "Invalid data URL format" } else { "Error decoding data URL" }
+            fail SDKError.invalid_argument("dataUrl", .Str(url.clone()), reason)
+        },
+    }
+}
