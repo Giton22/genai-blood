@@ -1,0 +1,55 @@
+namespace genai
+
+priv layer CompletionBytes: CompletionFetch needs { CompletionObserver } {
+    fn fetch(mut exchange: CompletionExchange) fails { SDKError } {
+        exchange.begin(200, true)?
+        exchange.feed("first")?
+        exchange.feed("second")?
+        assert false
+    }
+}
+
+priv layer StopCompletion: CompletionObserver needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn set_completion(text: str) {
+        if !text.is_empty() {
+            assert text == "first"
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    fn aborted() -> bool { std.sys.Clock.Test.reading() > 0 }
+    fn on_finish(_prompt: str, _result: str) { assert false }
+    fn on_error(_issue: SDKError) { assert false }
+    fn set_loading(active: bool) {
+        if !active { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+test "a cancelled completion releases its controller without another read or callback" {
+    provide { std.sys.Clock.Test, StopCompletion, CompletionBytes } {
+        std.sys.Clock.Test.reset()
+        let client = HttpChatTransport { protocol: .Text }
+        let result = client.call_completion_api("Hello")?
+        assert result is .Aborted
+        assert std.sys.Clock.Test.reading() == 2000000
+    }
+}
+
+test "the buffered completion adapter uses SDK headers and reports UI errors separately" {
+    let client = HttpChatTransport { api: "/completion" }
+    let request = client.completion_plan("Hello")?
+    assert request.request.headers.contains("user-agent: ai-sdk/7.1.20 genai-blood/0.1.0")
+    let body = "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"ok\"}\n\n"
+    provide { SilentCompletion, BufferedCompletionFetch, MockTransport(Response { status: 200, body: body.clone() }) } {
+        let result = client.call_completion_api("Hello")?
+        if result is .Completed(text) { assert text == "ok" } else { assert false }
+    }
+    body.push("data: {\"type\":\"error\",\"errorText\":\"stopped\"}\n\n")
+    provide { SilentCompletion, BufferedCompletionFetch, MockTransport(Response { status: 200, body }) } {
+        let result = client.call_completion_api("Hello")?
+        if result is .Failed(issue) {
+            assert SDKErrorKind.UIMessageStream.is_instance(issue)
+            assert issue.message == "stopped"
+            assert json_text(issue.details, "chunkType") == "error"
+        } else { assert false }
+    }
+}

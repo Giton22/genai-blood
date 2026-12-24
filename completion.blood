@@ -1,0 +1,163 @@
+namespace genai
+
+/// Bind an observer to each request. When a newer controller takes over,
+/// current() returns false, suppressing shared UI updates but not callbacks.
+pub service CompletionObserver {
+    fn set_loading(_loading: bool) {}
+    fn set_error(_issue: Option<SDKError>) {}
+    fn set_controller(_active: bool) {}
+    fn set_completion(_text: str) {}
+    fn current() -> bool { true }
+    fn aborted() -> bool { false }
+    fn on_finish(_prompt: str, _result: str) fails { SDKError } {}
+    fn on_error(_issue: SDKError) fails { SDKError } {}
+}
+
+pub layer SilentCompletion: CompletionObserver {}
+
+pub enum CompletionResult {
+    Completed { text: str },
+    Aborted,
+    Failed { issue: SDKError },
+}
+
+pub service CompletionFetch {
+    /// Make the POST in exchange.plan, call begin once, then feed the
+    /// response bytes in order. Return at EOF or propagate the first error.
+    fn fetch(mut exchange: CompletionExchange) fails { SDKError }
+}
+
+pub struct CompletionExchange {
+    pub plan: ChatFetchPlan,
+    priv decoder: ChatDecoder,
+    priv started: bool = false,
+    priv text: str = "",
+}
+
+pub fn SDKError.abort(message: str = "The operation was aborted.") -> SDKError {
+    SDKError { name: "AbortError", message: message.clone() }
+}
+
+priv fn check_completion_abort() needs { CompletionObserver } fails { SDKError } {
+    if CompletionObserver.aborted() { fail SDKError.abort() }
+}
+
+pub fn CompletionExchange.begin(mut exchange: CompletionExchange, status: u64, present: bool, error_body: str = "")
+    needs { CompletionObserver } fails { SDKError }
+{
+    check_completion_abort()?
+    if exchange.started { fail SDKError { name: "Error", message: "Duplicate completion response." } }
+    let _ = exchange.plan.check_response(status, present, error_body)?
+    exchange.started = true
+}
+
+priv fn publish_completion(mut exchange: CompletionExchange, batch: ChatBatch)
+    needs { CompletionObserver } fails { SDKError }
+{
+    for chunk in batch.chunks {
+        check_completion_abort()?
+        match json_text(chunk, "type") {
+            "text-delta" => {
+                exchange.text.push(json_text(chunk, "delta"))
+                if CompletionObserver.current() { CompletionObserver.set_completion(exchange.text) }
+            },
+            "error" => fail SDKError.ui_message_stream("error", "", json_text(chunk, "errorText")),
+            _ => {},
+        }
+    }
+    if batch.failure is .Some(issue) { fail issue.clone() }
+}
+
+pub fn CompletionExchange.feed(mut exchange: CompletionExchange, bytes: [u8]) needs { CompletionObserver } fails { SDKError } {
+    check_completion_abort()?
+    if !exchange.started { fail SDKError.empty_response_body("The response body is empty.") }
+    let batch = exchange.decoder.push_checked(bytes) catch { _ => fail SDKError { name: "Error", message: "Closed completion stream." } }
+    publish_completion(mut exchange, batch)?
+}
+
+pub fn HttpChatTransport.completion_plan(client: HttpChatTransport, prompt: str, runtime: str = "genai-blood/0.1.0")
+    -> ChatFetchPlan fails { Error }
+{
+    let headers: Map<str,str> = Map.new()
+    normalized_headers(mut headers, client.headers)?
+    let user_agent = trim_header(headers.get("user-agent") ?? "")
+    if !user_agent.is_empty() { user_agent.push(" ") }
+    user_agent.push("ai-sdk/7.1.20")
+    if !runtime.is_empty() {
+        user_agent.push(" ")
+        user_agent.push(std.text.ascii_lower_str(runtime))
+    }
+    let selected = client.clone()
+    let fields = std.json.object()
+    for key in headers.keys_view() {
+        if key != "user-agent" { fields.push(key, .Str(headers.get(key) ?? "")) }
+    }
+    fields.push("user-agent", .Str(user_agent))
+    selected.headers = fields.finish()
+    ChatFetchPlan { operation: .Send, credentials: client.credentials.clone(), request: selected.completion_request(prompt)? }
+}
+
+priv fn run_completion(client: HttpChatTransport, prompt: str, runtime: str) -> str
+    needs { CompletionFetch, CompletionObserver } fails { SDKError }
+{
+    let plan = client.completion_plan(prompt, runtime) catch {
+        _ => fail SDKError { name: "TypeError", message: "Invalid completion headers." },
+    }
+    let exchange = CompletionExchange { plan: move plan, decoder: ChatDecoder.new(client.protocol) }
+    check_completion_abort()?
+    CompletionFetch.fetch(mut exchange)?
+    check_completion_abort()?
+    if !exchange.started { fail SDKError.empty_response_body("The response body is empty.") }
+    let tail = exchange.decoder.finish_checked() catch { _ => fail SDKError { name: "Error", message: "Closed completion stream." } }
+    publish_completion(mut exchange, tail)?
+    CompletionObserver.on_finish(prompt, exchange.text)?
+    move exchange.text
+}
+
+priv fn settle_completion(client: HttpChatTransport, prompt: str, runtime: str) -> CompletionResult
+    needs { CompletionFetch, CompletionObserver } fails { SDKError }
+{
+    match move (try run_completion(client, prompt, runtime)) {
+        .Ok(text) => .Completed(move text),
+        .Err(issue) => {
+            if issue.name == "AbortError" { return .Aborted }
+            CompletionObserver.on_error(issue)?
+            if CompletionObserver.current() { CompletionObserver.set_error(.Some(issue.clone())) }
+            .Failed(move issue)
+        },
+    }
+}
+
+/// A failed request is reported to on_error and returned as Failed. If
+/// on_error itself fails, propagate that failure after controller cleanup.
+pub fn HttpChatTransport.call_completion_api(client: HttpChatTransport, prompt: str, runtime: str = "genai-blood/0.1.0")
+    -> CompletionResult needs { CompletionFetch, CompletionObserver } fails { SDKError }
+{
+    CompletionObserver.set_loading(true)
+    CompletionObserver.set_error(.None)
+    CompletionObserver.set_controller(true)
+    CompletionObserver.set_completion("")
+    let outcome = try settle_completion(client, prompt, runtime)
+    if CompletionObserver.current() {
+        CompletionObserver.set_controller(false)
+        CompletionObserver.set_loading(false)
+    }
+    match move outcome {
+        .Ok(result) => move result,
+        .Err(issue) => fail issue,
+    }
+}
+
+pub layer BufferedCompletionFetch: CompletionFetch needs { Transport, CompletionObserver } {
+    fn fetch(mut exchange: CompletionExchange) fails { SDKError } {
+        if exchange.plan.credentials is .Some(mode) {
+            if mode != "omit" { fail SDKError { name: "Error", message: "Host fetch required for chat credentials." } }
+        }
+        let response = Transport.post(exchange.plan.request) catch {
+            Error.Cancelled => fail SDKError.abort(),
+            _ => fail SDKError { name: "TypeError", message: "fetch failed" },
+        }
+        exchange.begin(response.status, true, response.body)?
+        exchange.feed(std.bytes.of_str(response.body).view_of())?
+    }
+}

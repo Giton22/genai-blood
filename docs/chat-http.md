@@ -41,3 +41,11 @@ Use `ChatState.disconnect()` when an active response loses its network connectio
 With the buffered `Transport` service, call `state.reconnect(client, request, fallback_id)?`. A 204 clears the saved reader and returns false. The HTTP data transport defaults to replay. Set `client.resume_stream_is_replay = false` for a server that only supplies the remaining events. Plain text transport uses continuation mode.
 
 For host-managed streaming, wait until the server confirms the stream is active, then call `state.begin_resume(fallback_id, replay)?` and pass each UI chunk to `state.push(chunk)?`. Call `state.no_resume()?` if the server reports no active stream. Replays reset the reader on the first start event even if the message ID stays the same. A later change of ID begins a separate response. After process restart, history can restore unfinished tools. Active text and reasoning IDs require the original live reader.
+
+## Streaming completions
+
+Use `client.call_completion_api(prompt)?` with `CompletionObserver` and `CompletionFetch`. The built-in `BufferedCompletionFetch` uses `Transport`. For incremental reads, implement `CompletionFetch.fetch`, send the POST in `exchange.plan`, call `exchange.begin(status, present, error_body)?`, then call `exchange.feed(bytes)?` on each read. Return at EOF. Propagate errors to stop the request.
+
+Bind an observer per request. It receives loading, error, controller and cumulative text updates. Its `current()` method should check whether this request still owns the UI. Replacing the current request leaves the previous request's finish and error callbacks active but suppresses its subsequent shared UI writes. Report cancellation through `aborted()` or `SDKError.abort()`. The caller controls cancellation of the underlying HTTP operation.
+
+`CompletionResult` distinguishes a completed string, an abort, and an error reported to the observer. An error thrown by the error handler propagates after cleanup. The request keeps the prompt passed to the finish callback even if the body overrides the prompt sent to the server. The optional runtime argument supplies the runtime portion of the user agent and defaults to `genai-blood/0.1.0`. Use `HttpChatTransport.complete` for the older buffered string API.
