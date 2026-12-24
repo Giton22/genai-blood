@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {capture,project} from './agent-parts.mjs';
-import {events,buffered,google,run,project as projectUI} from './replay-agent.mjs';
+import {events,buffered,google,responses,run,project as projectUI} from './replay-agent.mjs';
 import {ids} from './provider-http.mjs';
 
 // A URL can be cited multiple times. Only alias generated IDs after checking
@@ -15,10 +15,19 @@ function normalize(trace){
       source.id=ids.get(source.id);
     }
   }
-  for(const [kind,event] of trace.slice(1)){
+  // Parts sent before a retry stay visible but never reach the completed step.
+  const retried=trace.findLastIndex(([kind])=>kind==='wait');
+  let discarded=0;
+  for(const [index,[kind,event]] of trace.entries()){
+    if(index===0)continue;
     const key=kind==='part'&&event.type==='source'?'id':
       kind==='ui'&&event.type.startsWith('source-')?'sourceId':null;
     if(!key)continue;
+    if(index<retried&&!ids.has(event[key])){
+      assert.ok(event[key],'empty source ID');
+      event[key]='discarded-'+discarded++;
+      continue;
+    }
     assert.ok(ids.has(event[key]),'source missing from the completed step');
     event[key]=ids.get(event[key]);
     announced.push(event[key]);
@@ -74,16 +83,64 @@ function googleRows(){
   }
   return rows;
 }
+function responseRows(){
+  const link={type:'url_citation',url,title:'Guide',start_index:0,end_index:2,extra:true};
+  const file={type:'file_citation',file_id:'file-a',filename:'a.txt',index:2};
+  const container={type:'container_file_citation',container_id:'c1',file_id:'file-b',
+    filename:'b.txt',start_index:0,end_index:2};
+  const path={type:'file_path',file_id:'file-c',index:1};
+  const tool={id:'a',args:[args]};
+  const rows=[];
+  for(const annotations of [[link],[file],[container],[path],[link,container,path,file,link]]){
+    for(const blocks of [['ok'],['ok',tool],[tool,'ok','two'],[''],['',tool]]){
+      const selected=i=>i===2?[path]:annotations;
+      const reply=buffered('responses',blocks);
+      const body=JSON.parse(reply.body);
+      for(const [i,item] of body.output.entries()){
+        if(item.type==='message')item.content[0].annotations=selected(i);
+      }
+      reply.body=JSON.stringify(body);
+      const streams=[false,true].map(early=>events(responses(blocks,{phase:'commentary'}).flatMap(frame=>{
+        if(frame.type!=='response.output_text.delta')return [frame];
+        const added=selected(frame.output_index).map(annotation=>({type:'response.output_text.annotation.added',annotation}));
+        return early?[...added,frame]:[frame,...added];
+      })));
+      rows.push({buffered:reply,streams});
+    }
+  }
+  return rows;
+}
+// A stream can fail or end while URL and file citations are still held.
+function interruptedRows(){
+  const link={type:'url_citation',url,title:'Guide',start_index:0,end_index:2};
+  const file={type:'file_citation',file_id:'file-a',filename:'a.txt',index:2};
+  const path={type:'file_path',file_id:'file-c',index:1};
+  const frames=responses(['ok']);
+  const added=[link,path,file].map(annotation=>({type:'response.output_text.annotation.added',annotation}));
+  const text=frames.findIndex(frame=>frame.type==='response.output_text.delta');
+  const done=frames.findIndex(frame=>frame.type==='response.output_item.done');
+  const issue={type:'error',sequence_number:1,code:'server_error',message:'failed',param:null};
+  const open=[...frames.slice(0,text+1),...added];
+  const closed=[...open,...frames.slice(text+1,done+1)];
+  const end=frames.slice(done+1);
+  return [{buffered:buffered('responses',['ok']),streams:[
+    open,closed,[...open,issue],[...closed,issue],[...closed,issue,...end],
+    [...closed,issue,...responses(['','two']).slice(3)],
+  ].map(events)}];
+}
 async function check(compare,provider,rows,second){
   const full=[],ui=[];
-  const base={provider,id:ids[provider],inspectSources:true};
+  const base={provider,id:ids[provider],inspectSources:true,inspectCitations:provider==='responses'};
   for(const {buffered:reply,streams} of rows){
     for(const responseBody of [true,false]){
       full.push({...base,buffered:true,include:{responseBody},first:{attempts:[reply]},
         second:{attempts:[buffered(provider,['ok'])]}});
     }
     for(const stream of streams)for(const retry of [false,true]){
-      const item={...base,first:{attempts:[stream]},second:{attempts:[second]}};
+      // A replayable stream discards an in-band failure and starts again.
+      const failed=stream.body.includes('"type":"error"');
+      const attempts=retry&&failed?[stream,second]:[stream];
+      const item={...base,first:{attempts},second:{attempts:[second]}};
       for(const rawChunks of [false,true])full.push({...item,retry,include:{rawChunks}});
       for(const sendSources of [false,true])ui.push({...item,noReplay:!retry,sendSources});
     }
@@ -93,6 +150,8 @@ async function check(compare,provider,rows,second){
 }
 
 export async function testSources(compare){
+  await check(compare,'responses',responseRows(),events(responses(['ok'])));
+  await check(compare,'responses',interruptedRows(),events(responses(['ok'])));
   await check(compare,'chat',chatRows(),events([{choices:[{index:0,delta:{content:'ok',annotations:[one]},finish_reason:'stop'}]}]));
   await check(compare,'gemini',googleRows(),events(google([{text:'ok'}])));
 }

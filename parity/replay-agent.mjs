@@ -68,6 +68,8 @@ export async function run(input) {
 function recordStep(trace,step,input) {
   trace.push(['messages',step.response.messages]);
   if(input.inspectSources)trace.push(['sources',step.sources]);
+  if(input.inspectCitations)trace.push(['citations',
+    step.content.filter(part=>part.type==='text'&&part.citations!=null).map(part=>part.citations)]);
   trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage]);
   if(input.releaseAfter)for(const part of step.content){
     if(part.type==='tool-result'||part.type==='tool-error')trace.push(['output',part]);

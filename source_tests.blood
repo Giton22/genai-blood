@@ -37,3 +37,293 @@ test "Chat source sinks can stop a stream at a citation" {
         assert (try stream_text(model,history(),Options.sdk())).err() == .Some(Error.ConsumerFailed)
     }
 }
+
+priv fn response_sse(frame: str) -> str { "data: $frame\n\n" }
+
+priv fn response_annotation_sse(annotation: str) -> str {
+    "data: {\"type\":\"response.output_text.annotation.added\",\"annotation\":$annotation}\n\n"
+}
+
+test "Responses buffered annotations map sources, citations and assistant metadata" {
+    let body = r#"{"id":"resp","created_at":1700000000,"model":"gpt-test","status":"completed","output":[
+      {"type":"message","role":"assistant","id":"msg_1","phase":"commentary","content":[{"type":"output_text","text":"ok","annotations":[
+        {"type":"url_citation","url":"https://example.test/a","title":"Guide","start_index":0,"end_index":2,"extra":true},
+        {"type":"file_citation","file_id":"file-a","filename":"a.txt","index":2},
+        {"type":"container_file_citation","container_id":"c1","file_id":"file-b","filename":"b.txt","start_index":0,"end_index":2},
+        {"type":"file_path","file_id":"file-c","index":1}
+      ]}]},
+      {"type":"message","role":"assistant","id":"msg_2","phase":"final_answer","content":[{"type":"output_text","text":"two","annotations":[]}]}
+    ],"usage":{"input_tokens":3,"output_tokens":1}}"#
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { MockTransport(Response { status:200, body }) } {
+        let step = generate_text_checked(model,"hi")?
+        assert step.text == "oktwo" && step.sources.len() == 4
+        assert !json_text(step.sources[0],"id").is_empty() &&
+            json_text(step.sources[0],"id") != json_text(step.sources[1],"id")
+        let url = step.sources[0]
+        assert json_text(url,"type") == "source" && json_text(url,"sourceType") == "url"
+        assert json_text(url,"url") == "https://example.test/a" && json_text(url,"title") == "Guide"
+        assert url.get_view("providerMetadata").is_none()
+        let file = step.sources[1]
+        assert json_text(file,"sourceType") == "document" && json_text(file,"mediaType") == "text/plain"
+        assert json_text(file,"title") == "a.txt" && json_text(file,"filename") == "a.txt"
+        let file_meta = (file.get("providerMetadata") ?? .Null).get("openai") ?? .Null
+        assert json_text(file_meta,"type") == "file_citation" && json_text(file_meta,"fileId") == "file-a"
+        assert (file_meta.get("index") ?? .Null).as_u64() == .Some(2)
+        let container = step.sources[2]
+        let container_meta = (container.get("providerMetadata") ?? .Null).get("openai") ?? .Null
+        assert json_text(container,"title") == "b.txt" && json_text(container,"filename") == "b.txt"
+        assert json_text(container_meta,"type") == "container_file_citation" &&
+            json_text(container_meta,"fileId") == "file-b" && json_text(container_meta,"containerId") == "c1"
+        assert container_meta.get_view("index").is_none()
+        let path = step.sources[3]
+        let path_meta = (path.get("providerMetadata") ?? .Null).get("openai") ?? .Null
+        assert json_text(path,"mediaType") == "application/octet-stream" &&
+            json_text(path,"title") == "file-c" && json_text(path,"filename") == "file-c"
+        assert json_text(path_meta,"type") == "file_path" && json_text(path_meta,"fileId") == "file-c"
+        assert (path_meta.get("index") ?? .Null).as_u64() == .Some(1)
+        assert step.response_text.len() == 2
+        let first = step.response_text[0]
+        assert first.item_id == "msg_1" && first.phase == .Some("commentary") && first.text == "ok"
+        assert first.citations.len() == 3
+        let first_meta = first.provider_metadata.get("openai") ?? .Null
+        let annotations = first_meta.get("annotations") ?? .Null
+        assert annotations.len() == 4 && (annotations.at(0) ?? .Null).get_view("extra").is_none()
+        let url_citation = first.citations[0]
+        let url_source = url_citation.get("source") ?? .Null
+        assert json_text(url_source,"sourceType") == "url" &&
+            json_text(url_source,"id") == "https://example.test/a"
+        assert (url_citation.get("startIndex") ?? .Null).as_u64() == .Some(0) &&
+            (url_citation.get("endIndex") ?? .Null).as_u64() == .Some(2)
+        let file_citation = first.citations[1]
+        let file_source = file_citation.get("source") ?? .Null
+        assert json_text(file_source,"id") == "file-a" && json_text(file_source,"filename") == "a.txt"
+        assert file_citation.get_view("startIndex").is_none()
+        let container_citation = first.citations[2]
+        let container_source = container_citation.get("source") ?? .Null
+        assert json_text(container_source,"sourceType") == "document" &&
+            json_text(container_source,"id") == "file-b"
+        let second = step.response_text[1]
+        assert second.item_id == "msg_2" && second.text == "two" && second.citations.is_empty()
+        assert (second.provider_metadata.get("openai") ?? .Null).get_view("annotations").is_none()
+        let messages = step_response_messages(step,[],false)?
+        assert messages.len() == 1
+        let content = messages[0].get("content") ?? .Null
+        assert content.len() == 2
+        let message_text = content.at(0) ?? .Null
+        let message_options = (message_text.get("providerOptions") ?? .Null).get("openai") ?? .Null
+        let message_annotations = message_options.get("annotations") ?? .Null
+        assert message_annotations.len() == 4 &&
+            (message_annotations.at(0) ?? .Null).get_view("extra").is_none()
+        assert message_text.get_view("citations").is_none()
+    }
+}
+
+test "Responses buffered annotations stay attached around a tool call" {
+    let body = r#"{"id":"resp","model":"gpt-test","status":"completed","output":[
+      {"type":"message","role":"assistant","id":"msg_a","content":[{"type":"output_text","text":"before","annotations":[
+        {"type":"url_citation","url":"https://example.test/a","title":"Guide","start_index":0,"end_index":2}
+      ]}]},
+      {"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup","arguments":"{}"},
+      {"type":"message","role":"assistant","id":"msg_b","content":[{"type":"output_text","text":"after","annotations":[
+        {"type":"container_file_citation","container_id":"c1","file_id":"file-b","filename":"b.txt","start_index":0,"end_index":2}
+      ]}]}
+    ],"usage":{"input_tokens":3,"output_tokens":1}}"#
+    let result = parse_adapter_result(.Responses,Response { status:200, body },true,"",true)?
+    assert result.response_text.len() == 2 && result.calls.len() == 1
+    assert result.response_text[0].after_calls == 0 && result.response_text[1].after_calls == 1
+    assert result.response_text[0].citations.len() == 1 && result.response_text[1].citations.len() == 1
+    assert result.sources.len() == 2
+    assert json_text(result.sources[0],"sourceType") == "url" && json_text(result.sources[1],"title") == "b.txt"
+    let messages = step_response_messages(result,[],false)?
+    let content = messages[0].get("content") ?? .Null
+    assert content.len() == 3
+    assert json_text(content.at(0) ?? .Null,"type") == "text"
+    assert json_text(content.at(1) ?? .Null,"type") == "tool-call"
+    assert json_text(content.at(2) ?? .Null,"type") == "text"
+}
+
+priv fn responses_suppression_body(annotations: str, action: str, results: str) -> str {
+    let body = r#"{"id":"resp","status":"completed","output":[
+      {"type":"message","role":"assistant","id":"msg","content":[{"type":"output_text","text":"ok","annotations":"#
+    body.push(annotations)
+    body.push(r#"}]},
+      {"type":"web_search_call","id":"ws","action":"#)
+    body.push(action)
+    body.push(r#"},
+      {"type":"file_search_call","id":"fs","results":"#)
+    body.push(results)
+    body.push(r#"}]}"#)
+    body
+}
+
+test "Responses retrieval results suppress fallback citation sources" {
+    let annotations = r#"[
+      {"type":"url_citation","url":"https://example.test/a","title":"Guide","start_index":0,"end_index":2},
+      {"type":"file_citation","file_id":"file-a","filename":"a.txt","index":2},
+      {"type":"container_file_citation","container_id":"c1","file_id":"file-b","filename":"b.txt","start_index":0,"end_index":2},
+      {"type":"file_path","file_id":"file-c","index":1}
+    ]"#
+    let suppressed = responses_suppression_body(annotations,
+        r#"{"type":"search","sources":[{"type":"url","url":"https://source.test"}]}"#,
+        r#"[{"file_id":"file-a","filename":"a.txt"}]"#)
+    let kept = responses_suppression_body(annotations,
+        r#"{"type":"open","sources":[{"type":"url","url":"https://source.test"}]}"#,
+        r#"[]"#)
+    let fallback = parse_adapter_result(.Responses,Response { status:200, body:suppressed.clone() },true,"",true)?
+    assert fallback.sources.len() == 2
+    assert json_text(fallback.sources[0],"title") == "b.txt" && json_text(fallback.sources[1],"title") == "file-c"
+    assert fallback.response_text[0].citations.len() == 3
+    let direct = parse_adapter_result(.Responses,Response { status:200, body:kept.clone() },true,"",true)?
+    assert direct.sources.len() == 4 && direct.response_text[0].citations.len() == 3
+}
+
+priv layer ResponsesSourcesChecked(move expected: Vec<str>, move seen: std.sync.Atomic<u64>): Observer {
+    fn model_parts() -> bool { true }
+    fn on_event(_event: Event) {}
+    fn on_source(source: std.json.Value) fails { Error } {
+        let index = seen.fetch_add(1,.AcqRel)
+        assert index < expected.len()
+        let label = json_text(source,"url")
+        if label.is_empty() { label = json_text(source,"title") }
+        assert label == expected[index]
+    }
+    fn on_model_part(part: std.json.Value) fails { Error } {
+        if json_text(part,"type") != "text-end" { return }
+        let meta = (part.get("providerMetadata") ?? .Null).get("openai") ?? .Null
+        let id = json_text(meta,"itemId")
+        let annotations = meta.get("annotations") ?? .Null
+        if id == "msg_1" {
+            assert annotations.len() == 4
+            assert (part.get("citations") ?? .Null).len() == 3
+            assert (annotations.at(0) ?? .Null).get_view("extra").is_none()
+        } else if id == "msg_2" {
+            assert annotations.len() == 1
+            assert part.get_view("citations").is_none()
+        } else { assert false }
+    }
+    fn on_model_finish(_generation: Generation, _started_step: bool) {
+        assert seen.load(.Acquire) == expected.len()
+    }
+}
+
+test "Responses streamed annotations keep per-message citations and held source order" {
+    let expected: Vec<str> = ["b.txt","file-c","file-d","https://example.test/a","a.txt"]
+    let chunks: Vec<str> = [
+        response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","phase":"commentary"}}"#),
+        response_annotation_sse(r#"{"type":"url_citation","url":"https://example.test/a","title":"Guide","start_index":0,"end_index":2,"extra":true}"#),
+        response_annotation_sse(r#"{"type":"file_citation","file_id":"file-a","filename":"a.txt","index":2}"#),
+        response_annotation_sse(r#"{"type":"container_file_citation","container_id":"c1","file_id":"file-b","filename":"b.txt","start_index":0,"end_index":2}"#),
+        response_annotation_sse(r#"{"type":"file_path","file_id":"file-c","index":1}"#),
+        response_sse(r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"one"}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","phase":"commentary"}}"#),
+        response_sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_2","phase":"final_answer"}}"#),
+        response_annotation_sse(r#"{"type":"file_path","file_id":"file-d","index":0}"#),
+        response_sse(r#"{"type":"response.output_text.delta","output_index":1,"item_id":"msg_2","delta":"two"}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_2","phase":"final_answer"}}"#),
+        response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#),
+    ]
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { ResponsesSourcesChecked(expected,std.sync.Atomic.new<u64>(0)), MockStream(move chunks) } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],Options.sdk())?
+        assert step.text == "onetwo" && step.response_text.len() == 2
+        assert step.response_text[0].citations.len() == 3 && step.response_text[1].citations.is_empty()
+        assert step.response_text[0].item_id == "msg_1" && step.response_text[1].item_id == "msg_2"
+        assert step.sources.len() == 5
+        assert json_text(step.sources[0],"title") == "b.txt"
+        assert json_text(step.sources[1],"title") == "file-c" &&
+            json_text(step.sources[1],"mediaType") == "application/octet-stream"
+        assert json_text(step.sources[2],"title") == "file-d"
+        assert json_text(step.sources[3],"url") == "https://example.test/a"
+        assert json_text(step.sources[4],"title") == "a.txt"
+    }
+}
+
+test "Responses queued text boundaries keep their annotation snapshots" {
+    let chunks: Vec<str> = [
+        response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"a","name":"lookup","arguments":""}}"#),
+        response_sse(r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_a","delta":"{}"}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"a","name":"lookup","arguments":"{}","status":"completed"}}"#),
+        response_sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1"}}"#),
+        response_annotation_sse(r#"{"type":"url_citation","url":"https://example.test/a","title":"Guide","start_index":0,"end_index":2}"#),
+        response_sse(r#"{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"one"}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1"}}"#),
+        response_sse(r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"msg_2"}}"#),
+        response_annotation_sse(r#"{"type":"container_file_citation","container_id":"c1","file_id":"file-b","filename":"b.txt","start_index":0,"end_index":2}"#),
+        response_sse(r#"{"type":"response.output_text.delta","output_index":2,"item_id":"msg_2","delta":"two"}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"msg_2"}}"#),
+        response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#),
+    ]
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    let options = Options.sdk()
+    options.stream_retries = .Some(1)
+    provide { Silent, MockStream(move chunks) } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],options)?
+        assert step.response_text.len() == 2 && step.text == "onetwo"
+        let first = step.response_text[0]
+        let second = step.response_text[1]
+        assert first.item_id == "msg_1" && second.item_id == "msg_2"
+        assert first.citations.len() == 1 && second.citations.len() == 1
+        assert json_text(first.citations[0].get("source") ?? .Null,"id") == "https://example.test/a"
+        assert json_text(second.citations[0].get("source") ?? .Null,"id") == "file-b"
+        let first_meta = first.provider_metadata.get("openai") ?? .Null
+        let second_meta = second.provider_metadata.get("openai") ?? .Null
+        assert (first_meta.get("annotations") ?? .Null).len() == 1
+        assert (second_meta.get("annotations") ?? .Null).len() == 1
+    }
+}
+
+priv layer NoSources: Observer {
+    fn on_event(_event: Event) {}
+    fn on_source(_source: std.json.Value) fails { Error } { fail .ConsumerFailed }
+}
+
+priv layer ResponsesRetryTape: StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        if request.attempt == 0 {
+            stream.feed(response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_retry"}}"#))?
+            stream.feed(response_annotation_sse(r#"{"type":"url_citation","url":"https://example.test/discarded","title":"Gone","start_index":0,"end_index":2}"#))?
+            stream.feed(response_sse(r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_retry","delta":"partial"}"#))?
+            stream.feed(response_sse(r#"{"type":"error","sequence_number":1,"code":"server_is_overloaded","message":"busy","param":null}"#))?
+        } else {
+            stream.feed(response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_ok"}}"#))?
+            stream.feed(response_sse(r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_ok","delta":"kept"}"#))?
+            stream.feed(response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_ok"}}"#))?
+            stream.feed(response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#))?
+        }
+    }
+}
+
+test "Responses retries discard held citation sources" {
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    let options = Options.sdk()
+    options.stream_retries = .Some(1)
+    provide { NoSources, ResponsesRetryTape } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],options)?
+        assert step.text == "kept" && step.finish == .Stop
+        assert step.sources.is_empty() && step.response_text.len() == 1
+        assert step.response_text[0].citations.is_empty()
+    }
+}
+
+test "Responses streamed retrieval results suppress held fallback sources" {
+    let chunks: Vec<str> = [
+        response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1"}}"#),
+        response_annotation_sse(r#"{"type":"url_citation","url":"https://example.test/a","title":"Guide","start_index":0,"end_index":2}"#),
+        response_annotation_sse(r#"{"type":"file_citation","file_id":"file-a","filename":"a.txt","index":2}"#),
+        response_annotation_sse(r#"{"type":"container_file_citation","container_id":"c1","file_id":"file-b","filename":"b.txt","start_index":0,"end_index":2}"#),
+        response_sse(r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"ok"}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1"}}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","sources":[{"type":"url","url":"https://source.test"}]}}}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"file_search_call","id":"fs","status":"completed","queries":[],"results":[{"file_id":"file-a","filename":"a.txt","attributes":{},"score":1,"text":"a"}]}}"#),
+        response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#),
+    ]
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { Silent, MockStream(move chunks) } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],Options.sdk())?
+        assert step.sources.len() == 1 && json_text(step.sources[0],"title") == "b.txt"
+        assert step.response_text[0].citations.len() == 3
+        let meta = step.response_text[0].provider_metadata.get("openai") ?? .Null
+        assert (meta.get("annotations") ?? .Null).len() == 3
+    }
+}

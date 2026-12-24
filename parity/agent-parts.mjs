@@ -40,6 +40,10 @@ function contentSummary(trace,steps){
   }
 }
 
+function citationsSummary(trace,steps){
+  for(const step of steps)trace.push(['citations',step.content.filter(part=>part.type==='text'&&part.citations!=null).map(part=>part.citations)]);
+}
+
 async function run(input,delays,source){
   const trace=['parts'];
   const wait=completionGate(input.releaseAfter);
@@ -79,6 +83,7 @@ async function run(input,delays,source){
     }
     if(input.inspectSources)for(const step of result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,result.steps);
+    if(input.inspectCitations)citationsSummary(trace,result.steps);
     for(const step of result.steps)trace.push(['messages',step.response.messages]);
     for(const step of result.steps)trace.push(['timing',step.performance]);
     return trace;
@@ -88,6 +93,7 @@ async function run(input,delays,source){
   if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
     if(input.inspectSources)for(const step of await result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,await result.steps);
+    if(input.inspectCitations)citationsSummary(trace,await result.steps);
     for(const step of await result.steps)trace.push(['messages',step.response.messages]);
     if(input.include)for(const step of await result.steps)trace.push(['request',step.request]);
   }
@@ -120,7 +126,7 @@ export function project([,...trace]){
         }
       }
     }
-    if(kind==='sources'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
+    if(kind==='sources'||kind==='citations'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&/^(text|reasoning)-/.test(event.type)){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);

@@ -81,11 +81,16 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 if item.str_or("type", "")? == "reasoning" { start_response_reasoning(mut stream, item)? }
             }
             if item.str_or("type", "")? == "message" {
+                if stream.sdk {
+                    stream.end_annotations = stream.annotations.clone()
+                    restart_provider_text(mut stream)
+                }
                 stream.boundary = .Start
                 if stream.sdk {
-                    restart_provider_text(mut stream)
                     stream.provider_id = item.str_or("id", "0")?
                     stream.response_phase = item.opt_str("phase")?
+                    stream.annotations = []
+                    stream.end_annotations = []
                 }
             }
             if item.str_or("type", "")? == "function_call" {
@@ -103,12 +108,14 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
         "response.output_item.done" => {
             if stream.sdk {
                 let item = root.field("item")?
-                if item.str_or("type", "")? == "message" {
+                let item_type = item.str_or("type", "")?
+                if item_type == "message" {
                     stream.boundary = .End
                     if item.opt_str("phase")? is .Some(s) { stream.response_phase = .Some(s) }
-                } else if item.str_or("type", "")? == "reasoning" {
+                    stream.end_annotations = stream.annotations.clone()
+                } else if item_type == "reasoning" {
                     finish_response_reasoning(mut stream, item)?
-                } else if item.str_or("type", "")? == "function_call" {
+                } else if item_type == "function_call" {
                     let index = root.field("output_index")?.as_u64()?
                     let fallback: Option<bool> = .None
                     for entry in stream.pending {
@@ -116,6 +123,10 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     }
                     stream.result.calls.push(response_function_call(item, fallback)?)
                     stream.input_closed = true
+                } else if item_type == "web_search_call" {
+                    if responses_web_search_sources(item)? { stream.has_web_search_sources = true }
+                } else if item_type == "file_search_call" {
+                    if responses_file_search_results(item)? { stream.has_file_search_results = true }
                 }
             }
             ""
@@ -125,6 +136,19 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
             ""
         },
         "response.output_text.delta" => root.field("delta")?.as_str()?,
+        "response.output_text.annotation.added" => {
+            if stream.sdk {
+                let annotation = responses_annotation(root.field("annotation")?)?
+                let kind = json_text(annotation, "type")
+                stream.annotations.push(annotation.clone())
+                if kind == "url_citation" || kind == "file_citation" {
+                    stream.fallback_sources.push(annotation)
+                } else {
+                    stream.result.sources.push(responses_annotation_source(annotation, .None))
+                }
+            }
+            ""
+        },
         "response.refusal.delta" => {
             stream.result.finish = .ContentFilter
             root.field("delta")?.as_str()?

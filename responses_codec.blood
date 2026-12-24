@@ -64,12 +64,18 @@ priv fn responses_metadata(mut result: Generation, root: std.json.Cursor, read_i
 }
 
 priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generation fails { std.json.Bad } {
+    let annotations_enabled = sdk && !xai
+    let (has_web_sources, has_file_results) = if annotations_enabled {
+        responses_output_suppression(root)?
+    } else { (false, false) }
     let output = root.field("output")?
     let result = Generation { text: "" }
     while output.next_elem()? is .Some(item) {
         let kind = item.field("type")?.as_str()?
         if kind == "message" {
             let start = result.text.len()
+            let item_id = item.str_or("id", "")?
+            let phase = item.opt_str("phase")?
             let parts = item.field("content")?
             while parts.next_elem()? is .Some(part) {
                 let part_type = part.field("type")?.as_str()?
@@ -79,9 +85,26 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generatio
                         part.field("refusal")?.as_str()?
                     } else { continue }
                 result.text.push(text)
-                if sdk && !text.is_empty() {
-                    result.response_text.push(ResponseText { text: move text, item_id: item.str_or("id", "")?,
-                        phase: item.opt_str("phase")?, after_calls: result.calls.len() })
+                if annotations_enabled {
+                    let annotations: Vec<std.json.Value> = if part_type == "output_text" {
+                        responses_part_annotations(part)?
+                    } else { [] }
+                    let metadata: std.json.Value = if !item_id.is_empty() || !annotations.is_empty() {
+                        responses_text_metadata(item_id, phase, annotations)
+                    } else { .Null }
+                    let citations = responses_citations(annotations)
+                    result.response_text.push(ResponseText { text: move text, item_id: item_id.clone(),
+                        phase: phase.clone(), provider_metadata: metadata, citations,
+                        after_calls: result.calls.len() })
+                    for annotation in annotations {
+                        let kind = json_text(annotation, "type")
+                        if (kind == "url_citation" && has_web_sources) ||
+                           (kind == "file_citation" && has_file_results) { continue }
+                        result.sources.push(responses_annotation_source(annotation, .None))
+                    }
+                } else if sdk && !text.is_empty() {
+                    result.response_text.push(ResponseText { text: move text, item_id: item_id.clone(),
+                        phase: phase.clone(), after_calls: result.calls.len() })
                 }
             }
             if !xai && item.opt_str("phase")? == .Some("final_answer") {

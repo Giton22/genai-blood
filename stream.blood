@@ -99,6 +99,11 @@ pub struct Stream {
     priv provider_id: str = "0",
     priv summary: ResponsesReasoning = ResponsesReasoning {},
     priv response_phase: Option<str> = .None,
+    priv annotations: Vec<std.json.Value> = [],
+    priv end_annotations: Vec<std.json.Value> = [],
+    priv fallback_sources: Vec<std.json.Value> = [],
+    priv has_web_search_sources: bool = false,
+    priv has_file_search_results: bool = false,
     priv google: GoogleStream = GoogleStream {},
     priv ready: Vec<DeferredPart> = [],
     priv anthropic_thinking: Option<u64> = .None,
@@ -288,7 +293,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if stream.sdk {
                 if next_stream_delay(mut retry, mut terminal, stream, options) is .Some(ms) {
                     // Retries synthesize an end boundary without provider metadata.
-                    if previews.agent_parts && format == .Responses && stream.text_open && stream.pipeline.stages.is_empty() {
+                    if stream.parts && format == .Responses && stream.text_open && stream.pipeline.stages.is_empty() {
                         stream.text_open = false
                         stream.emit_part(v4_boundary("text-end",stream.text_id))?
                     } else { stream.close_text()? }
@@ -312,6 +317,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 if previews.agent_parts { stream.closed_inputs = stream.pending.len() }
             }
             report_stream_error(mut stream,terminal)?
+            stream.flush_responses_sources()?
             if !stream.response_failed {
                 stream.result.finish_reason = if format == .Responses && terminal.kind == .Some(.StreamProvider) { .Some("error") } else { .None }
             }
@@ -331,6 +337,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             stream.begin_step()?
             stream.flush_deferred()?
+            stream.flush_responses_sources()?
         }
         if !stream.done && !stream.report_errors { fail .InvalidResponse }
         if stream.report_errors && stream.result.stream_error.is_none() {
@@ -379,7 +386,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         // Chat and Google close open text on provider failure. Anthropic
         // and Responses only close it on the provider's end frame or replay.
         let close = !stream.sdk || format == .Chat || format == .Gemini ||
-            (!stream.response_failed && stream.result.stream_error.is_none() && !(previews.agent_parts && stream.result.interrupted))
+            (!stream.response_failed && stream.result.stream_error.is_none() && !(stream.parts && stream.result.interrupted))
         let compatible = stream.event_provider is .Some(.Compatible { .. })
         if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini) || compatible) { stream.close_text()? }
         if !close && stream.text_open && previews.agent { stream.remember_text() }
@@ -630,8 +637,13 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         else { stream.closed_inputs += 1 }
     }
     if stream.sdk && stream.boundary != .None {
-        if defer_parts { stream.deferred.push(.Boundary { boundary: stream.boundary, id: stream.provider_id.clone(), phase: stream.response_phase.clone() }) }
-        else { stream.text_boundary(stream.boundary)? }
+        let annotations: Vec<std.json.Value> = if stream.boundary == .End {
+            stream.end_annotations.clone()
+        } else { [] }
+        if defer_parts {
+            stream.deferred.push(.Boundary { boundary: stream.boundary, id: stream.provider_id.clone(),
+                phase: stream.response_phase.clone(), annotations })
+        } else { stream.text_boundary(stream.boundary)? }
     }
     if !stream.sdk {
         for i in first_source..stream.result.sources.len() {
@@ -676,7 +688,7 @@ priv enum DeferredPart {
     ReasonEnd { metadata: std.json.Value },
     ChatSegment { text: str, reasoning: bool },
     GoogleText { text: str, signature: Option<str>, thought: bool }, GoogleEnd,
-    InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str> }, Source { index: u64 },
+    InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str>, annotations: Vec<std.json.Value> }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
 }
 
@@ -691,6 +703,26 @@ priv fn Stream.flush_deferred(mut stream: Stream) needs { Observer } fails { Err
     let parts = move stream.deferred
     stream.deferred = []
     stream.deliver(move parts)?
+}
+
+priv fn Stream.flush_responses_sources(mut stream: Stream) needs { Observer } fails { Error } {
+    if stream.format != .Responses || !stream.sdk || stream.fallback_sources.is_empty() { return }
+    let held = std.mem.take(mut stream.fallback_sources)
+    let first = stream.result.sources.len()
+    for annotation in move held {
+        let kind = json_text(annotation, "type")
+        if (kind == "url_citation" && stream.has_web_search_sources) ||
+           (kind == "file_citation" && stream.has_file_search_results) { continue }
+        stream.result.sources.push(responses_annotation_source(annotation, .None))
+    }
+    if stream.result.sources.len() == first { return }
+    stream.emitted = true
+    for i in first..stream.result.sources.len() {
+        let id = Observer.new_source_id(stream.used_ids.len())?
+        identify_source(mut stream.result.sources[i], mut stream.used_ids, id, i)
+    }
+    if stream.parts { stream.begin_step()? }
+    for i in first..stream.result.sources.len() { stream.deliver_source(i)? }
 }
 
 priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs { Observer } fails { Error } {
@@ -744,9 +776,10 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                 if fresh && empty { stream.close_text()? }
             },
             .InputEnd => stream.closed_inputs += 1,
-            .Boundary { boundary, id, phase } => {
+            .Boundary { boundary, id, phase, annotations } => {
                 stream.provider_id = move id
                 stream.response_phase = move phase
+                stream.end_annotations = move annotations
                 stream.text_boundary(boundary)?
             },
             .Source(index) => stream.deliver_source(index)?,
@@ -791,9 +824,14 @@ priv fn Stream.remember_text(mut stream: Stream) {
             text:stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
     }
     if stream.sdk && stream.format == .Responses && stream.retain_text &&
-        stream.pipeline.stages.is_empty() && stream.text_offset < stream.result.text.len() {
+        stream.pipeline.stages.is_empty() {
+        let metadata: std.json.Value = if !stream.provider_id.is_empty() || !stream.end_annotations.is_empty() {
+            responses_text_metadata(stream.provider_id, stream.response_phase, stream.end_annotations)
+        } else { .Null }
+        let citations = responses_citations(stream.end_annotations)
         stream.result.response_text.push(ResponseText { item_id: stream.provider_id.clone(),
             phase: stream.response_phase.clone(), after_calls: stream.closed_inputs,
+            provider_metadata: metadata, citations,
             text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
     }
     if stream.sdk && stream.format == .Gemini && stream.retain_text && stream.pipeline.stages.is_empty() &&
@@ -919,7 +957,15 @@ priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
     if stream.format != .Responses { return edge }
     let metadata = with_field(.Null, "itemId", .Str(stream.provider_id.clone()))
     if stream.response_phase is .Some(phase) { metadata = with_field(metadata, "phase", .Str(phase.clone())) }
-    with_field(edge, "providerMetadata", with_field(.Null, "openai", metadata))
+    if kind == "text-end" && !stream.end_annotations.is_empty() {
+        metadata = with_field(metadata, "annotations", .List(stream.end_annotations.clone().items))
+    }
+    let part = with_field(edge, "providerMetadata", with_field(.Null, "openai", metadata))
+    if kind == "text-end" {
+        let citations = responses_citations(stream.end_annotations)
+        if !citations.is_empty() { return with_field(part, "citations", .List(citations.items)) }
+    }
+    part
 }
 
 // The agent must validate or repair the completed input before its UI event.

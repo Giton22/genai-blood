@@ -1,0 +1,124 @@
+namespace genai
+
+priv fn responses_cursor_value(cursor: std.json.Cursor) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(std.text.from_utf8_lossy(cursor.raw()?))?
+}
+
+priv fn responses_annotation(cursor: std.json.Cursor) -> std.json.Value fails { std.json.Bad } {
+    let raw = responses_cursor_value(cursor)?
+    let kind = json_text(raw, "type")
+    let keys: Vec<str> = if kind == "url_citation" {
+        ["type", "start_index", "end_index", "url", "title"]
+    } else if kind == "file_citation" {
+        ["type", "file_id", "filename", "index"]
+    } else if kind == "container_file_citation" {
+        ["type", "container_id", "file_id", "filename", "start_index", "end_index"]
+    } else if kind == "file_path" {
+        ["type", "file_id", "index"]
+    } else { ["type"] }
+    project_fields(raw, keys)
+}
+
+priv fn responses_part_annotations(part: std.json.Cursor) -> Vec<std.json.Value> fails { std.json.Bad } {
+    let annotations: Vec<std.json.Value> = []
+    let .Some(entries) = part.opt_field("annotations")? else { return annotations }
+    while entries.next_elem()? is .Some(entry) {
+        annotations.push(responses_annotation(entry)?)
+    }
+    annotations
+}
+
+priv fn responses_text_metadata(item_id: str, phase: Option<str>, annotations: Vec<std.json.Value>) -> std.json.Value {
+    let detail = std.json.object()
+    detail.push("itemId", .Str(item_id.clone()))
+    if phase is .Some(value) { detail.push("phase", .Str(value.clone())) }
+    if !annotations.is_empty() { detail.push("annotations", .List(annotations.clone().items)) }
+    with_field(.Null, "openai", detail.finish())
+}
+
+priv fn responses_annotation_source(annotation: std.json.Value, id: Option<str>) -> std.json.Value {
+    let kind = json_text(annotation, "type")
+    let source = std.json.object()
+    source.push("type", .Str("source"))
+    if kind == "url_citation" {
+        source.push("sourceType", .Str("url"))
+        if id is .Some(value) { source.push("id", .Str(value.clone())) }
+        source.push("url", .Str(json_text(annotation, "url")))
+        source.push("title", .Str(json_text(annotation, "title")))
+        return source.finish()
+    }
+    let file_path = kind == "file_path"
+    let filename = if file_path { json_text(annotation, "file_id") } else { json_text(annotation, "filename") }
+    source.push("sourceType", .Str("document"))
+    if id is .Some(value) { source.push("id", .Str(value.clone())) }
+    source.push("mediaType", .Str(if file_path { "application/octet-stream" } else { "text/plain" }))
+    source.push("title", .Str(filename.clone()))
+    source.push("filename", .Str(move filename))
+    let detail = std.json.object()
+    detail.push("type", .Str(kind.clone()))
+    detail.push("fileId", .Str(json_text(annotation, "file_id")))
+    if kind == "container_file_citation" {
+        detail.push("containerId", .Str(json_text(annotation, "container_id")))
+    } else {
+        detail.push("index", annotation.get("index") ?? .Null)
+    }
+    source.push("providerMetadata", with_field(.Null, "openai", detail.finish()))
+    source.finish()
+}
+
+priv fn responses_citations(annotations: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let citations: Vec<std.json.Value> = []
+    for annotation in annotations {
+        let kind = json_text(annotation, "type")
+        if kind == "file_path" { continue }
+        let id = if kind == "url_citation" { json_text(annotation, "url") } else { json_text(annotation, "file_id") }
+        let citation = with_field(.Null, "source", responses_annotation_source(annotation, .Some(id)))
+        if annotation.get_view("start_index").is_some() {
+            mapped_field(mut citation, annotation, "start_index", "startIndex")
+            mapped_field(mut citation, annotation, "end_index", "endIndex")
+        }
+        citations.push(citation)
+    }
+    citations
+}
+
+priv fn responses_web_sources(item: std.json.Value) -> bool {
+    if json_text(item, "type") != "web_search_call" { return false }
+    let action = item.get("action") ?? .Null
+    if json_text(action, "type") != "search" { return false }
+    let sources = action.get("sources") ?? .Null
+    if !sources.is_array() { return false }
+    for i in 0..sources.len() {
+        let source = sources.at(i) ?? .Null
+        if json_text(source, "type") == "url" { return true }
+    }
+    false
+}
+
+priv fn responses_file_results(item: std.json.Value) -> bool {
+    if json_text(item, "type") != "file_search_call" { return false }
+    let results = item.get("results") ?? .Null
+    results.is_array() && results.len() > 0
+}
+
+priv fn responses_web_search_sources(item: std.json.Cursor) -> bool fails { std.json.Bad } {
+    responses_web_sources(responses_cursor_value(item)?)
+}
+
+priv fn responses_file_search_results(item: std.json.Cursor) -> bool fails { std.json.Bad } {
+    responses_file_results(responses_cursor_value(item)?)
+}
+
+priv fn responses_output_suppression(root: std.json.Cursor) -> (bool, bool) fails { std.json.Bad } {
+    let web = false
+    let file = false
+    let .Some(output) = root.opt_field("output")? else { return (web, file) }
+    let value = responses_cursor_value(output)?
+    if !value.is_array() { return (web, file) }
+    for i in 0..value.len() {
+        let item = value.at(i) ?? .Null
+        if responses_web_sources(item) { web = true }
+        if responses_file_results(item) { file = true }
+    }
+    (web, file)
+}
