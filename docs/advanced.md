@@ -413,7 +413,9 @@ layer AgentEvents: genai.Observer needs { std.sys.Stdio } {
 
 With `Options.sdk()`, a successful run emits one `start`, then one or more steps, then `finish` with total usage and the stop cause. A step includes `start-step`, provider content, tool inputs and calls, approval decisions, progress, results or tool errors, and `finish-step`. A tool may finish after another call even if it appeared first. Failing the observer stops further dispatch. Work already started by parallel workers may still finish.
 
-Treat these events as application data. They can include unredacted tool inputs, outputs, errors, approval signatures and provider response headers. The step request omits request bodies and credentials. Performance measurements, generated response IDs and fallback timestamps are outside the current comparison.
+A failed request emits an `error` part after retries are exhausted. If the request fails before the step starts, there is no corresponding `finish-step` or `finish`. The typed `on_stream_error` callback remains available.
+
+Treat these events as application data. They can include unredacted tool inputs, outputs, errors, approval signatures and provider response headers. A `start-step` request omits request bodies and credentials. An `error` part can include the original request body, provider URL and error response. Performance measurements, generated response IDs and fallback timestamps are outside the current comparison.
 
 Streaming can start the global approval policy or validate per-tool policy context before `on_input_available`. A per-tool decision sees the completed input. Execution validates context again. Keep context validators deterministic and avoid side effects in preview handlers.
 

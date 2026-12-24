@@ -242,7 +242,11 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             if stream.sdk {
                 if next_stream_delay(mut retry, mut terminal, stream, options) is .Some(ms) {
-                    stream.close_text()?
+                    // Retries synthesize an end boundary without provider metadata.
+                    if previews.agent_parts && format == .Responses && stream.text_open && stream.pipeline.stages.is_empty() {
+                        stream.text_open = false
+                        stream.emit_part(v4_boundary("text-end",stream.text_id))?
+                    } else { stream.close_text()? }
                     stream.reason_end(.Null)?
                     started_step = stream.started_step
                     if stream.parts {
@@ -256,9 +260,9 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             stream.flush_deferred()?
             if missing_finish { stream.close_text()? }
-            Observer.on_stream_error(terminal)?
+            report_stream_error(stream,terminal)?
+            stream.result.finish_reason = if format == .Responses && terminal.kind == .Some(.StreamProvider) { .Some("error") } else { .None }
             stream.result.stream_error = .Some(move terminal)
-            stream.result.finish_reason = .None
             stream.result.finish = .Error
             // A rejected model call produces an error without a finish part.
             if object_api && object_open_failed(stream.result) { return move stream.result }
@@ -291,7 +295,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if format == .Gemini && !stream.sdk { assign_google_ids(mut stream.result, messages) }
         // Chat and Google close open text on provider failure. Anthropic
         // and Responses only close it on the provider's end frame or replay.
-        let close = !stream.sdk || stream.result.stream_error.is_none() || format == .Chat || format == .Gemini
+        let close = !stream.sdk || format == .Chat || format == .Gemini ||
+            (stream.result.stream_error.is_none() && !(previews.agent_parts && stream.result.interrupted))
         if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini)) { stream.close_text()? }
         if close && format == .Gemini { stream.reason_end(.Null)? }
         if !stream.extracted_reasoning.is_empty() {
@@ -333,7 +338,14 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 result.following_inputs.clear()
             }
             ids = move stream.used_ids
-            if previews.agent_parts { generation_metadata(mut result,model.provider,options.compatible_name) }
+            if previews.agent_parts {
+                if format == .Gemini && result.stream_error.is_some() {
+                    complete_google_metadata(mut result,google_fields(result),[])?
+                }
+                if format != .Anthropic || !incomplete {
+                    generation_metadata(mut result,model.provider,options.compatible_name)
+                }
+            }
             else { Observer.on_model_finish(result, stream.started_step)? }
         } else { Observer.on_event(.Finish(result.clone()))? }
         previews.bindings = move stream.previews.bindings
@@ -392,7 +404,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
                 fail .StreamFailed
             }
             stream.begin_step()?
-            Observer.on_stream_error(issue)?
+            report_stream_error(stream,issue)?
             stream.result.stream_error = .Some(issue)
             stream.result.finish = .Error
             stream.emitted = true

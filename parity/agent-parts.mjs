@@ -3,19 +3,28 @@ import {ToolLoopAgent,stepCountIs,dynamicTool,tool} from 'ai';
 import {z} from 'zod';
 import {fixtureModel,ids} from './provider-http.mjs';
 import {stream} from './tool-order.mjs';
+import {claude,events,google,responses} from './replay-agent.mjs';
+import {withRetryClock} from './retry.mjs';
 import {completionGate} from './agent-resume.mjs';
 
 async function capture(input){
+  if(input.retry)return withRetryClock(0,delays=>run(input,delays));
+  return run(input,[]);
+}
+
+async function run(input,delays){
   const trace=['parts'];
   const wait=completionGate(input.releaseAfter);
   let index=0;
   const model=fixtureModel(input.provider,input.id,async(url,init)=>{
+    for(const ms of delays.splice(0))trace.push(['wait',ms]);
     trace.push(['post',{url:String(url),body:JSON.parse(init.body)}]);
-    const row=(index++?input.second:input.first).attempts[0];
-    assert.ok(index<=2);
+    const row=[...input.first.attempts,...input.second.attempts][index++];
+    assert.ok(row);
     return new Response(row.body,row);
   });
-  const agent=new ToolLoopAgent({model,toolCallConcurrency:wait?2:1,
+  const agent=new ToolLoopAgent({model,toolCallConcurrency:wait?2:1,onError(){},
+    maxRetries:input.retry?1:0,streamRetries:input.retry?1:undefined,
     stopWhen:stepCountIs(input.limit??20),
     toolApproval:input.decision?()=>({type:input.decision,reason:'policy'}):undefined,
     tools:{lookup:(input.dynamic?dynamicTool:tool)({
@@ -33,10 +42,19 @@ async function capture(input){
 }
 
 function project([,...trace]){
-  const requests=[],parts=[],approvals=new Map();
+  const requests=[],parts=[],approvals=new Map(),textIds=new Map();
   for(const [kind,event] of trace){
-    if(kind==='post'){requests.push(event);continue}
+    if(kind==='post'||kind==='wait'){requests.push(event);continue}
     assert.equal(kind,'part');
+    if(event.id?.startsWith('aitxt-')&&event.type.startsWith('text-')){
+      assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);
+      if(event.type==='text-start'){
+        assert.ok(!textIds.has(event.id));
+        textIds.set(event.id,'random-'+textIds.size);
+      }
+      assert.ok(textIds.has(event.id));
+      event.id=textIds.get(event.id);
+    }
     if(event.type==='finish-step'){
       delete event.performance;
       if(event.response){
@@ -73,6 +91,38 @@ export async function testAgentParts(compare){
       add(['failed'],{dynamic});
       add(['slow','fast','third'],{dynamic,releaseAfter:2});
       add(['slow','failed','third'],{dynamic,releaseAfter:2});
+    }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testAgentPartErrors(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    const frame={
+      chat:{error:{message:'failure',type:'fatal',code:400}},
+      compatible:{error:{message:'failure',type:'fatal',code:400}},
+      responses:{type:'error',sequence_number:1,code:'invalid_request_error',message:'failure',param:null},
+      gemini:{error:{code:400,status:'INVALID_ARGUMENT',message:'failure'}},
+      anthropic:{type:'error',error:{type:'invalid_request_error',message:'failure'}},
+    }[provider];
+    const partial=provider==='responses'?responses(['seen']).slice(0,2):
+      provider==='anthropic'?claude(['seen']).slice(0,3):
+      provider==='gemini'?[{candidates:[{index:0,content:{role:'model',parts:[{text:'seen'}]}}]}]:
+        [{choices:[{index:0,delta:{content:'seen'}}]}];
+    const http=status=>({status,statusText:'Failure',headers:{'content-type':'text/plain'},body:'failure'});
+    const ok=stream(provider,['ok']);
+    const call=stream(provider,[{id:'a',args:['{"city":"Rome"}']}]);
+    for(const failure of [http(401),http(503),events([frame]),events([...partial,frame]),events(partial)]){
+      for(const follow of [false,true]){
+        const add=(attempts,retry=false)=>cases.push({provider,id,retry,
+          first:{attempts:follow?[call]:attempts},second:{attempts:follow?attempts:[]}});
+        add([failure]);
+        if(failure.status===503||failure.status===200){
+          add([failure,ok],true);
+          add([failure,failure],true);
+        }
+      }
     }
   }
   await compare('agent-parts',cases,capture,project);
