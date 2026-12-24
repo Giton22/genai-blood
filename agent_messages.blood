@@ -8,6 +8,7 @@ priv fn message_options(move part: std.json.Value, metadata: std.json.Value) -> 
 }
 
 priv fn assistant_content(item: ResponseText) -> std.json.Value {
+    if item.file is .Some(file) { return generated_file_message(item, file) }
     if item.custom_kind is .Some(kind) { return custom_content_part(kind, item.provider_metadata, "providerOptions") }
     let kind = if item.reasoning_provider.is_some() { "reasoning" } else { "text" }
     let metadata = item.provider_metadata.clone()
@@ -45,32 +46,30 @@ priv fn step_response_messages(step: Generation, results: Vec<ToolResult>, strea
     let messages: Vec<std.json.Value> = []
     let content = step.custom_content.clone()
     let tools: Vec<std.json.Value> = []
-    let cursor: u64 = 0
     let approval: u64 = 0
     let has_text = false
     for item in step.response_text { if item.reasoning_provider.is_none() && item.custom_kind.is_none() { has_text = true } }
     if !has_text && !step.text.is_empty() { content.push(extracted_part("text",step.text)) }
-    for i in 0..(step.calls.len()+1) {
-        for result in step.provider_results {
-            if result.after_calls == i { content.push(responses_provider_message_part(result)) }
-        }
-        for request in step.provider_approval_requests {
-            if request.after_calls == i { content.push(responses_approval_request_part(request)) }
-        }
-        while cursor < step.response_text.len() && step.response_text[cursor].after_calls == i {
-            let item = step.response_text[cursor]
-            let part = assistant_content(item)
-            if !item.text.is_empty() || item.reasoning_provider.is_some() || part.get_view("providerOptions").is_some() {
-                content.push(move part)
-            }
-            cursor += 1
-        }
-        if i == step.calls.len() { break }
-        let call = step.calls[i]
-        content.push(call_message_part(call)?)
-        if streaming && approval < step.approvals.len() && step.approvals[approval].request.call_id == call.id {
-            content.push(step.approvals[approval].request_chunk())
-            approval += 1
+    for slot in content_order(step.calls.len(), step.provider_results, step.response_text) {
+        match slot {
+            .Result(i) => content.push(responses_provider_message_part(step.provider_results[i])),
+            .Item(i) => {
+                let item = step.response_text[i]
+                let part = assistant_content(item)
+                if !item.text.is_empty() || item.reasoning_provider.is_some() || item.file.is_some() ||
+                    part.get_view("providerOptions").is_some() { content.push(move part) }
+            },
+            .Call(i) => {
+                let call = step.calls[i]
+                content.push(call_message_part(call)?)
+                if streaming && approval < step.approvals.len() && step.approvals[approval].request.call_id == call.id {
+                    content.push(step.approvals[approval].request_chunk())
+                    approval += 1
+                }
+                for request in step.provider_approval_requests {
+                    if request.after_calls == i+1 { content.push(responses_approval_request_part(request)) }
+                }
+            },
         }
     }
     // A buffered generation appends its approval requests after model

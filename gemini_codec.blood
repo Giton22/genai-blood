@@ -44,14 +44,19 @@ priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, op
     let opening = google_system_turn(rules, options)
     for message in messages {
         if message.system { fail .Unsupported("system messages are only supported at the beginning of the conversation") }
-        if !message.calls.is_empty() || !message.results.is_empty() || !message.provider_approvals.is_empty() {
+        if message.role == .Assistant && (!message.calls.is_empty() || !message.provider_results.is_empty() ||
+            (!message.response_text.is_empty() && current_response_items(message))) {
+            write_google_turn(mut w, message, mut state)?
+            opening = .None
+            continue
+        }
+        if !message.results.is_empty() || !message.provider_approvals.is_empty() {
             write_exchange(mut w, .Gemini, message, mut state)?
             continue
         }
         w.begin_object()
         w.field_str("role", if message.role == .User { "user" } else { "model" })
         write_content(mut w, .Gemini, message, if message.role == .User { std.mem.take(mut opening) } else { .None })
-        note_unsigned_items(mut state, message.response_text, 0)
         opening = .None
         w.end_object()
     }
@@ -75,8 +80,10 @@ priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, op
     w.end_object()
 }
 
-priv fn read_gemini(root: std.json.Cursor, sdk: bool = false, content: bool = true) -> Generation fails { std.json.Bad, Error } {
+priv fn read_gemini(root: std.json.Cursor, names: HostedNames, sdk: bool = false, content: bool = true,
+    answer_tool: Option<str> = .None) -> Generation fails { std.json.Bad, Error } {
     let result = Generation { text: "" }
+    if answer_tool.is_some() { result.answer_tool = .Some(false) }
     let metadata = std.json.object().finish()
     if root.opt_field("candidates")? is .Some(candidates) {
         let entries = candidates
@@ -84,7 +91,7 @@ priv fn read_gemini(root: std.json.Cursor, sdk: bool = false, content: bool = tr
             metadata = google_candidate_metadata(candidate)?
             result.finish_reason = candidate.opt_str("finishReason")?
             result.continuation_token = candidate.opt_str("continuationToken")?
-            if content { gemini_content(mut result, candidate, sdk)? }
+            if content { gemini_content(mut result, candidate, sdk, names, answer_tool)? }
         }
     }
     let feedback = google_field(root, "promptFeedback")?
@@ -118,22 +125,46 @@ priv fn assign_google_ids(mut result: Generation, history: Vec<Message>) {
         if !call.generated_id { let _ = used.insert(call.id.clone()) }
     }
     let index: u64 = 0
+    let renamed: Vec<str> = []
     for call in mut result.calls {
+        renamed.push(call.id.clone())
         if !call.generated_id { continue }
         while used.contains("gemini-$index") { index += 1 }
         call.id = "gemini-$index"
         index += 1
     }
+    // A hosted result follows its call, the last one before it with its ID.
+    for answer in mut result.provider_results {
+        for i in 0..answer.after_calls {
+            let at = answer.after_calls-1-i
+            if at < renamed.len() && renamed[at] == answer.id { answer.id = result.calls[at].id.clone(); break }
+        }
+    }
 }
 
-priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor, sdk: bool) fails { std.json.Bad } {
+priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor, sdk: bool, names: HostedNames, answer_tool: Option<str>) fails { std.json.Bad } {
     if candidate.opt_field("content")? is .Some(content) {
         let .Some(parts) = content.opt_field("parts")? else { return }
+        let code: Option<str> = .None
         while parts.next_elem()? is .Some(part) {
-            if part.bool_or("thought", false)? {
+            let calling = sdk && google_field(part, "functionCall")?.is_object()
+            if sdk && !calling {
+                if google_reply_part(responses_cursor_value(part)?) is .Some(found) {
+                    read_google_part(mut result, found, names, mut code)
+                    continue
+                }
+                // The answer replaces all other text of the reply.
+                if answer_tool.is_some() && part.opt_field("text")?.is_some() && !part.bool_or("thought", false)? { continue }
+                if part.opt_str("text")? == .Some("") {
+                    let metadata = google_signature_metadata(part.opt_str("thoughtSignature")?)
+                    if !metadata.is_null() { sign_last_part(mut result, metadata) }
+                    continue
+                }
+            }
+            if part.bool_or("thought", false)? && !calling {
                 if sdk && part.opt_str("text")? is .Some(text) {
                     let signature = part.opt_str("thoughtSignature")?
-                    if !text.is_empty() || signature.is_some() {
+                    if !text.is_empty() {
                         add_reasoning(mut result, "google", text, google_signature_metadata(signature), result.calls.len())
                     }
                 }
@@ -145,6 +176,13 @@ priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor, sdk: 
                         let args = google_field(call, "args")?
                         let json = if args.is_null() { "{}" } else if sdk && args.is_str() { args.as_str() ?? "" } else { args.encode() }
                         let signature = part.opt_str("thoughtSignature")?
+                        if answer_tool == .Some(name.clone()) {
+                            result.answer_tool = .Some(true)
+                            result.text.push(json)
+                            append_item(mut result, ResponseText { text: move json, after_calls: result.calls.len(),
+                                thought_signature: move signature })
+                            continue
+                        }
                         let tool = ToolCall { id, name, generated_id: raw_id.is_empty(), arguments: json, thought_signature: signature.clone() }
                         if sdk { tool.provider_metadata = google_signature_metadata(signature) }
                         result.calls.push(move tool)
@@ -153,7 +191,7 @@ priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor, sdk: 
                 if part.opt_str("text")? is .Some(text) {
                     result.text.push(text)
                     if sdk && !text.is_empty() {
-                        result.response_text.push(ResponseText { text: text.clone(), after_calls: result.calls.len(),
+                        append_item(mut result, ResponseText { text: text.clone(), after_calls: result.calls.len(),
                             thought_signature: part.opt_str("thoughtSignature")? })
                     }
                 }
@@ -176,31 +214,23 @@ priv fn google_signature_metadata(signature: Option<str>) -> std.json.Value {
     with_field(.Null, "google", with_field(.Null, "thoughtSignature", .Str(value.clone())))
 }
 
-priv fn write_google_items(mut w: std.json.Writer, items: Vec<ResponseText>, count: u64, mut cursor: u64) {
-    while cursor < items.len() && items[cursor].after_calls == count {
-        let item = items[cursor]
-        if item.provider_item is .Some(entry) {
-            w.value(entry.block)
-            cursor += 1
-            continue
-        }
-        if item.custom_kind.is_some() || (item.text.is_empty() && item.thought_signature.is_none()) || (item.reasoning_provider.is_some() && item.reasoning_provider != .Some("google")) {
-            cursor += 1
-            continue
-        }
+priv fn write_google_item(mut w: std.json.Writer, item: ResponseText, mut state: ToolEncoding) {
+    if item.provider_item is .Some(entry) {
+        // Counts a replayed server call that needed a signature, as local calls are.
+        if entry.unsigned is .Some(name) { state.unsigned_calls.push(name.clone()) }
+        return w.value(entry.block)
+    }
+    if item.reasoning_provider.is_some() && item.reasoning_provider != .Some("google") { return }
+    if item.file is .None && (item.custom_kind.is_some() || (item.text.is_empty() && item.thought_signature.is_none())) { return }
+    w.begin_object()
+    if item.file is .Some(file) {
+        w.key("inlineData")
         w.begin_object()
-        w.field_str("text", item.text)
-        if item.reasoning_provider.is_some() { w.field_bool("thought", true) }
-        if items[cursor].thought_signature is .Some(signature) { w.field_str("thoughtSignature", signature) }
+        w.field_str("mimeType", file.media_type)
+        w.field_str("data", file.data.base64())
         w.end_object()
-        cursor += 1
-    }
-}
-
-// Counts replayed server calls that needed a signature, as local calls are.
-priv fn note_unsigned_items(mut state: ToolEncoding, items: Vec<ResponseText>, count: u64) {
-    for item in items {
-        if item.after_calls != count { continue }
-        if item.provider_item is .Some(entry) && entry.unsigned is .Some(name) { state.unsigned_calls.push(name.clone()) }
-    }
+    } else { w.field_str("text", item.text) }
+    if item.reasoning_provider.is_some() { w.field_bool("thought", true) }
+    if item.thought_signature is .Some(signature) { w.field_str("thoughtSignature", signature) }
+    w.end_object()
 }

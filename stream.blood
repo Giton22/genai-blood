@@ -123,6 +123,9 @@ pub struct Stream {
     priv reasoning: StreamReasoning = StreamReasoning {},
     priv text_offset: u64 = 0,
     priv text_after: u64 = 0,
+    priv text_results: u64 = 0,
+    /// Provider results delivered so far.
+    priv closed_results: u64 = 0,
     priv text_id: str = "",
     priv source_keys: Set<str>,
     priv result: Generation = Generation { text: "" },
@@ -768,6 +771,7 @@ priv enum DeferredPart {
     ReasonEnd { metadata: std.json.Value },
     ChatSegment { text: str, reasoning: bool },
     GoogleText { text: str, signature: Option<str>, thought: bool }, GoogleEnd,
+    GoogleHidden { empty: bool }, GoogleAnswer { text: str, metadata: std.json.Value },
     InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str>, annotations: Vec<std.json.Value>, metadata: std.json.Value }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
 }
@@ -810,12 +814,22 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
         if Observer.cancelled() { fail .Cancelled }
         match move part {
             .Raw(item) => {
+                let kind = json_text(item, "type")
+                if (kind == "tool-result" || kind == "tool-error") && !json_flag(item, "preliminary") { stream.closed_results += 1 }
                 stream.preview_part(item)?
                 stream.emit_part(move item)?
             },
             .Custom(block) => {
+                if block.file is .Some(file) {
+                    stream.google.hidden = false
+                    stream.close_text()?
+                    stream.reason_end(.Null)?
+                    stream.emit_part(generated_file_part(block, file))?
+                    if stream.retain_text { stream.append_delivered(move block) }
+                    continue
+                }
                 stream.emit_part(custom_content_part(block.custom_kind ?? "", block.provider_metadata, "providerMetadata"))?
-                if stream.retain_text { stream.result.response_text.push(move block) }
+                if stream.retain_text { stream.append_delivered(move block) }
             },
             .ReasonStart { id, metadata } => stream.reason_start(id, metadata)?,
             .ReasonDelta { text, metadata } => stream.reason_delta(text, metadata)?,
@@ -835,7 +849,19 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                 stream.close_text()?
                 stream.reason_end(.Null)?
             },
+            .GoogleHidden { empty } => {
+                if stream.google.hidden { continue }
+                stream.reason_end(.Null)?
+                stream.google.next_text += 1
+                stream.google.hidden = !empty
+            },
+            .GoogleAnswer { text, metadata } => {
+                stream.google.delta_metadata = move metadata
+                if !text.is_empty() { stream.accept_text(move text)? }
+            },
             .GoogleText { text, signature, thought } => {
+                if text.is_empty() && stream.google.hidden { continue }
+                stream.google.hidden = false
                 if thought && !(text.is_empty() && stream.text_open) {
                     stream.close_text()?
                     let metadata = google_signature_metadata(signature)
@@ -864,6 +890,10 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
             },
             .InputEnd => stream.closed_inputs += 1,
             .Boundary { boundary, id, phase, annotations, metadata } => {
+                if boundary == .Start && stream.format == .Gemini {
+                    stream.google.signature = google_text_field(metadata.get("google") ?? .Null, "thoughtSignature")
+                    stream.google.delta_metadata = metadata.clone()
+                }
                 if boundary == .Start { stream.text_metadata = move metadata }
                 stream.provider_id = move id
                 stream.response_phase = move phase
@@ -892,8 +922,14 @@ priv fn Stream.text_boundary(mut stream: Stream, boundary: TextBoundary) needs {
     stream.text_open = true
     stream.text_offset = stream.result.text.len()
     stream.text_after = stream.closed_inputs
+    stream.text_results = stream.closed_results
     if stream.pipeline.stages.is_empty() { stream.start_output()? }
     else { stream.transformed(v4_boundary("text-start", "t0"))? }
+}
+
+priv fn Stream.append_delivered(mut stream: Stream, move item: ResponseText) {
+    item.after_results = .Some(stream.closed_results)
+    place_response_text(mut stream.result, move item)
 }
 
 priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error } {
@@ -908,7 +944,7 @@ priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error }
 // input ends before they do.
 priv fn place_response_text(mut result: Generation, move item: ResponseText) {
     let later: Vec<ResponseText> = []
-    while result.response_text.len() > 0 && result.response_text[result.response_text.len()-1].after_calls > item.after_calls {
+    while result.response_text.len() > 0 && starts_later(result.response_text[result.response_text.len()-1], item) {
         if (try result.response_text.pop()) is .Ok(moved) { later.push(move moved) }
     }
     result.response_text.push(move item)
@@ -930,14 +966,14 @@ priv fn Stream.remember_text(mut stream: Stream) {
         } else { .Null }
         let citations = responses_citations(stream.end_annotations)
         place_response_text(mut stream.result, ResponseText { item_id: stream.provider_id.clone(),
-            phase: stream.response_phase.clone(), after_calls: stream.text_after,
+            phase: stream.response_phase.clone(), after_calls: stream.text_after, after_results: .Some(stream.text_results),
             provider_metadata: metadata, citations,
             text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
     }
     if stream.sdk && stream.format == .Gemini && stream.retain_text && stream.pipeline.stages.is_empty() &&
         (stream.text_offset < stream.result.text.len() || stream.google.signature.is_some()) {
-        stream.result.response_text.push(ResponseText { thought_signature: stream.google.signature.clone(),
-            after_calls: stream.closed_inputs, text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
+        place_response_text(mut stream.result, ResponseText { thought_signature: stream.google.signature.clone(),
+            after_calls: stream.text_after, after_results: .Some(stream.text_results), text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
     }
     if stream.sdk && stream.format == .Anthropic && stream.retain_text && stream.pipeline.stages.is_empty() {
         let size = stream.result.text.len()
@@ -948,7 +984,7 @@ priv fn Stream.remember_text(mut stream: Stream) {
             let start = stream.text_offset
             let text: str = if size > start { stream.result.text[start..size].clone() } else { "" }
             place_response_text(mut stream.result, ResponseText { after_calls: stream.text_after,
-                provider_metadata: if stream.end_annotations.is_empty() { stream.text_metadata.clone() }
+                after_results: .Some(stream.text_results), provider_metadata: if stream.end_annotations.is_empty() { stream.text_metadata.clone() }
                     else { anthropic_text_metadata(stream.end_annotations) },
                 citations: anthropic_mapped_citations(stream.end_annotations, stream.anthropic_documents),
                 text })
@@ -1058,7 +1094,7 @@ priv fn Stream.reserve_id(mut stream: Stream, kind: str, original: str) -> str n
 
 priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
     let edge = v4_boundary(kind, stream.text_id)
-    if stream.format == .Gemini && kind == "text-start" && !stream.google.delta_metadata.is_null() {
+    if stream.format == .Gemini && (kind == "text-start" || (kind == "text-end" && stream.output_from_tool)) && !stream.google.delta_metadata.is_null() {
         return with_field(edge, "providerMetadata", stream.google.delta_metadata)
     }
     if stream.format == .Anthropic {
@@ -1091,7 +1127,7 @@ pub struct AfterInput { pub count: u64, pub part: std.json.Value }
 
 priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observer } fails { Error } {
     let deferred = stream.closed_inputs > 0 && Observer.ordered_errors() && stream.sdk &&
-        (stream.format == .Responses || stream.format == .Anthropic)
+        stream.format != .Chat
     if !deferred { Observer.on_stream_error(issue)? }
     if stream.agent_start.is_some() || deferred {
         if Observer.cancelled() { fail .Cancelled }
@@ -1211,6 +1247,7 @@ priv struct StreamReasoning {
     text: str = "",
     metadata: std.json.Value = .Null,
     after: u64 = 0,
+    results: u64 = 0,
 }
 
 priv fn Stream.reason_event(mut stream: Stream, kind: str, text: str, metadata: std.json.Value)
@@ -1231,7 +1268,7 @@ priv fn Stream.reason_event(mut stream: Stream, kind: str, text: str, metadata: 
 
 priv fn Stream.reason_start(mut stream: Stream, id: str, metadata: std.json.Value) needs { Observer } fails { Error } {
     let key = if stream.parts { stream.reserve_id("reasoning", id)? } else { id.clone() }
-    stream.reasoning = StreamReasoning { open: true, id: move key, after: stream.closed_inputs }
+    stream.reasoning = StreamReasoning { open: true, id: move key, after: stream.closed_inputs, results: stream.closed_results }
     stream.reason_event("reasoning-start", "", metadata)?
 }
 
@@ -1252,7 +1289,8 @@ priv fn Stream.keep_reasoning(mut stream: Stream) {
         let provider = match stream.format {
             .Gemini => "google", .Anthropic => "anthropic", .Chat => "compatible", .Responses => "openai",
         }
-        add_reasoning(mut stream.result, provider, stream.reasoning.text, stream.reasoning.metadata, stream.reasoning.after)
+        add_reasoning(mut stream.result, provider, stream.reasoning.text, stream.reasoning.metadata, stream.reasoning.after,
+            .Some(stream.reasoning.results))
     }
     stream.reasoning = StreamReasoning {}
 }

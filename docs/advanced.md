@@ -555,6 +555,14 @@ Calls and results use the name you chose, `search` above. Later requests send th
 
 Claude's search, fetch, code execution, tool search and advisor tools and OpenAI's programmatic tool calling can answer in a later response than their call. `run_agent` and `stream_agent` keep going until that result arrives or `max_steps` is reached. A buffered response with a result that no call explains fails with `InvalidResponse`.
 
+### Files and code from Gemini
+
+`step.files()` returns the files that a model generated, such as the images of a Gemini image model. Each has a `media_type`, and `data.base64()` returns its content. Files that belong to the model's reasoning are in `step.sdk_reasoning()`.
+
+Gemini's code runs appear as provider-executed calls to `code_execution`, or to the name you gave `google.code_execution`, with the outcome and output as their result. Calls of its other server tools are named `server:` and the tool type. The next request sends files, code runs and server tools back in their original order. The SDK recognizes a code run in the history only by the name `code_execution`. Under another name it sends an ordinary function call without a result, and Blood does the same.
+
+Files in assistant messages of a prompt reach Gemini only. They need inline data, text or a provider reference; a URL fails. The other providers skip them.
+
 ### OpenAI Responses tool options
 
 With `.Responses`, put settings under the `openai` key of `Tool.provider_options`. The encoder supports `namespace` with a name and description, `deferLoading`, `allowedCallers`, `async`, `outputSchema` and `omitFromRequestTools`. The last setting hides the declaration from the request while keeping the tool registered for validation. Use the active tool list to control execution. These settings affect the wire format. They do not start background jobs or enable a remote code execution service.

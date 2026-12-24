@@ -8,14 +8,22 @@ priv struct GoogleStream {
     next_tool: u64 = 0,
     ids: Set<str> = Set.new(),
     signature: Option<str> = .None,
+    /// The ID given to the last code that ran.
+    code: Option<str> = .None,
+    /// A text block that a JSON answer replaces is open.
+    hidden: bool = false,
     delta_metadata: std.json.Value = .Null,
 }
 
 priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { std.json.Bad, Error } {
-    let thought = part.bool_or("thought", false)?
+    if google_reply_part(responses_cursor_value(part)?) is .Some(found) { return stream_google_part(mut stream, found) }
+    let thought = part.bool_or("thought", false)? && !google_field(part, "functionCall")?.is_object()
     let signature = part.opt_str("thoughtSignature")?
     if part.opt_str("text")? is .Some(text) {
-        if !thought && stream.output_tool.is_some() { return }
+        if !thought && stream.output_tool.is_some() {
+            if !text.is_empty() || signature.is_some() { queue_part(mut stream, .GoogleHidden { empty: text.is_empty() }) }
+            return
+        }
         if !text.is_empty() || signature.is_some() {
             queue_part(mut stream, .GoogleText { text, signature, thought })
         }
@@ -36,7 +44,7 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
             // Register a host call before queueing its start so replay can
             // discard the entire input. A response tool is visible text.
             stream.google.active.push(StreamingFunction { index, tool: move tool, output })
-            if output { begin_google_output(mut stream, start.id) }
+            if output { begin_google_output(mut stream, start.id, start.metadata) }
             else { queue_part(mut stream, .Arguments(move start)) }
         }
         let count = stream.google.active.len()
@@ -54,7 +62,7 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
             let index = stream.google.active[count-1].index
             let id = stream.google.active[count-1].tool.id.clone()
             if stream.google.active[count-1].output {
-                queue_part(mut stream, .Text(move delta))
+                queue_part(mut stream, .GoogleAnswer { text: move delta, metadata: google_signature_metadata(signature) })
             } else { queue_part(mut stream, .Arguments(Fragment { index, id, delta, metadata: google_signature_metadata(signature) })) }
         }
         if !ongoing { finish_google_call(mut stream)? }
@@ -70,8 +78,8 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
     let delta = if args.is_null() { "" } else { args.as_str() ?? args.encode() }
     tool.arguments = if args.is_null() { "{}" } else { delta.clone() }
     if stream.output_tool == .Some(tool.name.clone()) {
-        begin_google_output(mut stream, tool.id)
-        queue_part(mut stream, .Text(move tool.arguments))
+        begin_google_output(mut stream, tool.id, tool.provider_metadata)
+        queue_part(mut stream, .GoogleAnswer { text: move tool.arguments, metadata: tool.provider_metadata })
         queue_part(mut stream, .GoogleEnd)
         return
     }
@@ -82,10 +90,10 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
     queue_part(mut stream, .InputEnd)
 }
 
-priv fn begin_google_output(mut stream: Stream, id: str) {
+priv fn begin_google_output(mut stream: Stream, id: str, metadata: std.json.Value) {
     stream.output_from_tool = true
     queue_part(mut stream, .GoogleEnd)
-    queue_part(mut stream, .Boundary { boundary: .Start, id: id.clone(), phase: .None, annotations: [], metadata: .Null })
+    queue_part(mut stream, .Boundary { boundary: .Start, id: id.clone(), phase: .None, annotations: [], metadata: metadata.clone() })
 }
 
 priv fn pending_google_input(google: GoogleStream) -> bool {
@@ -110,7 +118,7 @@ priv fn finish_google_call(mut stream: Stream) fails { Error } {
     let metadata = active.tool.provider_metadata.clone()
     let delta = args[start..args.len()].clone()
     if active.output {
-        if !delta.is_empty() { queue_part(mut stream, .Text(move delta)) }
+        queue_part(mut stream, .GoogleAnswer { text: move delta, metadata })
         queue_part(mut stream, .GoogleEnd)
         return
     }
@@ -127,14 +135,18 @@ priv fn google_stream_call(mut google: GoogleStream, call: std.json.Cursor, name
 {
     let id = call.str_or("id", "")?
     let generated = id.is_empty()
-    if generated {
-        loop {
-            id = "gemini-${google.next_tool}"
-            google.next_tool += 1
-            if !google.ids.contains(id) { break }
-        }
-    }
+    if generated { id = next_google_id(mut google) }
     let _ = google.ids.insert(id.clone())
     ToolCall { id, name: name.clone(), generated_id: generated, thought_signature: signature.clone(),
         arguments: "", provider_metadata: google_signature_metadata(signature) }
+}
+
+priv fn next_google_id(mut google: GoogleStream) -> str {
+    let id = ""
+    loop {
+        id = "gemini-${google.next_tool}"
+        google.next_tool += 1
+        if google.ids.insert(id.clone()) { break }
+    }
+    id
 }

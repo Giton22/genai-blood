@@ -42,6 +42,13 @@ function contentSummary(trace,steps){
   }
 }
 
+// Bytes are read lazily, so only the encoded form is compared.
+const fileData=({base64,mediaType})=>({base64,mediaType});
+
+function filesSummary(trace,steps){
+  for(const step of steps)trace.push(['files',step.files.map(fileData)]);
+}
+
 function citationsSummary(trace,steps){
   for(const step of steps)trace.push(['citations',step.content.filter(part=>part.type==='text'&&part.citations!=null).map(part=>part.citations)]);
 }
@@ -94,6 +101,7 @@ async function run(input,delays,source){
     }
     if(input.inspectSources)for(const step of result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,result.steps);
+    if(input.inspectFiles)filesSummary(trace,result.steps);
     if(input.inspectCitations)citationsSummary(trace,result.steps);
     if(input.store!=null)for(const step of result.steps)trace.push(['warnings',step.warnings??[]]);
     for(const step of result.steps)trace.push(['messages',step.response.messages]);
@@ -101,10 +109,11 @@ async function run(input,delays,source){
     return trace;
   }
   const result=await agent.stream({prompt:input.prompt??'Hi'});
-  for await(const part of result.fullStream)trace.push(['part',part]);
+  for await(const part of result.fullStream)trace.push(['part',part.file?{...part,file:fileData(part.file)}:part]);
   if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
     if(input.inspectSources)for(const step of await result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,await result.steps);
+    if(input.inspectFiles)filesSummary(trace,await result.steps);
     if(input.inspectCitations)citationsSummary(trace,await result.steps);
     if(input.store!=null)for(const step of await result.steps)trace.push(['warnings',step.warnings??[]]);
     for(const step of await result.steps)trace.push(['messages',step.response.messages]);
@@ -139,7 +148,7 @@ export function project([,...trace]){
         }
       }
     }
-    if(kind==='failed'||kind==='sources'||kind==='citations'||kind==='warnings'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
+    if(kind==='failed'||kind==='sources'||kind==='files'||kind==='citations'||kind==='warnings'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&/^(text|reasoning)-/.test(event.type)){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);

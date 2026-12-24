@@ -111,8 +111,7 @@ priv fn gemini_generate(original: Request, allow_empty: bool) -> Generation need
 priv fn gemini_attempt(original: Request, allow_empty: bool, checked: bool) -> Generation needs { Transport } fails { Error, SDKError } {
     let request = original.clone()
     let chain = GeminiChain.new()
-    let text = ""
-    let calls: Vec<ToolCall> = []
+    let whole = Generation { text: "" }
     let sources: Vec<std.json.Value> = []
     loop {
         let result = if checked { checked_generation(.Gemini, request, true)? }
@@ -122,15 +121,22 @@ priv fn gemini_attempt(original: Request, allow_empty: bool, checked: bool) -> G
             if !allow_empty && result.text.is_empty() && result.calls.is_empty() { fail .NoText(result.finish_reason.clone()) }
             return result
         }
-        text.push(result.text)
-        for call in move result.calls { calls.push(move call) }
+        if !more {
+            // Only calls in the last reply make tool calls the finish reason.
+            for call in whole.calls { if !call.provider_executed { result.silent_calls += 1 } }
+        }
+        append_reply(mut whole, result)
         for source in result.sources {
             sources.push(with_field(source, "id", .Str("gemini-source-${sources.len()}")))
         }
         if more { continue }
-        if !allow_empty && text.is_empty() && calls.is_empty() { fail .NoText(result.finish_reason.clone()) }
-        result.text = move text
-        result.calls = move calls
+        if !allow_empty && whole.text.is_empty() && whole.calls.is_empty() { fail .NoText(result.finish_reason.clone()) }
+        result.answer_tool = whole.answer_tool
+        result.text = move whole.text
+        result.calls = move whole.calls
+        result.response_text = move whole.response_text
+        result.provider_results = move whole.provider_results
+        result.reasoning = move whole.reasoning
         result.sources = move sources
         return result
     }
@@ -180,4 +186,37 @@ priv fn continuation_error(err: Error) -> SDKError {
     if err is .Http(status) { details.push("statusCode", .Number(std.json.Number { text: "$status" })) }
     details.push("isRetryable", .Bool(retryable(err)))
     SDKError.api_call("Gemini continuation request failed.", details.finish())
+}
+
+// Continued replies form one answer. Generated IDs start again in each reply.
+priv fn append_reply(mut whole: Generation, next: Generation) {
+    let calls = whole.calls.len()
+    let results = whole.provider_results.len()
+    whole.text.push(next.text)
+    if whole.answer_tool != .Some(true) { whole.answer_tool = next.answer_tool }
+    for i in 0..next.calls.len() {
+        let call = next.calls[i].clone()
+        if call.generated_id { call.id = "gemini-${calls+i}" }
+        whole.calls.push(move call)
+    }
+    for answer in next.provider_results {
+        let moved = answer.clone()
+        for i in 0..answer.after_calls {
+            let at = answer.after_calls-1-i
+            if at < next.calls.len() && next.calls[at].id == answer.id { moved.id = whole.calls[calls+at].id.clone(); break }
+        }
+        moved.after_calls += calls
+        whole.provider_results.push(move moved)
+    }
+    for item in next.response_text {
+        let moved = item.clone()
+        moved.after_calls += calls
+        if item.after_results is .Some(count) { moved.after_results = .Some(count+results) }
+        whole.response_text.push(move moved)
+    }
+    if next.reasoning is .Some(text) {
+        let joined = move whole.reasoning ?? ""
+        joined.push(text)
+        whole.reasoning = .Some(move joined)
+    }
 }

@@ -1,0 +1,239 @@
+namespace genai
+
+// Gemini reply parts other than text and function calls.
+priv enum GooglePart {
+    Code { input: std.json.Value }, Output { value: std.json.Value }, File { item: ResponseText },
+    ServerCall { call: ToolCall }, ServerResult { result: ProviderResult },
+}
+
+priv fn google_text_field(part: std.json.Value, key: str) -> Option<str> {
+    let text = json_text(part, key)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn google_reply_part(part: std.json.Value) -> Option<GooglePart> {
+    for key in ["functionCall", "inlineData", "toolCall", "toolResponse"] {
+        let value = part.get(key) ?? .Null
+        if !value.is_object() { continue }
+        if key == "functionCall" { return .None }
+        let signature = google_text_field(part, "thoughtSignature")
+        if key == "inlineData" {
+            let thought = json_flag(part, "thought")
+            return .Some(.File(ResponseText { text: "", after_calls: 0, thought_signature: signature.clone(),
+                custom_kind: .Some(if thought { "reasoning-file" } else { "file" }),
+                reasoning_provider: if thought { .Some("google") } else { .None },
+                provider_metadata: google_signature_metadata(signature),
+                file: .Some(GeneratedFile { data: .Base64(json_text(value, "data")), media_type: json_text(value, "mimeType") }) }))
+        }
+        let detail = std.json.object()
+        if signature is .Some(mark) { detail.push("thoughtSignature", .Str(mark.clone())) }
+        detail.push("serverToolCallId", value.get("id") ?? .Null)
+        detail.push("serverToolType", value.get("toolType") ?? .Null)
+        let metadata = with_field(.Null, "google", detail.finish())
+        let name = "server:${json_text(value, "toolType")}"
+        let data = value.get(if key == "toolCall" { "args" } else { "response" }) ?? .Null
+        if data.is_null() { data = std.json.object().finish() }
+        if key == "toolResponse" {
+            return .Some(.ServerResult(ProviderResult { id: json_text(value, "id"), name, value: data, provider_metadata: metadata }))
+        }
+        return .Some(.ServerCall(ToolCall { id: json_text(value, "id"), name, arguments: data.encode(),
+            provider_executed: true, input_streamed: false, dynamic: true, provider_metadata: metadata }))
+    }
+    let code = part.get("executableCode") ?? .Null
+    if !json_text(code, "code").is_empty() { return .Some(.Code(project_fields(code, ["language", "code"]))) }
+    let output = part.get("codeExecutionResult") ?? .Null
+    if !output.is_object() { return .None }
+    let value = with_field(.Null, "outcome", output.get("outcome") ?? .Null)
+    .Some(.Output(with_field(value, "output", .Str(json_text(output, "output")))))
+}
+
+// Code and its results have no IDs. A result belongs to the last code before it.
+priv fn read_google_part(mut result: Generation, move part: GooglePart, names: HostedNames, mut code: Option<str>) {
+    let after = result.calls.len()
+    match move part {
+        .Code(input) => {
+            let id = "gemini-$after"
+            code = .Some(id.clone())
+            result.calls.push(ToolCall { id, name: own_tool_name(names, "code_execution"), arguments: input.encode(),
+                provider_executed: true, input_streamed: false, generated_id: true })
+        },
+        .Output(value) => result.provider_results.push(ProviderResult { after_calls: after, id: code.clone() ?? "",
+            name: own_tool_name(names, "code_execution"), value }),
+        .File(item) => {
+            item.after_calls = after
+            append_item(mut result, move item)
+        },
+        .ServerCall(call) => result.calls.push(move call),
+        .ServerResult(answer) => {
+            answer.after_calls = after
+            result.provider_results.push(move answer)
+        },
+    }
+}
+
+priv fn stream_google_part(mut stream: Stream, move part: GooglePart) {
+    match move part {
+        .Code(input) => {
+            let id = next_google_id(mut stream.google)
+            stream.google.code = .Some(id.clone())
+            stream_google_call(mut stream, ToolCall { id, name: own_tool_name(stream.names, "code_execution"),
+                arguments: input.encode(), provider_executed: true, input_streamed: false, generated_id: true })
+        },
+        .Output(value) => {
+            let .Some(id) = stream.google.code.clone() else { return }
+            stream_google_result(mut stream, ProviderResult { id, name: own_tool_name(stream.names, "code_execution"), value })
+        },
+        .File(item) => {
+            item.after_calls = stream.pending.len()
+            queue_part(mut stream, .Custom(move item))
+        },
+        .ServerCall(call) => {
+            let _ = stream.google.ids.insert(call.id.clone())
+            stream_google_call(mut stream, move call)
+        },
+        .ServerResult(answer) => stream_google_result(mut stream, move answer),
+    }
+}
+
+priv fn stream_google_call(mut stream: Stream, move call: ToolCall) {
+    let index = stream.pending.len() + stream.google.active.len()
+    stream.pending.push(PendingCall { index, call: move call })
+    queue_part(mut stream, .InputEnd)
+}
+
+priv fn stream_google_result(mut stream: Stream, move answer: ProviderResult) {
+    answer.after_calls = stream.pending.len()
+    let call = pending_call_by_id(stream, answer.id)
+    let known = call.is_some()
+    let part = responses_stream_result_part(answer, call ?? ToolCall { id: "", name: "", arguments: "{}" }, known)
+    stream.result.provider_results.push(move answer)
+    queue_part(mut stream, .Raw(move part))
+}
+
+// A signature without text belongs to the last part of a buffered reply.
+priv fn sign_last_part(mut result: Generation, metadata: std.json.Value) {
+    let slots = content_order(result.calls.len(), result.provider_results, result.response_text)
+    if slots.is_empty() { return }
+    let signature = google_text_field(metadata.get("google") ?? .Null, "thoughtSignature")
+    match slots[slots.len()-1] {
+        .Call(i) => {
+            result.calls[i].provider_metadata = metadata.clone()
+            result.calls[i].thought_signature = move signature
+        },
+        .Result(i) => result.provider_results[i].provider_metadata = metadata.clone(),
+        .Item(i) => {
+            result.response_text[i].provider_metadata = metadata.clone()
+            result.response_text[i].thought_signature = move signature
+        },
+    }
+}
+
+priv fn write_google_turn(mut w: std.json.Writer, msg: Message, mut state: ToolEncoding) fails { Error } {
+    w.begin_object()
+    w.field_str("role", "model")
+    w.key("parts")
+    w.begin_array()
+    let current = current_response_items(msg)
+    let items: Vec<ResponseText> = []
+    if current { items = msg.response_text.clone() }
+    else if !msg.text.is_empty() { w.value(with_field(.Null, "text", .Str(msg.text.clone()))) }
+    let signed = false
+    for slot in content_order(msg.calls.len(), msg.provider_results, items) {
+        match slot {
+            .Item(i) => write_google_item(mut w, items[i], mut state),
+            .Result(i) => {
+                let block = google_history_part(responses_provider_message_part(msg.provider_results[i]), state.google_signatures)?
+                if !block.is_null() { w.value(block) }
+            },
+            .Call(i) => write_google_call(mut w, msg.calls[i], mut signed, mut state)?,
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_google_call(mut w: std.json.Writer, call: ToolCall, mut signed: bool, mut state: ToolEncoding) fails { Error } {
+    if call.provider_executed {
+        let block = google_history_part(call_message_part(call)?, state.google_signatures)?
+        if !block.is_null() {
+            let given = (call.provider_metadata.get("google") ?? .Null).get_view("thoughtSignature").is_some()
+            if !given && block.get_view("thoughtSignature").is_some() { state.unsigned_calls.push(call.name.clone()) }
+            return w.value(block)
+        }
+    }
+    w.begin_object()
+    w.key("functionCall")
+    w.begin_object()
+    w.field_str("id", call.id)
+    w.field_str("name", call.name)
+    ui_json(mut w, "args", call.arguments)?
+    w.end_object()
+    if call.thought_signature is .Some(signature) {
+        w.field_str("thoughtSignature", signature)
+        signed = true
+    } else if state.google_signatures && !signed {
+        w.field_str("thoughtSignature", "skip_thought_signature_validator")
+        state.unsigned_calls.push(call.name.clone())
+    }
+    w.end_object()
+}
+
+priv fn google_history_part(part: std.json.Value, signatures: bool) -> std.json.Value fails { Error } {
+    google_server_part(signatures, part) catch {
+        SDKError { .. } => fail .InvalidInput("tool history"),
+        _ => ?,
+    }
+}
+
+// A file in a prompt's assistant message.
+priv fn google_reply_file(part: std.json.Value) -> std.json.Value fails { SDKError } {
+    let data = part.get("data") ?? .Null
+    let source = json_text(data, "type")
+    let media = json_text(part, "mediaType")
+    let options = content_options(part, "google")
+    let file = std.json.object()
+    match source {
+        "url" => fail SDKError.unsupported_functionality("File data URLs in assistant messages are not supported"),
+        "reference" => {
+            file.push("mimeType", .Str(media))
+            file.push("fileUri", .Str(resolve_provider_reference("google", data.get("reference") ?? .Null)?))
+        },
+        "text" => {
+            file.push("mimeType", .Str(if full_media(media) { media } else { "text/plain" }))
+            file.push("data", .Str(std.enc.base64_str(json_text(data, "text"), .Standard)))
+        },
+        _ => {
+            file.push("mimeType", .Str(media))
+            file.push("data", .Str(json_text(data, "data")))
+        },
+    }
+    let block = with_field(.Null, if source == "reference" { "fileData" } else { "inlineData" }, file.finish())
+    if json_text(part, "type") == "reasoning-file" || json_flag(options, "thought") { block = with_field(block, "thought", .Bool(true)) }
+    if google_signature(options) is .Some(signature) { block = with_field(block, "thoughtSignature", .Str(signature)) }
+    block
+}
+
+priv fn file_kind(item: ResponseText) -> str { if item.reasoning_provider.is_some() { "reasoning-file" } else { "file" } }
+
+priv fn generated_file_message(item: ResponseText, file: GeneratedFile) -> std.json.Value {
+    let part = with_field(.Null, "type", .Str(file_kind(item)))
+    part = with_field(part, "data", .Str(file.data.base64()))
+    message_options(with_field(part, "mediaType", .Str(file.media_type.clone())), item.provider_metadata)
+}
+
+priv fn generated_file_part(item: ResponseText, file: GeneratedFile) -> std.json.Value {
+    let data = with_field(.Null, "base64", .Str(file.data.base64()))
+    let part = with_field(.Null, "type", .Str(file_kind(item)))
+    part = with_field(part, "file", with_field(data, "mediaType", .Str(file.media_type.clone())))
+    if !item.provider_metadata.is_null() { part = with_field(part, "providerMetadata", item.provider_metadata) }
+    part
+}
+
+/// Files in the reply, without the ones that belong to the model's reasoning.
+pub fn Generation.files(step: Generation) -> Vec<GeneratedFile> {
+    let files: Vec<GeneratedFile> = []
+    for item in step.response_text {
+        if item.reasoning_provider.is_none() && item.file is .Some(file) { files.push(file.clone()) }
+    }
+    files
+}

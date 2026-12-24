@@ -33,6 +33,42 @@ priv fn prompt_file(part: std.json.Value) -> std.json.Value fails { Error, SDKEr
     normalized_file(file,"")?
 }
 
+// Files in assistant messages keep their given media type, and are never
+// downloaded.
+priv fn assistant_file(part: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+    check_metadata(part)?
+    if !string_fields(part,["mediaType"]) { fail .InvalidOutput }
+    let reasoning = json_text(part,"type") == "reasoning-file"
+    let raw = part.get("data") ?? .Null
+    let kind = json_text(raw,"type")
+    let media = json_text(part,"mediaType")
+    let data = std.json.Value.Null
+    if kind == "url" || raw.is_str() {
+        let source = raw.as_str() ?? json_text(raw,"url")
+        // Text that is no URL is the content itself.
+        let address: Option<str> = if source.contains(":") { try ui_normalize_url(source) } else { .None }
+        let url = address ?? ""
+        let pieces = url.split(",")
+        if url.starts_with("data:") && pieces.len() > 1 {
+            media = pieces[0].split(";")[0].split(":")[1].clone()
+            data = compatible_block("data","data",.Str(pieces[1].clone()))
+        } else if kind == "url" || !(url.is_empty() || url.starts_with("data:")) {
+            if url.is_empty() || url.starts_with("data:") {
+                fail SDKError.invalid_data_content(.Str(source.clone()),.Some("Invalid data URL format in content $source"))
+            }
+            data = compatible_block("url","url",.Str(url))
+        } else { data = compatible_block("data","data",.Str(source)) }
+    } else if kind == "data" && json_text(raw,"data").starts_with("data:") {
+        fail SDKError.invalid_data_content(raw.get("data") ?? .Null,
+            .Some(r#"Data URLs are not valid inline data. Pass them as { type: "url", url } instead."#))
+    } else {
+        data = file_data(raw,reasoning,false)?
+        if json_text(data,"type").is_empty() { data = compatible_block("reference","reference",data) }
+    }
+    let file = with_field(project_fields(part,["type","filename","providerOptions"]),"data",data)
+    with_field(file,"mediaType",.Str(media))
+}
+
 priv fn system_turn(instruction: std.json.Value) -> std.json.Value fails { Error } {
     let item = if instruction.is_str() { with_field(.Null,"content",instruction) }
         else { project_fields(instruction,["content","providerOptions"]) }
@@ -65,6 +101,8 @@ priv fn prompt_parts(role: str, content: std.json.Value, assets: Option<PromptAs
         if role == "tool" && kind == "tool-approval-response" && !json_flag(part,"providerExecuted") { continue }
         if role == "user" && (kind == "file" || kind == "image") {
             parts.push(resolve_prompt_file(prompt_file(part)?,assets)?)
+        } else if role == "assistant" && (kind == "file" || kind == "reasoning-file") {
+            parts.push(assistant_file(part)?)
         } else if role != "user" && kind == "tool-result" && json_text(part.get("output") ?? .Null,"type") == "content" {
             parts.push(prompt_tool_content(part)?)
         } else { parts.push(schema_part(role,part)?) }

@@ -481,3 +481,10 @@ export async function testLatePrograms(compare){
 export async function testItems(compare){
   await check(compare,'responses',itemRows(),events(frames([text('ok')])));
 }
+
+/** Items between a hosted call and its output keep their place in the next request. */
+export async function testItemOrder(compare){
+  const lists=[[shell(),text('a'),shellOutput(),text('b'),call('a')],[search(),text('a'),searchOutput(),call('a'),text('b')],[program(),text('a'),web(),text('b'),programOutput(),text('c'),call('a')],
+    [text('a'),shell(),search(),text('b'),searchOutput(),text('c'),shellOutput(),call('a')],[shell(),text('a'),call('a'),text('b'),shellOutput(),text('c')],[call('a'),program(),text('a'),programOutput(),call('b')]];
+  await check(compare,'responses',lists.map(list=>({buffered:response(list),streams:[events(frames(list))]})),events(frames([text('ok')])));
+}

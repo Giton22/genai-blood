@@ -828,3 +828,13 @@ export async function testPings(compare){
   for(const includePings of [true,false,undefined])
     await check(compare,'anthropic',rows.map(row=>({...row,extra:{providerOptions:{anthropic:{includePings}}}})),second);
 }
+
+/** Text and thinking between a server call and its result keep their place in the next request. */
+export async function testPartOrder(compare){
+  const text=value=>({type:'text',text:value}),local=(over={})=>({type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'},...over});
+  const search=searchResult([webResult()]),code=codeResult(codeOut()),plan={type:'thinking',thinking:'plan',signature:'s'};
+  const lists=[[webCall(),text('a'),search,text('b'),local()],[text('a'),webCall(),text('b'),text('c'),search,local(),text('d')],[webCall(),plan,search,plan,local()],
+    [webCall(),codeCall(),text('a'),code,text('b'),search,text('c'),local()],[webCall(),text('a'),local(),text('b'),search,text('c')],[webCall(),search,codeCall(),text('a'),code,local()],
+    [local(),webCall(),text('a'),search,text('b'),local({id:'b'}),text('c')],[webCall(),text(''),search,local()]];
+  await check(compare,'anthropic',lists.map(list=>({reply:body(list,{stop:'tool_use'}),streams:[events(frames(list,{stop:'tool_use'}))]})),events(frames([text('ok')])));
+}

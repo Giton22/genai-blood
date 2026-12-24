@@ -1,0 +1,81 @@
+namespace genai
+
+priv fn google_step(parts: str) -> Generation fails { Error } {
+    let body = "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[$parts]},\"finishReason\":\"STOP\"}]}"
+    parse_adapter_result(.Gemini, Response { status: 200, body }, true, "google", true)?
+}
+
+priv fn google_history(step: Generation) -> str fails { Error, std.json.Bad } {
+    let turn = Message { role: .Assistant, text: step.text.clone(), response_text: step.response_text.clone(),
+        calls: step.calls.clone(), provider_results: step.provider_results.clone() }
+    let model = Model { provider: .Gemini, id: "gemini-2.5-flash", api_key: "test" }
+    let history: Vec<Message> = [Message { role: .User, text: "Ask" }, turn, Message { role: .User, text: "Next" }]
+    let body = std.json.Value.parse(prepare(model, history, Options.sdk())?.body)?
+    (((body.get("contents") ?? .Null).at(1) ?? .Null).get("parts") ?? .Null).encode()
+}
+
+test "Gemini files, code runs and server tools are read and sent back in order" {
+    let step = google_step(r#"
+      {"text":"Run: "},{"executableCode":{"language":"PYTHON","code":"print(1)"}},
+      {"text":"Done"},{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1\n"}},
+      {"inlineData":{"mimeType":"image/png","data":"AAEC"},"thoughtSignature":"s1"},
+      {"inlineData":{"mimeType":"image/png","data":"AAED"},"thought":true},
+      {"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","id":"t1","args":{"queries":["blood"]}}},
+      {"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","id":"t1","response":{"hits":1}}}"#)?
+    assert step.text == "Run: Done" && step.finish == .Stop
+    assert step.calls.map { call => call.name.clone() } == ["code_execution", "server:GOOGLE_SEARCH_WEB"]
+    assert step.calls[0].provider_executed && !step.calls[0].dynamic && step.calls[1].dynamic
+    assert step.provider_results[0].id == step.calls[0].id
+    assert step.provider_results[0].value.encode() == r#"{"outcome":"OUTCOME_OK","output":"1\n"}"#
+    let files = step.files()
+    assert files.len() == 1 && files[0].media_type == "image/png" && files[0].data.base64() == "AAEC"
+    assert google_history(step)? == r#"[{"text":"Run: "},{"executableCode":{"language":"PYTHON","code":"print(1)"}},{"text":"Done"},{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1\n"}},{"inlineData":{"mimeType":"image/png","data":"AAEC"},"thoughtSignature":"s1"},{"inlineData":{"mimeType":"image/png","data":"AAED"},"thought":true},{"toolCall":{"id":"t1","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["blood"]}}},{"toolResponse":{"id":"t1","toolType":"GOOGLE_SEARCH_WEB","response":{"hits":1}}}]"#
+}
+
+priv layer GoogleCode: StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let head = "data: {\"candidates\":[{\"content\":{\"parts\":["
+        let code = r#"{"executableCode":{"language":"PYTHON","code":"1"}},{"text":"a"}"#
+        stream.feed("$head$code]}}]}\n\n")?
+        let rest = r#"{"codeExecutionResult":{"outcome":"OUTCOME_OK"}},{"inlineData":{"mimeType":"image/png","data":"AAEC"}}"#
+        stream.feed("$head$rest]},\"finishReason\":\"STOP\"}]}\n\n")?
+    }
+}
+
+test "a streamed Gemini reply keeps the same parts as a buffered one" {
+    let model = Model { provider: .Gemini, id: "gemini-2.5-flash", api_key: "test" }
+    provide { Silent, GoogleCode } {
+        let step = stream_text(model, [Message { role: .User, text: "Ask" }], Options.sdk())?
+        assert step.text == "a" && step.files().len() == 1
+        assert step.calls.len() == 1 && step.provider_results[0].id == step.calls[0].id
+        assert google_history(step)? == r#"[{"executableCode":{"language":"PYTHON","code":"1"}},{"text":"a"},{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":""}},{"inlineData":{"mimeType":"image/png","data":"AAEC"}}]"#
+    }
+}
+
+test "text between a Claude server call and its result keeps its place" {
+    let step = hosted_step(r#"
+      {"type":"server_tool_use","id":"w1","name":"web_search","input":{"query":"blood"}},{"type":"text","text":"Searching"},
+      {"type":"web_search_tool_result","tool_use_id":"w1","content":[]},{"type":"text","text":"Found"}"#)?
+    assert hosted_types(hosted_request(step)?)? == ["server_tool_use", "text", "web_search_tool_result", "text"]
+}
+
+test "only Gemini receives files from assistant messages" {
+    // One assistant message with a file.
+    let source = r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"file","mediaType":"image/png","data":DATA}]},{"role":"user","content":"Go"}]}"#
+    let gemini = Model { provider: .Gemini, id: "gemini-2.5-flash", api_key: "test" }
+    let ready = prepare_prompt(gemini, std.json.Value.parse(source.replace("DATA", r#""data:image/gif;base64,AAEC""#))?)?
+    let body = prepare(gemini, ready.messages, ready.options)?.body
+    assert body.contains(r#"{"role":"model","parts":[{"inlineData":{"mimeType":"image/gif","data":"AAEC"}}]}"#)
+    let remote = std.json.Value.parse(source.replace("DATA", r#""https://example.com/a.png""#))?
+    let openai = Model { provider: .Responses, id: "gpt-4.1-mini", api_key: "test" }
+    let other = prepare_prompt(openai, remote)?
+    assert !prepare(openai, other.messages, other.options)?.body.contains("example.com")
+    let _ = prepare_prompt(gemini, remote) catch {
+        SDKError { message, .. } => {
+            assert message.contains("File data URLs in assistant messages are not supported")
+            return
+        },
+        _ => ?,
+    }
+    assert false
+}
