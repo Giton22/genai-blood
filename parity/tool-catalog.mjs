@@ -22,4 +22,19 @@ export async function testCatalog(compare, compareAsync) {
     const result = await ai.generateText({model,prompt:'go',tools});
     return [definition.description,definition.inputSchema,result.toolResults[0].output];
   });
+
+  const schema = { type:'object', properties:{ x:{type:'string', enum:['a','b']}, а:{type:'integer', minimum:-2} } };
+  const lookup = {inputSchema:schema,description:'Weather 🌍'};
+  const variants = [{}, {lookup}, {lookup:{...lookup,type:'dynamic',title:'Weather'}},
+    {lookup:{inputSchema:{properties:schema.properties,type:'object'},description:'Weather 🌍'}},
+    {lookup:{...lookup,description:''}, other:{inputSchema:{},type:'function'}},
+    {provider:{type:'provider',inputSchema:{}},lookup}, {constructor:{inputSchema:{}}}];
+  const resolve = catalog => Object.fromEntries(Object.entries(catalog).map(([key,tool])=>
+    [key,{...tool,inputSchema:ai.jsonSchema(tool.inputSchema)}]));
+  await compareAsync('catalog',variants.flatMap(a=>variants.map(b=>[a,b])),async ([a,b])=>{
+    const current = await ai.fingerprintTools(resolve(a));
+    const baseline = await ai.fingerprintTools(resolve(b));
+    return [current,ai.detectToolDrift(current,baseline),
+      await ai.experimental_getRealtimeToolDefinitions({tools:resolve(a)})];
+  });
 }

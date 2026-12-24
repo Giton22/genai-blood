@@ -1,0 +1,105 @@
+namespace genai
+
+/// Prepare a serializable SDK tool catalog from Blood function tools.
+pub fn tool_catalog(tools: Vec<Tool>) -> std.json.Value fails { Error } {
+    let catalog = std.json.object()
+    for tool in tools {
+        let item = std.json.object()
+        if !tool.description.is_empty() { item.push("description", .Str(tool.description.clone())) }
+        let schema = std.json.Value.parse(tool.schema) catch { std.json.Bad { .. } => fail .InvalidTool(tool.name.clone()) }
+        item.push("inputSchema", schema)
+        catalog.push(tool.name, item.finish())
+    }
+    catalog.finish()
+}
+
+pub fn realtime_tool_definitions(catalog: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    let .Object { keys, values } = catalog else { fail .InvalidInput("tools") }
+    let definitions: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let kind = json_text(values[i], "type")
+        if kind == "provider" { continue }
+        if kind != "" && kind != "function" && kind != "dynamic" { fail .InvalidTool(keys[i].clone()) }
+        let .Some(schema) = values[i].get_view("inputSchema") else { fail .InvalidTool(keys[i].clone()) }
+        let item = std.json.object()
+        item.push("type", .Str("function"))
+        item.push("name", .Str(keys[i].clone()))
+        if values[i].get_view("description") is .Some(description) { item.push("description", description) }
+        item.push("parameters", schema)
+        definitions.push(item.finish())
+    }
+    definitions
+}
+
+priv fn canonical_json(value: std.json.Value) -> str {
+    let entries: Vec<str> = []
+    if value is .Object { keys, .. } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+        names.sort()
+        for key in names {
+            let field = value.get(key) ?? .Null
+            entries.push("${std.json.encode(key)}:${canonical_json(field)}")
+        }
+        return "{${std.text.join(entries, ",")}}"
+    }
+    if value is .List(items) {
+        for i in 0..items.len() { entries.push(canonical_json(items[i])) }
+        return "[${std.text.join(entries, ",")}]"
+    }
+    value.encode()
+}
+
+/// Match SDK hashing of resolved JSON Schema, description kind and optional title.
+pub fn fingerprint_tools(catalog: std.json.Value) -> std.json.Value fails { Error } {
+    let .Object { keys, values } = catalog else { fail .InvalidInput("tools") }
+    let fingerprints = std.json.object()
+    for i in 0..keys.len() {
+        let tool = values[i]
+        let description = std.json.object()
+        let text = tool.get("description") ?? .Null
+        if text is .Str(_) {
+            description.push("type", .Str("string"))
+            description.push("value", text)
+        } else {
+            description.push("type", .Str(if text is .Null { "none" } else { "function" }))
+        }
+        let .Some(schema) = tool.get_view("inputSchema") else { fail .InvalidTool(keys[i].clone()) }
+        let title = if tool.get_view("title") is .Some(t) { canonical_json(t) } else { "undefined" }
+        let payload = r#"{"description":"#
+        payload.push(canonical_json(description.finish()))
+        payload.push(r#","inputSchema":"#)
+        payload.push(canonical_json(schema))
+        payload.push(r#","title":"#)
+        payload.push(title)
+        payload.push("}")
+        let hash = std.crypto.sha256(std.bytes.of_str(payload).view_of())
+        fingerprints.push(keys[i], .Str(std.enc.base64_str(hash, .UrlNoPad)))
+    }
+    fingerprints.finish()
+}
+
+@derive(std.Json)
+pub struct ToolDrift {
+    pub added: Vec<str> = [],
+    pub removed: Vec<str> = [],
+    pub changed: Vec<str> = [],
+}
+
+pub fn detect_tool_drift(current: std.json.Value, baseline: std.json.Value) -> ToolDrift fails { Error } {
+    let .Object { keys, values } = current else { fail .InvalidInput("current") }
+    let .Object { keys: previous, .. } = baseline else { fail .InvalidInput("baseline") }
+    let drift = ToolDrift {}
+    for i in 0..keys.len() {
+        if baseline.get_view(keys[i]) is .Some(old) {
+            if old.as_str() != values[i].as_str() { drift.changed.push(keys[i].clone()) }
+        } else {
+            drift.added.push(keys[i].clone())
+        }
+    }
+    for i in 0..previous.len() {
+        let key = previous[i]
+        if current.get_view(key).is_none() { drift.removed.push(key.clone()) }
+    }
+    drift
+}
