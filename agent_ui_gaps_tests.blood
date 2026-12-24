@@ -1,0 +1,159 @@
+namespace genai
+
+priv layer GapsFrames(frames: view std.sync.Channel<str>): UISink {
+    fn write(bytes: str) fails { Error } {
+        if frames.send(bytes.clone()).is_err() { fail .ConsumerFailed }
+    }
+}
+
+priv layer GapsNoFrames: UISink {
+    fn write(_bytes: str) fails { Error } { fail .InvalidOutput }
+}
+
+priv layer GapsTools: Tools {
+    fn execute(_call: ToolCall) -> str { "{}" }
+}
+
+priv layer GapsFailPrepare: Middleware {
+    fn prepare(_step: u64, mut _history: Vec<Message>, mut _options: Options) fails { Error } {
+        fail .InvalidOutput
+    }
+}
+
+priv fn gaps_history() -> Vec<Message> { [Message { role: .User, text: "Hi" }] }
+
+priv fn gaps_model() -> Model { Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" } }
+
+test "UIStream stream response headers and terminal error frames match the SDK" {
+    let s = UIStream.new("r", false)
+    assert s.headers().contains("Connection: keep-alive\r\n")
+    s.push(.Error("safe"))?
+    let error_body = s.resume(0)?
+    assert error_body.contains("\"type\":\"error\"")
+    assert !error_body.contains("\"type\":\"text-end\"")
+    assert !error_body.contains("\"type\":\"finish-step\"")
+    assert error_body.ends_with("data: [DONE]\n\n")
+    let a = UIStream.new("r", false)
+    a.push(.Abort)?
+    let abort_body = a.resume(0)?
+    assert abort_body.contains("\"type\":\"abort\"")
+    assert !abort_body.contains("\"type\":\"text-end\"")
+    assert !abort_body.contains("\"type\":\"finish-step\"")
+    let f = UIStream.new("r", false)
+    f.push(.Finish(.Stop))?
+    let finish_body = f.resume(0)?
+    assert finish_body.contains("\"type\":\"text-end\"")
+    assert finish_body.contains("\"type\":\"finish-step\"")
+    assert finish_body.contains("\"finishReason\":\"stop\"")
+}
+
+test "UI stream agent accepts an empty message id and validates options before writing" {
+    let chunks: Vec<str> = ["data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"]
+    let frames = std.sync.Channel.new<str>(64)
+    provide { GapsFrames(frames), AgentUI, MockStream(move chunks), GapsTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        let config = AgentOptions { options: Options.sdk() }
+        match (try stream_agent_ui("", gaps_model(), gaps_history(), config)) {
+            .Ok(run) => assert run.steps.len() == 1,
+            .Err(_) => assert false,
+        }
+    }
+    let joined = ""
+    let next = frames.try_recv().ok()
+    while next is .Some(frame) {
+        joined.push(frame)
+        next = frames.try_recv().ok()
+    }
+    std.sync.Channel.release(move frames)
+    assert joined.contains("\"type\":\"start\",\"messageId\":\"\"")
+    assert joined.ends_with("data: [DONE]\n\n")
+
+    let empty: Vec<str> = []
+    provide { GapsNoFrames, AgentUI, MockStream(move empty), GapsTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        let config = AgentOptions { options: Options.sdk(), tool_call_concurrency: .Some(0) }
+        assert (try stream_agent_ui("r", gaps_model(), gaps_history(), config)).err() == .Some(Error.InvalidInput("toolCallConcurrency"))
+    }
+}
+
+test "UI stream agent masks unexpected agent failures" {
+    let chunks: Vec<str> = []
+    let frames = std.sync.Channel.new<str>(64)
+    provide { GapsFrames(frames), AgentUI, MockStream(move chunks), GapsTools, GapsFailPrepare, std.tasks.PoolTasks } {
+        let config = AgentOptions { options: Options.sdk() }
+        assert (try stream_agent_ui("r", gaps_model(), gaps_history(), config)).err() == .Some(Error.InvalidOutput)
+    }
+    let joined = ""
+    let next = frames.try_recv().ok()
+    while next is .Some(frame) {
+        joined.push(frame)
+        next = frames.try_recv().ok()
+    }
+    std.sync.Channel.release(move frames)
+    assert joined.contains("\"type\":\"error\",\"errorText\":\"An error occurred.\"")
+    assert !joined.contains("Agent failed")
+    assert joined.ends_with("data: [DONE]\n\n")
+}
+
+test "direct conversion keeps a registered dynamic tool output and omits an unavailable one" {
+    let model = gaps_model()
+    let schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"
+    let raw = r#"[{"id":"u","role":"user","parts":[{"type":"text","text":"Hi"}]},{"id":"m","role":"assistant","parts":[{"type":"dynamic-tool","toolName":"work","toolCallId":"c","dynamic":false,"state":"output-available","input":{"name":"Hi"},"output":1}]}]"#
+    let request = ChatRequest { id: "chat", messages: std.json.decode<Vec<std.json.Value>>(raw)? }
+    let registered = Options.sdk()
+    registered.tools = [Tool { name: "work", schema }]
+    let available = DirectChatTransport { agent: Agent { model: model.clone(), options: AgentOptions { options: registered } } }
+    let converted = available.model_messages(request)?
+    assert converted.len() == 3
+    let result = ((converted[2].get("content") ?? .Null).at(0) ?? .Null)
+    let output = result.get("output") ?? .Null
+    assert json_text(output, "type") == "json"
+    assert output.get("value")?.as_f64() == .Some(1.0)
+    assert !std.json.encode(converted).contains("no longer available")
+
+    let missing = DirectChatTransport { agent: Agent { model, options: AgentOptions { options: Options.sdk() } } }
+    let omitted = missing.model_messages(request)?
+    assert std.json.encode(omitted).contains("Tool output omitted because the tool is no longer available.")
+}
+
+test "UI chunk stream preserves malformed original ids and applies a generated id without start" {
+    let parts: Vec<std.json.Value> = [
+        std.json.Value.parse(r#"{"type":"start"}"#)?,
+        std.json.Value.parse(r#"{"type":"start-step"}"#)?,
+        std.json.Value.parse(r#"{"type":"finish-step"}"#)?,
+        std.json.Value.parse(r#"{"type":"finish","finishReason":"stop"}"#)?,
+    ]
+    let null_original = std.json.Value.parse(r#"[{"id":null,"role":"assistant","parts":[]}]"#)?
+    let null_stream = UIChunkStream.new(UIChunkOptions {}, null_original, true)?
+    for part in parts { let _ = null_stream.push(part, .Null)? }
+    let null_event = null_stream.finish(false) ?? .Null
+    assert null_event.encode().contains("\"responseMessage\":{\"id\":null,")
+    assert null_event.encode().contains("\"messages\":[{\"id\":null,")
+
+    let missing_original = std.json.Value.parse(r#"[{"role":"assistant","parts":[]}]"#)?
+    let missing_stream = UIChunkStream.new(UIChunkOptions {}, missing_original, true)?
+    for part in parts { let _ = missing_stream.push(part, .Null)? }
+    let missing_event = missing_stream.finish(false) ?? .Null
+    let missing_message = missing_event.get("responseMessage") ?? .Null
+    assert missing_message.get_view("id").is_none()
+
+    let generated = UIChunkStream.new(UIChunkOptions { response_message_id: .Some("reply") }, .Null, true)?
+    for part in parts { let _ = generated.push(part, .Null)? }
+    let generated_event = generated.finish(false) ?? .Null
+    let response = generated_event.get("responseMessage") ?? .Null
+    assert json_text(response, "id") == "reply"
+
+
+}
+
+test "stream response header values follow JavaScript string conversion" {
+    let fields = std.json.Value.parse(r#"{"x":["a","b"],"y":{"a":1},"z":null,"f":false,"n":1.5}"#)?
+    let headers = (StreamResponse { headers: fields }).response_headers()?
+    assert json_text(headers, "x") == "a,b"
+    assert json_text(headers, "y") == "[object Object]"
+    assert json_text(headers, "z") == "null"
+    assert json_text(headers, "f") == "false"
+    assert json_text(headers, "n") == "1.5"
+    let pairs = std.json.Value.parse(r#"[["x",[1,2]],["y",{}]]"#)?
+    let pair_headers = (StreamResponse { headers: pairs }).response_headers()?
+    assert json_text(pair_headers, "x") == "1,2"
+    assert json_text(pair_headers, "y") == "[object Object]"
+}
