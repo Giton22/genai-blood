@@ -1,3 +1,4 @@
+import {setTimeout as startTimer,clearTimeout as stopTimer} from 'node:timers';
 import * as ai from 'ai';
 import { ToolLoopAgent, tool, dynamicTool, jsonSchema } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
@@ -12,7 +13,24 @@ function messages({omit,answers,sources}) {
   return [{ role:'user', content:'hello' }, { role:'assistant', content:[...calls,...requests] }, {role:'tool',content:answers}];
 }
 
-export function resumeSettings({veto,dynamic,metadata,effect}) {
+export function completionGate(remaining) {
+  if(!remaining)return;
+  let release;
+  const gate=new Promise(resolve=>{release=resolve});
+  return async id=>{
+    if(id==='slow'){
+      let timer;
+      const timeout=new Promise((_,reject)=>{
+        timer=startTimer(()=>reject(Error('Concurrent tool did not finish')),5000);
+      });
+      try {await Promise.race([gate,timeout])}
+      finally {stopTimer(timer)}
+    }else if(--remaining===0)setImmediate(release);
+  };
+}
+
+export function resumeSettings({veto,dynamic,metadata,effect,releaseAfter}) {
+  const wait=completionGate(releaseAfter);
   const factory=dynamic?dynamicTool:tool;
   return {
     tools:{work:factory({
@@ -26,7 +44,8 @@ export function resumeSettings({veto,dynamic,metadata,effect}) {
         if(effect==='yield-failed')throw 'work failed';
         yield {done:true};
       }:async (_input,{toolCallId})=>{
-        if(effect==='failed')throw 'work failed';
+        if(wait)await wait(toolCallId);
+        if(effect==='failed'||toolCallId==='failed')throw 'work failed';
         if(effect==='mapped')return {data:'visible'};
         return toolCallId;
       },

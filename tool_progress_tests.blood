@@ -238,3 +238,55 @@ test "host ranking overlaps independent searches without leaking inactive tools 
         assert outputs[1].id == "second" && outputs[1].json == r#"{"tools":[]}"#
     }
 }
+
+priv layer OrderedWorkers: Tools needs { OutputAudit, std.sys.Clock } {
+    fn execute(call: ToolCall) -> str {
+        if call.id == "first" {
+            for _ in 0..1000 {
+                if OutputAudit.count() == 2 { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert OutputAudit.count() == 2
+        }
+        std.json.encode(call.id)
+    }
+}
+
+priv layer OrderedDriver: AgentDriver needs { OutputAudit } {
+    fn operation() -> str { "streamText" }
+    fn generate(_model: Model, messages: Vec<Message>, _options: Options, mut _ids: Set<str>, _steering: Vec<SteeringMessage>, mut _previews: InputPreviews) -> Generation {
+        if messages.len() == 1 {
+            let calls: Vec<ToolCall> = []
+            for id in ["first","second","third"] {
+                calls.push(ToolCall { id:id.clone(), name:"work", arguments:"{}" })
+            }
+            return Generation { text:"", finish:.ToolCalls, calls }
+        }
+        let results = messages[messages.len() - 1].results
+        assert results.len() == 3
+        assert results[0].id == "first" && results[1].id == "second" && results[2].id == "third"
+        Generation { text:"done", finish:.Stop }
+    }
+    fn result(output: ToolResult, _redact: bool) {
+        let expected = ["second","third","first"]
+        assert output.id == expected[OutputAudit.count()]
+        OutputAudit.delivered()
+    }
+}
+
+test "parallel streamed steps report delivery order and replay results in model call order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DefaultMiddleware, OrderedWorkers, OrderedDriver,
+        OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)) } {
+        if std.tasks.Tasks.width() < 2 { return }
+        let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+        let options = Options { tools:[Tool { name:"work", schema:r#"{"type":"object"}"# }] }
+        let config = AgentOptions { options, tool_call_concurrency:.Some(2) }
+        let run = agent_loop(model, [Message { role:.User, text:"go" }], config)?
+        assert run.steps.len() == 2 && OutputAudit.count() == 3
+        let outputs = run.steps[0].tool_outputs
+        assert outputs.len() == 3
+        assert json_text(outputs[0],"toolCallId") == "second"
+        assert json_text(outputs[1],"toolCallId") == "third"
+        assert json_text(outputs[2],"toolCallId") == "first"
+    }
+}

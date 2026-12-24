@@ -1,6 +1,6 @@
 import {DirectChatTransport,ToolLoopAgent,generateText,streamText,tool,jsonSchema} from 'ai';
 import {resumeSettings} from './agent-resume.mjs';
-import {localApprovalCases} from './prompt-approval.mjs';
+import {localApprovalCases,concurrentApprovals} from './prompt-approval.mjs';
 import {outputModel} from './output-wire.mjs';
 import {promptCases} from './objects.mjs';
 import {claude,google,responses} from './replay-agent.mjs';
@@ -33,7 +33,7 @@ async function capture(input){
   if(input.unstored)config.providerOptions={openai:{store:false}};
   const tools=input.registered?{weather:tool({inputSchema:jsonSchema(input.schema)})}:undefined;
   if(input.local){
-    Object.assign(config,resumeSettings(input),{toolCallConcurrency:1});
+    Object.assign(config,resumeSettings(input),{toolCallConcurrency:input.releaseAfter?2:1});
     if(input.signed)config.experimental_toolApprovalSecret='fixture';
   }
   const agent=new ToolLoopAgent({...config,tools:config.tools??tools,instructions:source.instructions??source.system});
@@ -202,6 +202,7 @@ export async function testModelPrompts(compare){
     for(const mode of ['agent','agent-stream','generate','stream','direct']){
       const base={key,id,mode,local:true,attempts:[reply(key,id,!['generate','agent'].includes(mode))]};
       for(const row of await localApprovalCases(mode))local.push({...base,...row});
+      for(const row of concurrentApprovals(mode))local.push({...base,...row});
     }
     await compare('model-prompt',local,capture,project);
   }

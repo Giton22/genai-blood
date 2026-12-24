@@ -21,6 +21,25 @@ async function signedRequest(){
   return signature;
 }
 
+// Hold one worker until every other executable call finishes. With two
+// slots the same free worker has to take any queued calls.
+export function concurrentApprovals(mode){
+  const rows=[];
+  for(const ids of [['slow','fast'],['slow','fast','third'],['fast','slow','third'],
+      ['slow','failed','third'],['slow','b','third'],['slow','fast','denied','third']]){
+    const veto=ids.includes('b');
+    const count=ids.filter(id=>!['slow','b','denied'].includes(id)).length;
+    const history=mode==='direct'?[{id:'u',role:'user',parts:[{type:'text',text:'Hi'}]},
+      {id:'prev',role:'assistant',parts:ids.map(toolCallId=>({type:'tool-work',toolCallId,
+        state:'approval-responded',input:{},approval:{id:'req-'+toolCallId,approved:toolCallId!=='denied',reason:'user'}}))}]:
+      source(parts(ids),[...ids].reverse().map(id=>answer(id,id!=='denied')));
+    for(const dynamic of [true,false]){
+      rows.push({source:history,veto,dynamic,releaseAfter:count,metadata:dynamic?{origin:'host'}:undefined});
+    }
+  }
+  return rows;
+}
+
 export async function localApprovalCases(mode){
   if(mode==='direct')return directCases();
   const rows=[];

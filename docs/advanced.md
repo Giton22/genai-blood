@@ -521,6 +521,8 @@ The existing `SerialJobExecutor.new()` API remains available for batching work t
 
 Set `AgentOptions.tool_call_concurrency` to `.Some(2)` for up to two active tool calls per step, including approved calls on resume. This limit overrides `parallel`. A free worker takes the next queued call without waiting for the entire group. Use `.Some(1)` for sequential execution.
 
+For regular streamed steps, output events and `Generation.tool_outputs` follow completion order. The next provider request retains the original call order. For approvals resolved before generation, buffered requests follow call order and streaming requests follow completion order. Invalid inputs and denials come after executed results in both requests.
+
 For a JSON option, call `config.set_tool_call_concurrency(value)?` before invoking the agent. This validates positive integer limits and raises the SDK argument error for invalid values. Passing JSON null enables parallel execution without an explicit limit, matching the SDK default. Leaving both fields unset preserves the Blood default of serial execution.
 
 Actual parallelism depends on the worker pool. Built-in searches each hold a slot while the calling thread evaluates ranking and description callbacks. Other slots can run independent tools. An unrecovered execution failure stops workers from taking more queued calls. Already running calls may finish.
