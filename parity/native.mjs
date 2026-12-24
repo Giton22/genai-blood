@@ -421,6 +421,7 @@ await (await import('./ui-chunk.mjs')).testUIStreams(compareAsync);
 await (await import('./tool-inputs.mjs')).testToolInputs(compareAsync);
 await (await import('./agent-context.mjs')).testAgentContext(compareAsync);
 await (await import('./agent-resume.mjs')).testAgentResume(compareAsync);
+await (await import('./agent-resume.mjs')).testResumeStream(compareAsync);
 await (await import('./agent-resume.mjs')).testResumeUI(cwd,runner);
 (await import('./agent-resume.mjs')).testApprovalErrors(compare);
 await (await import('./tool-execution.mjs')).testExecution(compareAsync,cwd,runner);

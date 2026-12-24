@@ -61,7 +61,9 @@ priv fn saved_run(input: std.json.Value) -> genai.AgentRun {
     let calls: Vec<genai.ToolCall> = []
     let pending: Vec<genai.ToolApproval> = []
     let omit = (input.get("omit") ?? .Null).as_str() ?? ""
-    for id in ["a","b","c"] {
+    let ids: Vec<str> = ["a","b","c"]
+    if (input.get("effect") ?? .Null).as_str() is .Some(effect) { ids = [effect.clone()] }
+    for id in ids {
         if omit != id { calls.push(genai.ToolCall { id: id.clone(), name: "work", arguments: "{}" }) }
         let sources = input.get("sources") ?? .Null
         pending.push(genai.ToolApproval { id: "request-$id", call_id: id.clone(), input_schema_input: (try sources.get(id)).ok() })
@@ -96,5 +98,36 @@ priv fn test_resume_agent(input: std.json.Value) -> str needs { std.tasks.Tasks 
         let result = genai.resume_agent(model, mut prior, resume_inputs(input), resume_config(input))?
         assert prior.pending.is_empty()
         result.steps[0].text.clone()
+    }
+}
+
+priv layer ResumeObserver: genai.Observer needs { std.sys.Stdio } {
+    fn model_parts() -> bool { true }
+    fn on_model_start() { completion_event("start",.Null) }
+    fn on_model_part(part: std.json.Value) {
+        let kind = (part.get("type") ?? .Null).as_str() ?? ""
+        if kind == "tool-output-denied" || kind == "tool-result" || kind == "tool-error" {
+            completion_event("tool",part)
+        }
+    }
+    fn on_event(_event: genai.Event) {}
+}
+
+priv fn test_resume_stream(input: std.json.Value)
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError }
+{
+    let prior = saved_run(input)
+    let model = genai.Model { provider: .OpenAI, id:"gpt-4.1-mini", api_key:"test" }
+    let config = resume_config(input)
+    config.options.sdk_defaults = true
+    provide { ResumeObserver, ApprovalTape(""), ResumePolicy(fixture_flag(input,"veto")), genai.DefaultMiddleware } {
+        std.sys.Stdio.write_out("[\"resume\"")?
+        let run = genai.resume_stream_agent(model, mut prior, resume_inputs(input), config) catch {
+            genai.SDKError { .. } => fail .ProtocolError,
+            _ => ?,
+        }
+        assert prior.pending.is_empty() && run.steps.len() == 1
+        completion_event("result",.Str(run.steps[0].text.clone()))
+        print_line("]")?
     }
 }

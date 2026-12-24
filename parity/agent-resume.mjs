@@ -1,4 +1,5 @@
 import {setTimeout as startTimer,clearTimeout as stopTimer} from 'node:timers';
+import {MockLanguageModelV4} from 'ai/test';
 import * as ai from 'ai';
 import { ToolLoopAgent, tool, dynamicTool, jsonSchema } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
@@ -6,9 +7,10 @@ import { createOpenAI } from '@ai-sdk/openai';
 const ids = ['a','b','c'];
 const answer = (id,approved,reason) => ({type:'tool-approval-response', approvalId:'request-'+id, approved, reason});
 
-function messages({omit,answers,sources}) {
-  const calls = ids.filter(id=>id!==omit).map(toolCallId=>({ type:'tool-call',toolName:'work',toolCallId,input:{} }));
-  const requests = ids.map(toolCallId=>({ type:'tool-approval-request',toolCallId,approvalId:'request-'+toolCallId,
+function messages({omit,answers,sources,effect}) {
+  const idsForRun=effect?[effect]:ids;
+  const calls = idsForRun.filter(id=>id!==omit).map(toolCallId=>({ type:'tool-call',toolName:'work',toolCallId,input:{} }));
+  const requests = idsForRun.map(toolCallId=>({ type:'tool-approval-request',toolCallId,approvalId:'request-'+toolCallId,
     ...(sources && Object.hasOwn(sources,toolCallId)?{inputSchemaInput:sources[toolCallId]}:{}) }));
   return [{ role:'user', content:'hello' }, { role:'assistant', content:[...calls,...requests] }, {role:'tool',content:answers}];
 }
@@ -107,8 +109,14 @@ export async function testAgentResume(compareAsync) {
   await compareAsync('agent-resume',revalidationCases(),capture);
 }
 
+function resumeModel() {
+  return new MockLanguageModelV4({ doStream:async()=>({stream:ReadableStream.from([
+      {type:'text-start',id:'t0'}, {type:'text-delta',id:'t0',delta:'Done'}, {type:'text-end',id:'t0'},
+      {type:'finish',finishReason:{ unified:'stop',raw:'stop' },usage:{inputTokens:{},outputTokens:{}}},
+    ])}) });
+}
+
 export async function testResumeUI(cwd,runner) {
-  const { MockLanguageModelV4 } = await import('ai/test');
   const { execFileSync } = await import('node:child_process');
   const assert = (await import('node:assert/strict')).default;
   const cases=[];
@@ -120,10 +128,7 @@ export async function testResumeUI(cwd,runner) {
     const frames = execFileSync(runner,['resume-ui',JSON.stringify(input)],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);
     assert.equal(frames.pop(),'data: [DONE]');
     const actual = frames.map(frame=>JSON.parse(frame.slice(6)));
-    const model = new MockLanguageModelV4({ doStream:async()=>({stream:ReadableStream.from([
-      {type:'text-start',id:'t0'}, {type:'text-delta',id:'t0',delta:'Done'}, {type:'text-end',id:'t0'},
-      {type:'finish',finishReason:{ unified:'stop',raw:'stop' },usage:{inputTokens:{},outputTokens:{}}},
-    ])}) });
+    const model=resumeModel();
     const result = await resumeAgent(model,input).stream({messages:messages(input)});
     const expected = [];
     for await (const chunk of result.toUIMessageStream({generateMessageId:()=> 'msg',redactToolErrors:input.redact})) expected.push(chunk);
@@ -147,5 +152,27 @@ export function testApprovalErrors(compare) {
     const plain = { ...error, name:error.name, message:error.message };
     const checks = types.flatMap(key=>[ai[key].isInstance(error),ai[key].isInstance(JSON.parse(JSON.stringify(plain)))]);
     return { error:JSON.parse(JSON.stringify(plain)),checks };
+  });
+}
+
+export async function testResumeStream(compare) {
+  const cases=revalidationCases();
+  for(let mask=0;mask<8;mask++)for(const veto of [false,true]){
+    cases.push({veto,answers:[...ids].reverse().map((id,i)=>answer(id,!!(mask&(1<<i)),'user'))});
+  }
+  for(const effect of ['mapped','failed','yield-ok','yield-empty','yield-failed'])for(const dynamic of [true,false]){
+    cases.push({effect,dynamic,answers:[answer(effect,true)]});
+  }
+  await compare('resume-stream',cases,async input=>{
+    const model=resumeModel();
+    const result=await new ToolLoopAgent({model,...resumeSettings(input),toolCallConcurrency:1}).stream({messages:messages(input)});
+    const trace=['resume'];
+    for await(const part of result.fullStream){
+      if(part.type==='start')trace.push(['start',null]);
+      if(['tool-result','tool-error','tool-output-denied'].includes(part.type))trace.push(['tool',part]);
+      if(part.type==='error')throw part.error;
+    }
+    trace.push(['result',await result.text]);
+    return trace;
   });
 }

@@ -77,3 +77,43 @@ test "resumption reserves decisions before tool side effects even when a tool fa
         assert run.pending.is_empty()
     }
 }
+
+priv layer ResumeDisconnect(move early: bool): Observer {
+    fn model_parts() -> bool { true }
+    fn on_model_start() fails { Error } {
+        if early { fail .ConsumerFailed }
+    }
+    fn on_model_part(part: std.json.Value) fails { Error } {
+        assert json_text(part,"type") == "tool-result"
+        assert json_text(part,"toolCallId") == "b"
+        fail .ConsumerFailed
+    }
+    fn on_event(_event: Event) { assert false }
+}
+
+priv layer NoResumeRequest: StreamTransport {
+    fn send(_req: Request, mut _stream: Stream) { assert false }
+}
+
+test "disconnecting from a saved stream only consumes approvals after dispatch starts" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    let cfg = AgentOptions { options:Options { tools:[lookup_tool()] }, approvals:.Some(AgentApprovals {}) }
+    let answer = ApprovalAnswer { id:"approval-b", approved:true }
+    provide { TwoSteps, ResumeSecond, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = paused(model, cfg)?
+        cfg.options.sdk_defaults = true
+        for early in [true,false] {
+            provide { ResumeDisconnect(early), NoResumeRequest } {
+                let _ = resume_stream_agent(model, mut run, [answer.clone()], cfg) catch {
+                    SDKError { .. } => fail Error.ProtocolError,
+                    issue => {
+                        assert issue == .ConsumerFailed
+                        assert run.pending.is_empty() == !early
+                        continue
+                    },
+                }
+                assert false
+            }
+        }
+    }
+}
