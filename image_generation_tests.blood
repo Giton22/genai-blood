@@ -199,3 +199,42 @@ test "changed image options replace the parsed values" {
     assert json_text(params, "size") == "2x2" && params.get_view("aspectRatio").is_none()
     assert (params.get("seed") ?? .Null).as_u64() == .Some(6)
 }
+
+// Group zero waits until group one has failed.
+priv layer OrderedImages(move failed: std.sync.Atomic<bool>): ImageModel needs { std.sys.Clock } {
+    fn pause(_ms: u64) {}
+    fn do_generate(_endpoint: Endpoint, call: ImageCall) -> std.json.Value fails { SDKError } {
+        if call.group == 1 {
+            failed.store(true, .Release)
+            fail SDKError { name: "Error", message: "early" }
+        }
+        while !failed.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Clock.sleep(std.time.millis(30))
+        fail SDKError { name: "Error", message: "late" }
+    }
+}
+
+test "parallel image calls report the failure that happened first" {
+    let model = Endpoint { provider: "test", model: "image" }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { OrderedImages(std.sync.Atomic.new<bool>(false)) } {
+            generate_image_checked(model, ImageOptions { prompt: .Str("test"), n: 2.0, max_images_per_call: .Some(1.0) }) catch {
+                SDKError { message, .. } => { assert message == "early"; return },
+                _ => ?,
+            }
+            fail Error.InvalidResponse
+        }
+    }
+}
+
+test "generated OpenAI images take their type from the reply, then from their bytes" {
+    let model = Endpoint { provider: "openai", model: "gpt-image-1" }
+    for row in [["", "Qk0BAgMEAAAAAA==", "image/bmp"], ["jpeg", "Qk0BAgMEAAAAAA==", "image/jpeg"], ["jpg", "/9j/", "image/jpeg"],
+        ["", "UklGRgECAwRXQVZF", "image/png"]] {
+        let named = if row[0].is_empty() { "" } else { ",\"output_format\":\"${row[0]}\"" }
+        let body = "{\"data\":[{\"b64_json\":\"${row[1]}\"}]$named}"
+        provide { MockTransport(Response { status: 200, body }), Native("openai", "synthetic") } {
+            assert generate_image(model, "p")?.media_type == row[2]
+        }
+    }
+}

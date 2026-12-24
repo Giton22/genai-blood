@@ -17,6 +17,8 @@ pub struct EmbeddingOptions {
     pub provider_options: std.json.Value = .Null,
     pub runtime_context: std.json.Value = .Null,
     pub max_parallel_calls_invalid: Option<std.json.Value> = .None,
+    /// A limit that is not a whole number. Each group ends at the whole part of the running total.
+    pub max_parallel_calls_fraction: Option<f64> = .None,
     pub provider_options_present: bool = false,
     pub runtime_context_present: bool = false,
     pub dimensions_value: Option<std.json.Value> = .None,
@@ -36,6 +38,8 @@ pub fn EmbeddingOptions.parse(input: std.json.Value) -> EmbeddingOptions fails {
             options.max_parallel_calls_invalid = .Some(.Null)
         } else if raw.as_f64() is .Some(n) && n <= 0.0 && options.max_parallel_calls.is_none() {
             options.max_parallel_calls_invalid = .Some(input.get("maxParallelCalls") ?? .Null)
+        } else if raw.as_f64() is .Some(n) && options.max_parallel_calls.is_none() {
+            options.max_parallel_calls_fraction = .Some(n)
         }
     }
     if input.get_view("dimensions") is .Some(value) {
@@ -173,6 +177,9 @@ priv fn sdk_operation_headers(fields: std.json.Value) -> std.json.Value fails { 
 @derive(Copy)
 priv struct EmbeddingRange { start: u64, end: u64 }
 
+// first marks the failure that happened first, which is the one the call reports.
+priv struct EmbeddingOutcome { first: bool, value: Result<EmbeddingBatch, SDKError> }
+
 priv fn embedding_ranges(values: Vec<str>, limits: EmbeddingLimits) -> Vec<EmbeddingRange> fails { SDKError } {
     if limits.max_values == .Some(0) { fail SDKError { name: "Error", message: "maxEmbeddingsPerCall must be greater than 0" } }
     if limits.max_input_bytes == .Some(0) { fail SDKError { name: "Error", message: "maxInputBytesPerCall must be greater than 0" } }
@@ -240,30 +247,43 @@ priv fn embedding_work(endpoint: Endpoint, values: Vec<str>, options: EmbeddingO
     let limits = if single { EmbeddingLimits {} } else { EmbeddingModel.limits(endpoint) }
     let split = limits.max_values.is_some() || limits.max_input_bytes.is_some()
     let ranges = embedding_ranges(values, limits)?
-    let width: u64 = 1
+    let width: f64 = 1.0
     if limits.parallel && (split || values.is_empty()) {
         if options.max_parallel_calls_invalid is .Some(invalid) {
             fail SDKError.invalid_argument("chunkSize", invalid, "chunkSize must be greater than 0")
         }
         let n = options.max_parallel_calls ?? std.num.max(1, ranges.len()).to_i64()
         if n <= 0 { fail SDKError.invalid_argument("chunkSize", .Number(std.json.Number { text: "$n" }), "chunkSize must be greater than 0") }
-        width = n.to_u64()
+        width = n.to_f64()
+        if options.max_parallel_calls_fraction is .Some(limit) {
+            if !(limit > 0.0) { fail SDKError.invalid_argument("chunkSize", .Number(std.json.Number { text: "$limit" }), "chunkSize must be greater than 0") }
+            // Below one, the running total passes every call separately.
+            width = if limit < 1.0 { 1.0 } else { limit }
+        }
     }
     let result = EmbeddingResult { values: values.clone(), single }
     let cursor: u64 = 0
+    let total: f64 = 0.0
     while cursor < ranges.len() {
-        let end = cursor + std.num.min(width, ranges.len() - cursor)
+        total += width
+        let end = if total < ranges.len().to_f64() { total.to_u64() } else { ranges.len() }
         let group = ranges.slice(cursor, end)
-        let outcomes: Vec<Result<EmbeddingBatch, SDKError>> = []
+        let outcomes: Vec<EmbeddingOutcome> = []
         if group.len() == 1 {
-            outcomes.push(try embed_range(endpoint, values, options, single, split, trace, group[0]))
+            outcomes.push(EmbeddingOutcome { first: true, value: try embed_range(endpoint, values, options, single, split, trace, group[0]) })
         } else {
+            let failures = std.sync.Atomic.new<u64>(0)
             outcomes = std.tasks.par_map(group.view_of()) { range =>
-                try embed_range(endpoint, values, options, single, split, trace, range)
+                let value = try embed_range(endpoint, values, options, single, split, trace, range)
+                let first = value is .Err(_) && failures.fetch_add(1, .AcqRel) == 0
+                EmbeddingOutcome { first, value: move value }
             }
         }
+        for outcome in outcomes {
+            if outcome.first && outcome.value is .Err(issue) { fail issue.clone() }
+        }
         for outcome in move outcomes {
-            match move outcome {
+            match move outcome.value {
                 .Err(issue) => fail issue,
                 .Ok(batch) => append_embedding_batch(mut result, move batch, single || !split)?,
             }
@@ -277,7 +297,6 @@ priv fn embed_range(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOpti
     split: bool, trace: std.json.Value, range: EmbeddingRange)
     -> EmbeddingBatch needs { EmbeddingModel, std.sys.Random } fails { SDKError }
 {
-    if EmbeddingModel.cancelled() { fail SDKError.abort() }
     let provider_options = if split {
         EmbeddingModel.transform(endpoint, options.provider_options, values, range.start, range.end)?
     } else { options.provider_options.clone() }
@@ -287,17 +306,19 @@ priv fn embed_range(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOpti
         provider_options_present: options.provider_options_present || !options.provider_options.is_null() }
     let retry = RetryState.new(options.max_retries)
     loop {
-        if EmbeddingModel.cancelled() { fail SDKError.abort() }
         let event = embedding_call_start(trace, call)?
+        if EmbeddingModel.cancelled() { fail SDKError.abort() }
         let batch = EmbeddingModel.do_embed(endpoint, call) catch {
             issue => {
                 let delay = retry.failed_at(issue, EmbeddingModel.wall_ms(), EmbeddingModel.offset_seconds())?
+                if EmbeddingModel.cancelled() { fail SDKError.abort("Delay was aborted") }
                 EmbeddingModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+                if EmbeddingModel.cancelled() { fail SDKError.abort("Delay was aborted") }
                 call.attempt += 1
                 continue
             },
         }
-        if EmbeddingModel.cancelled() { fail SDKError.abort() }
+        // As in the SDK, a reply that arrived in full counts even when the abort came with it.
         if !event.is_null() { embedding_call_end(event, batch) }
         let count = batch.embeddings.len()
         if single {

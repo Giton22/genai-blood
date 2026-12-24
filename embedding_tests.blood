@@ -141,3 +141,84 @@ test "checked native embeddings validate provider credentials and content before
         fail Error.InvalidResponse
     }
 }
+
+// Range one waits until range two has failed.
+priv layer OrderedEmbeddings(move failed: std.sync.Atomic<bool>): EmbeddingModel needs { std.sys.Clock } {
+    fn limits(_endpoint: Endpoint) -> EmbeddingLimits { EmbeddingLimits { max_values: .Some(1), parallel: true } }
+    fn do_embed(_endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        if call.start_index == 1 {
+            while !failed.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+            std.sys.Clock.sleep(std.time.millis(30))
+            fail SDKError { name: "Error", message: "late" }
+        }
+        if call.start_index == 2 {
+            failed.store(true, .Release)
+            fail SDKError { name: "Error", message: "early" }
+        }
+        EmbeddingBatch { embeddings: [[1.0]] }
+    }
+}
+
+test "a fractional parallel limit must be positive and never stalls" {
+    let model = Endpoint { provider: "demo", model: "test" }
+    let options = EmbeddingOptions { dimensions: .Some(1) }
+    provide { std.sys.Host, std.tasks.PoolTasks, ParallelEmbeddings } {
+        options.max_parallel_calls_fraction = .Some(0.0000000000001)
+        assert embed_many_checked(model, ["ab","中","a","12345","","xyz"], options)?.responses.len() == 4
+        options.max_parallel_calls_fraction = .Some(-0.5)
+        let _ = embed_many_checked(model, ["ab","中","a","12345","","xyz"], options) catch {
+            SDKError { message, .. } => { assert message.ends_with("chunkSize must be greater than 0"); return },
+            _ => ?,
+        }
+    }
+    fail Error.InvalidResponse
+}
+
+test "parallel embeddings report the failure that happened first" {
+    let model = Endpoint { provider: "demo", model: "test" }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { OrderedEmbeddings(std.sync.Atomic.new<bool>(false)) } {
+            let options = EmbeddingOptions { max_retries: 0 }
+            // Running totals of 1.5 make the groups [0] and [1, 2].
+            options.max_parallel_calls_fraction = .Some(1.5)
+            embed_many_checked(model, ["a", "b", "c"], options) catch {
+                SDKError { message, .. } => { assert message == "early"; return },
+                _ => ?,
+            }
+            fail Error.InvalidResponse
+        }
+    }
+}
+
+priv shareable service EmbeddingAudit { fn events() -> u64 }
+priv layer EmbeddingEvents(move seen: std.sync.Atomic<u64>): EmbeddingAudit { fn events() -> u64 { seen.fetch_add(1, .AcqRel) } }
+
+// The abort arrives with the first reply, so the second call starts and stops at once.
+priv layer AbortedEmbeddings(move halted: std.sync.Atomic<bool>): EmbeddingModel needs { EmbeddingAudit } {
+    fn limits(_endpoint: Endpoint) -> EmbeddingLimits { EmbeddingLimits { max_values: .Some(1) } }
+    fn observe() -> bool { true }
+    fn event(name: str, _event: std.json.Value) {
+        let expected = ["onStart", "onEmbedStart", "onEmbedEnd", "onEmbedStart", "onError"]
+        assert name == expected[EmbeddingAudit.events()]
+    }
+    fn cancelled() -> bool { halted.load(.Acquire) }
+    fn do_embed(_endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        assert call.start_index == 0
+        halted.store(true, .Release)
+        EmbeddingBatch { embeddings: [[1.0]] }
+    }
+}
+
+test "an abort between embedding calls keeps the finished call and starts no request" {
+    let model = Endpoint { provider: "demo", model: "test" }
+    provide { std.sys.Host, std.tasks.PoolTasks, EmbeddingEvents(std.sync.Atomic.new<u64>(0)) } {
+        provide { AbortedEmbeddings(std.sync.Atomic.new<bool>(false)) } {
+            let stopped = false
+            let _ = embed_many_checked(model, ["a", "b", "c"]) catch {
+                SDKError { name, .. } => { stopped = name == "AbortError"; EmbeddingResult { values: [] } },
+                _ => ?,
+            }
+            assert stopped && EmbeddingAudit.events() == 5
+        }
+    }
+}

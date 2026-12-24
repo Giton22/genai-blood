@@ -81,6 +81,9 @@ priv fn image_params(endpoint: Endpoint, options: ImageOptions) -> std.json.Valu
     params
 }
 
+// first marks the failure that happened first, which is the one the call reports.
+priv struct ImageOutcome { first: bool, value: Result<Vec<std.json.Value>, SDKError> }
+
 priv fn generate_image_group(endpoint: Endpoint, params: std.json.Value, group: u64, count: f64, retries: u64)
     -> Vec<std.json.Value> needs { ImageModel } fails { SDKError }
 {
@@ -92,7 +95,6 @@ priv fn generate_image_group(endpoint: Endpoint, params: std.json.Value, group: 
         let delay = match (try ImageModel.do_generate(endpoint, call)) {
             .Err(error) => retry.failed_at(error, ImageModel.wall_ms(), ImageModel.offset_seconds())?,
             .Ok(result) => {
-                if ImageModel.cancelled() { fail SDKError.abort() }
                 let empty = (result.get("images") ?? .Null).len() == 0
                 let retryable = (result.get("isRetryable") ?? .Null).as_bool() != .Some(false)
                 responses.push(result.clone())
@@ -101,7 +103,9 @@ priv fn generate_image_group(endpoint: Endpoint, params: std.json.Value, group: 
                 retry_failure(mut retry, issue, ImageModel.wall_ms(), ImageModel.offset_seconds(), true)?
             },
         }
+        if ImageModel.cancelled() { fail SDKError.abort("Delay was aborted") }
         ImageModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+        if ImageModel.cancelled() { fail SDKError.abort("Delay was aborted") }
         call.attempt += 1
     }
 }
@@ -120,17 +124,23 @@ pub fn generate_image_checked(endpoint: Endpoint, options: ImageOptions) -> Imag
         let groups = ratio.to_u64()
         if groups.to_f64() < ratio { groups += 1 }
         let start: u64 = 0
-        let width = std.num.max(1, std.tasks.Tasks.width())
         while start < groups {
-            let end = std.num.min(start + width, groups)
+            // The SDK starts every call at once. Steps only bound the memory of very large requests.
+            let end = std.num.min(start + 4096, groups)
             let indices: Vec<u64> = []
             for i in start..end { indices.push(i) }
-            let outcomes: Vec<Result<Vec<std.json.Value>,SDKError>> = std.tasks.par_map(indices.view_of()) { group =>
+            let failures = std.sync.Atomic.new<u64>(0)
+            let outcomes: Vec<ImageOutcome> = std.tasks.par_map(indices.view_of()) { group =>
                 let count = if group + 1 == groups { options.n - group.to_f64() * limit } else { limit }
-                try generate_image_group(endpoint, params, group, count, options.max_retries)
+                let value = try generate_image_group(endpoint, params, group, count, options.max_retries)
+                let first = value is .Err(_) && failures.fetch_add(1, .AcqRel) == 0
+                ImageOutcome { first, value: move value }
+            }
+            for outcome in outcomes {
+                if outcome.first && outcome.value is .Err(issue) { fail issue.clone() }
             }
             for outcome in move outcomes {
-                match move outcome {
+                match move outcome.value {
                     .Err(issue) => fail issue,
                     .Ok(responses) => {
                         for response in responses { add_image_call(mut result, response)? }

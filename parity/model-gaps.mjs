@@ -5,6 +5,7 @@ import { EXPERIMENTAL_EMBEDDING_MODEL_MAX_INPUT_BYTES_PER_CALL as bytes } from '
 import { MockLanguageModelV3, MockLanguageModelV4 } from 'ai/test';
 import { hostedTools } from './hosted.mjs';
 import { outputFixture } from './output.mjs';
+import { testMediaGaps } from './media-gaps.mjs';
 import { fixtureModel, ids } from './provider-http.mjs';
 import { claude, events, google, responses } from './replay-agent.mjs';
 import { settings, specs } from './objects.mjs';
@@ -511,6 +512,8 @@ export async function testModelGaps(compare, compareAsync) {
 
   const objects = objectCallCases();
   for (let i = 0; i < objects.length; i += 80) await compareAsync('model-gaps', objects.slice(i, i + 80), objectCall, splitObjectTrace);
+
+  await testMediaGaps(compareAsync);
 
   const words = [{ type: 'text-start', id: 'a' }, { type: 'text-delta', id: 'a', text: 'one two ' },
     { type: 'reasoning-delta', id: 'b', text: 'three four' }, { type: 'text-end', id: 'a' }];
