@@ -58,6 +58,7 @@ async function run(input,delays,source){
   const effects=input.effect?resumeSettings(input).tools.work:null;
   const agent=new ToolLoopAgent({model,include:input.include,toolCallConcurrency:wait?2:1,onError(){},
     maxRetries:input.retry?1:0,streamRetries:input.retry?1:undefined,
+    providerOptions:input.store==null?undefined:{openai:{store:input.store}},
     stopWhen:stepCountIs(input.limit??20),
     prepareStep:input.edit?({messages,stepNumber})=>{
       if(!stepNumber)return;
@@ -84,6 +85,7 @@ async function run(input,delays,source){
     if(input.inspectSources)for(const step of result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,result.steps);
     if(input.inspectCitations)citationsSummary(trace,result.steps);
+    if(input.store!=null)for(const step of result.steps)trace.push(['warnings',step.warnings??[]]);
     for(const step of result.steps)trace.push(['messages',step.response.messages]);
     for(const step of result.steps)trace.push(['timing',step.performance]);
     return trace;
@@ -94,6 +96,7 @@ async function run(input,delays,source){
     if(input.inspectSources)for(const step of await result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,await result.steps);
     if(input.inspectCitations)citationsSummary(trace,await result.steps);
+    if(input.store!=null)for(const step of await result.steps)trace.push(['warnings',step.warnings??[]]);
     for(const step of await result.steps)trace.push(['messages',step.response.messages]);
     if(input.include)for(const step of await result.steps)trace.push(['request',step.request]);
   }
@@ -126,7 +129,7 @@ export function project([,...trace]){
         }
       }
     }
-    if(kind==='sources'||kind==='citations'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
+    if(kind==='sources'||kind==='citations'||kind==='warnings'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&/^(text|reasoning)-/.test(event.type)){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);

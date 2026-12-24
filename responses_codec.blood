@@ -1,6 +1,7 @@
 namespace genai
 
-priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options) fails { Error } {
+/// Returns warnings about history that the request cannot carry.
+priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options) -> Vec<std.json.Value> fails { Error } {
     w.field_str("model", model.id)
     if options.max_tokens > 0 { w.field_u64("max_output_tokens", options.max_tokens) }
     write_sampling(mut w, model, options)
@@ -29,7 +30,7 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
         if !message.response_text.is_empty() || !message.provider_results.is_empty() ||
             responses_has_provider_call(message.calls) {
             if message.role == .Assistant && message.parts.is_empty() && message.results.is_empty() &&
-                write_response_items(mut w, message, stored, openai_reasoning(model))? { continue }
+                write_response_items(mut w, message, stored, openai_reasoning(model), mut state)? { continue }
         }
         if !message.calls.is_empty() {
             write_exchange(mut w, .Responses, message, mut state)?
@@ -41,6 +42,7 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
         w.end_object()
     }
     w.end_array()
+    state.warnings
 }
 
 priv fn responses_metadata(mut result: Generation, root: std.json.Cursor, read_identity: bool = true) fails { std.json.Bad } {
@@ -73,6 +75,7 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generatio
     let output = root.field("output")?
     let result = Generation { text: "" }
     let retrieved: Set<str> = Set.new()
+    let searches: Vec<str> = []
     while output.next_elem()? is .Some(item) {
         let kind = item.field("type")?.as_str()?
         if kind == "message" {
@@ -168,6 +171,16 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generatio
             result.finish = .ToolCalls
             if sdk && item.opt_str("id")?.is_some() { result.calls.push(response_function_call(item, .None)?) }
             else { read_call(mut result, item.field("call_id")?.as_str()?, item.field("name")?.as_str()?, item.field("arguments")?.as_str()?) }
+        } else if annotations_enabled {
+            let value = responses_cursor_value(item)?
+            if kind == "compaction" { result.response_text.push(responses_compaction(value, result.calls.len())) }
+            else if responses_item_call(value, false) is .Some((call, counts)) {
+                if call.provider_executed && call.name == "tool_search" { searches.push(call.id.clone()) }
+                if !counts { result.silent_calls += 1 }
+                result.calls.push(call)
+            } else if responses_item_result(value, result.calls.len(), mut searches) is .Some(item) {
+                result.provider_results.push(item)
+            }
         }
     }
     responses_metadata(mut result, root)?
@@ -243,7 +256,7 @@ priv fn responses_has_provider_call(calls: Vec<ToolCall>) -> bool {
     for call in calls { if call.provider_executed { return true } }
     false
 }
-priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderResult, stored: bool, call: Option<ToolCall>) {
+priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderResult, stored: bool, call: Option<ToolCall>, mut state: ToolEncoding) {
     if !stored {
         if result.name == "code_interpreter" {
             if call is .Some(match_call) {
@@ -251,7 +264,12 @@ priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderRes
             }
             return
         }
-        if responses_web_wire_result(result) is .Some(item) { w.value(item) }
+        if result.name == "programmatic_tool_calling" { w.value(responses_program_output(result)) }
+        else if responses_web_wire_result(result) is .Some(item) { w.value(item) }
+        else {
+            state.warnings.push(compatible_block("other", "message",
+                .Str("Results for OpenAI tool ${result.name} are not sent to the API when store is false")))
+        }
         return
     }
     w.begin_object()
@@ -261,12 +279,15 @@ priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderRes
     w.end_object()
 }
 
-priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall) fails { Error } {
-    if call.provider_executed { return }
+priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, stored: bool) fails { Error } {
+    if call.provider_executed {
+        if responses_hosted_call(call, stored) is .Some(item) { w.value(item) }
+        return
+    }
     write_response_function(mut w, call)?
 }
 
-priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool, reasoning_model: bool) -> bool fails { Error } {
+priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool, reasoning_model: bool, mut state: ToolEncoding) -> bool fails { Error } {
     if !current_response_items(message) { return false }
     let groups = response_summaries(message, stored)
     let can_reference = !reasoning_model
@@ -275,7 +296,7 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: b
     let cursor: u64 = 0
     for i in 0..(message.calls.len()+1) {
         while count < i {
-            write_response_stored_call(mut w, message.calls[count])?
+            write_response_stored_call(mut w, message.calls[count], stored)?
             count += 1
         }
         for result in message.provider_results {
@@ -284,12 +305,16 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: b
                 for call in message.calls {
                     if call.id == result.id { matching = .Some(call.clone()) }
                 }
-                write_response_stored_result(mut w, result, stored, matching)
+                write_response_stored_result(mut w, result, stored, matching, mut state)
             }
         }
         while cursor < message.response_text.len() && message.response_text[cursor].after_calls == i {
             let item = message.response_text[cursor]
             cursor += 1
+            if item.custom_kind.is_some() {
+                write_response_custom(mut w, item, stored)
+                continue
+            }
             if item.provider_item is .Some(entry) {
                 if stored && !entry.block.is_null() { w.value(entry.block) }
                 continue

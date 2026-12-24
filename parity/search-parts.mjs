@@ -14,6 +14,7 @@ const file=(fields={})=>({kind:'file',fields});
 const code=(fields={},options={})=>({kind:'code',fields,...options});
 const image=(fields={},options={})=>({kind:'image',fields,...options});
 const computer=(fields={},options={})=>({kind:'computer',fields,...options});
+const item=(fields,{added=fields,between=[]}={})=>({kind:'item',fields,added,between});
 const call=(id,name='lookup')=>({kind:'call',id,name});
 const mcpList=(fields={})=>({kind:'mcpList',fields});
 const mcpCall=(fields={})=>({kind:'mcpCall',fields});
@@ -56,6 +57,7 @@ function outputItem(block,index) {
   if(block.kind==='code') return codeFields(block.fields??{});
   if(block.kind==='image') return imageFields(block.fields??{});
   if(block.kind==='computer') return computerFields(block.fields??{});
+  if(block.kind==='item') return block.fields;
   if(block.kind==='mcpList') return mcpListFields(block.fields??{});
   if(block.kind==='mcpCall') return mcpCallFields(block.fields??{});
   if(block.kind==='mcpApproval') return mcpApprovalFields(block.fields??{});
@@ -112,6 +114,10 @@ function frames(blocks,{lateAnnotations=false,complete=true,error=null,omitDone=
       const added={type:'computer_call',id:item.id,status:item.status};
       if(item.call_id!==undefined)added.call_id=item.call_id;
       output.push({type:'response.output_item.added',output_index:index,item:added});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else if(block.kind==='item') {
+      if(block.added)output.push({type:'response.output_item.added',output_index:index,item:block.added});
+      for(const [type,fields] of block.between)output.push({type:'response.'+type,output_index:index,item_id:item.id,...fields});
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
     } else if(block.kind==='mcpList') {
       output.push({type:'response.output_item.added',output_index:index,item:{type:'mcp_list_tools',id:item.id}});
@@ -334,6 +340,7 @@ async function check(compare,provider,rows,second){
       full.push({...base,buffered:true,include:{responseBody},first:{attempts:[reply]},
         second:{attempts:[okBuffered]}});
     }
+    full.push({...base,buffered:true,store:false,first:{attempts:[reply]},second:{attempts:[okBuffered]}});
     ui.push({...base,buffered:true,noReplay:true,first:{attempts:[reply]},
       second:{attempts:[okBuffered]}});
     ui.push({...base,buffered:true,noReplay:true,store:false,first:{attempts:[reply]},
@@ -344,6 +351,7 @@ async function check(compare,provider,rows,second){
       const attempts=failed?[stream,second]:[stream];
       const item={...base,first:{attempts},second:{attempts:[second]}};
       for(const rawChunks of [false,true])full.push({...item,retry,include:{rawChunks}});
+      if(!retry)full.push({...item,retry,store:false});
       for(const sendSources of [false,true])ui.push({...item,noReplay:!retry,sendSources});
       ui.push({...item,noReplay:!retry,sendSources:false,store:false});
     }
@@ -354,4 +362,93 @@ async function check(compare,provider,rows,second){
 
 export async function testSearch(compare){
   await check(compare,'responses',searchRows(),events(frames([text('ok')])));
+}
+
+const failure={type:'error',sequence_number:1,code:'server_error',message:'failed',param:null};
+const custom=(fields={},deltas=['raw ','"text"\n'])=>{
+  const all={type:'custom_tool_call',id:'ct_1',call_id:'c1',name:'grammar',input:deltas.join(''),status:'completed',...fields};
+  return item(all,{added:{...all,input:''},between:deltas.map(delta=>['custom_tool_call_input.delta',{delta}])});
+};
+const patch=(operation,{fields={},deltas=[],done}={})=>{
+  const all={type:'apply_patch_call',id:'ap_1',call_id:'p1',status:'completed',operation,...fields};
+  return item(all,{added:{...all,status:'in_progress',operation:operation.diff==null?operation:{...operation,diff:''}},
+    between:[...deltas.map(delta=>['apply_patch_call_operation_diff.delta',{delta}]),
+      ...done==null?[]:[['apply_patch_call_operation_diff.done',{diff:done}]]]});
+};
+const create={type:'create_file',path:'a"b.txt',diff:'+line "one"\n+é\n'};
+const localShell=(action={})=>item({type:'local_shell_call',id:'ls_1',call_id:'l1',action:{type:'exec',command:['ls','-a'],...action}});
+const shell=(action={},fields={})=>item({type:'shell_call',id:'sh_1',call_id:'s1',status:'completed',action:{commands:['ls'],...action},...fields});
+const shellOutput=(fields={})=>item({type:'shell_call_output',id:'so_1',call_id:'s1',status:'completed',
+  output:[{stdout:'a',stderr:'',outcome:{type:'exit',exit_code:0}},{stdout:'',stderr:'slow',outcome:{type:'timeout'}}],...fields});
+const search=(fields={})=>item({type:'tool_search_call',id:'ts_1',execution:'server',call_id:null,status:'completed',
+  arguments:{paths:['a']},...fields});
+const searchOutput=(fields={})=>item({type:'tool_search_output',id:'to_1',execution:'server',call_id:null,status:'completed',
+  tools:[{type:'function',name:'found',parameters:{type:'object'}}],...fields});
+const program=(fields={})=>item({type:'program',id:'pg_1',call_id:'g1',code:'print("x")',fingerprint:'fp',...fields});
+const programOutput=(fields={})=>item({type:'program_output',id:'po_1',call_id:'g1',result:'x',status:'completed',...fields});
+const compaction=(fields={})=>item({type:'compaction',id:'cmp_1',encrypted_content:'secret',...fields});
+const videoMeta=(fields={})=>item({type:'video_metadata_call',id:'vm_1',call_id:'v1',execution:'server',file_id:'file_1',...fields});
+const videoMetaOutput=(fields={})=>item({type:'video_metadata_call_output',id:'vmo_1',call_id:'v1',execution:'server',
+  output:{duration_seconds:1.5,has_audio:true,height:2,width:3,source_fps:24},...fields});
+const videoRead=(fields={})=>item({type:'video_read_call',id:'vr_1',call_id:'r1',status:'completed',execution:'server',
+  file_id:'file_1',start_seconds:0,end_seconds:2,modalities:['frames','audio'],
+  frames:{fps:1,crop:{x:0,y:0,width:1,height:1},size:{width:4,height:5}},compression:0.5,...fields});
+const videoReadOutput=(fields={})=>item({type:'video_read_call_output',id:'vro_1',call_id:'r1',execution:'server',status:'completed',
+  output:{frames:[{timestamp_seconds:0,image_url:'data:x'},{timestamp_seconds:1}],audio:{start_seconds:0,audio_url:'data:y'}},...fields});
+
+function itemRows(){
+  const rows=[],add=(...blocks)=>rows.push(row(blocks));
+  // The SDK throws a plain Error for a reply with a result but no call.
+  const orphan=block=>rows.push({...row([block]),buffered:response([text('ok')])});
+  add(custom());
+  add(custom({async:true}),call('a'));
+  add(text('before'),custom({name:'lookup'},[]),text('after'));
+  add(custom({async:false},['{"city":"Rome"}']));
+  add(patch(create,{deltas:['+line "one"\n','+é\n'],done:create.diff}));
+  add(patch(create,{done:create.diff}),text('after'));
+  add(patch(create),call('a'));
+  add(patch(create,{deltas:['+line']}));
+  add(patch({type:'delete_file',path:'gone'}));
+  add(patch({...create,type:'update_file'},{fields:{status:'in_progress'},done:create.diff}));
+  add(localShell());
+  add(localShell({timeout_ms:5,user:'me',working_directory:'/tmp',env:{A:'1'}}),call('a'));
+  add(shell());
+  add(shell({timeout_ms:null,max_output_length:9}),shellOutput({max_output_length:9}),text('after'));
+  orphan(shellOutput());
+  add(shell({timeout_ms:7}),call('a'));
+  add(search());
+  add(search(),searchOutput(),text('after'));
+  add(search(),search({id:'ts_2'}),searchOutput(),searchOutput({id:'to_2',tools:[]}));
+  add(search({call_id:'k1'}),searchOutput({call_id:'k1'}));
+  add(search({execution:'client',call_id:'k2',arguments:{query:'q'}}));
+  add(search({execution:'client',call_id:null,arguments:null}),call('a'));
+  orphan(searchOutput());
+  add(program(),programOutput(),text('after'));
+  add(program(),call('a'));
+  orphan(programOutput({status:'incomplete'}));
+  add(compaction());
+  add(text('before'),compaction(),text('after'));
+  add(compaction(),call('a'));
+  add(call('a'),compaction({id:'cmp_2'}),web());
+  add(videoMeta(),videoMetaOutput(),text('after'));
+  add(videoMeta({execution:'client',file_id:null,video_id:'vid'}));
+  add(videoMeta(),videoMetaOutput({output:null}));
+  add(videoMeta(),videoMetaOutput({output:'gone'}));
+  add(videoRead(),videoReadOutput(),text('after'));
+  add(videoRead({execution:null,file_id:undefined,video_id:'vid',frames:null,compression:null}));
+  add(videoRead({execution:undefined,frames:{fps:2}}),videoReadOutput({output:{frames:null,audio:{start_seconds:1}}}));
+  add(videoRead({modalities:[]}),videoReadOutput({output:undefined}),call('a'));
+  // Cut or fail a mixed stream after every event.
+  for(const blocks of [[custom(),patch(create,{deltas:['+line'],done:create.diff})],[shell(),shellOutput(),text('ok'),compaction()],
+    [search(),searchOutput(),search({id:'ts_2',execution:'client',call_id:'k2'})],[program(),programOutput(),call('a')],
+    [localShell(),videoMeta(),videoMetaOutput(),videoRead({execution:'client'})]]){
+    const all=frames(blocks,{complete:false}),streams=[];
+    for(let i=1;i<=all.length;i++)streams.push(events(all.slice(0,i)),events([...all.slice(0,i),failure]));
+    rows.push({buffered:response(blocks),streams});
+  }
+  return rows;
+}
+
+export async function testItems(compare){
+  await check(compare,'responses',itemRows(),events(frames([text('ok')])));
 }

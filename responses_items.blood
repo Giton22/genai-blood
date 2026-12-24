@@ -1,0 +1,366 @@
+namespace genai
+
+// Responses items that finish in one frame: programs, custom tools, shells,
+// patches, tool searches, video reads and compactions.
+
+priv fn responses_item_metadata(item: std.json.Value) -> std.json.Value {
+    with_field(.Null, "openai", with_field(.Null, "itemId", .Str(json_text(item, "id"))))
+}
+
+priv fn renamed_fields(value: std.json.Value, names: Vec<(str, str)>) -> std.json.Value {
+    let out = std.json.object()
+    for (from, to) in names {
+        let field = value.get(from) ?? .Null
+        if !field.is_null() { out.push(to, field) }
+    }
+    out.finish()
+}
+
+priv fn responses_shell_input(item: std.json.Value) -> std.json.Value {
+    let action = renamed_fields(item.get("action") ?? .Null,
+        [("commands", "commands"), ("timeout_ms", "timeoutMs"), ("max_output_length", "maxOutputLength")])
+    with_field(.Null, "action", action)
+}
+
+// The SDK keeps the wire names in a reply but renames them in a stream.
+priv fn responses_local_shell_input(item: std.json.Value, streamed: bool) -> std.json.Value {
+    let action = item.get("action") ?? .Null
+    if !streamed {
+        return with_field(.Null, "action",
+            project_fields(action, ["type", "command", "timeout_ms", "user", "working_directory", "env"]))
+    }
+    with_field(.Null, "action", renamed_fields(action, [("type", "type"), ("command", "command"),
+        ("timeout_ms", "timeoutMs"), ("user", "user"), ("working_directory", "workingDirectory"), ("env", "env")]))
+}
+
+priv fn responses_patch_operation(item: std.json.Value) -> std.json.Value {
+    let operation = item.get("operation") ?? .Null
+    if json_text(operation, "type") == "delete_file" { return project_fields(operation, ["type", "path"]) }
+    project_fields(operation, ["type", "path", "diff"])
+}
+
+priv fn responses_patch_input(item: std.json.Value) -> std.json.Value {
+    let input = with_field(.Null, "callId", .Str(json_text(item, "call_id")))
+    with_field(input, "operation", responses_patch_operation(item))
+}
+
+priv fn responses_video_input(item: std.json.Value) -> std.json.Value {
+    let read = json_text(item, "type") == "video_read_call"
+    let execution = item.get("execution") ?? .Null
+    if execution.is_null() {
+        execution = .Str(if (item.get("video_id") ?? .Null).is_null() { "server" } else { "client" })
+    }
+    let out = with_field(.Null, "type", .Str(if read { "read" } else { "metadata" }))
+    out = with_field(out, "execution", execution)
+    if read { copy_json_field(mut out, item, "status") }
+    mapped_field(mut out, item, "file_id", "fileId")
+    mapped_field(mut out, item, "video_id", "videoId")
+    if !read { return out }
+    mapped_field(mut out, item, "start_seconds", "startSeconds")
+    mapped_field(mut out, item, "end_seconds", "endSeconds")
+    mapped_field(mut out, item, "modalities", "modalities")
+    let frames = item.get("frames") ?? .Null
+    if !frames.is_null() {
+        let detail = project_fields(frames, ["fps"])
+        let crop = frames.get("crop") ?? .Null
+        let size = frames.get("size") ?? .Null
+        if !crop.is_null() { detail = with_field(detail, "crop", project_fields(crop, ["x", "y", "width", "height"])) }
+        if !size.is_null() { detail = with_field(detail, "size", project_fields(size, ["width", "height"])) }
+        out = with_field(out, "frames", detail)
+    }
+    mapped_field(mut out, item, "compression", "compression")
+    out
+}
+
+priv fn responses_video_output(item: std.json.Value) -> std.json.Value {
+    let read = json_text(item, "type") == "video_read_call_output"
+    let out = with_field(.Null, "type", .Str(if read { "read" } else { "metadata" }))
+    copy_json_field(mut out, item, "execution")
+    if read { copy_json_field(mut out, item, "status") }
+    let output = item.get("output") ?? .Null
+    if output.is_null() { return if read { out } else { with_field(out, "output", .Str("")) } }
+    if output is .Str(_) { return with_field(out, "output", output) }
+    if !read {
+        return with_field(out, "output", renamed_fields(output, [("duration_seconds", "durationSeconds"),
+            ("width", "width"), ("height", "height"), ("has_audio", "hasAudio"), ("source_fps", "sourceFps")]))
+    }
+    let detail = std.json.object().finish()
+    let frames = output.get("frames") ?? .Null
+    if !frames.is_null() {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..frames.len() {
+            rows.push(renamed_fields(frames.at(i) ?? .Null, [("timestamp_seconds", "timestampSeconds"), ("image_url", "imageUrl")]))
+        }
+        detail = with_field(detail, "frames", .List(rows.items))
+    }
+    let audio = output.get("audio") ?? .Null
+    if !audio.is_null() {
+        detail = with_field(detail, "audio", renamed_fields(audio, [("start_seconds", "startSeconds"), ("audio_url", "audioUrl")]))
+    }
+    with_field(out, "output", detail)
+}
+
+priv fn responses_shell_output(item: std.json.Value) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    let output = item.get("output") ?? .Null
+    for i in 0..output.len() {
+        let row = output.at(i) ?? .Null
+        let outcome = renamed_fields(row.get("outcome") ?? .Null, [("type", "type"), ("exit_code", "exitCode")])
+        rows.push(with_field(project_fields(row, ["stdout", "stderr"]), "outcome", outcome))
+    }
+    let out = renamed_fields(item, [("max_output_length", "maxOutputLength")])
+    with_field(out, "output", .List(rows.items))
+}
+
+// A hosted search names its call only in a reply. In a stream it is known by
+// its item ID, and its input carries no call ID.
+priv fn responses_search_input(item: std.json.Value, streamed: bool, call_id: str) -> std.json.Value {
+    let input = project_fields(item, ["arguments"])
+    let id = item.get("call_id") ?? .Null
+    if streamed { id = if json_text(item, "execution") == "server" { .Null } else { .Str(call_id.clone()) } }
+    with_field(input, "call_id", id)
+}
+
+/// Read a finished call. The second value is false for shell calls, which do
+/// not change the finish reason.
+priv fn responses_item_call(item: std.json.Value, streamed: bool) -> Option<(ToolCall, bool)> {
+    let id = json_text(item, "call_id")
+    let hosted = json_text(item, "execution") == "server"
+    let counts = true
+    let metadata = responses_item_metadata(item)
+    let (name, input) = match json_text(item, "type") {
+        "program" => {
+            hosted = true
+            ("programmatic_tool_calling", project_fields(item, ["code", "fingerprint"]))
+        },
+        "custom_tool_call" => {
+            let flag = item.get("async") ?? .Null
+            if !flag.is_null() {
+                metadata = with_field(.Null, "openai", with_field(metadata.get("openai") ?? .Null, "async", flag))
+            }
+            (json_text(item, "name"), item.get("input") ?? .Null)
+        },
+        "local_shell_call" => {
+            counts = false
+            ("local_shell", responses_local_shell_input(item, streamed))
+        },
+        "shell_call" => {
+            counts = false
+            ("shell", responses_shell_input(item))
+        },
+        "apply_patch_call" => ("apply_patch", responses_patch_input(item)),
+        "tool_search_call" => {
+            if id.is_empty() || (streamed && hosted) { id = json_text(item, "id") }
+            ("tool_search", responses_search_input(item, streamed, id))
+        },
+        "video_metadata_call" => ("video_read", responses_video_input(item)),
+        "video_read_call" => {
+            let checked = responses_video_input(item)
+            hosted = json_text(checked, "execution") == "server"
+            ("video_read", checked)
+        },
+        _ => return .None,
+    }
+    .Some((ToolCall { id, name, arguments: input.encode(), provider_executed: hosted,
+        input_streamed: false, provider_metadata: metadata }, counts))
+}
+
+/// Read a finished result. Searches without a call ID answer the oldest
+/// hosted search that is still waiting.
+priv fn responses_item_result(item: std.json.Value, after_calls: u64, mut searches: Vec<str>) -> Option<ProviderResult> {
+    let id = json_text(item, "call_id")
+    let metadata = responses_item_metadata(item)
+    let (name, value) = match json_text(item, "type") {
+        "program_output" => ("programmatic_tool_calling", project_fields(item, ["result", "status"])),
+        "shell_call_output" => {
+            metadata = .Null
+            ("shell", responses_shell_output(item))
+        },
+        "tool_search_output" => {
+            if (item.get("call_id") ?? .Null).is_null() {
+                id = searches.remove(0) ?? json_text(item, "id")
+            }
+            ("tool_search", project_fields(item, ["tools"]))
+        },
+        "video_metadata_call_output" | "video_read_call_output" => ("video_read", responses_video_output(item)),
+        _ => return .None,
+    }
+    .Some(ProviderResult { after_calls, id, name, provider_metadata: metadata, value })
+}
+
+priv fn responses_compaction(item: std.json.Value, after_calls: u64) -> ResponseText {
+    let detail = with_field(.Null, "type", .Str("compaction"))
+    detail = with_field(detail, "itemId", .Str(json_text(item, "id")))
+    copy_json_as(mut detail, item, "encrypted_content", "encryptedContent")
+    ResponseText { custom_kind: .Some("openai.compaction"), after_calls, text: "",
+        provider_metadata: with_field(.Null, "openai", detail) }
+}
+
+// A program can always be resent. Other hosted calls need a stored item.
+priv fn responses_hosted_reference(metadata: std.json.Value) -> Option<std.json.Value> {
+    let id = (metadata.get("openai") ?? .Null).get("itemId") ?? .Null
+    if id.as_str().is_none() { return .None }
+    .Some(compatible_block("item_reference", "id", id))
+}
+
+priv fn responses_hosted_call(call: ToolCall, stored: bool) -> Option<std.json.Value> {
+    let reference = responses_hosted_reference(call.provider_metadata)
+    if stored || call.name != "programmatic_tool_calling" { return if stored { reference } else { .None } }
+    let item = with_field(.Null, "type", .Str("program"))
+    let saved: std.json.Value = if reference is .Some(value) { value.get("id") ?? .Null } else { .Str(call.id.clone()) }
+    item = with_field(with_field(item, "id", saved), "call_id", .Str(call.id.clone()))
+    let input = std.json.Value.parse(call.arguments) ?? .Null
+    for key in ["code", "fingerprint"] { copy_json_field(mut item, input, key) }
+    .Some(item)
+}
+
+priv fn responses_program_output(result: ProviderResult) -> std.json.Value {
+    let item = with_field(.Null, "type", .Str("program_output"))
+    let saved = (result.provider_metadata.get("openai") ?? .Null).get("itemId") ?? .Null
+    item = with_field(item, "id", if saved.is_null() { .Str(result.id.clone()) } else { saved })
+    item = with_field(item, "call_id", .Str(result.id.clone()))
+    for key in ["result", "status"] { copy_json_field(mut item, result.value, key) }
+    item
+}
+
+priv fn custom_content_part(kind: str, metadata: std.json.Value, field: str) -> std.json.Value {
+    let part = with_field(.Null, "type", .Str("custom"))
+    part = with_field(part, "kind", .Str(kind.clone()))
+    if metadata.is_null() { part } else { with_field(part, field, metadata) }
+}
+
+priv fn write_response_custom(mut w: std.json.Writer, item: ResponseText, stored: bool) {
+    if item.custom_kind != .Some("openai.compaction") { return }
+    let detail = item.provider_metadata.get("openai") ?? .Null
+    let id = (detail.get("itemId") ?? .Null).as_str()
+    let .Some(name) = id else { return }
+    w.begin_object()
+    w.field_str("type", if stored { "item_reference" } else { "compaction" })
+    w.field_str("id", name)
+    if !stored { w.field("encrypted_content", detail.get("encryptedContent") ?? .Null) }
+    w.end_object()
+}
+
+priv struct ResponsesPatch { index: u64, id: str, has_diff: bool = false, ended: bool = false }
+
+priv fn response_item_delta(mut stream: Stream, id: str, delta: str) {
+    emit_provider_part(mut stream, v4_delta("tool-input-delta", id, delta))
+}
+
+priv fn response_item_start(mut stream: Stream, index: u64, call: ToolCall) {
+    stream.pending.push(PendingCall { index, call: call.clone() })
+    let part = with_field(v4_boundary("tool-input-start", call.id), "toolName", .Str(call.name.clone()))
+    if call.provider_executed { part = with_field(part, "providerExecuted", .Bool(true)) }
+    if stream.agent_start.is_some() || (stream.previews.agent && !has_tool(stream.input_tools, call.name)) {
+        decorate_input_start(mut part, stream.input_tools, call.name)
+    }
+    emit_provider_part(mut stream, move part)
+}
+
+/// Returns false for items that stay silent until they finish.
+priv fn response_item_added(mut stream: Stream, item: std.json.Value, index: u64) -> bool {
+    let id = json_text(item, "call_id")
+    match json_text(item, "type") {
+        "custom_tool_call" => {
+            fragment(mut stream, index, id, json_text(item, "name"), "")
+            for start in mut stream.fragments { if start.index == index { start.text = true } }
+            if (item.get("async") ?? .Null).as_bool() is .Some(flag) {
+                for entry in mut stream.pending { if entry.index == index { entry.async_call = .Some(flag) } }
+            }
+        },
+        "apply_patch_call" => {
+            response_item_start(mut stream, index, ToolCall { id: id.clone(), name: "apply_patch", arguments: "" })
+            let operation = item.get("operation") ?? .Null
+            let kind = json_text(operation, "type")
+            if kind == "delete_file" {
+                response_item_delta(mut stream, id, responses_patch_input(item).encode())
+                emit_provider_part(mut stream, v4_boundary("tool-input-end", id))
+            } else {
+                let path = escape_json_delta(json_text(operation, "path"))
+                response_item_delta(mut stream, id, "{\"callId\":\"${escape_json_delta(id)}\",\"operation\":{\"type\":\"$kind\",\"path\":\"$path\",\"diff\":\"")
+            }
+            stream.patches.push(ResponsesPatch { index, id, has_diff: kind == "delete_file", ended: kind == "delete_file" })
+        },
+        "tool_search_call" => {
+            stream.searches.push(index)
+            if json_text(item, "execution") != "server" { return false }
+            response_item_start(mut stream, index, ToolCall { id: json_text(item, "id"), name: "tool_search",
+                arguments: "", provider_executed: true })
+        },
+        "mcp_call" | "mcp_list_tools" | "mcp_approval_request" | "tool_search_output" | "program" | "program_output" |
+        "local_shell_call" | "shell_call" | "shell_call_output" | "compaction" | "video_metadata_call" |
+        "video_metadata_call_output" | "video_read_call" | "video_read_call_output" => return false,
+        _ => {},
+    }
+    true
+}
+
+priv fn response_patch_diff(mut stream: Stream, index: u64, diff: str, finished: bool) {
+    let found: Option<u64> = .None
+    for i in 0..stream.patches.len() { if stream.patches[i].index == index { found = .Some(i) } }
+    let .Some(at) = found else { return }
+    let id = stream.patches[at].id.clone()
+    if !finished {
+        response_item_delta(mut stream, id, escape_json_delta(diff))
+        stream.patches[at].has_diff = true
+        return
+    }
+    if stream.patches[at].ended { return }
+    if !stream.patches[at].has_diff { response_item_delta(mut stream, id, escape_json_delta(diff)) }
+    response_item_delta(mut stream, id, "\"}}")
+    emit_provider_part(mut stream, v4_boundary("tool-input-end", id))
+    stream.patches[at].has_diff = true
+    stream.patches[at].ended = true
+}
+
+priv fn response_item_done(mut stream: Stream, item: std.json.Value, index: u64) {
+    let kind = json_text(item, "type")
+    if kind == "compaction" {
+        stream.emitted = true
+        queue_part(mut stream, .Custom(responses_compaction(item, stream.result.calls.len())))
+        return
+    }
+    if responses_item_result(item, stream.result.calls.len(), mut stream.hosted_searches) is .Some(result) {
+        let call = pending_call_by_id(stream, result.id)
+        let known = call.is_some()
+        stream.emitted = true
+        emit_provider_part(mut stream, responses_stream_result_part(result, call ?? ToolCall { id: "", name: "", arguments: "{}" }, known))
+        stream.result.provider_results.push(result)
+        return
+    }
+    let .Some((call, counts)) = responses_item_call(item, true) else { return }
+    match kind {
+        "custom_tool_call" => {
+            call.input_streamed = true
+            let detail = call.provider_metadata.get("openai") ?? .Null
+            if detail.get_view("async").is_none() {
+                for entry in stream.pending {
+                    if entry.index == index && entry.async_call is .Some(flag) {
+                        call.provider_metadata = with_field(.Null, "openai", with_field(detail, "async", .Bool(flag)))
+                    }
+                }
+            }
+        },
+        "apply_patch_call" => {
+            let operation = item.get("operation") ?? .Null
+            if json_text(operation, "type") != "delete_file" { response_patch_diff(mut stream, index, json_text(operation, "diff"), true) }
+            let started = false
+            for patch in stream.patches { if patch.index == index { started = true } }
+            if !started || json_text(item, "status") != "completed" { return }
+        },
+        "tool_search_call" => {
+            if !stream.searches.contains(index) { return }
+            call.input_streamed = true
+            if call.provider_executed { stream.hosted_searches.push(call.id.clone()) }
+            else { response_item_start(mut stream, index, call) }
+        },
+        "video_metadata_call" | "video_read_call" => {
+            response_item_start(mut stream, index, call)
+            response_item_delta(mut stream, call.id, call.arguments)
+            call.input_streamed = true
+        },
+        _ => {},
+    }
+    if !counts { stream.result.silent_calls += 1 }
+    record_provider_call(mut stream, index, call)
+}

@@ -82,7 +82,7 @@ priv fn Stream.response_provider_start(mut stream: Stream, call: ToolCall) {
 }
 
 // Record a call that arrives complete, without any streamed input.
-priv fn Stream.provider_call(mut stream: Stream, index: u64, call: ToolCall) {
+priv fn record_provider_call(mut stream: Stream, index: u64, call: ToolCall) {
     stream.pending.push(PendingCall { index, call: call.clone() })
     stream.result.calls.push(call.clone())
     stream.emitted = true
@@ -221,14 +221,14 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
             if stream.approval_call_ids.lookup(key) is .Some(mapped) { call_id = mapped.clone() }
         }
         let call = responses_mcp_call(value, call_id)
-        stream.provider_call(output_index, call)
+        record_provider_call(mut stream, output_index, call)
         let result = responses_mcp_call_result(value, call_id, stream.result.calls.len())
         emit_provider_part(mut stream, responses_stream_result_part(result, call, true))
         stream.result.provider_results.push(result)
     } else if kind == "mcp_approval_request" {
         let approval_id = responses_mcp_approval_id(value)
         let call_id = responses_approval_call_id(stream.result, value)
-        stream.provider_call(output_index, responses_mcp_call(value, call_id))
+        record_provider_call(mut stream, output_index, responses_mcp_call(value, call_id))
         stream.result.provider_approval_requests.push(ProviderApprovalRequest {
             after_calls: stream.result.calls.len(), approval_id: approval_id.clone(), call_id: call_id.clone() })
         stream.approval_call_ids.insert(approval_id, call_id)
@@ -264,7 +264,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
         stream.result.provider_results.push(result)
         if responses_file_results(value) { stream.has_file_search_results = true }
         responses_file_sources(value, mut stream.retrieved_file_ids, mut stream.result.sources)
-    }
+    } else { response_item_done(mut stream, value, output_index) }
 }
 
 priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str needs { Observer } fails { std.json.Bad, Error } {
@@ -287,9 +287,10 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
             let item = root.field("item")?
             let item_type = item.str_or("type", "")?
             if stream.sdk {
-                // An MCP item accepts the call but adds no output until it
-                // completes, so a failure before then can still be retried.
-                if item_type.starts_with("mcp_") {
+                // A silent item accepts the request but adds no output until it
+                // finishes, so a failure before then can still be retried.
+                let index = root.opt_u64("output_index")? ?? 0
+                if !response_item_added(mut stream, responses_cursor_value(item)?, index) {
                     stream.response_released = true
                     stream.check_early_error = false
                 } else { stream.emitted = true }
@@ -389,6 +390,18 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
         },
         "response.function_call_arguments.delta" => {
             fragment(mut stream, root.field("output_index")?.as_u64()?, "", "", root.field("delta")?.as_str()?)
+            ""
+        },
+        "response.custom_tool_call_input.delta" => {
+            if stream.sdk { fragment(mut stream, root.field("output_index")?.as_u64()?, "", "", root.field("delta")?.as_str()?) }
+            ""
+        },
+        "response.apply_patch_call_operation_diff.delta" => {
+            if stream.sdk { response_patch_diff(mut stream, root.field("output_index")?.as_u64()?, root.field("delta")?.as_str()?, false) }
+            ""
+        },
+        "response.apply_patch_call_operation_diff.done" => {
+            if stream.sdk { response_patch_diff(mut stream, root.field("output_index")?.as_u64()?, root.field("diff")?.as_str()?, true) }
             ""
         },
         "response.output_text.delta" => root.field("delta")?.as_str()?,
@@ -814,6 +827,8 @@ priv struct PendingCall {
 priv struct Fragment {
     index: u64, delta: str, metadata: std.json.Value = .Null, complete: bool = false,
     id: str = "", name: str = "", explicit_delta: bool = false,
+    /// The input is plain text rather than JSON.
+    text: bool = false,
 }
 
 priv fn fragment(mut stream: Stream, index: u64, id: str, name: str, args: str) {
