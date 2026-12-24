@@ -1,4 +1,5 @@
 import * as ai from 'ai';
+import { EXPERIMENTAL_EMBEDDING_MODEL_MAX_INPUT_BYTES_PER_CALL as modelBytes } from '@ai-sdk/provider-utils';
 
 const registryMethods = ['languageModel', 'embeddingModel', 'imageModel', 'transcriptionModel', 'speechModel',
   'rerankingModel', 'videoModel', 'decisionModel', 'extractionModel', 'files', 'skills'];
@@ -204,5 +205,150 @@ export async function testProviderGaps(compare, compareAsync) {
     else globalThis.AI_SDK_DEFAULT_PROVIDER = originalDefault;
     if (previousWarn === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = previousWarn;
+  }
+  await testWrapperGaps(compareAsync);
+}
+
+const wrapFields = {
+  languageModel: ['supportedUrls'],
+  embeddingModel: ['maxEmbeddingsPerCall', 'supportsParallelCalls', 'maxInputBytesPerCall'],
+  imageModel: ['maxImagesPerCall', 'supportsFileInputs', 'supportsMaskInputs'],
+};
+const wrapMethods = ['languageModel', 'embeddingModel', 'imageModel', 'transcriptionModel', 'speechModel',
+  'rerankingModel', 'videoModel', 'decisionModel', 'evaluationModel', 'extractionModel', 'files', 'skills'];
+const wrapBase = {
+  languageModel: { supportedUrls: { 'image/*': [] } },
+  imageModel: { maxImagesPerCall: 4, supportsFileInputs: true, supportsMaskInputs: false },
+  embeddingModel: { maxEmbeddingsPerCall: 8, supportsParallelCalls: true, maxInputBytesPerCall: 123 },
+};
+
+function wrapMetadata(model, method) {
+  const values = {};
+  for (const key of wrapFields[method] ?? []) values[key] = model[key === 'maxInputBytesPerCall' ? modelBytes : key];
+  return values;
+}
+
+function wrapChanges(changes) {
+  return changes.map(change => ({
+    specificationVersion: 'v4',
+    ...(Object.hasOwn(change, 'providerOverride')
+      ? { overrideProvider: () => change.providerOverride }
+      : { overrideProvider: ({ model }) => model.provider + '+' }),
+    ...(Object.hasOwn(change, 'modelOverride')
+      ? { overrideModelId: () => change.modelOverride }
+      : { overrideModelId: ({ model }) => model.modelId + '!' }),
+    ...Object.fromEntries(Object.entries(change)
+      .filter(([key]) => key !== 'providerOverride' && key !== 'modelOverride')
+      .map(([key, value]) => ['override' + key[0].toUpperCase() + key.slice(1), () => value ?? undefined])),
+    transformParams: ({ model, params }) => ({
+      provider: model.provider, model: model.modelId, capabilities: wrapMetadata(model, changeMethod), params,
+    }),
+  }));
+}
+let changeMethod = 'languageModel';
+
+async function runWrapperGap(input) {
+  const { mode, method, version, op, initial = {}, explicit = false } = input;
+  changeMethod = method;
+  const changes = input.changes ?? [];
+  const languageChanges = input.languageChanges === undefined ? changes : input.languageChanges;
+  const imageChanges = input.imageChanges === undefined ? changes : input.imageChanges;
+  const invoke = op === 'stream' ? 'doStream' : op === 'embed' ? 'doEmbed' : 'doGenerate';
+  const model = {
+    specificationVersion: version, provider: 'raw', modelId: 'original', ...initial,
+    [modelBytes]: initial.maxInputBytesPerCall,
+    [invoke]: async params => params, doDecide() {}, doExtract() {},
+  };
+  const provider = { specificationVersion: version,
+    ...Object.fromEntries(wrapMethods.map(key => [key, () => model])) };
+  const resolveMiddleware = value => value === null ? null : wrapChanges(value);
+  const language = resolveMiddleware(languageChanges);
+  const image = resolveMiddleware(imageChanges);
+  let wrapped;
+  if (mode === 'direct') {
+    const familyMiddleware = method === 'imageModel' ? imageChanges
+      : method === 'languageModel' ? languageChanges : changes;
+    const middleware = resolveMiddleware(familyMiddleware) ?? [];
+    const wrapper = method === 'imageModel' ? ai.wrapImageModel
+      : method === 'embeddingModel' ? ai.wrapEmbeddingModel : ai.wrapLanguageModel;
+    wrapped = wrapper({ model, middleware, ...(explicit ? { providerId: 'fixed', modelId: 'fixed-id' } : {}) });
+  } else if (mode === 'provider') {
+    wrapped = ai.wrapProvider({
+      provider,
+      languageModelMiddleware: language ?? [],
+      imageModelMiddleware: image,
+    })[method]?.('alias');
+  } else {
+    const registry = ai[mode]({ work: provider }, {
+      languageModelMiddleware: language,
+      imageModelMiddleware: image,
+    });
+    const id = method === 'files' || method === 'skills' ? 'work' : 'work:alias';
+    wrapped = registry[method](id);
+  }
+  if (!wrapped) return null;
+  return [wrapped.provider, wrapped.modelId, wrapMetadata(wrapped, method),
+    version === 'v4' && wrapFields[method] ? await wrapped[invoke]({}) : null];
+}
+
+async function testWrapperGaps(compareAsync) {
+  const cases = [];
+  const methodOps = [['languageModel', 'text'], ['languageModel', 'stream'], ['imageModel', 'image'],
+    ['embeddingModel', 'embed']];
+  const overrideChanges = [
+    [],
+    [{}],
+    [{ providerOverride: '' }],
+    [{ modelOverride: '' }],
+    [{ providerOverride: 'p', modelOverride: 'm' }],
+    [{ providerOverride: null, modelOverride: null }],
+    [{ providerOverride: null }],
+    [{ modelOverride: null }],
+    [{ providerOverride: 'outer' }, { providerOverride: null }],
+    [{ providerOverride: null }, { providerOverride: 'inner' }],
+    [{ modelOverride: 'outer' }, { modelOverride: null }],
+    [{ modelOverride: null }, { modelOverride: 'inner' }],
+    [{ providerOverride: 'outer' }, { modelOverride: 'inner' }],
+    [{ providerOverride: 'outer', maxImagesPerCall: 2 }, { providerOverride: 'inner', maxImagesPerCall: 3 }],
+    [{ modelOverride: 'outer', maxEmbeddingsPerCall: 2, supportsParallelCalls: false },
+      { modelOverride: 'inner', maxEmbeddingsPerCall: 3, supportsParallelCalls: true }],
+    [{ providerOverride: 'a', modelOverride: 'b' }, { providerOverride: '', modelOverride: '' }],
+  ];
+  for (const [method, op] of methodOps) {
+    for (const initial of [wrapBase[method], {}]) {
+      for (const changes of overrideChanges) {
+        for (const mode of ['direct', 'provider', 'createProviderRegistry', 'experimental_createProviderRegistry']) {
+          const explicitList = mode === 'direct' ? [false, true] : [false];
+          for (const explicit of explicitList) {
+            cases.push({ mode, method, version: 'v4', op, initial, changes, explicit });
+          }
+        }
+      }
+    }
+  }
+  // Selective language/image middleware and null vs missing options.
+  const selective = [
+    { changes: [{ maxImagesPerCall: 2, maxEmbeddingsPerCall: 2 }], languageChanges: null, imageChanges: [{ maxImagesPerCall: 2 }] },
+    { changes: [{ maxImagesPerCall: 2, maxEmbeddingsPerCall: 2 }], languageChanges: [{ supportedUrls: { 'video/*': [] } }], imageChanges: null },
+    { changes: [{ maxImagesPerCall: 2, maxEmbeddingsPerCall: 2 }], languageChanges: [], imageChanges: [] },
+    { changes: [{ maxImagesPerCall: 2 }], languageChanges: [{ supportedUrls: { 'video/*': [] } }, { supportedUrls: { 'audio/*': [] } }],
+      imageChanges: [{ maxImagesPerCall: 1 }, { maxImagesPerCall: 2 }] },
+    { changes: [{ maxImagesPerCall: 2 }], languageChanges: [{ providerOverride: 'lang', modelOverride: 'l', supportedUrls: { 'video/*': [] } }],
+      imageChanges: [{ providerOverride: 'img', modelOverride: 'i', maxImagesPerCall: 3 }] },
+  ];
+  for (const [method, op] of methodOps) {
+    for (const extra of selective) {
+      for (const mode of ['provider', 'createProviderRegistry', 'experimental_createProviderRegistry']) {
+        cases.push({ mode, method, version: 'v4', op, initial: wrapBase[method], explicit: false, ...extra });
+      }
+    }
+  }
+  const old = globalThis.AI_SDK_LOG_WARNINGS;
+  try {
+    globalThis.AI_SDK_LOG_WARNINGS = false;
+    await compareAsync('registry-wrap', cases, runWrapperGap);
+  } finally {
+    if (old === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
+    else globalThis.AI_SDK_LOG_WARNINGS = old;
   }
 }

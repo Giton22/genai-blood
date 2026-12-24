@@ -66,6 +66,43 @@ priv fn display_override(ctx: genai.ModelContext) -> std.json.Value {
     output.finish()
 }
 
+priv fn display_provider_only(ctx: genai.ModelContext) -> std.json.Value {
+    let output = std.json.object()
+    output.push("provider", .Str("${ctx.provider}+"))
+    output.finish()
+}
+
+priv fn display_model_only(ctx: genai.ModelContext) -> std.json.Value {
+    let output = std.json.object()
+    output.push("modelId", .Str("${ctx.model}!"))
+    output.finish()
+}
+
+priv fn wrap_layers(changes: std.json.Value) -> Vec<genai.ModelHook> {
+    let layers: Vec<genai.ModelHook> = []
+    for i in 0..changes.len() {
+        let change = changes.at(i) ?? .Null
+        let has_provider = change.get_view("providerOverride").is_some()
+        let has_model = change.get_view("modelOverride").is_some()
+        let describe: Option<fn(genai.ModelContext) -> std.json.Value> = .Some(display_override)
+        if has_provider && has_model { describe = .None }
+        else if has_provider { describe = .Some(display_model_only) }
+        else if has_model { describe = .Some(display_provider_only) }
+        let provider_text: Option<str> = .None
+        if change.get_view("providerOverride") is .Some(value) {
+            if value.as_str() is .Some(text) { provider_text = .Some(text.clone()) }
+        }
+        let model_text: Option<str> = .None
+        if change.get_view("modelOverride") is .Some(value) {
+            if value.as_str() is .Some(text) { model_text = .Some(text.clone()) }
+        }
+        let hook = genai.ModelHook { capabilities: change, describe, transform: .Some(snapshot_model),
+            provider: provider_text, model: model_text }
+        layers.push(move hook)
+    }
+    layers
+}
+
 priv fn snapshot_model(ctx: genai.ModelContext, params: std.json.Value) -> Result<std.json.Value,genai.Error> {
     let output = std.json.object()
     output.push("provider", .Str(ctx.provider.clone()))
@@ -81,18 +118,20 @@ priv fn test_registry_wrap(input: std.json.Value) -> str fails { genai.Error } {
     let mode = registry_field(input, "mode")
     let op = registry_field(input, "op")
     let version = registry_field(input, "version")
-    let layers: Vec<genai.ModelHook> = []
     let changes = input.get("changes") ?? .Null
-    for i in 0..changes.len() {
-        layers.push(genai.ModelHook { capabilities: changes.at(i) ?? .Null,
-            describe: .Some(display_override), transform: .Some(snapshot_model) })
-    }
+    let language_changes = input.get("languageChanges") ?? changes
+    let image_changes = input.get("imageChanges") ?? changes
+    let language_layers = wrap_layers(language_changes)
+    let image_layers = wrap_layers(image_changes)
+    let layers = if family == .Image { image_layers.clone() }
+        else if family == .Language { language_layers.clone() }
+        else { wrap_layers(changes) }
     let resource = family == .Files || family == .Skills
     let alias = if resource { "" } else { "alias" }
     let endpoint = genai.Endpoint { provider: "raw", model: "original" }
     let entry = genai.ProviderEntry { version: version.clone(), provider: "primary", aliases: [
         genai.ModelAlias { family, id: alias.clone(), endpoint: endpoint.clone() }] }
-    let middleware = genai.ProviderMiddleware { language: layers.clone(), image: layers.clone() }
+    let middleware = genai.ProviderMiddleware { language: language_layers, image: image_layers }
     let model = genai.WrappedModel { endpoint: endpoint.clone(), middleware: layers.clone(), family: .Some(family) }
     if mode == "provider" {
         let .Some(selected) = middleware.select(entry, family, alias) else { return "null" }
