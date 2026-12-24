@@ -459,6 +459,7 @@ await (await import('./agent-parts.mjs')).testEventShapes(compareAsync);
 await (await import('./agent-parts.mjs')).testResponsesFailures(compareAsync);
 await (await import('./agent-parts.mjs')).testResponsesMetadata(compareAsync);
 await (await import('./agent-parts.mjs')).testMixedEvents(compareAsync);
+await (await import('./agent-parts.mjs')).testChatContent(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testResponsesAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testFinishGuards(compareAsync);

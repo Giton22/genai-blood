@@ -34,6 +34,12 @@ async function capture(input){
   }
 }
 
+function contentSummary(trace,steps){
+  for(const {text,reasoningText,finishReason,rawFinishReason,usage} of steps){
+    trace.push(['step',{text,reasoningText,finishReason,rawFinishReason,usage}]);
+  }
+}
+
 async function run(input,delays,source){
   const trace=['parts'];
   const wait=completionGate(input.releaseAfter);
@@ -71,6 +77,7 @@ async function run(input,delays,source){
     for(const {request,response:{messages,...response},providerMetadata} of result.steps){
       trace.push(['metadata',{request,response,providerMetadata}]);
     }
+    if(input.inspectContent)contentSummary(trace,result.steps);
     for(const step of result.steps)trace.push(['messages',step.response.messages]);
     for(const step of result.steps)trace.push(['timing',step.performance]);
     return trace;
@@ -78,6 +85,7 @@ async function run(input,delays,source){
   const result=await agent.stream({prompt:'Hi'});
   for await(const part of result.fullStream)trace.push(['part',part]);
   if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
+    if(input.inspectContent)contentSummary(trace,await result.steps);
     for(const step of await result.steps)trace.push(['messages',step.response.messages]);
     if(input.include)for(const step of await result.steps)trace.push(['request',step.request]);
   }
@@ -112,9 +120,9 @@ function project([,...trace]){
     }
     if(kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
-    if(event.id?.startsWith('aitxt-')&&event.type.startsWith('text-')){
+    if(event.id?.startsWith('aitxt-')&&/^(text|reasoning)-/.test(event.type)){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);
-      if(event.type==='text-start'){
+      if(event.type.endsWith('-start')){
         assert.ok(!textIds.has(event.id));
         textIds.set(event.id,'random-'+textIds.size);
       }
@@ -170,6 +178,43 @@ export async function testAgentParts(compare){
     }
   }
   await compare('agent-parts',cases,capture,project);
+}
+
+export async function testChatContent(compare){
+  const thought={type:'thinking',thinking:[{type:'text',text:'why'},null,{type:'image'},{type:'text',text:'?'}]};
+  const a={type:'text',text:'a'},b={type:'text',text:'b'};
+  for(const provider of ['chat','compatible']){
+    const cases=[],id=ids[provider];
+    const messages=[{content:'hello'},{content:''},{refusal:'denied'},{content:'part',refusal:'no'},
+      {content:null,refusal:'no'},{content:'empty',refusal:''},
+      ...(provider==='chat'?[{audio:{transcript:'speech'}},{content:'',audio:{transcript:'speech'},refusal:'no'},
+        {content:'written',audio:{transcript:'ignore'}}]:[
+        {content:[a,b]},{reasoning_content:'first',reasoning:'fallback',content:'visible'},
+        {reasoning:'why',content:'there'},{reasoning_content:'',reasoning:'ignored',content:'text'},
+        {reasoning:'only'},{content:[a,thought,b],refusal:'no'},
+        {content:[thought,a,thought,b],reasoning:'start'},
+        {content:[{type:'text',text:4},a,{type:'other'},b],refusal:false},
+        {content:[a,thought],refusal:{text:'unused'}}])];
+    for(const message of messages){
+      for(const finish_reason of ['stop','length','content_filter','other']){
+        const row=buffered(provider,['ok']);
+        const body=JSON.parse(row.body);
+        body.choices=[{index:0,message,finish_reason}];
+        row.body=JSON.stringify(body);
+        const add=(attempt,buffered,include)=>cases.push({provider,id,buffered,include,inspectContent:true,
+          first:{attempts:[attempt]},second:{attempts:[]}});
+        add(row,true,{responseBody:true});
+        add(row,true,{responseBody:false});
+        if(message.audio)continue;
+        for(const rawChunks of [false,true]){
+          add(events([{choices:[{index:0,delta:message,finish_reason}]},{choices:[],usage:body.usage}]),false,{rawChunks});
+          add(events([{choices:[{index:0,delta:{content:'before'}}]},{choices:[{index:0,delta:message}]},
+            {choices:[{index:0,delta:{content:'after'},finish_reason}],usage:body.usage}]),false,{rawChunks});
+        }
+      }
+    }
+    for(let i=0;i<cases.length;i+=100)await compare('agent-parts',cases.slice(i,i+100),capture,project);
+  }
 }
 
 export async function testMixedEvents(compare){

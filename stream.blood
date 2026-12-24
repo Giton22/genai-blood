@@ -292,6 +292,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             stream.flush_deferred()?
             if missing_finish {
+                stream.reason_end(.Null)?
                 stream.close_text()?
                 // The compatible adapter closes pending calls before its
                 // missing-finish error. Provider error frames arrive earlier.
@@ -366,9 +367,10 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         // and Responses only close it on the provider's end frame or replay.
         let close = !stream.sdk || format == .Chat || format == .Gemini ||
             (!stream.response_failed && stream.result.stream_error.is_none() && !(previews.agent_parts && stream.result.interrupted))
-        if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini)) { stream.close_text()? }
+        let compatible = stream.event_provider is .Some(.Compatible { .. })
+        if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini) || compatible) { stream.close_text()? }
         if !close && stream.text_open && previews.agent { stream.remember_text() }
-        if close && format == .Gemini { stream.reason_end(.Null)? }
+        if close && (format == .Gemini || compatible) { stream.reason_end(.Null)? }
         if !stream.extracted_reasoning.is_empty() {
             stream.result.reasoning = .Some(move stream.extracted_reasoning)
             stream.extracted_reasoning = ""
@@ -529,7 +531,6 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     let first_source = stream.result.sources.len()
     let deferred_before = stream.deferred.len()
     let message_open = stream.message_started
-    let already_buffering = stream.replayable && !stream.pending.is_empty()
     stream.boundary = .None
     let delta: str = try { decode_event(mut stream, data,error_field)? } catch {
         Error.StreamFailed => {
@@ -592,12 +593,6 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     if !delta.is_empty() || stream.boundary != .None || !stream.fragments.is_empty() || stream.result.sources.len() > first_source {
         stream.begin_step()?
     }
-    if stream.sdk && stream.format == .Chat && !delta.is_empty() {
-        stream.emitted = true
-        if already_buffering { stream.deferred.push(.Text(move delta)) }
-        else { stream.accept_text(move delta)? }
-        delta = ""
-    }
     if stream.sdk && !stream.pending.is_empty() { stream.emitted = true }
     let defer_parts = stream.replayable && !stream.pending.is_empty()
     if stream.input_closed {
@@ -641,6 +636,7 @@ priv enum DeferredPart {
     ReasonStart { id: str, metadata: std.json.Value },
     ReasonDelta { text: str, metadata: std.json.Value },
     ReasonEnd { metadata: std.json.Value },
+    ChatSegment { text: str, reasoning: bool },
     GoogleText { text: str, signature: Option<str>, thought: bool }, GoogleEnd,
     InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str> }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
@@ -660,6 +656,17 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
             .ReasonStart { id, metadata } => stream.reason_start(id, metadata)?,
             .ReasonDelta { text, metadata } => stream.reason_delta(text, metadata)?,
             .ReasonEnd(metadata) => stream.reason_end(metadata)?,
+            .ChatSegment { text, reasoning } => {
+                if reasoning {
+                    stream.close_text()?
+                    if !stream.reasoning.open { stream.reason_start("reasoning-0",.Null)? }
+                    stream.reason_delta(text,.Null)?
+                } else {
+                    stream.reason_end(.Null)?
+                    if text.is_empty() { stream.text_boundary(.Start)? }
+                    else { stream.accept_text(move text)? }
+                }
+            },
             .GoogleEnd => {
                 stream.close_text()?
                 stream.reason_end(.Null)?
@@ -733,6 +740,11 @@ priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error }
 // An interrupted provider may leave a visible text part open. Snapshot it
 // without emitting an end frame that never arrived.
 priv fn Stream.remember_text(mut stream: Stream) {
+    if stream.event_provider is .Some(.Compatible { .. }) && stream.retain_text &&
+        stream.pipeline.stages.is_empty() && stream.text_offset < stream.result.text.len() {
+        stream.result.response_text.push(ResponseText { after_calls:0,
+            text:stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
+    }
     if stream.sdk && stream.format == .Responses && stream.retain_text &&
         stream.pipeline.stages.is_empty() && stream.text_offset < stream.result.text.len() {
         stream.result.response_text.push(ResponseText { item_id: stream.provider_id.clone(),
@@ -994,7 +1006,7 @@ priv fn Stream.reason_end(mut stream: Stream, metadata: std.json.Value) needs { 
     stream.reason_event("reasoning-end", "", metadata)?
     if stream.retain_text {
         let provider = match stream.format {
-            .Gemini => "google", .Anthropic => "anthropic", _ => "openai",
+            .Gemini => "google", .Anthropic => "anthropic", .Chat => "compatible", .Responses => "openai",
         }
         add_reasoning(mut stream.result, provider, stream.reasoning.text, stream.reasoning.metadata, stream.closed_inputs)
     }
