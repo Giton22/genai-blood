@@ -1,3 +1,4 @@
+import * as ai from 'ai';
 import { ToolLoopAgent, tool, jsonSchema } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 
@@ -67,4 +68,22 @@ export async function testResumeUI(cwd,runner) {
     assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),JSON.stringify(input));
   }
   console.log('Resumed agent UI 16 matched');
+}
+
+export function testApprovalErrors(compare) {
+  const types = ['InvalidToolApprovalError','InvalidToolApprovalSignatureError','ToolCallNotFoundForApprovalError','MissingToolResultsError'];
+  const ids = ['', 'plain', 'nested/id', 'constructor', '__proto__', 'quoted" \n💬'];
+  const cases = [];
+  for (const type of types.slice(0,3)) for (const a of ids) for (const c of ids) {
+    for (const reason of type === 'InvalidToolApprovalSignatureError' ? ['missing call','duplicate call','missing signature','invalid signature','☀'] : ['']) {
+      cases.push([type,a,c,reason]);
+    }
+  }
+  for (let count=0;count<=ids.length;count++) cases.push([types[3],'','','',ids.slice(0,count)]);
+  compare('approval-error',cases,([name,approvalId,toolCallId,reason,toolCallIds])=>{
+    const error = new ai[name]({approvalId,toolCallId,reason,toolCallIds});
+    const plain = { ...error, name:error.name, message:error.message };
+    const checks = types.flatMap(key=>[ai[key].isInstance(error),ai[key].isInstance(JSON.parse(JSON.stringify(plain)))]);
+    return { error:JSON.parse(JSON.stringify(plain)),checks };
+  });
 }

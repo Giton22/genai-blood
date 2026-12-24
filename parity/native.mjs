@@ -390,3 +390,4 @@ await (await import('./active-catalog.mjs')).testActiveCatalog(compare);
 await (await import('./ui-chunk.mjs')).testUIStreams(compareAsync);
 await (await import('./agent-resume.mjs')).testAgentResume(compareAsync);
 await (await import('./agent-resume.mjs')).testResumeUI(cwd,runner);
+(await import('./agent-resume.mjs')).testApprovalErrors(compare);
