@@ -95,6 +95,15 @@ function detailedUsage(provider,reply) {
   else res.usage={prompt_tokens:10,prompt_tokens_details:{cached_tokens:2},completion_tokens:5,completion_tokens_details:{reasoning_tokens:2},total_tokens:15,unknown:1};
   return res;
 }
+const providerSettings = {
+  groq:[{reasoningFormat:'parsed',reasoningEffort:'high',parallelToolCalls:false,user:'demo',serviceTier:'auto'},
+    {reasoningFormat:'hidden',reasoningEffort:'none',serviceTier:'performance'}],
+  mistral:[{safePrompt:true,parallelToolCalls:false,reasoningEffort:'high'},
+    {safePrompt:false,documentImageLimit:2,documentPageLimit:4}],
+  cohere:[{safetyMode:'STRICT',thinking:{type:'enabled',tokenBudget:512}},
+    {thinking:{type:'disabled'}},{thinking:{tokenBudget:10},citationOptions:{mode:'FAST'}}],
+  gateway:[{tags:['sample'],user:'caller'}],
+};
 const fixtures = [
   ['openai','demo','file',file,uploaded,{}],
   ['openai','demo','file',file,{id:'file-id'},{purpose:'batch',expiresAfter:7200}],
@@ -111,6 +120,7 @@ const fixtures = [
   ...textModels.flatMap(([provider,model,reply])=>[
     [provider,model,'text',textInput,reply,{}],
     [provider,model,'text',sampled,reply,{}],
+    ...(providerSettings[provider]??[]).map(settings=>[provider,model,'text',sampled,reply,settings]),
     [provider,model,'text',textInput,detailedUsage(provider,reply),{}],
     ...(['mistral','anthropic','gateway'].includes(provider)?[]:[
       [provider,model,'text',textInput,{...reply,usage:undefined,usageMetadata:undefined},{}],

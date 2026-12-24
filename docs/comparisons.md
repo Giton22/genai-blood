@@ -77,3 +77,5 @@
 - **Endpoint sampling** compares default, explicit and zero-valued sampling settings across nine models on eight adapters. [Native](../native_text.blood) validates types and ranges before sending. The worker passes through seven sampling fields and the token limit. Model-specific omissions are compared on the wire. The SDK warning stream is outside this endpoint contract.
 
 - **Text usage** compares the complete serialized `totalUsage` object for the [eight native text endpoints](../text_usage.blood). Fixtures include omitted usage, detailed caches and reasoning, Gemini tool counts, xAI exclusive cache counts, Cohere billing-only data, and Gateway V4 raw metadata. Responses carries cache writes into the streaming ledger. Inconsistent negative breakdowns are clamped at zero.
+
+- **Chat provider settings** compare Groq reasoning format, effort, service tier, user and parallel tool flags, Mistral safety and document settings, Cohere thinking budgets, citations and safety modes, and Gateway options. [Validation](../text_settings.blood) rejects unrecognized keys for direct adapters before sending.
