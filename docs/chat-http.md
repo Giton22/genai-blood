@@ -49,3 +49,9 @@ Use `client.call_completion_api(prompt)?` with `CompletionObserver` and `Complet
 Bind an observer per request. It receives loading, error, controller and cumulative text updates. Its `current()` method should check whether this request still owns the UI. Replacing the current request leaves the previous request's finish and error callbacks active but suppresses its subsequent shared UI writes. Report cancellation through `aborted()` or `SDKError.abort()`. The caller controls cancellation of the underlying HTTP operation.
 
 `CompletionResult` distinguishes a completed string, an abort, and an error reported to the observer. An error thrown by the error handler propagates after cleanup. The request keeps the prompt passed to the finish callback even if the body overrides the prompt sent to the server. The optional runtime argument supplies the runtime portion of the user agent and defaults to `genai-blood/0.1.0`. Use `HttpChatTransport.complete` for the older buffered string API.
+
+## Client tool results
+
+`ChatState.add_tool_approval_response(id, approved, reason)` records an answer to a pending request. It returns the matched message ID. A repeated answer or unknown approval returns `.None`. Use `add_tool_output(call_id, value)` or `add_tool_error(call_id, message)` to update the original tool part. These operations only update chat history. The host still controls authorization and execution.
+
+Once the current request settles, `state.continue_chat(fallback_id)?` prepares a follow-up on the pending approval's message. For restored history it looks for the most recent assistant message with a response to an approval. Pass the message ID returned by a tool update as the optional second argument to explicitly continue that message. Supply the returned request to `state.send` or your streaming transport.

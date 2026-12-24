@@ -1,0 +1,36 @@
+namespace genai
+
+test "a local tool result survives the next UI chunk during an active response" {
+    let chat = ChatState.new("chat")
+    let user = std.json.Value.parse(r#"{"role":"user","id":"u","parts":[{"type":"text","text":"Hi"}]}"#)?
+    let _ = chat.submit(user, false, "reply")?
+    let _ = chat.push(std.json.Value.parse(r#"{"type":"tool-input-available","toolCallId":"c","toolName":"run","input":{}}"#)?)?
+    let _ = chat.push(std.json.Value.parse(r#"{"type":"tool-approval-request","toolCallId":"c","approvalId":"approval","signature":"s"}"#)?)?
+    assert chat.add_tool_approval_response("approval",true,.Some("yes")) == .Some("reply")
+    assert chat.add_tool_approval_response("approval",false).is_none()
+    assert chat.add_tool_output("c",.Str("done")) == .Some("reply")
+    let _ = chat.push(std.json.Value.parse(r#"{"type":"text-start","id":"t"}"#)?)?
+    let part = (chat.messages[1].get("parts") ?? .Null).at(0) ?? .Null
+    assert json_text(part,"state") == "output-available"
+    assert json_text(part,"output") == "done"
+    assert json_text(part.get("approval") ?? .Null,"signature") == "s"
+}
+
+test "failed follow-ups restore the original approval target even after adding a result" {
+    let chat = ChatState.new("chat")
+    chat.messages.push(std.json.Value.parse(r#"{"role":"assistant","id":"original","parts":[{"type":"tool-run","toolCallId":"c","state":"approval-requested","input":{},"approval":{"id":"a"}}]}"#)?)
+    chat.messages.push(std.json.Value.parse(r#"{"role":"user","id":"later","parts":[{"type":"text","text":"Hi"}]}"#)?)
+    let _ = chat.add_tool_approval_response("a",true)
+    let _ = chat.add_tool_output("c",.Bool(true))
+    let request = chat.continue_chat("fallback")?
+    assert request.message_id == .Some("original")
+    provide { MockTransport(Response { status: 503, body: "" }) } {
+        assert (try chat.send(HttpChatTransport {},request)).is_err()
+    }
+    let retry = chat.continue_chat("fallback")?
+    assert retry.message_id == .Some("original")
+    let _ = chat.push(std.json.Value.parse(r#"{"type":"start","messageId":"renamed"}"#)?)?
+    assert chat.messages.len() == 2
+    assert json_text(chat.messages[0],"id") == "renamed"
+    assert json_text(chat.messages[1],"id") == "later"
+}

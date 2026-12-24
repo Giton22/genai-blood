@@ -12,6 +12,10 @@ pub struct ChatState {
     priv reader: UIReader,
     priv resumable: bool = false,
     priv replay_start: bool = false,
+    priv pending_approval: Option<str> = .None,
+    priv sent_approval: Option<u64> = .None,
+    priv earlier_message: Option<str> = .None,
+    priv resuming: bool = false,
 }
 
 pub fn ChatState.new(id: str) -> ChatState {
@@ -32,6 +36,9 @@ priv fn ChatState.find_message(state: ChatState, id: str) -> u64 fails { Error }
 priv fn ChatState.begin(mut state: ChatState, trigger: str, message_id: Option<str>, response_id: str) -> ChatRequest {
     state.resumable = false
     state.replay_start = false
+    state.resuming = false
+    state.earlier_message = .None
+    state.sent_approval = .None
     state.reader = UIReader.new()
     state.reader.id = response_id.clone()
     state.status = .Submitted
@@ -75,8 +82,12 @@ pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails
         state.reader = UIReader.new()
         state.reader.id = id
     }
+    if start && !state.resuming {
+        if (chunk.get("messageId") ?? .Null).as_str() is .Some(id) { state.reader.id = id.clone() }
+    }
     let publish = state.reader.push(chunk) catch {
         err => {
+            restore_chat_approval(mut state)
             state.status = .Error
             state.error = .Some(err.clone())
             fail err
@@ -94,6 +105,16 @@ pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails
             return true
         }
     }
+    if state.earlier_message is .Some(original) {
+        let i = state.messages.len()
+        while i > 0 {
+            i -= 1
+            if json_text(state.messages[i], "id") == original {
+                state.messages[i] = move snapshot
+                return true
+            }
+        }
+    }
     state.messages.push(move snapshot)
     true
 }
@@ -101,6 +122,7 @@ pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails
 pub fn ChatState.stop(mut state: ChatState) {
     state.resumable = false
     state.replay_start = false
+    state.sent_approval = .None
     if state.status != .Error { state.status = .Ready }
 }
 
@@ -115,6 +137,7 @@ pub fn ChatState.send(mut state: ChatState, client: HttpChatTransport, request: 
     if state.status != .Submitted || request.id != state.id { fail .InvalidInput("request") }
     let chunks = client.send(request) catch {
         err => {
+            restore_chat_approval(mut state)
             state.status = .Error
             state.error = .Some(err.clone())
             fail err

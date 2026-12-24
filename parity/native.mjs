@@ -377,6 +377,7 @@ await (await import('./chat-decoder.mjs')).testChatDecoder(compareAsync);
 await (await import('./chat-fetch.mjs')).testChatFetch(compareAsync);
 await (await import('./completion.mjs')).testCompletion(compareAsync);
 await (await import('./chat-resume.mjs')).testChatResume(compareAsync);
+await (await import('./chat-tools.mjs')).testChatTools(compareAsync);
 await (await import('./chat-http.mjs')).testChatState(compareAsync,()=>
   execFileSync(runner,['direct-chat'],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n/)
     .filter(line=>line.startsWith('data: {')).map(line=>JSON.parse(line.slice(6))));

@@ -1,0 +1,141 @@
+namespace genai
+
+priv enum ChatToolUpdate {
+    Approval { approved: bool, reason: Option<str> },
+    Output { value: std.json.Value },
+    Failure { message: str },
+}
+
+priv fn updated_chat_tool(part: std.json.Value, id: str, action: ChatToolUpdate) -> Option<std.json.Value> {
+    if !is_tool_ui_part(part) { return .None }
+    let approval = part.get("approval") ?? .Null
+    if action is .Approval { approved, reason } {
+        if json_text(part, "state") != "approval-requested" || json_text(approval, "id") != id { return .None }
+        let answer = with_field(without_fields(approval, ["reason"]), "approved", .Bool(approved))
+        if reason is .Some(text) { answer = with_field(answer, "reason", .Str(text.clone())) }
+        let next = with_field(part, "state", .Str("approval-responded"))
+        return .Some(with_field(next, "approval", answer))
+    }
+    if json_text(part, "toolCallId") != id { return .None }
+    let next = without_fields(part, ["errorText", "output", "approval"])
+    if json_flag(approval, "approved") { next = with_field(next, "approval", approval) }
+    if action is .Failure(message) {
+        next = with_field(next, "state", .Str("output-error"))
+        return .Some(with_field(next, "errorText", .Str(message.clone())))
+    }
+    if action is .Output(value) {
+        next = with_field(next, "state", .Str("output-available"))
+        return .Some(with_field(next, "output", value))
+    }
+    .None
+}
+
+// The first matching history entry owns the update. A live reader keeps a
+// separate snapshot, which must also see the action before its next write.
+priv fn update_chat_tools(mut state: ChatState, id: str, action: ChatToolUpdate) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..state.messages.len() {
+        let message = state.messages[i]
+        let .Some(parts) = message.get_view("parts") else { continue }
+        let .List(items) = parts else { continue }
+        let changed: Vec<std.json.Value> = []
+        for j in 0..items.len() {
+            if updated_chat_tool(items.get(j), id, action) is .Some(next) {
+                if changed.is_empty() {
+                    for k in 0..j { changed.push(items.get(k).clone()) }
+                }
+                changed.push(move next)
+            } else if !changed.is_empty() { changed.push(items.get(j).clone()) }
+        }
+        if changed.is_empty() { continue }
+        found = .Some(json_text(message, "id"))
+        state.messages[i] = with_field(message, "parts", .List(changed.items))
+        break
+    }
+    if state.status == .Submitted || state.status == .Streaming {
+        for part in mut state.reader.parts {
+            if updated_chat_tool(part, id, action) is .Some(next) { part = move next }
+        }
+    }
+    found
+}
+
+/// Record a UI decision without executing the tool. Return the message ID
+/// for an automatic follow-up, or None if the approval was already answered.
+pub fn ChatState.add_tool_approval_response(mut state: ChatState, id: str, approved: bool, reason: Option<str> = .None) -> Option<str> {
+    let matched = update_chat_tools(mut state, id, .Approval { approved, reason: reason.clone() })
+    if matched.is_some() { state.pending_approval = matched.clone() }
+    matched
+}
+
+pub fn ChatState.add_tool_output(mut state: ChatState, call_id: str, output: std.json.Value) -> Option<str> {
+    update_chat_tools(mut state, call_id, .Output(output.clone()))
+}
+
+pub fn ChatState.add_tool_error(mut state: ChatState, call_id: str, message: str) -> Option<str> {
+    update_chat_tools(mut state, call_id, .Failure(message.clone()))
+}
+
+priv fn restore_chat_approval(mut state: ChatState) {
+    if state.sent_approval is .Some(index) {
+        if state.pending_approval.is_none() && index < state.messages.len() {
+            state.pending_approval = .Some(json_text(state.messages[index], "id"))
+        }
+        state.sent_approval = .None
+    }
+}
+
+priv fn chat_continue_id(state: ChatState) -> Option<str> {
+    if state.pending_approval.is_some() { return state.pending_approval.clone() }
+    let count = state.messages.len()
+    if count == 0 { return .None }
+    let i = count
+    while i > 0 {
+        i -= 1
+        let message = state.messages[i]
+        if json_text(message, "role") != "assistant" { continue }
+        let .Some(parts) = message.get_view("parts") else { continue }
+        for j in 0..parts.len() {
+            let .Some(part) = parts.at_view(j) else { continue }
+            if is_tool_ui_part(part) && json_text(part, "state") == "approval-responded" {
+                return .Some(json_text(message, "id"))
+            }
+        }
+    }
+    .Some(json_text(state.messages[count-1], "id"))
+}
+
+/// Submit the current history without appending a user message. Pass a
+/// specific message ID for an automatic request following a local tool update.
+pub fn ChatState.continue_chat(mut state: ChatState, response_id: str, message_id: Option<str> = .None) -> ChatRequest fails { Error } {
+    chat_check_idle(state)?
+    let target = if message_id.is_some() { message_id.clone() } else { chat_continue_id(state) }
+    let reader = UIReader.new()
+    reader.id = response_id.clone()
+    let earlier: Option<str> = .None
+    let index: Option<u64> = .None
+    if target is .Some(id) {
+        for i in 0..state.messages.len() {
+            let message = state.messages[i]
+            if json_text(message, "id") != id { continue }
+            index = .Some(i)
+            if json_text(message, "role") == "assistant" {
+                reader = UIReader.resume(message)?
+                if i + 1 < state.messages.len() { earlier = .Some(id.clone()) }
+            }
+            break
+        }
+    }
+    if target.is_some() && target == state.pending_approval {
+        state.sent_approval = index
+        state.pending_approval = .None
+    }
+    state.reader = move reader
+    state.earlier_message = earlier
+    state.resuming = false
+    state.resumable = false
+    state.replay_start = false
+    state.status = .Submitted
+    state.error = .None
+    ChatRequest { id: state.id.clone(), messages: state.messages.clone(), message_id: target }
+}
