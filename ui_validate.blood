@@ -50,36 +50,56 @@ priv fn ui_shared_part(value: std.json.Value, kind: str) -> bool {
 }
 
 priv fn valid_ui_tool(value: std.json.Value) -> bool {
-    if !string_fields(value, ["toolCallId", "state"]) { return false }
-    if is_dynamic_tool_ui_part(value) && !string_fields(value, ["toolName"]) { return false }
-    let state = json_text(value, "state")
+    if !string_fields(value, ["toolCallId","state"]) || !optional_string(value,"title") ||
+        !optional_bool(value,"providerExecuted") || !nested_metadata(value,"callProviderMetadata") { return false }
+    if value.get_view("toolMetadata") is .Some(metadata) { if !metadata.is_object() { return false } }
+    if is_dynamic_tool_ui_part(value) {
+        if !string_fields(value,["toolName"]) || !optional_bool(value,"dynamic") || json_flag(value,"dynamic") { return false }
+    }
+    let state = json_text(value,"state")
+    if state != "output-available" && value.get_view("output").is_some() { return false }
+    if state != "output-error" && value.get_view("errorText").is_some() { return false }
+    if state == "output-available" || state == "output-error" {
+        if !nested_metadata(value,"resultProviderMetadata") { return false }
+        if state == "output-available" && !optional_bool(value,"preliminary") { return false }
+        if state == "output-error" && !string_fields(value,["errorText"]) { return false }
+    }
     if value.get_view("approval") is .Some(approval) {
-        if !string_fields(approval, ["id"]) { return false }
-        let approved = (approval.get("approved") ?? .Null).as_bool()
-        if state == "approval-requested" { return approval.get_view("approved").is_none() }
-        if state == "approval-responded" { return approved.is_some() }
-        if state == "output-denied" { return approved == .Some(false) }
-        if approved != .Some(true) { return false }
+        if !string_fields(approval,["id"]) || !optional_string(approval,"signature") ||
+            !optional_string(approval,"requestReason") || !optional_bool(approval,"isAutomatic") { return false }
+        if state == "approval-requested" {
+            return approval.get_view("approved").is_none() && approval.get_view("reason").is_none()
+        }
+        let .Some(approved) = (approval.get("approved") ?? .Null).as_bool() else { return false }
+        if !optional_string(approval,"reason") { return false }
+        if state == "approval-responded" { return true }
+        if state == "output-denied" { return !approved }
+        return approved && (state == "output-available" || state == "output-error")
     }
     match state {
-        "input-streaming" | "input-available" | "output-available" => true,
-        "output-error" => string_fields(value, ["errorText"]),
+        "input-streaming" => valid_encoding(value) && optional_string(value,"rawInput"),
+        "input-available" | "output-available" | "output-error" => true,
         _ => false,
     }
 }
 
-priv fn valid_ui_fields(value: std.json.Value) -> bool {
-    for key in ["dynamic", "providerExecuted", "preliminary", "transient", "isAutomatic"] {
-        if value.get_view(key) is .Some(flag) {
-            if !flag.is_bool() { return false }
+priv fn valid_ui_part(item: std.json.Value) -> bool {
+    let kind = json_text(item, "type")
+    if is_tool_ui_part(item) { return valid_ui_tool(item) }
+    if kind == "step-start" { return valid_ui_step(item) }
+    if kind.starts_with("data-") { return optional_string(item,"id") }
+    if kind == "steering-message" { return validate_ui_chunk(item) }
+    if !nested_metadata(item,"providerMetadata") { return false }
+    if kind == "reasoning-file" { return string_fields(item,["url","mediaType"]) }
+    if kind == "text" || kind == "reasoning" {
+        if !string_fields(item,["text"]) { return false }
+        if item.get_view("state") is .Some(state) {
+            if state.as_str() != .Some("streaming") && state.as_str() != .Some("done") { return false }
         }
+        if kind == "reasoning" { return optional_string(item,"id") }
+        return valid_citations(item)
     }
-    for key in ["providerMetadata", "toolMetadata", "callProviderMetadata", "resultProviderMetadata"] {
-        if value.get_view(key) is .Some(obj) {
-            if !obj.is_object() { return false }
-        }
-    }
-    true
+    ui_shared_part(item,kind)
 }
 
 /// Structural UI validation is separate from application authorization.
@@ -92,20 +112,8 @@ pub fn validate_ui_messages(messages: std.json.Value) -> bool {
         if !(role == "system" || role == "user" || role == "assistant") || !string_fields(message, ["id"]) { return false }
         let .Some(parts) = message.get_view("parts") else { return false }
         let .List(items) = parts else { return false }
-        if items.len() == 0 { return false }
-        for j in 0..items.len() {
-            let item = items.get(j)
-            if !valid_ui_fields(item) { return false }
-            let kind = json_text(item, "type")
-            if kind == "text" || kind == "reasoning" {
-                if !string_fields(item, ["text"]) { return false }
-                if item.get_view("state") is .Some(state) {
-                    if state.as_str() != .Some("streaming") && state.as_str() != .Some("done") { return false }
-                }
-            } else if is_tool_ui_part(item) {
-                if !valid_ui_tool(item) { return false }
-            } else if kind != "step-start" && !ui_shared_part(item, kind) { return false }
-        }
+        if role != "assistant" && items.len() == 0 { return false }
+        for j in 0..items.len() { if !valid_ui_part(items.get(j)) { return false } }
     }
     true
 }

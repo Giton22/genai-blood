@@ -1,0 +1,197 @@
+namespace genai
+
+pub struct UIToolSchema {
+    pub name: str,
+    pub input: Shape,
+    pub output: Option<Shape> = .None,
+    pub refine: Option<fn(std.json.Value) -> Result<std.json.Value,Error>> = .None,
+}
+
+pub struct UIDataSchema { pub name: str, pub shape: Shape }
+
+pub struct UIMessageSchema {
+    pub metadata: Option<Shape> = .None,
+    pub data: Option<Vec<UIDataSchema>> = .None,
+    pub tools: Option<Vec<UIToolSchema>> = .None,
+}
+
+pub fn SDKError.invalid_argument(parameter: str, value: std.json.Value, reason: str) -> SDKError {
+    let details = std.json.object()
+    details.push("parameter",.Str(parameter.clone()))
+    details.push("value",value)
+    SDKError { name: "AI_InvalidArgumentError", message: "Invalid argument for parameter $parameter: $reason", details: details.finish() }
+}
+
+priv struct UIPath { field: str = "", name: str = "", id: str = "" }
+
+priv fn ui_validation_error(value: std.json.Value, path: UIPath, reason: str) -> SDKError {
+    let field = path.field
+    let name = path.name
+    let id = path.id
+    let prefix = "Type validation failed"
+    let details = std.json.object()
+    details.push("value",value)
+    details.push("cause",.Str(reason.clone()))
+    if !field.is_empty() {
+        let context = std.json.object()
+        context.push("field",.Str(field.clone()))
+        prefix.push(" for $field")
+        let labels: Vec<str> = []
+        if !name.is_empty() { context.push("entityName",.Str(name.clone())); labels.push(name.clone()) }
+        if !id.is_empty() { context.push("entityId",.Str(id.clone())); labels.push("id: \"$id\"") }
+        if !labels.is_empty() { prefix.push(" (${std.text.join(labels, ", ")})") }
+        details.push("context",context.finish())
+    }
+    SDKError { name: "AI_TypeValidationError", details: details.finish(),
+        message: "$prefix: Value: ${value.encode()}.\nError message: $reason" }
+}
+
+priv fn project_ui_tool(item: std.json.Value) -> std.json.Value {
+    let part = project_fields(item,["type","toolCallId","state","input","title","toolMetadata","providerExecuted","callProviderMetadata"])
+    if is_dynamic_tool_ui_part(item) {
+        copy_json_field(mut part,item,"dynamic")
+        copy_json_field(mut part,item,"toolName")
+    }
+    let state = json_text(item,"state")
+    if state == "input-streaming" || state == "output-error" { copy_json_field(mut part,item,"rawInput") }
+    if state == "input-streaming" { copy_json_field(mut part,item,"inputEncoding") }
+    if state == "output-available" {
+        copy_json_field(mut part,item,"output")
+        copy_json_field(mut part,item,"preliminary")
+    }
+    if state == "output-error" { copy_json_field(mut part,item,"errorText") }
+    if state == "output-available" || state == "output-error" { copy_json_field(mut part,item,"resultProviderMetadata") }
+    if item.get_view("approval") is .Some(approval) {
+        let clean = project_fields(approval,["id","descriptor","requestReason","isAutomatic","signature","inputSchemaInput","approved","reason"])
+        part = with_field(part,"approval",clean)
+    }
+    part
+}
+
+priv fn project_ui_part(item: std.json.Value) -> std.json.Value {
+    let kind = json_text(item,"type")
+    if is_tool_ui_part(item) { return project_ui_tool(item) }
+    if is_data_ui_part(item) { return project_fields(item,["type","data","id"]) }
+    let keys: Vec<str> = match kind {
+        "text" => ["text","state","citations"],
+        "reasoning" => ["id","text","state"],
+        "file" => ["url","filename","mediaType","providerReference"],
+        "reasoning-file" => ["url","mediaType"],
+        "source-url" => ["sourceId","url","title"],
+        "source-document" => ["sourceId","title","filename","mediaType"],
+        "custom" => ["kind"],
+        "step-start" => return project_fields(item,["type","runningToolResults","lateToolCallIds"]),
+        "steering-message" => {
+            let parts = item.get("parts") ?? .Null
+            let children: Vec<std.json.Value> = []
+            for i in 0..parts.len() {
+                let child = parts.at(i) ?? .Null
+                if is_text_ui_part(child) { children.push(project_fields(child,["type","text","providerMetadata"])) }
+                else { children.push(project_fields(child,["type","url","filename","mediaType","providerReference","providerMetadata"])) }
+            }
+            return with_field(project_fields(item,["type","id"]),"parts",.List(children.items))
+        },
+        _ => [],
+    }
+    keys.push("type")
+    keys.push("providerMetadata")
+    project_fields(item,keys)
+}
+
+priv fn dynamic_part(part: std.json.Value, name: str) -> std.json.Value {
+    let dynamic = with_field(part,"type",.Str("dynamic-tool"))
+    dynamic = with_field(dynamic,"toolName",.Str(name.clone()))
+    with_field(dynamic,"dynamic",.Bool(false))
+}
+
+priv fn checked_ui_tool(part: std.json.Value, tools: Vec<UIToolSchema>, path: str) -> std.json.Value fails { SDKError } {
+    let name = get_static_tool_name(part)
+    let id = json_text(part,"toolCallId")
+    let state = json_text(part,"state")
+    let input = part.get("input") ?? .Null
+    let approval = part.get("approval") ?? .Null
+    let original = approval.get_view("inputSchemaInput")
+    let supplied = original.is_some() || part.get_view("input").is_some()
+    let source = approval.get("inputSchemaInput") ?? input
+    for tool in tools {
+        if name != tool.name { continue }
+        let dynamic = false
+        if state != "input-streaming" && (state != "output-error" || supplied) {
+            let parsed = (try tool.input.parse(source)).ok()
+            let valid = supplied && parsed.is_some()
+            if valid && original.is_some() {
+                let normalized = parsed ?? .Null
+                if tool.refine is .Some(refine) {
+                    let result = refine(normalized).clone()
+                    valid = result.is_ok() && is_deep_equal_data(result.ok() ?? .Null,input)
+                } else { valid = is_deep_equal_data(normalized,input) }
+            }
+            if !valid {
+                if state == "output-error" || (state == "output-available" && input.is_object() && input.len() == 0) { dynamic = true }
+                else { fail ui_validation_error(input,UIPath { field: "$path.input", name: name.clone(), id: id.clone() },"Invalid tool input.") }
+            }
+        }
+        if state == "output-available" {
+            if tool.output is .Some(schema) {
+                let value = part.get("output") ?? .Null
+                if part.get_view("output").is_none() || (try schema.parse(value)).is_err() {
+                    fail ui_validation_error(value,UIPath { field: "$path.output", name: name.clone(), id: id.clone() },"Invalid tool output.")
+                }
+            }
+        }
+        if dynamic { return dynamic_part(part,name) }
+        return part.clone()
+    }
+    if state.starts_with("output-") { return dynamic_part(part,name) }
+    fail ui_validation_error(input,UIPath { field: "$path.input", name: name.clone(), id: id.clone() },"No tool schema found for tool part $name")
+}
+
+pub fn UIMessageSchema.parse(schema: UIMessageSchema, messages: std.json.Value) -> std.json.Value fails { SDKError } {
+    if messages.is_null() { fail SDKError.invalid_argument("messages",messages,"messages parameter must be provided") }
+    if !validate_ui_messages(messages) { fail ui_validation_error(messages,UIPath {},"Invalid UI messages.") }
+    let results: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        let item = messages.at(i) ?? .Null
+        let msg = project_fields(item,["id","role","metadata"])
+        if schema.metadata is .Some(shape) {
+            let value = item.get("metadata") ?? .Null
+            let err = ui_validation_error(value,UIPath { field: "messages[$i].metadata", id: json_text(item,"id") },"Invalid metadata.")
+            if item.get_view("metadata").is_none() { fail err }
+            let parsed = shape.parse(value) catch { _ => fail err }
+            msg = with_field(msg,"metadata",parsed)
+        }
+        results.push(msg)
+    }
+    for i in 0..messages.len() {
+        let parts = (messages.at(i) ?? .Null).get("parts") ?? .Null
+        let cleaned: Vec<std.json.Value> = []
+        for j in 0..parts.len() {
+            let part = project_ui_part(parts.at(j) ?? .Null)
+            let path = "messages[$i].parts[$j]"
+            if is_static_tool_ui_part(part) {
+                if schema.tools is .Some(tools) { part = checked_ui_tool(part,tools,path)? }
+            } else if is_data_ui_part(part) {
+                if schema.data is .Some(definitions) {
+                    let kind = json_text(part,"type")
+                    let name = kind[5..kind.len()]
+                    let id = json_text(part,"id")
+                    let value = part.get("data") ?? .Null
+                    let found = false
+                    for definition in definitions {
+                        if definition.name != name { continue }
+                        found = true
+                        let parsed = definition.shape.parse(value) catch {
+                            _ => fail ui_validation_error(value,UIPath { field: "$path.data", name: name.clone(), id: id.clone() },"Invalid data.")
+                        }
+                        part = with_field(part,"data",parsed)
+                        break
+                    }
+                    if !found { fail ui_validation_error(value,UIPath { field: "$path.data", name: name.clone(), id: id.clone() },"No data schema found for data part $name") }
+                }
+            }
+            cleaned.push(move part)
+        }
+        results[i] = with_field(results[i],"parts",.List(cleaned.items))
+    }
+    .List(results.items)
+}
