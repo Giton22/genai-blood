@@ -65,43 +65,34 @@ priv fn revalidate_approval(call: ToolCall, tool: Tool, request: ToolApproval, a
     }
 }
 
-priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAnswer>, config: AgentOptions)
-    needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error, SDKError }
+priv struct ApprovalBatch {
+    priv tools: AgentTools,
+    priv descriptions: ToolDescriptions,
+    priv execute: Vec<ToolCall>,
+    priv invalid: Vec<ToolResult>,
+    priv denied: Vec<ToolResult>,
+}
+
+// Rebind the current tool catalog, arguments and execution contexts for both
+// saved runs and prompt approvals. No tool is dispatched during this pass.
+priv fn prepare_approvals(history: Vec<Message>, calls: Vec<ToolCall>, resolved: Vec<AnsweredCall>,
+    answers: Vec<ApprovalAnswer>, config: AgentOptions, policy: AgentApprovals, move denied: Vec<ToolResult>)
+    -> ApprovalBatch needs { Tools, Middleware, AgentDriver } fails { Error, SDKError }
 {
-    check_cancel()?
-    if config.tool_call_concurrency == .Some(0) { fail .InvalidInput("toolCallConcurrency") }
-    if config.max_steps == 0 { fail .InvalidInput("max_steps") }
-    let .Some(policy) = config.approvals else { fail .InvalidInput("approvals") }
-    if previous.pending.is_empty() || previous.history.is_empty() { fail .InvalidInput("pending approvals") }
-    let index = previous.history.len() - 1
-    let has_results = !previous.history[index].results.is_empty()
-    if has_results {
-        if index == 0 { fail .InvalidInput("approval history") }
-        index -= 1
-    }
-    let calls = previous.history[index].calls.clone()
-    let resolved = collect_answers(previous.pending, calls, answers)?
     let loaded: Set<str> = Set.new()
-    let history = previous.history.clone()
+    let bound = history.clone()
     let options = config.options.clone()
     let context = initial_context(config)
     apply_agent_context(context, mut options)?
     // Bind callers without adding new announcements to the approved conversation.
-    let tools = agent_tools(mut options, mut history, mut loaded, config, false)?
-    let denied: Vec<ToolResult> = []
-    for item in resolved {
-        if has_results {
-            for result in previous.history[index + 1].results {
-                if result.id == item.call.id { fail .InvalidInput("already resolved") }
-            }
-        }
-        if !item.answer.approved { denied.push(denied_result(item.call, item.answer.reason)) }
-    }
+    let tools = agent_tools(mut options, mut bound, mut loaded, config, false)?
     let invalid: Vec<ToolResult> = []
     let execute: Vec<ToolCall> = []
     for call in calls {
         for item in resolved {
             if item.call.id != call.id || !item.answer.approved { continue }
+            if call.provider_executed { fail .InvalidInput("provider approval") }
+            check_cancel()?
             if policy.secret is .Some(key) {
                 let _ = item.request.verify(key.view_of(), calls)?
             } else if item.request.signature.is_some() { fail .InvalidInput("approval secret") }
@@ -120,8 +111,8 @@ priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAns
                 invalid.push(move output)
                 continue
             }
-            let pending = begin_decision(checked, previous.history, tools.authorized, context)?
-            let decision = finish_decision(pending, checked, previous.history, context.runtime_context)
+            let pending = begin_decision(checked, history, tools.authorized, context)?
+            let decision = finish_decision(pending, checked, history, context.runtime_context)
             if decision.status == .Denied {
                 let reason = if decision.reason.is_some() { decision.reason.clone() } else { item.answer.reason.clone() }
                 denied.push(denied_result(call, reason))
@@ -130,15 +121,51 @@ priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAns
     }
     check_cancel()?
     bind_execution_contexts(mut execute, tools.authorized, context)?
+    tools.execution.messages = move bound
+    tools.execution.approval_answers = answers.clone()
+    ApprovalBatch { tools: move tools, descriptions: move options.descriptions, execute, invalid, denied: move denied }
+}
+
+priv fn dispatch_approvals(move batch: ApprovalBatch, config: AgentOptions)
+    -> Vec<ToolResult> needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error }
+{
+    for output in batch.denied { AgentDriver.result(output, config.redact_tool_errors)? }
+    for output in batch.invalid { AgentDriver.result(output, config.redact_tool_errors)? }
+    let results = execute_batch(batch.execute, batch.tools, config, batch.descriptions)?
+    for result in move batch.invalid { results.push(move result) }
+    for result in move batch.denied { results.push(move result) }
+    results
+}
+
+priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAnswer>, config: AgentOptions)
+    needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error, SDKError }
+{
+    check_cancel()?
+    if config.tool_call_concurrency == .Some(0) { fail .InvalidInput("toolCallConcurrency") }
+    if config.max_steps == 0 { fail .InvalidInput("max_steps") }
+    let .Some(policy) = config.approvals else { fail .InvalidInput("approvals") }
+    if previous.pending.is_empty() || previous.history.is_empty() { fail .InvalidInput("pending approvals") }
+    let index = previous.history.len() - 1
+    let has_results = !previous.history[index].results.is_empty()
+    if has_results {
+        if index == 0 { fail .InvalidInput("approval history") }
+        index -= 1
+    }
+    let calls = previous.history[index].calls.clone()
+    let resolved = collect_answers(previous.pending, calls, answers)?
+    let denied: Vec<ToolResult> = []
+    for item in resolved {
+        if has_results {
+            for result in previous.history[index + 1].results {
+                if result.id == item.call.id { fail .InvalidInput("already resolved") }
+            }
+        }
+        if !item.answer.approved { denied.push(denied_result(item.call, item.answer.reason)) }
+    }
+    let batch = prepare_approvals(previous.history, calls, resolved, answers, config, policy, move denied)?
     // Reserve all decisions before dispatch, including on execution failure.
     previous.pending.clear()
-    for output in denied { AgentDriver.result(output, config.redact_tool_errors)? }
-    for output in invalid { AgentDriver.result(output, config.redact_tool_errors)? }
-    tools.execution.messages = move history
-    tools.execution.approval_answers = answers.clone()
-    let results = execute_batch(execute, tools, config, options.descriptions)?
-    for result in move invalid { results.push(move result) }
-    for result in move denied { results.push(move result) }
+    let results = dispatch_approvals(move batch,config)?
     previous.history.push(Message { role: .User, results })
 }
 
