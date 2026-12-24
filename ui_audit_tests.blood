@@ -1,0 +1,63 @@
+namespace genai
+
+priv fn audit_json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "deep equality counts a repeated key once and uses its last value" {
+    assert is_deep_equal_data(audit_json(r#"{"a":1,"b":2,"a":3}"#), audit_json(r#"{"b":2,"a":3}"#))
+    assert !is_deep_equal_data(audit_json(r#"{"a":1,"a":1}"#), audit_json(r#"{"a":1,"b":1}"#))
+    assert !is_deep_equal_data(audit_json(r#"{"a":1,"b":1}"#), audit_json(r#"{"a":1,"a":1}"#))
+}
+
+test "partial JSON refuses a list with an emoji after a stray number" {
+    let broken = parse_partial_json(.Some("[a:-🌍,"))
+    assert broken.state == "failed-parse"
+    let ended = parse_partial_json(.Some("[1é,"))
+    assert ended.state == "repaired-parse"
+}
+
+test "an ID generator refuses its separator before the first ID" {
+    let kept = create_id_generator(IdGenerator { prefix: .Some("run") })?
+    assert kept.size == 16
+    let refused = create_id_generator(IdGenerator { prefix: .Some("run"), separator: "A", alphabet: "AB" }) catch {
+        SDKError { name, message, details, .. } => {
+            assert name == "AI_InvalidArgumentError"
+            assert message == "The separator \"A\" must not be part of the alphabet \"AB\"."
+            assert json_text(details, "argument") == "separator"
+            return
+        },
+    }
+    assert refused.size == 0
+}
+
+test "stream metadata replaces a scalar and adds list items by position" {
+    let stream = UIChunkStream.new(UIChunkOptions {}, .Null, true)?
+    let ping = audit_json(r#"{"type":"ping"}"#)
+    let _ = stream.push(ping, .Bool(false))?
+    let _ = stream.push(ping, audit_json("{}"))?
+    let _ = stream.push(ping, audit_json("[1]"))?
+    let _ = stream.push(ping, audit_json("[]"))?
+    let end = stream.finish(false) ?? .Null
+    assert (end.get("responseMessage")?.get("metadata")?).encode() == r#"{"0":1}"#
+}
+
+test "stream conversion reports the SDK error of refused file data" {
+    let part = audit_json(r#"{"type":"steering-message","id":"s","message":{"role":"user","content":[{"type":"text","text":"x"},{"type":"file","mediaType":"a/b","data":{"type":"data","data":5}}]}}"#)
+    let stream = UIChunkStream.new(UIChunkOptions {}, .Null, true)?
+    assert (try stream.push(part, .Null)).is_err()
+    let end = stream.finish(false) ?? .Null
+    let error = end.get("outcome")?.get("error")?
+    assert json_text(error, "name") == "AI_InvalidDataContentError"
+    assert json_text(error, "message").ends_with("but got number.")
+    let unknown = to_ui_message_chunk_checked(audit_json(r#"{"type":"future"}"#), UIChunkOptions {}) catch {
+        SDKError { message, .. } => { assert message == "Unknown chunk type: future"; return },
+    }
+    assert unknown.is_none()
+}
+
+test "an invalid call with a truthy flag is reported once" {
+    let stream = UIChunkStream.new(UIChunkOptions {}, .Null, false)?
+    let call = audit_json(r#"{"type":"tool-call","toolCallId":"c","toolName":"run","input":{},"invalid":1,"error":"bad"}"#)
+    let failed = audit_json(r#"{"type":"tool-error","toolCallId":"c","toolName":"run","input":{},"error":"bad"}"#)
+    assert stream.push(call, .Null)?.len() == 1
+    assert stream.push(failed, .Null)?.is_empty()
+}

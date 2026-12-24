@@ -27,8 +27,9 @@ async function sdkRun(input) {
   const outputSchema = z.object({found:z.boolean()});
   const tools = Object.fromEntries((input.tools ?? []).map(name=>[name,(name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
     ...(name === 'plain' ? {outputSchema} : {})})]));
-  const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},
-    toolApproval:({toolCall})=>toolCall.toolName === 'ask' ? {type:'user-approval'} : undefined});
+  const shout = ({city}) => city === 'Oslo' ? {city} : {city:city+'!'};
+  const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},experimental_refineToolInput:{'shout-ask':shout,shout},
+    toolApproval:({toolCall})=>toolCall.toolName.endsWith('ask') ? {type:'user-approval'} : undefined});
   const {metadata,custom,describe,responseMessageId,track,originalMessages,...settings} = input.settings;
   const options = {...settings};
   if (originalMessages !== undefined) options.originalMessages = originalMessages;
@@ -134,6 +135,9 @@ export function streamOptionCases() {
     {provider:'chat',tools:['work'],replies:[called('c1','work','{"city":1}'),answer]},
     {provider:'chat',tools:['work'],replies:[called('c1','gone'),answer]},
     {provider:'chat',tools:['ask'],replies:[called('c1','ask')]},
+    {provider:'chat',tools:['shout-ask'],replies:[called('c1','shout-ask')]},
+    {provider:'chat',tools:['shout-ask'],replies:[called('c1','shout-ask','{"city":"Oslo"}')]},
+    {provider:'chat',tools:['shout'],replies:[called('c1','shout'),answer]},
     {provider:'chat',replies:[{status:400,headers:{'content-type':'application/json'},body:'{"error":{"message":"bad request","type":"invalid"}}'}]},
     {provider:'chat',replies:[sse([delta({content:'par'}),{error:{message:'broken',type:'server_error'}}])]},
     {provider:'chat',replies:[sse([])]},
