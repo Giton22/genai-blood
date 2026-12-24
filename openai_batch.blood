@@ -1,0 +1,110 @@
+namespace genai
+
+priv fn openai_batch(key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
+    let url = "https://api.openai.com/v1/batches"
+    let headers: Vec<str> = ["Authorization: Bearer $key"]
+    if op == "batch-list" {
+        if input.get_view("limit") is .Some(limit) {
+            let .Some(n) = limit.as_u64() else { fail .InvalidInput("limit") }
+            if n == 0 { fail .InvalidInput("limit") }
+            url.push("?limit=$n")
+        }
+        if input.get_view("cursor") is .Some(cursor) {
+            let .Some(text) = cursor.as_str() else { fail .InvalidInput("cursor") }
+            url.push(if url.contains("?") { "&after=" } else { "?after=" })
+            std.enc.push_percent(mut url, text, .Form)
+        }
+    } else {
+        let id = batch_id(input, "openai.batch")?
+        if id == "." || id == ".." { fail .InvalidInput("batch") }
+        url.push("/")
+        std.enc.push_percent(mut url, id, .Component)
+    }
+    let response = if op == "batch-cancel" {
+        url.push("/cancel")
+        headers.push("Content-Type: application/json")
+        Transport.post(Request { url, headers, body: "{}" })?
+    } else {
+        Transport.get(Request { url, headers, body: "" })?
+    }
+    check_status(response.status)?
+    let reply = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+    let w = std.json.Writer.new()
+    if op == "batch-list" {
+        let rows = reply.get("data") ?? .Null
+        if !rows.is_array() { fail .InvalidResponse }
+        w.begin_object()
+        w.key("batches")
+        w.begin_array()
+        for i in 0..rows.len() { write_openai_batch(mut w, rows.at(i) ?? .Null, true)? }
+        w.end_array()
+        if json_flag(reply,"has_more") { copy_setting(mut w, reply, "last_id", "nextCursor")? }
+        w.end_object()
+    } else {
+        write_openai_batch(mut w, reply, false)?
+        if op == "batch-cancel" { return "{}" }
+    }
+    w.finish()
+}
+
+priv fn unix_timestamp(row: std.json.Value, field: str) -> Option<str> {
+    let .Some(seconds) = (row.get(field) ?? .Null).as_i64() else { return .None }
+    if seconds < -9223372036 || seconds > 9223372036 { return .None }
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 })
+    .Some(date.replace("Z", ".000Z"))
+}
+
+priv fn write_openai_batch(mut w: std.json.Writer, row: std.json.Value, listed: bool) fails { Error } {
+    if !string_fields(row, ["id","status"]) { fail .InvalidResponse }
+    let raw = json_text(row, "status")
+    let status = match raw {
+        "completed" => "completed",
+        "failed" | "expired" | "cancelled" => "failed",
+        _ => "pending",
+    }
+    w.begin_object()
+    if listed {
+        w.field_u64("version", 2)
+        w.field_str("id", json_text(row, "id"))
+        w.field_str("provider", "openai.batch")
+    }
+    w.field_str("status", status)
+    w.field_str("rawStatus", raw)
+    w.field_opt("createdAt", unix_timestamp(row, "created_at"))
+    w.field_opt("expiresAt", unix_timestamp(row, "expires_at"))
+    let counts = row.get("request_counts") ?? .Null
+    let total = (counts.get("total") ?? .Null).as_u64() ?? std.u64.MAX
+    let completed = (counts.get("completed") ?? .Null).as_u64() ?? std.u64.MAX
+    let failed = (counts.get("failed") ?? .Null).as_u64() ?? std.u64.MAX
+    if total <= 9007199254740991 && completed <= total && failed <= total - completed {
+        w.key("requestCounts")
+        w.begin_object()
+        w.field_u64("total", total)
+        w.field_u64("completed", completed)
+        w.field_u64("failed", failed)
+        w.field_u64("pending", total - completed - failed)
+        w.end_object()
+    }
+    let errors = row.get("errors") ?? .Null
+    let data = errors.get("data") ?? .Null
+    if data.at_view(0) is .Some(error) {
+        w.key("error")
+        w.begin_object()
+        w.field_str("message", (error.get("message") ?? .Null).as_str() ?? "OpenAI batch failed.")
+        copy_setting(mut w, error, "code", "code")?
+        w.end_object()
+    }
+    let output = json_text(row, "output_file_id")
+    let error = json_text(row, "error_file_id")
+    if !output.is_empty() || !error.is_empty() {
+        w.key("providerMetadata")
+        w.begin_object()
+        w.key("openai")
+        w.begin_object()
+        if !output.is_empty() { w.field_str("outputFileId", output) }
+        if !error.is_empty() { w.field_str("errorFileId", error) }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+}

@@ -65,7 +65,18 @@ const gatewayCases = [
   ['video-status',{operation:{id:'vid'}},{status:'completed',videos:[video]}],
   ['video',{prompt:'demo'},{type:'result',videos:[video],warnings:[]}],
 ];
+const job = {id:'batch_a',status:'in_progress',created_at:1700000000,
+  expires_at:1700003000,request_counts:{total:5,completed:3,failed:1}};
+const openaiBatch = {batch:{id:job.id,provider:'openai.batch'}};
+const jobs = [job,{id:'batch_b',status:'expired',errors:{data:[{code:'expired'}]}},
+  {id:'batch_c',status:'cancelled',request_counts:{total:1,completed:2,failed:0}},
+  {id:'batch_d',status:'completed',output_file_id:'a',error_file_id:'b'},
+  {id:'batch_e',status:'new_status'}];
 const fixtures = [
+  ['openai','demo','batch-list',{limit:5,cursor:'x & 🌍'},{object:'list',data:jobs,has_more:true,last_id:'batch_e'},{}],
+  ['openai','demo','batch-list',{},{object:'list',data:[],has_more:false},{}],
+  ['openai','demo','batch-status',openaiBatch,job,{}],
+  ['openai','demo','batch-cancel',openaiBatch,job,{}],
   ...gatewayCases.map(([op,input,reply])=>['gateway','openai/demo',op,input,reply,{}]),
   ['groq','demo','text',textInput,chat,{}],
   ['mistral','demo','text',textInput,chat,{}],
@@ -94,19 +105,18 @@ const fixtures = [
     {results:[{index:1,relevance_score:0.9}]},{maxTokensPerDoc:512,priority:1}],
 ];
 
-function trace(url,headers,body) {
+function trace(url,headers,body,method='POST') {
   const h = new Headers(headers);
-  return {url, auth:h.get('authorization'), google:h.get('x-goog-api-key'),
+  return {url, method, auth:h.get('authorization'), google:h.get('x-goog-api-key'),
     type:h.get('content-type'), anthropic:h.get('x-api-key'), version:h.get('anthropic-version'),
-    gateway:Object.fromEntries([...h].filter(([key])=>key.startsWith('ai-'))),body:JSON.parse(body)};
+    gateway:Object.fromEntries([...h].filter(([key])=>key.startsWith('ai-'))),body:body?JSON.parse(body):null};
 }
 
 export async function compareNative(cwd,runner) {
   for (const [provider,model,operation,input,response,settings] of fixtures) {
     const requests = [];
     const api = factories[provider]({apiKey:'synthetic',fetch:async(url,init)=>{
-      assert.equal(init.method,'POST');
-      requests.push(trace(url,init.headers,init.body));
+      requests.push(trace(url,init.headers,init.body,init.method));
       if(operation==='batch-results') return new Response(response,{headers:{'content-type':'application/x-ndjson'}});
       if(operation==='video') return new Response('data: '+JSON.stringify(response)+'\n\n',
         {headers:{'content-type':'text/event-stream'}});
@@ -118,10 +128,10 @@ export async function compareNative(cwd,runner) {
       JSON.stringify(providerOptions),operation,JSON.stringify(input)],{cwd,encoding:'utf8',timeout:10000});
     const lines = actual.trim().split(/\r?\n/).map(line=>JSON.parse(line));
     const result = lines.pop();
-    const recorded = lines.map(({url,headers,body})=>trace(url,headers.map(header=>{
+    const recorded = lines.map(({url,headers,body,method})=>trace(url,headers.map(header=>{
       const i = header.indexOf(':');
       return [header.slice(0,i),header.slice(i+1).trim()];
-    }),body));
+    }),body,method));
     if(operation==='video-start'||operation==='video-status') {
       // The buffered transport does not retain response timestamps or headers.
       assert.equal(expected.response.modelId,model);
