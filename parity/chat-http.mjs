@@ -38,3 +38,43 @@ export async function testHttp(compareAsync) {
     });
   }
 }
+
+export async function testChatState(compareAsync,runDirect) {
+  const part=(id,text)=>({id,role:'user',parts:[{type:'text',text}]});
+  const first={message:part('a','Hi')};
+  const second={message:part('b','Two')};
+  const edits=[{regenerate:true},{regenerate:true,id:'a'},{regenerate:true,id:'reply0'},
+    {regenerate:true,id:'b'},{message:part('a','Edited'),edit:true},{message:part('b','Edited'),edit:true}];
+  const cases=edits.map(action=>[first,second,action].map((step,i)=>({...step,chunks:[
+    {type:'start',messageId:'reply'+i},{type:'text-start',id:'t'},
+    {type:'text-delta',id:'t',delta:'text'},{type:'text-end',id:'t'},{type:'finish'}]})));
+  for(const sdk of [ai,ui]) {
+    await compareAsync('chat-state',cases,async steps=>{
+      const state={status:'ready',messages:[],pushMessage(m){this.messages.push(m)},popMessage(){this.messages.pop()},
+        replaceMessage(i,m){this.messages[i]=m},snapshot:x=>structuredClone(x)};
+      let index=0;
+      const trace=[];
+      const transport={sendMessages:async ({trigger,messageId,messages,chatId})=>{
+        trace.push(structuredClone({trigger,messageId,messages,id:chatId}));
+        return ReadableStream.from(steps[index++].chunks);
+      }};
+      const chat=new sdk.AbstractChat({id:'c',state,transport,generateId:()=>'fallback'});
+      for(const {message,edit,id,regenerate} of steps) {
+        if(regenerate) await chat.regenerate({messageId:id});
+        else await chat.sendMessage(edit?{messageId:message.id,parts:message.parts}:message);
+        trace.push(structuredClone(chat.messages));
+      }
+      return trace;
+    });
+  }
+  const {MockLanguageModelV4}=await import('ai/test');
+  const model=new MockLanguageModelV4({doStream:async()=>({stream:ReadableStream.from([
+    {type:'stream-start',warnings:[]},{type:'text-start',id:'t0'},{type:'text-delta',id:'t0',delta:'hi'},
+    {type:'text-end',id:'t0'},{type:'finish',finishReason:{unified:'stop'},usage:{inputTokens:{},outputTokens:{}}}])})});
+  const direct=new ai.DirectChatTransport({agent:new ai.ToolLoopAgent({model}),generateMessageId:()=> 'a'});
+  const expected=await Array.fromAsync(await direct.sendMessages({messages:[part('u','Hi')]}));
+  const assert=(await import('node:assert/strict')).default;
+  assert.deepEqual(runDirect(),JSON.parse(JSON.stringify(expected)));
+  assert.equal(await direct.reconnectToStream({}),null);
+  console.log('Direct chat stream matched');
+}

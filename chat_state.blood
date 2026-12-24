@@ -1,0 +1,149 @@
+namespace genai
+
+@derive(Copy, Eq)
+pub enum ChatStatus { Ready, Submitted, Streaming, Error }
+
+/// An application-owned UI history. One request may publish chunks at a time.
+pub struct ChatState {
+    pub id: str,
+    pub messages: Vec<std.json.Value> = [],
+    pub status: ChatStatus = .Ready,
+    pub error: Option<Error> = .None,
+    priv reader: UIReader,
+}
+
+pub fn ChatState.new(id: str) -> ChatState {
+    ChatState { id: id.clone(), reader: UIReader.new() }
+}
+
+priv fn ChatState.check_idle(state: ChatState) fails { Error } {
+    if state.status == .Submitted || state.status == .Streaming { fail .InvalidInput("active request") }
+}
+
+priv fn ChatState.find_message(state: ChatState, id: str) -> u64 fails { Error } {
+    for i in 0..state.messages.len() {
+        if json_text(state.messages[i], "id") == id { return i }
+    }
+    fail .InvalidInput("messageId")
+}
+
+priv fn ChatState.begin(mut state: ChatState, trigger: str, message_id: Option<str>, response_id: str) -> ChatRequest {
+    state.reader = UIReader.new()
+    state.reader.id = response_id.clone()
+    state.status = .Submitted
+    state.error = .None
+    ChatRequest { id: state.id.clone(), messages: state.messages.clone(), trigger: trigger.clone(), message_id: message_id.clone() }
+}
+
+/// Set edit to replace an existing user message and discard later turns.
+pub fn ChatState.submit(mut state: ChatState, message: std.json.Value, edit: bool, response_id: str) -> ChatRequest fails { Error } {
+    state.check_idle()?
+    let id = json_text(message, "id")
+    let one: Vec<std.json.Value> = [message.clone()]
+    if id.is_empty() || json_text(message, "role") != "user" || !validate_ui_messages(.List(one.items)) {
+        fail .InvalidInput("message")
+    }
+    if edit {
+        let index = state.find_message(id)?
+        if json_text(state.messages[index], "role") != "user" { fail .InvalidInput("messageId") }
+        state.messages = state.messages.slice(0, index)
+    }
+    state.messages.push(if edit { with_field(message, "messageId", .Str(id.clone())) } else { message.clone() })
+    state.begin("submit-message", if edit { .Some(id) } else { .None }, response_id)
+}
+
+pub fn ChatState.regenerate(mut state: ChatState, id: Option<str>, response_id: str) -> ChatRequest fails { Error } {
+    state.check_idle()?
+    if state.messages.is_empty() { fail .InvalidInput("messageId") }
+    let index = if id is .Some(target) { state.find_message(target)? } else { state.messages.len() - 1 }
+    let count = if json_text(state.messages[index], "role") == "assistant" { index } else { index + 1 }
+    state.messages = state.messages.slice(0, count)
+    state.begin("regenerate-message", id, response_id)
+}
+
+pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails { Error } {
+    if state.status != .Submitted && state.status != .Streaming { fail .InvalidInput("no active request") }
+    let publish = state.reader.push(chunk) catch {
+        err => {
+            state.status = .Error
+            state.error = .Some(err.clone())
+            fail err
+        },
+    }
+    if !publish { return false }
+    state.status = .Streaming
+    let snapshot = state.reader.snapshot()
+    let count = state.messages.len()
+    if count > 0 && json_text(state.messages[count-1], "id") == json_text(snapshot, "id") &&
+        json_text(state.messages[count-1], "role") == "assistant" {
+        state.messages[count-1] = move snapshot
+    } else {
+        state.messages.push(move snapshot)
+    }
+    true
+}
+
+pub fn ChatState.stop(mut state: ChatState) {
+    if state.status != .Error { state.status = .Ready }
+}
+
+pub fn ChatState.clear_error(mut state: ChatState) {
+    if state.status == .Error {
+        state.status = .Ready
+        state.error = .None
+    }
+}
+
+pub fn ChatState.send(mut state: ChatState, client: HttpChatTransport, request: ChatRequest) needs { Transport } fails { Error } {
+    if state.status != .Submitted || request.id != state.id { fail .InvalidInput("request") }
+    let chunks = client.send(request) catch {
+        err => {
+            state.status = .Error
+            state.error = .Some(err.clone())
+            fail err
+        },
+    }
+    for chunk in chunks { let _ = state.push(chunk)? }
+    state.stop()
+}
+
+/// A reusable agent definition. Each call creates isolated usage and tool sessions.
+pub struct Agent {
+    pub model: Model,
+    pub options: AgentOptions = AgentOptions {},
+}
+
+pub fn Agent.generate(agent: Agent, history: Vec<Message>) -> AgentRun
+    needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    run_agent(agent.model, history, agent.options)?
+}
+
+pub fn Agent.stream(agent: Agent, history: Vec<Message>) -> AgentRun
+    needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    stream_agent(agent.model, history, agent.options)?
+}
+
+/// Drive the UI stream from an in-process agent through the caller's UISink.
+pub struct DirectChatTransport { pub agent: Agent }
+
+pub fn DirectChatTransport.history(_client: DirectChatTransport, request: ChatRequest) -> Vec<Message> fails { Error } {
+    if !validate_ui_messages(.List(request.messages.items.clone())) { fail .InvalidInput("messages") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("messages", request.messages)
+    w.end_object()
+    ui_messages(w.finish())?
+}
+
+pub fn DirectChatTransport.send(client: DirectChatTransport, request: ChatRequest, response_id: str) -> AgentRun
+    needs { StreamTransport, Tools, Middleware, UISink, std.tasks.Tasks } fails { Error }
+{
+    let messages = client.history(request)?
+    provide { AgentUI } {
+        stream_agent_ui(response_id, client.agent.model, messages, client.agent.options)?
+    }
+}
+
+pub fn DirectChatTransport.reconnect(_client: DirectChatTransport) -> Option<Vec<std.json.Value>> { .None }
