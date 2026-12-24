@@ -122,12 +122,12 @@ export async function testStream(cwd, runner) {
 }
 
 async function testBinary(cwd,runner) {
-  let received;
+  const received=[];
   const server = createServer(async (req,res)=>{
     const chunks = [];
     for await(const chunk of req) chunks.push(chunk);
-    received = [req.method,req.headers.authorization,req.headers['content-type'],...Buffer.concat(chunks)];
-    res.writeHead(201).end("ok");
+    received.push([req.method,req.headers.authorization,req.headers['content-type'],...Buffer.concat(chunks)]);
+    res.writeHead(201,{'X-Upload':'seen'}).end("ok");
   });
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
@@ -137,7 +137,8 @@ async function testBinary(cwd,runner) {
     child.stderr.on('data',data=>{err+=data});
     const [exit] = await once(child,'close');
     assert.equal(exit,0,err);
-    assert.deepEqual(received,['POST','Bearer synthetic','application/octet-stream',0,255,1,13,10]);
+    const expected=['POST','Bearer synthetic','application/octet-stream',0,255,1,13,10];
+    assert.deepEqual(received,[expected,expected]);
     console.log("Matched binary POST over curl");
   } finally { server.close(); }
 }

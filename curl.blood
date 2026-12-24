@@ -8,12 +8,7 @@ pub layer Curl: Transport needs { std.sys.Process, std.sys.Clock, std.sys.Env } 
     fn pause(ms: u64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
 
     fn post_bytes(request: Request, bytes: [u8]) -> Response fails { Error } {
-        if !request.body.is_empty() { fail .InvalidInput("duplicate body") }
-        curl_headers(request)?
-        let output = run_binary_curl(request, bytes) catch {
-            std.sys.IoError { .. } | std.os.Errno { .. } => fail .TransportFailed(.None),
-        }
-        read_output(output)?
+        curl_binary(request, bytes, std.sys.Env.var("SystemRoot"))?
     }
 
     fn post(request: Request) -> Response fails { Error } {
@@ -24,6 +19,17 @@ pub layer Curl: Transport needs { std.sys.Process, std.sys.Clock, std.sys.Env } 
         if !request.body.is_empty() { fail .InvalidInput("GET body") }
         curl_execute(request, curl_headers(request)?)?
     }
+}
+
+priv fn curl_binary(request: Request, bytes: [u8], system_root: Option<str>) -> Response needs { std.sys.Process } fails { Error } {
+    if !request.body.is_empty() { fail .InvalidInput("duplicate body") }
+    curl_headers(request)?
+    let output = run_binary_curl(request, bytes, system_root) catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } => fail .TransportFailed(.None),
+    }
+    let reply = read_output(output)?
+    if request.capture_headers { return buffered_headers(reply)? }
+    reply
 }
 
 priv fn curl_execute(request: Request, config: str) -> Response needs { std.sys.Process } fails { Error } {
@@ -95,10 +101,10 @@ priv fn run_curl(config: str, t: Timeouts, capture: bool) -> std.sys.Output need
 
 // curl 8.3+ can expand private child environment variables while stdin
 // remains dedicated to arbitrary bytes, including NUL and non-UTF8 data.
-priv fn run_binary_curl(request: Request, bytes: [u8]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+priv fn run_binary_curl(request: Request, bytes: [u8], system_root: Option<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
     let cmd = curl_base(request.timeouts)
     let env: Vec<str> = ["GENAI_URL=${request.url}"]
-    if std.sys.Env.var("SystemRoot") is .Some(root) { env.push("SystemRoot=$root") }
+    if system_root is .Some(root) { env.push("SystemRoot=$root") }
     cmd.args.push("--variable")
     cmd.args.push("%GENAI_URL")
     cmd.args.push("--expand-url")
@@ -110,6 +116,10 @@ priv fn run_binary_curl(request: Request, bytes: [u8]) -> std.sys.Output needs {
         cmd.args.push("%$name")
         cmd.args.push("--expand-header")
         cmd.args.push("{{$name}}")
+    }
+    if request.capture_headers {
+        cmd.args.push("--include")
+        cmd.args.push("--suppress-connect-headers")
     }
     cmd.env = .Some(move env)
     cmd.args.push("--write-out")
