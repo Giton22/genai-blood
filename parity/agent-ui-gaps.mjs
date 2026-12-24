@@ -235,6 +235,7 @@ function projectResponse(value) {
   return {failed:false,headers:value.headers};
 }
 
+// The SDK has no server for this protocol, so these frames are written by hand.
 function expectedFramesForEvents(input) {
   const chunks = uiStreamChunks(input.events);
   chunks[0] = {type:'start',messageId:input.id ?? 'assistant-1'};
@@ -345,7 +346,7 @@ function wsRequestCases() {
 function uiStreamCases() {
   const sequences = [
     [{kind:'text',delta:'hi'},{kind:'finish',reason:'stop'}],
-    [{kind:'text',delta:'line\n\u2028??'},{kind:'finish',reason:'length'}],
+    [{kind:'text',delta:'line\n\u2028\u{1f30d}'},{kind:'finish',reason:'length'}],
     [{kind:'metadata',json:'{"model":"demo","n":1}'},{kind:'finish',reason:'stop'}],
     [{kind:'data',name:'progress',json:'42'},{kind:'finish',reason:'stop'}],
     [{kind:'tool-input',id:'c',name:'run',json:'{"a":1}'},{kind:'tool-output',id:'c',json:'{"ok":true}'},
@@ -546,7 +547,7 @@ export async function testAgentUIGaps(compare, compareAsync) {
   await compareAsync(op,[{what:'ws-chat',requestId:'r',frames:[]}],sdkWsResume,projectWsResume);
 
   const frameCases = [
-    {what:'websocket-frames',id:'native-ws',events:[{kind:'text',delta:'hello'},{kind:'text',delta:' ??'},
+    {what:'websocket-frames',id:'native-ws',events:[{kind:'text',delta:'hello'},{kind:'text',delta:' \u{1f30d}'},
       {kind:'finish',reason:'stop'}],request:{type:'send',requestId:'r',id:'chat',trigger:'submit-message',
       headers:{},body:{},messages:[userUI]}},
     {what:'websocket-frames',id:'native-ws',events:[{kind:'metadata',json:'{"model":"demo"}'},
