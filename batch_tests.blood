@@ -127,3 +127,81 @@ test "Gateway batch results keep undeclared calls, files and results, and never 
     let link = r#"{"type":"file","mediaType":"image/png","data":{"type":"url","url":"https://example.invalid/a"}}"#
     assert (try batch_results(std.text.replace(row, "CONTENT", link))).err() == .Some(Error.Unsupported("batch file url"))
 }
+
+priv layer BatchReplies(count: view std.sync.Atomic<u64>, busy: u64, move body: str): Transport {
+    fn post(request: Request) -> Response fails { Error } {
+        assert request.url == "https://ai-gateway.vercel.sh/v4/ai/batch/results"
+        if next_attempt(count) < busy { return Response { status: 503, body: "{}" } }
+        Response { status: 200, body: body.clone() }
+    }
+}
+
+priv layer BatchHost(count: view std.sync.Atomic<u64>): DownloadHost {
+    fn fetch(url: str, mut buffer: DownloadBuffer) fails { SDKError } {
+        let _ = next_attempt(count)
+        if url != "https://example.invalid/a" { fail SDKError { name: "Error", message: "refused" } }
+        buffer.start(200, "OK", .Some("image/png"), .None)?
+        buffer.write([104, 105])?
+    }
+}
+
+priv fn batch_file_row(id: str, url: str) -> str {
+    let part = "{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"url\",\"url\":\"$url\"}}"
+    "{\"type\":\"text\",\"id\":\"$id\",\"status\":\"succeeded\",\"result\":{\"content\":[$part],\"finishReason\":{\"unified\":\"stop\"},\"usage\":{}}}"
+}
+
+test "batch results keep the rows before a failure and fetch files only for a DownloadHost" {
+    let batch = std.json.Value.parse(r#"{"version":2,"id":"b","provider":"gateway.batch"}"#)?
+    let endpoint = Endpoint { provider: "gateway", model: "m" }
+    let ended = r#"{"type":"text","id":"a","status":"expired"}"#
+    let body = "$ended\n${batch_file_row("b", "https://example.invalid/a")}\n${batch_file_row("c", "https://example.invalid/b")}\n$ended"
+    let posts = std.sync.Atomic.new<u64>(0)
+    provide { BatchReplies(posts, 1, body.clone()) } {
+        let results = gateway_batch_results(GatewaySettings {}, endpoint, "k", batch)?
+        assert results.rows.len() == 1
+        assert results.failure is .Some(issue) && issue.kind == .Some(.UnsupportedFunctionality)
+    }
+    assert posts.load(.Acquire) == 2
+    let fetches = std.sync.Atomic.new<u64>(0)
+    provide { BatchReplies(posts, 0, body), BatchHost(fetches) } {
+        let results = gateway_batch_results_with_files(GatewaySettings {}, endpoint, "k", batch)?
+        assert results.rows.len() == 2
+        assert results.rows[1].encode().contains(r#""base64Data":"aGk=""#)
+        assert results.failure is .Some(issue) && issue.kind == .Some(.Download)
+    }
+    assert fetches.load(.Acquire) == 2
+    let limit = BatchResultOptions { max_line_bytes: 50 }
+    provide { BatchReplies(posts, 0, "$ended\n$ended $ended") } {
+        let results = gateway_batch_results(GatewaySettings {}, endpoint, "k", batch, limit)?
+        assert results.rows.len() == 1 && results.failure is .Some(_)
+    }
+}
+
+priv layer BatchStarts(count: view std.sync.Atomic<u64>): Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains(r#""tools":[{"type":"function","name":"t","inputSchema":{"type":"object"}}],"toolChoice":{"type":"auto"}"#)
+        let _ = next_attempt(count)
+        Response { status: 503, body: "{}" }
+    }
+}
+
+priv fn refused_batch(endpoint: Endpoint, payload: str) -> str needs { Transport } fails { Error } {
+    gateway_request(GatewaySettings {}, endpoint, "k", "batch-start", payload) catch {
+        GatewayError { status, .. } => fail .Http(status),
+        _ => ?,
+    }
+}
+
+test "a batch start is sent once and refuses two definitions of one tool" {
+    let endpoint = Endpoint { provider: "gateway", model: "m" }
+    let posts = std.sync.Atomic.new<u64>(0)
+    let row = r#"{"type":"text","id":"ID","model":"m","prompt":"p","tools":{"t":{"inputSchema":{"type":"TYPE"}}}}"#
+    let one = row.replace("ID", "a").replace("TYPE", "object")
+    provide { BatchStarts(posts) } {
+        assert (try refused_batch(endpoint, "{\"requests\":[$one]}")).err() == .Some(Error.Http(503))
+        assert posts.load(.Acquire) == 1
+        let other = row.replace("ID", "b").replace("TYPE", "array")
+        assert (try refused_batch(endpoint, "{\"requests\":[$one,$other]}")).err() == .Some(Error.InvalidInput("tools"))
+        assert posts.load(.Acquire) == 1
+    }
+}

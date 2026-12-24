@@ -34,6 +34,12 @@ export function capabilities(provider, id) {
   return available;
 }
 
+// Serialized tools carry plain JSON schemas.
+function resolvedTools(tools) {
+  return Object.fromEntries(Object.entries(tools).map(([name,tool]) =>
+    [name,tool.inputSchema == null ? tool : {...tool,inputSchema:ai.jsonSchema(tool.inputSchema)}]));
+}
+
 function media(file) {
   return {mediaType:file.mediaType, data:Buffer.from(file.uint8Array).toString('base64')};
 }
@@ -145,7 +151,8 @@ export async function execute(request, catalog, signal) {
     case 'realtime':
       return realtimeExchange(api,model,input,signal);
     case 'batch-start':
-      return ai.experimental_startBatch({...options,provider:api,requests:input.requests});
+      return ai.experimental_startBatch({...options,provider:api,webhookUrl:input.webhookUrl ?? undefined,
+        requests:input.requests.map(request => request.tools == null ? request : {...request,tools:resolvedTools(request.tools)})});
     case 'batch-status':
       return ai.experimental_getBatchStatus({...options,provider:api,batch:input.batch});
     case 'batch-cancel':

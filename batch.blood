@@ -47,6 +47,7 @@ priv fn batch_requests(mut w: std.json.Writer, input: std.json.Value) -> str fai
     if !rows.is_array() || rows.len() == 0 { fail .InvalidInput("requests") }
     let model = ""
     let ids: Set<str> = Set.new()
+    let definitions = std.json.object().finish()
     w.key("requests")
     w.begin_array()
     for i in 0..rows.len() {
@@ -56,9 +57,14 @@ priv fn batch_requests(mut w: std.json.Writer, input: std.json.Value) -> str fai
         if id.trim().is_empty() || !ids.insert(id.clone()) { fail .InvalidInput("id") }
         if name.is_empty() || !is_visible(name) || (i > 0 && name != model) { fail .InvalidInput("model") }
         model = name.clone()
-        if json_text(row, "type") != "text" || !string_fields(row, ["prompt"]) ||
-            (row.get_view("tools") is .Some(tools) && !tools.is_null() && tools.len() > 0) {
-            fail .Unsupported("batch request")
+        if json_text(row, "type") != "text" || !string_fields(row, ["prompt"]) { fail .Unsupported("batch request") }
+        let tools = batch_tools(row)?
+        for tool in tools {
+            let known = json_text(tool, "name")
+            // One batch has one definition for each tool name.
+            if definitions.get_view(known) is .Some(other) {
+                if !is_deep_equal_data(other, tool) { fail .InvalidInput("tools") }
+            } else { definitions = with_field(definitions, known, tool) }
         }
         if row.get_view("maxOutputTokens") is .Some(limit) && !limit.is_null() {
             let valid = is_js_integer(limit) && (limit.as_f64() ?? 0.0) >= 1.0
@@ -76,7 +82,8 @@ priv fn batch_requests(mut w: std.json.Writer, input: std.json.Value) -> str fai
         for field in ["maxOutputTokens","temperature","topP","topK","presencePenalty","frequencyPenalty","stopSequences","seed","reasoning","providerOptions"] {
             copy_present(mut w, row, field, field)
         }
-        ui_json(mut w, "toolChoice", r#"{"type":"auto"}"#)?
+        if !tools.is_empty() { w.field("tools", std.json.Value.List(tools.items)) }
+        w.field("toolChoice", batch_tool_choice(row)?)
         w.key("prompt")
         w.begin_array()
         if row.get_view("system") is .Some(system) && !system.is_null() {
@@ -193,17 +200,37 @@ priv fn validate_gateway_batch_status(reply: std.json.Value, start: bool) fails 
 }
 
 priv fn gateway_batch(e: Endpoint, key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
-    let headers: Vec<str> = [
+    let body = gateway_batch_request(GatewaySettings { max_retries: 0 }, e, key, op, input) catch {
+        GatewayError { status, cause, .. } => fail (cause ?? Error.Http(status)),
+        _ => ?,
+    }
+    if op == "batch-results" { batch_results(body)? } else { body }
+}
+
+/// Status and results are retried. A start or a cancellation is sent once, as in the SDK.
+priv fn gateway_batch_request(settings: GatewaySettings, e: Endpoint, key: str, op: str, input: std.json.Value)
+    -> str needs { Transport } fails { Error, GatewayError }
+{
+    let path = match op {
+        "batch-start" => "start", "batch-status" => "status", "batch-results" => "results", "batch-cancel" => "cancel",
+        "batch-list" => fail .Unsupported("batch listing"),
+        _ => fail .Unsupported(op.clone()),
+    }
+    let defaults: Vec<str> = [
         "Content-Type: application/json", "Authorization: Bearer $key",
         "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
     ]
+    let headers = gateway_merge_headers(defaults, settings.headers)?
+    let auth_method = gateway_auth_method(headers)
     let options = gateway_batch_options(e.provider_options)?
-    if options.idempotency_key is .Some(value) { headers.push("idempotency-key: $value") }
     let writer = std.json.Writer.new()
     writer.begin_object()
     if op == "batch-start" {
         let model = batch_requests(mut writer, input)?
-        headers.push("ai-model-id: $model")
+        headers = gateway_merge_headers(headers, ["ai-model-id: $model"])?
+        if options.idempotency_key is .Some(value) {
+            headers = gateway_merge_headers(headers, ["idempotency-key: $value"])?
+        }
         if input.get_view("webhookUrl") is .Some(value) && !value.is_null() {
             writer.field("callbackUrl", value)
         }
@@ -212,10 +239,14 @@ priv fn gateway_batch(e: Endpoint, key: str, op: str, input: std.json.Value) -> 
         writer.field_str("batchId", batch_id(input, "gateway.batch")?)
     }
     writer.end_object()
-    let url = "https://ai-gateway.vercel.sh/v4/ai/batch/${op[6..op.len()]}"
-    let response = send_once(Request { url, headers, body: writer.finish() })?
-    if op == "batch-results" { return batch_results(response.body)? }
-    let reply = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+    let request = Request { url: "${gateway_base_url(settings)?}/batch/$path", headers, body: writer.finish() }
+    let retries = if op == "batch-status" || op == "batch-results" { settings.max_retries } else { 0 }
+    gateway_attempts(request, auth_method, retries, op, .Null, .None)?
+}
+
+priv fn batch_reply(body: str, op: str) -> str fails { Error } {
+    if op == "batch-results" { return body.clone() }
+    let reply = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail .InvalidResponse }
     validate_gateway_batch_status(reply, op == "batch-start")?
     let w = std.json.Writer.new()
     w.begin_object()
@@ -243,39 +274,32 @@ priv fn gateway_batch(e: Endpoint, key: str, op: str, input: std.json.Value) -> 
     w.finish()
 }
 
-priv fn batch_usage(mut w: std.json.Writer, usage: std.json.Value) fails { Error } {
+priv fn batch_usage(usage: std.json.Value) -> std.json.Value fails { Error } {
     let input = usage.get("inputTokens") ?? .Null
     let output = usage.get("outputTokens") ?? .Null
     let x = (input.get("total") ?? .Null).as_u64()
     let y = (output.get("total") ?? .Null).as_u64()
-    w.key("usage")
-    w.begin_object()
-    if input.is_object() {
-        if input.get_view("total") is .Some(value) { w.field("inputTokens", value) }
+    let out = std.json.object()
+    if input.get_view("total") is .Some(value) { out.push("inputTokens", value) }
+    if output.get_view("total") is .Some(value) { out.push("outputTokens", value) }
+    if x.is_some() || y.is_some() {
+        out.push("totalTokens", .Number(std.json.Number { text: "${token_sum(x ?? 0, y ?? 0)?}" }))
     }
-    if output.is_object() {
-        if output.get_view("total") is .Some(value) { w.field("outputTokens", value) }
-    }
-    if x.is_some() && y.is_some() { w.field_u64("totalTokens", token_sum(x ?? 0, y ?? 0)?) }
-    else if x is .Some(value) { w.field_u64("totalTokens", value) }
-    else if y is .Some(value) { w.field_u64("totalTokens", value) }
-    w.key("inputTokenDetails")
-    w.begin_object()
-    if input.is_object() {
-        copy_present(mut w, input, "noCache", "noCacheTokens")
-        copy_present(mut w, input, "cacheRead", "cacheReadTokens")
-        copy_present(mut w, input, "cacheWrite", "cacheWriteTokens")
-    }
-    w.end_object()
-    w.key("outputTokenDetails")
-    w.begin_object()
-    if output.is_object() {
-        copy_present(mut w, output, "text", "textTokens")
-        copy_present(mut w, output, "reasoning", "reasoningTokens")
-    }
-    w.end_object()
-    copy_present(mut w, usage, "raw", "raw")
-    w.end_object()
+    let details = std.json.object().finish()
+    copy_named(mut details, input, "noCache", "noCacheTokens")
+    copy_named(mut details, input, "cacheRead", "cacheReadTokens")
+    copy_named(mut details, input, "cacheWrite", "cacheWriteTokens")
+    out.push("inputTokenDetails", details)
+    let written = std.json.object().finish()
+    copy_named(mut written, output, "text", "textTokens")
+    copy_named(mut written, output, "reasoning", "reasoningTokens")
+    out.push("outputTokenDetails", written)
+    if usage.get_view("raw") is .Some(value) { out.push("raw", value) }
+    out.finish()
+}
+
+priv fn copy_named(mut target: std.json.Value, source: std.json.Value, key: str, dest: str) {
+    if source.get_view(key) is .Some(value) { target = with_field(target, dest, value) }
 }
 
 priv fn floor_div(a: i64, b: i64) -> i64 {
@@ -337,157 +361,4 @@ priv fn iso_timestamp(text: str) -> Option<str> {
     let .Ok(stamp) = try std.time.parse_rfc3339(text) else { return .None }
     let ms = if stamp.ns >= 0 { stamp.ns / 1000000 } else { -((-stamp.ns + 999999) / 1000000) }
     .Some(format_utc_iso(ms))
-}
-
-// Batch results never declare tools, so only the provider's own dynamic calls are valid.
-priv fn batch_call(part: std.json.Value) -> std.json.Value {
-    let name = json_text(part, "toolName")
-    let input = part.get("input") ?? .Null
-    let raw = if part.get_view("input").is_none() { "undefined" } else { js_string(input) }
-    let issue: Option<SDKError> = .None
-    let parsed: Option<std.json.Value> = .None
-    match (try parse_json(raw)) {
-        .Ok(value) => parsed = .Some(value),
-        .Err(err) => issue = .Some(err),
-    }
-    let call = with_field(.Null, "type", .Str("tool-call"))
-    for key in ["toolCallId","toolName"] { copy_json_field(mut call, part, key) }
-    let error = SDKError.no_such_tool(name, .None)
-    if part.get_view("toolName").is_none() { error.details = std.json.object().finish() }
-    if json_flag(part, "providerExecuted") && json_flag(part, "dynamic") {
-        let accepted: Option<std.json.Value> = if raw.trim().is_empty() { .Some(std.json.object().finish()) } else { parsed.clone() }
-        if accepted is .Some(value) {
-            call = with_field(with_field(call, "input", value), "providerExecuted", .Bool(true))
-            call = with_field(call, "dynamic", .Bool(true))
-            copy_json_field(mut call, part, "providerMetadata")
-            return call
-        }
-        if issue is .Some(cause) { error = SDKError.invalid_tool_input(name, raw, .Sdk(cause.clone())) }
-    }
-    if parsed is .Some(value) { call = with_field(call, "input", value) }
-    else { copy_json_field(mut call, part, "input") }
-    call = with_field(with_field(call, "dynamic", .Bool(true)), "invalid", .Bool(true))
-    call = with_field(call, "error", error.fields())
-    for key in ["providerExecuted","providerMetadata"] { copy_json_field(mut call, part, key) }
-    call
-}
-
-priv fn batch_file(part: std.json.Value, kind: str) -> std.json.Value fails { Error } {
-    let data = part.get("data") ?? .Null
-    // The SDK downloads URLs here. Blood never follows provider URLs.
-    if json_text(data, "type") == "url" { fail .Unsupported("batch file url") }
-    if json_text(data, "type") != "data" || !string_fields(data, ["data"]) { fail .InvalidResponse }
-    let file = with_field(.Null, "base64Data", .Str(json_text(data, "data")))
-    copy_json_field(mut file, part, "mediaType")
-    let out = with_field(with_field(.Null, "type", .Str(kind.clone())), "file", file)
-    mapped_field(mut out, part, "providerMetadata", "providerMetadata")
-    out
-}
-
-
-
-priv fn batch_tool_result(part: std.json.Value, call: std.json.Value) -> std.json.Value {
-    let failed = json_flag(part, "isError")
-    let out = with_field(.Null, "type", .Str(if failed { "tool-error" } else { "tool-result" }))
-    for key in ["toolCallId","toolName"] { copy_json_field(mut out, part, key) }
-    copy_json_field(mut out, call, "input")
-    if part.get_view("result") is .Some(value) { out = with_field(out, if failed { "error" } else { "output" }, value.to_owned()) }
-    out = with_field(with_field(out, "providerExecuted", .Bool(true)), "dynamic", .Bool(true))
-    mapped_field(mut out, part, "providerMetadata", "providerMetadata")
-    out
-}
-
-/// Converts model content the way experimental_getBatchResults does without tools.
-priv fn batch_content(content: std.json.Value) -> std.json.Value fails { Error } {
-    let calls: Vec<std.json.Value> = []
-    for i in 0..content.len() {
-        let part = content.at(i) ?? .Null
-        if !part.is_object() { fail .InvalidResponse }
-        if json_text(part, "type") == "tool-call" { calls.push(batch_call(part)) }
-    }
-    let out: Vec<std.json.Value> = []
-    for i in 0..content.len() {
-        let part = content.at(i) ?? .Null
-        let kind = json_text(part, "type")
-        match kind {
-            "text" | "reasoning" | "custom" | "source" => out.push(part),
-            "file" | "reasoning-file" => out.push(batch_file(part, kind)?),
-            "tool-call" | "tool-result" | "tool-approval-request" => {
-                let id = json_text(part, "toolCallId")
-                // The first call with an ID wins, also for later calls that repeat it.
-                let .Some(call) = calls.find { call => json_text(call, "toolCallId") == id } else { fail .InvalidResponse }
-                if kind == "tool-call" { out.push(call.clone()) }
-                else if kind == "tool-result" { out.push(batch_tool_result(part, call)) }
-                else {
-                    let request = with_field(.Null, "type", .Str(kind.clone()))
-                    copy_json_field(mut request, part, "approvalId")
-                    out.push(with_field(request, "toolCall", call))
-                }
-            },
-            _ => {},
-        }
-    }
-    .List(out.items)
-}
-
-priv fn batch_results(body: str) -> str fails { Error } {
-    let w = std.json.Writer.new()
-    w.begin_array()
-    let count: u64 = 0
-    for line in body.lines() {
-        if line.trim().is_empty() { continue }
-        count += 1
-        if count > 10000 { fail .InvalidInput("result limit") }
-        let row = std.json.Value.parse(line) catch { std.json.Bad { .. } => fail .InvalidResponse }
-        if json_text(row, "type") != "text" || !string_fields(row, ["id"]) { fail .InvalidResponse }
-        let status = json_text(row, "status")
-        match status {
-            "cancelled" | "expired" | "failed" => {
-                w.begin_object()
-                w.field_str("type", "text")
-                w.field_str("id", json_text(row, "id"))
-                w.field_str("status", status)
-                copy_present(mut w, row, "error", "error")
-                copy_present(mut w, row, "providerMetadata", "providerMetadata")
-                w.end_object()
-                continue
-            },
-            "succeeded" => {},
-            _ => fail .InvalidResponse,
-        }
-        let result = row.get("result") ?? .Null
-        let content = result.get("content") ?? .Null
-        if !content.is_array() { fail .InvalidResponse }
-        let text = ""
-        for i in 0..content.len() {
-            let part = content.at(i) ?? .Null
-            if json_text(part, "type") != "text" { continue }
-            if part.get_view("text") is .Some(value) && !value.is_null() { text.push(js_string(value)) }
-        }
-        w.begin_object()
-        w.field_str("type", "text")
-        w.field_str("id", json_text(row, "id"))
-        w.field_str("status", "succeeded")
-        w.field("content", batch_content(content)?)
-        w.field_str("text", text)
-        copy_present(mut w, result.get("finishReason") ?? .Null, "unified", "finishReason")
-        copy_present(mut w, result.get("finishReason") ?? .Null, "raw", "rawFinishReason")
-        batch_usage(mut w, result.get("usage") ?? .Null)?
-        if result.get_view("response") is .Some(response) && !response.is_null() && response.is_object() {
-            w.key("response")
-            w.begin_object()
-            copy_present(mut w, response, "id", "id")
-            if response.get_view("timestamp") is .Some(timestamp) && !timestamp.is_null() {
-                let .Some(raw) = timestamp.as_str() else { fail .InvalidResponse }
-                let .Some(iso) = iso_timestamp(raw) else { fail .InvalidResponse }
-                w.field_str("timestamp", iso)
-            }
-            copy_present(mut w, response, "modelId", "modelId")
-            w.end_object()
-        }
-        copy_present(mut w, result, "providerMetadata", "providerMetadata")
-        w.end_object()
-    }
-    w.end_array()
-    w.finish()
 }

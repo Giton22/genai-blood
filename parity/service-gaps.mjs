@@ -299,6 +299,134 @@ const gatewayFailure = error => {
     modelId, ruleId, policyIds, removedModels, removedProviders };
 };
 
+// JSON schemas come without a validator. This one checks what the fixtures use.
+const batchToolSet = tools => tools && Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, {
+  ...tool, ...(tool.inputSchema && { inputSchema: ai.jsonSchema(tool.inputSchema, { validate: value =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) && (tool.inputSchema.required ?? []).every(key => key in value)
+      ? { success: true, value } : { success: false, error: new Error('Input does not match the tool schema.') } }) }) }]));
+
+const failureText = error => ({ name: error.name, message: error.message });
+
+async function batchCall(input, api, settings) {
+  const { batch, requests, tools, webhookUrl, limit, cursor } = input.payload;
+  const base = { ...settings, provider: api, ...(input.providerOptions && { providerOptions: input.providerOptions }) };
+  const plain = value => JSON.parse(JSON.stringify(value));
+  try {
+    if (input.operation === 'batch-start') {
+      return { result: plain(await ai.experimental_startBatch({ ...base, webhookUrl,
+        requests: requests.map(({ tools: set, ...request }) => ({ ...request, ...(set !== undefined && { tools: batchToolSet(set) }) })) })) };
+    }
+    if (input.operation === 'batch-status') return { result: plain(await ai.experimental_getBatchStatus({ ...base, batch })) };
+    if (input.operation === 'batch-cancel') return { result: plain(await ai.experimental_cancelBatch({ ...base, batch })) };
+    if (input.operation === 'batch-list') return { result: plain(await ai.experimental_listBatches({ ...base, limit, cursor })) };
+  } catch (error) {
+    // These name the input that Blood refuses with its own error type.
+    if (ai.InvalidArgumentError.isInstance(error)) return { error: { kind: 'InvalidInput' } };
+    if (ai.UnsupportedFunctionalityError.isInstance(error)) return { error: { kind: 'Unsupported' } };
+    throw error;
+  }
+  const rows = [];
+  try {
+    for await (const row of ai.experimental_getBatchResults({ ...base, batch, tools: batchToolSet(tools) })) rows.push(plain(row));
+  } catch (error) {
+    if (rows.length === 0 && (GatewayError.isInstance(error) || ai.RetryError.isInstance(error) || error.name === 'AbortError')) throw error;
+    // A TypeError or RangeError is a crash of the reference and not an expected failure.
+    assert(!(error instanceof TypeError || error instanceof RangeError), error);
+    return { result: { rows, failure: failureText(error) } };
+  }
+  return { result: { rows } };
+}
+
+function gatewayBatchCases() {
+  const cases = [];
+  const batch = { version: 2, id: 'b1', provider: 'gateway.batch' };
+  const add = (operation, payload, replies, fields = {}) => cases.push({ kind: 'gateway', operation: `batch-${operation}`,
+    payload, replies: replies.map(reply => typeof reply === 'string' ? { status: 200, body: reply } : reply), ...fields });
+  const failure = (status, type, extra) => ({ status, body: JSON.stringify({ error: { message: type, type }, generationId: 'gen-1' }), ...extra });
+  const busy = failure(503, 'internal_server_error');
+  const row = { type: 'text', id: 'r', model: 'openai/demo', prompt: 'Hi' };
+  const started = JSON.stringify({ batchId: 'b1', status: 'pending', warnings: [] });
+  const pending = JSON.stringify({ status: 'pending', requestCounts: { total: 1, pending: 1, completed: 0, failed: 0 } });
+  const text = id => JSON.stringify({ type: 'text', id, status: 'succeeded', result: { content: [{ type: 'text', text: id }],
+    finishReason: { unified: 'stop', raw: 'stop' }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 2 } } } });
+
+  // Failures, retries, delays and aborts of every operation.
+  const calls = { start: [{ requests: [row] }, started], status: [{ batch }, pending], cancel: [{ batch }, pending], results: [{ batch }, text('a')], list: [{}, pending] };
+  for (const [operation, [payload, good]] of Object.entries(calls)) {
+    for (const maxRetries of [undefined, 0, 1]) add(operation, payload, [busy, busy, good], { maxRetries });
+    add(operation, payload, [{ ...busy, headers: { 'retry-after': '3' } }, good]);
+    add(operation, payload, [busy, failure(400, 'invalid_request_error')]);
+    for (const [status, type] of [[400, 'invalid_request_error'], [403, 'forbidden'], [404, 'model_not_found'], [429, 'rate_limit_exceeded'], [500, 'future_type']]) {
+      add(operation, payload, [failure(status, type)], { maxRetries: 0 });
+    }
+    for (const network of ['refused', 'timeout']) add(operation, payload, [{ status: 0 }, { status: 0 }, good], { network });
+    for (const maxRetries of [undefined, 0]) {
+      add(operation, payload, [good], { abort: 'request', maxRetries });
+      for (const reply of [busy, failure(400, 'invalid_request_error')]) add(operation, payload, [reply, good], { abort: 'request', maxRetries });
+    }
+    add(operation, payload, [good], { baseURL: 'https://gateway.example.test/v1/', headers: ['X-Team: demo', 'ai-model-id: other', 'Authorization: Bearer second'] });
+    if (operation !== 'results') for (const body of ['', '{', 'null', '[]', '{}', '{"status":"later"}']) add(operation, payload, [body], { maxRetries: 0 });
+  }
+  for (const gateway of [{ idempotencyKey: 'k1' }, { idempotencyKey: 'k1', tags: ['x'] }, { idempotencyKey: '' }, { tags: ['x'] }]) {
+    add('start', { requests: [row] }, [busy], { providerOptions: { gateway, openai: { a: 1 } }, headers: ['idempotency-key: other'] });
+  }
+
+  // Tools of a batch, their order and choice, and conflicting definitions.
+  const schema = { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] };
+  const start = (...requests) => add('start', { requests: requests.map((fields, index) => ({ ...row, id: `r${index}`, ...fields })) }, [started]);
+  const plain = { inputSchema: schema };
+  const rich = { description: 'Adds', inputSchema: schema, strict: true, inputExamples: [{ input: { a: 1 } }], providerOptions: { openai: { x: 1 } }, title: 'T', metadata: { m: 1 } };
+  for (const tools of [{ t: plain }, { t: rich }, { t: { ...rich, type: 'dynamic' } }, { t: { ...plain, type: 'function', strict: false } }, { t: { ...plain, description: '' } },
+    { t: { ...plain, strict: null, inputExamples: null, providerOptions: null } }, { b: plain, a: rich, 10: plain, 2: plain }, {}, null,
+    { web: { type: 'provider', id: 'openai.web_search', args: { size: 'low' }, inputSchema: schema } }, { t: plain, web: { type: 'provider', id: 'x.y', args: {} } }]) {
+    start({ tools });
+    for (const toolChoice of ['auto', 'none', 'required', { type: 'tool', toolName: 't' }]) start({ tools, toolChoice });
+  }
+  for (const toolOrder of [[], ['b'], ['c', 'b', 'b', 'missing'], null]) start({ tools: { a: plain, c: plain, b: rich, Z: plain }, toolOrder });
+  start({ tools: { t: plain } }, { tools: { t: plain, u: rich } });
+  start({ tools: { t: plain } }, {}, { tools: { t: rich } });
+  start({ tools: { t: plain } }, { tools: { t: { inputSchema: { required: ['a'], properties: schema.properties, type: 'object' } } } });
+  start({ tools: { t: plain } }, { tools: { t: { inputSchema: { ...schema, required: [] } } } });
+
+  // A damaged line keeps the rows before it.
+  const results = (lines, payload = {}) => add('results', { batch, ...payload }, [lines.join('\n')], { maxRetries: 0 });
+  for (const damage of ['{', '{"type":"text"', 'null', '5', '[]', '"x"', '{}', '{"type":"image","id":"a","status":"succeeded"}', '{"type":"text","id":5,"status":"later"}',
+    '{"type":"text","id":"a"}', '{"type":"text","status":"failed"}', '{"id":"a","status":"failed"}', '{"type":"text","id":"a","status":"failed","__proto__":{"b":1}}']) {
+    results([damage]);
+    results([text('a'), damage]);
+    results([text('a'), text('b'), '', damage, text('c')]);
+  }
+  const item = (content, id = 'x') => JSON.stringify({ type: 'text', id, status: 'succeeded', result: { content, finishReason: { unified: 'tool-calls' },
+    usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } } });
+  const lost = { type: 'tool-result', toolCallId: 'z', toolName: 't', result: 1 };
+  for (const content of [[lost], [{ type: 'text', text: 'x' }, lost], [{ type: 'tool-approval-request', approvalId: 'p', toolCallId: 'z' }]]) {
+    results([text('a'), item(content), text('b')]);
+  }
+  add('results', { batch }, [text('a') + '\r\n' + text('b') + '\r\n']);
+  add('results', { batch }, ['']);
+
+  // Calls to the tools that the batch started with.
+  const sets = [{ t: plain }, { t: rich }, { t: { ...rich, type: 'dynamic' } }, { u: plain }, {}, { t: { ...rich, type: 'provider', id: 'x.y', args: {} } },
+    { t: { ...plain, type: 'provider', id: 'x.y', args: {}, supportsDeferredResults: true, metadata: { m: 1 } }, 9: plain }];
+  const inputs = ['{"a":1}', '{"b":1}', '', ' ', '{x', '[1]', 'null'];
+  const flags = [{}, { providerExecuted: true }, { providerExecuted: true, dynamic: true, providerMetadata: { p: { q: 1 } } }, { dynamic: true }];
+  for (const tools of sets) {
+    for (const flag of flags) for (const input of inputs) results([item([{ type: 'tool-call', toolCallId: 'c', toolName: 't', input, ...flag }])], { tools });
+    const call = { type: 'tool-call', toolCallId: 'c', toolName: 't', input: '{"a":1}' };
+    for (const extra of [{}, { isError: true, providerMetadata: { p: { q: 1 } } }]) {
+      results([item([call, { type: 'tool-result', toolCallId: 'c', toolName: 't', result: { ok: 1 }, ...extra }])], { tools });
+      results([text('a'), item([{ type: 'tool-result', toolCallId: 'c', toolName: 't', result: { ok: 1 }, dynamic: true, ...extra }])], { tools });
+    }
+  }
+  return cases;
+}
+
+const projectBatchCall = value => {
+  const kind = value.error?.kind;
+  if (kind === 'InvalidInput' || kind === 'Unsupported') return { ...projectBloodGateway(value), error: { kind } };
+  return projectBloodGateway(value);
+};
+
 async function gatewayReference(input) {
   const trace = [];
   const abort = new AbortController();
@@ -310,8 +438,10 @@ async function gatewayReference(input) {
     // The key is random, but every retry of one job must send the same one.
     if (headers['idempotency-key'] !== undefined) {
       assert.equal(headers['idempotency-key'], jobKey ??= headers['idempotency-key']);
-      assert.match(jobKey, /^aisdk_vid_\w+$/);
-      headers['idempotency-key'] = 'aisdk_vid_token';
+      if (!input.operation.startsWith('batch-')) {
+        assert.match(jobKey, /^aisdk_vid_\w+$/);
+        headers['idempotency-key'] = 'aisdk_vid_token';
+      }
     }
     trace.push({ url: String(url), headers, body: JSON.parse(init.body) });
     const reply = input.replies[index++];
@@ -340,6 +470,7 @@ async function gatewayReference(input) {
         const { image } = await ai.generateImage({ ...settings, model: api.image('openai/demo'), prompt: 'Hi' });
         return { trace, result: { data: image.base64, mediaType: image.mediaType } };
       }
+      if (input.operation.startsWith('batch-')) return { trace, ...(await batchCall(input, api, settings)) };
       if (input.operation.startsWith('video')) {
         const model = api.video('openai/demo');
         const { response, ...result } = input.operation === 'video-status'
@@ -406,6 +537,8 @@ function gatewayCases() {
     add([{ ...busy, headers: { 'retry-after': '3' } }, ready[operation]]);
     add([{ status: 200, body: '' }], { maxRetries: 0 });
     add([busy, ready[operation]], { abort: 'request' });
+    add([ready[operation]], { abort: 'request' });
+    add([failure(400, 'invalid_request_error')], { abort: 'request' });
     for (const network of ['refused', 'timeout']) add([{ status: 0 }, ready[operation]], { network });
   }
   // Images, frames and references of a video call. URLs stay URLs.
@@ -866,6 +999,7 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', telemetryCases(), telemetryReference, projectTelemetry);
     await compareAsync('service-gap', spanCases(), spanReference);
     await compareAsync('service-gap', gatewayCases(), gatewayReference, projectBloodGateway);
+    await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBatchCall);
     await compareAsync('service-gap', steeringCases(), steeringReference);
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);
     await compareAsync('experimental', batchResultsCases(), batchResultsReference, projectBatchResults);

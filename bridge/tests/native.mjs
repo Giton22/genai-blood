@@ -80,6 +80,8 @@ function answerCases() {
 const gatewayCases = [
   ...answerCases(),
   ['batch-start',{requests:[row]},{batchId:'b1',status:'pending'}],
+  ['batch-start',{requests:[{...row,tools:{add:{description:'Adds',inputSchema:{type:'object',properties:{a:{type:'number'}}},strict:true}},
+    toolChoice:{type:'tool',toolName:'add'}}]},{batchId:'b1',status:'pending'}],
   ['batch-start',{requests:[{...row,system:'be kind',maxOutputTokens:12,temperature:0.3},{...row,id:'q'}]},
     {...pending,batchId:'b1'}],
   ['batch-status',{batch},{...pending,createdAt:'2026-01-02T00:00:00.000Z'}],
