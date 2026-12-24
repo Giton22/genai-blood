@@ -92,6 +92,13 @@ export async function testNativeImages(compare) {
       cases.push({...rich,...options});
     }
   }
+  const unset={size:null,seed:null,aspectRatio:null,maxRetries:1};
+  for(const modelId of ['dall-e-2','dall-e-3','gpt-image-1']) {
+    cases.push({modelId,prompt:'nulls',...unset},{modelId,prompt:'nulls',rich:true,...unset,size:'1024x1024'});
+  }
+  for(const modelId of ['dall-e-2','gpt-image-1']) {
+    cases.push({modelId,prompt:{text:'nulls',images:['data:image/png;base64,AP8NCgE=']},...unset});
+  }
   for(const openai of [{style:'bad'},{quality:'test'},{outputCompression:-1},{frameCount:65},{frameDurationMs:19},
     {user:1},{background:'bad'},{svg:{model:''}},{svg:{reasoning:{effort:'invalid'}}},{safetyIdentifier:'🌎'.repeat(65)}]) {
     cases.push({modelId:'gpt-image-1',prompt:'options',providerOptions:{openai}});

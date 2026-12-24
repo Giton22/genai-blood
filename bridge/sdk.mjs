@@ -108,10 +108,8 @@ export async function execute(request, catalog, signal) {
     }
     case 'file': {
       if (!api.files) throw new Unsupported('files');
-      const file = await ai.uploadFile({api,data:Buffer.from(input.data,'base64'),
+      return ai.uploadFile({api,data:Buffer.from(input.data,'base64'),
         filename:input.filename,mediaType:input.mediaType,providerOptions,abortSignal:signal});
-      return {providerReference:file.providerReference,mediaType:file.mediaType,
-        filename:file.filename,byteSize:file.byteSize};
     }
     case 'skill':
       if (!api.skills) throw new Unsupported('skills');

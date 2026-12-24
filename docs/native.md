@@ -222,6 +222,8 @@ provide { std.sys.Host, genai.Curl, genai.Native("openai", key) } {
 
 This example sends data to a remote provider. The model field is unused for these resource endpoints. File options include OpenAI `purpose` and `expiresAfter`, or xAI `teamId` and `expiresAfter`. For skills, pass a title and a list of relative `SkillFile { path, bytes }` values to `upload_skill`. OpenAI ignores the title and returns a warning.
 
+File results are JSON with the provider reference, media type, name and size, plus `createdAt`, `expiresAt` and `providerMetadata` when the provider reports them, and a `warnings` list.
+
 [Uploads](../upload.blood) buffer data in memory. A custom transport implements `post_bytes` and, for Anthropic version lookup, `get`. The built-in binary transport uses curl 8.3+ variable expansion. It passes headers and the URL in the child environment and the data through stdin. That child receives a minimal environment, so inherited proxy and CA settings may differ from regular JSON requests. Use a host transport for custom network policy.
 
 ## Tools and agent steps
