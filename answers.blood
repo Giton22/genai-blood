@@ -1,0 +1,129 @@
+namespace genai
+
+/// Validate declared support before invoking a decision or extraction model.
+pub struct AnswerSchema {
+    pub endpoint: Endpoint,
+    pub extraction: bool = false,
+    pub supported: Vec<str>,
+    pub fields: std.json.Value,
+}
+
+priv fn invalid_answer() -> SDKError {
+    SDKError { name: "AI_InvalidResponseDataError", message: "Invalid answer data." }
+}
+
+pub fn AnswerSchema.check(schema: AnswerSchema) fails { SDKError } {
+    let .Object { keys, values } = schema.fields else { fail invalid_answer() }
+    if keys.len() == 0 { fail invalid_answer() }
+    for i in 0..keys.len() {
+        let kind = json_text(values[i], "type")
+        if schema.supported.contains(kind) { continue }
+        let id = keys[i]
+        let provider = schema.endpoint.provider
+        let model = schema.endpoint.model
+        let category = if schema.extraction { "Field" } else { "Question" }
+        let name = if schema.extraction { "AI_ExtractionUnsupportedFieldTypeError" } else { "AI_DecisionUnsupportedQuestionTypeError" }
+        let details = std.json.object()
+        details.push("provider", .Str(provider.clone()))
+        details.push("modelId", .Str(model.clone()))
+        details.push(if schema.extraction { "fieldId" } else { "questionId" }, .Str(id.clone()))
+        details.push(if schema.extraction { "fieldType" } else { "questionType" }, .Str(kind.clone()))
+        fail SDKError { name, details: details.finish(),
+            message: "$category \"$id\" has type \"$kind\", which is not supported by provider \"$provider\" and model \"$model\"." }
+    }
+}
+
+priv fn refusal(schema: AnswerSchema, ids: Vec<str>) -> SDKError {
+    let extraction = schema.extraction
+    let provider = schema.endpoint.provider
+    let model = schema.endpoint.model
+    let category = if extraction { "Extraction" } else { "Decision" }
+    let item = if extraction { "field" } else { "question" }
+    if ids.len() != 1 { item.push("s") }
+    let quoted = ids.map { id => std.json.encode(id) }
+    let names = ids.map { id => std.json.Value.Str(id.clone()) }
+    let details = std.json.object()
+    details.push("provider", .Str(provider.clone()))
+    details.push("modelId", .Str(model.clone()))
+    details.push(if extraction { "fieldIds" } else { "questionIds" }, .List(names.items))
+    SDKError {
+        name: "AI_${category}RefusalError", details: details.finish(),
+        message: "$category model \"$model\" from provider \"$provider\" refused $item ${std.text.join(quoted, ", ")}.",
+    }
+}
+
+priv fn probability(value: std.json.Value) -> bool {
+    let .Some(n) = value.as_f64() else { return false }
+    n >= 0.0 && n <= 1.0
+}
+
+priv fn extraction_value(kind: str, value: std.json.Value, integer: bool) -> bool {
+    if kind == "number" || kind == "duration" {
+        let .Some(n) = value.as_f64() else { return false }
+        return (!integer || n == n.floor()) && (kind != "duration" || n >= 0.0)
+    }
+    value.is_str()
+}
+
+priv fn extraction_answer(field: std.json.Value, answer: std.json.Value) -> std.json.Value fails { SDKError } {
+    for name in ["pNull","confidence"] {
+        if answer.get_view(name) is .Some(n) { if !probability(n) { fail invalid_answer() } }
+    }
+    let kind = json_text(field, "type")
+    let .Some(value) = answer.get_view("value") else { fail invalid_answer() }
+    if value.as_str() == .Some("") || (value.is_array() && value.len() == 0) {
+        let normalized = with_field(answer, "value", .Null)
+        if kind == "list" { return without_fields(normalized, ["items"]) }
+        return normalized
+    }
+    if value.is_null() { return answer.clone() }
+    if kind == "list" {
+        let .List(items) = value else { fail invalid_answer() }
+        for i in 0..items.len() {
+            if !extraction_value(json_text(field,"items"), items.get(i), json_flag(field,"integer")) { fail invalid_answer() }
+        }
+        if answer.get_view("items") is .Some(metadata) {
+            if !metadata.is_array() || metadata.len() != items.len() { fail invalid_answer() }
+        }
+    } else if !extraction_value(kind, value, json_flag(field,"integer")) { fail invalid_answer() }
+    answer.clone()
+}
+
+priv fn valid_decision(field: std.json.Value, answer: std.json.Value) -> bool {
+    let criteria = field.get("criteria") ?? .Null
+    match json_text(field, "type") {
+        "boolean" => probability(answer.get("probability") ?? .Null),
+        "choice" => criteria.get_view(json_text(answer,"choice")).is_some(),
+        "score" => {
+            let .Some(score) = (answer.get("score") ?? .Null).as_f64() else { return false }
+            score >= 0.0 && score <= criteria.len().to_f64() - 1.0
+        },
+        _ => false,
+    }
+}
+
+/// Preserve field order for refusal IDs. Empty extracted values normalize to null.
+pub fn AnswerSchema.parse(schema: AnswerSchema, answers: std.json.Value) -> std.json.Value fails { SDKError } {
+    schema.check()?
+    let .Object { keys, values } = schema.fields else { fail invalid_answer() }
+    if !answers.is_object() || answers.len() != keys.len() { fail invalid_answer() }
+    let result = std.json.object()
+    let refused: Vec<str> = []
+    for i in 0..keys.len() {
+        let id = keys[i]
+        let .Some(answer) = answers.get_view(id) else { fail invalid_answer() }
+        let kind = json_text(answer, "type")
+        if kind == "refusal" {
+            refused.push(id.clone())
+            continue
+        }
+        if kind != json_text(values[i], "type") { fail invalid_answer() }
+        if schema.extraction { result.push(id, extraction_answer(values[i], answer)?) }
+        else {
+            if !valid_decision(values[i], answer) { fail invalid_answer() }
+            result.push(id, answer)
+        }
+    }
+    if !refused.is_empty() { fail refusal(schema, refused) }
+    result.finish()
+}

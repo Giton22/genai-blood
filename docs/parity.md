@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 70 verified, 162 partial, 3 delegated and 24 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 70 verified, 167 partial, 3 delegated and 19 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -94,6 +94,7 @@ The 259 entries currently include 70 verified, 162 partial, 3 delegated and 24 u
 - **Native OpenAI batch management** compares two list pages, status and cancellation, including HTTP methods, cursor escaping, integer timestamps, file IDs, unknown statuses and inconsistent counts. The new optional `Transport.get` operation defaults to unsupported on existing transports. OpenAI submission and results still need the worker.
 - **Native chat HTTP** compares 36 cases per SDK entry point for POST bodies, header overrides, escaped reconnect paths, completion text and chunks split at every byte. `ChatDecoder` streams incrementally. `send`, `reconnect` and `complete` use buffered HTTP. The host supplies an absolute endpoint outside a browser. JS credential settings, callbacks and user agents are outside the comparison.
 - **Native chat state** compares six history edits and regenerations per entry point and a complete direct text agent stream. Explicit response IDs replace browser-generated IDs. Direct history conversion is limited to supported text parts. UI queues, asynchronous cancellation, automatic follow-ups and resumable direct sessions are outside these tests.
+- **Native answer validation** compares 48 decision, evaluation and extraction cases, including exact refusal IDs, unsupported type errors and empty text normalization. Gateway invokes the checks before dispatch and on response, mapping failures to existing `Error` variants. Full distribution, source span and calendar validation remain open.
 
 ## Version matrix
 
