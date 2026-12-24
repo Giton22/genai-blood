@@ -60,6 +60,9 @@ async function run(input,delays){
     })}});
   if(input.buffered){
     const result=await agent.generate({prompt:'Hi'});
+    for(const {response:{messages,...response},providerMetadata} of result.steps){
+      trace.push(['metadata',{response,providerMetadata}]);
+    }
     for(const step of result.steps)trace.push(['timing',step.performance]);
     return trace;
   }
@@ -81,7 +84,7 @@ function project([,...trace]){
   for(const [kind,event] of trace){
     if(kind==='post'||kind==='wait'){requests.push(event);continue}
     if(kind==='step'||kind==='timing'){parts.push([kind,event]);continue}
-    assert.equal(kind,'part');
+    assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&event.type.startsWith('text-')){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);
       if(event.type==='text-start'){
@@ -91,8 +94,8 @@ function project([,...trace]){
       assert.ok(textIds.has(event.id));
       event.id=textIds.get(event.id);
     }
-    if(event.type==='finish-step'){
-      assert.ok(event.performance);
+    if(event.type==='finish-step'||kind==='metadata'){
+      if(kind==='part')assert.ok(event.performance);
       const response=event.response;
       assert.equal(typeof response.id,'string');
       assert.equal(new Date(response.timestamp).toISOString(),response.timestamp);
@@ -268,6 +271,33 @@ export async function testBufferedPerformance(compare){
     for(const decision of ['approved','denied','user-approval'])add([{id:'a'}],{decision,ticks});
     add([{id:'slow'},{id:'fast'}],{releaseAfter:1});
     add([{id:'slow'},{id:'failed'},{id:'third'}],{releaseAfter:2});
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testBufferedMetadata(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    const add=fields=>{
+      const reply=buffered(provider,['ok']);
+      reply.body=JSON.stringify({...JSON.parse(reply.body),...fields});
+      reply.headers['x-trace']='test';
+      cases.push({provider,id,buffered:true,first:{attempts:[reply]},second:{attempts:[]}});
+    };
+    if(provider==='chat'||provider==='compatible'){
+      for(const created of [0,-2,1660000123,1660000123.125,0.0001,undefined]){
+        add({created,id:'remote',model:'returned'});
+        add({created,id:'',model:''});
+      }
+    }else if(provider==='responses'){
+      for(const created_at of [0,-2,1660000123,1660000123.125]){
+        add({id:'reply',model:'remote',created_at,service_tier:'auto'});
+      }
+    }else if(provider==='gemini'){
+      for(const responseId of ['reply',undefined])add({responseId,modelVersion:'remote'});
+    }else{
+      for(const stop_sequence of [null,'end'])add({id:'reply',model:'remote',stop_sequence});
+    }
   }
   await compare('agent-parts',cases,capture,project);
 }
