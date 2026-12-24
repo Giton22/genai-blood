@@ -36,3 +36,72 @@ test "Responses keeps item IDs that are empty strings" {
         assert json_text(input.at(2) ?? .Null, if stored { "type" } else { "role" }) == (if stored { "item_reference" } else { "assistant" })
     }
 }
+
+priv layer ClaudeFrames(move frames: Vec<str>): StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        for frame in frames { stream.feed("data: $frame\n\n")? }
+    }
+}
+
+priv fn claude_frames(blocks: Vec<str>, delta: str, later: Vec<str>) -> Vec<str> {
+    let frames = ["{\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}"]
+    for block in blocks { frames.push(block.clone()) }
+    frames.push(delta.clone())
+    frames.push(r#"{"type":"message_stop"}"#)
+    for frame in later { frames.push(frame.clone()) }
+    frames
+}
+
+priv fn claude_says(text: str) -> Vec<str> {
+    ["{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"$text\"}}", r#"{"type":"content_block_stop","index":0}"#]
+}
+
+priv fn claude_reply(frames: Vec<str>, tools: Vec<Tool> = []) -> Generation fails { Error } {
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let options = Options.sdk()
+    options.max_retries = 0
+    options.tools = tools.clone()
+    provide { ClaudeFrames(frames.clone()), Silent } { stream_text(model, [Message { role: .User, text: "hi" }], options)? }
+}
+
+test "Claude streams are read on after a message stops" {
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#
+    let quiet = claude_reply(claude_frames(claude_says("Hi"), delta, [r#"{"type":"ping"}"#]))?
+    assert quiet.text == "Hi" && quiet.finish == .Stop && quiet.stream_error.is_none()
+    let failed = claude_reply(claude_frames(claude_says("Hi"), delta, [r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#]))?
+    assert failed.text == "Hi" && failed.finish == .Error && failed.output_tokens == .Some(2)
+    let more = claude_reply(claude_frames(claude_says("Hi"), delta, claude_says(" there")))?
+    assert more.text == "Hi there" && more.interrupted
+}
+
+test "Claude text for a block that ended stays out of the reply" {
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#
+    let blocks = claude_says("Hi")
+    blocks.push(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"late"}}"#)
+    blocks.push(r#"{"type":"content_block_delta","index":7,"delta":{"type":"text_delta","text":"never"}}"#)
+    assert claude_reply(claude_frames(blocks, delta, []))?.text == "Hi"
+}
+
+test "a Claude toolset call cannot name __proto__ in its input" {
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#
+    let args = std.json.Value.parse(r#"{"displayWidthPx":1024,"displayHeightPx":768}"#)?
+    let screen = provider_tool("anthropic.computer_toolset_20260801", "screen", args)
+    for (input, safe) in [(r#"{\"region\":[1,2,3,4]}"#, true), (r#"{\"__proto__\":{\"a\":1}}"#, false), (r#"{\"a\":{\"__proto__\":1}}"#, false)] {
+        let blocks: Vec<str> = [r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"zoom","input":{},"toolset_name":"computer"}}"#,
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"$input\"}}",
+            r#"{"type":"content_block_stop","index":0}"#]
+        let reply = claude_reply(claude_frames(blocks, delta, []), [screen.clone()])?
+        assert reply.stream_error.is_none() == safe
+        if reply.stream_error is .Some(issue) { assert issue.name == "AI_InvalidResponseDataError" }
+    }
+}
+
+test "Claude streams keep the metadata of a reply" {
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"END","container":{"id":"c","expires_at":"2030"},"stop_details":{"type":"refusal","category":null,"recommended_model":"m"}},"usage":{"output_tokens":2,"service_tier":"batch"},"context_management":{"applied_edits":[{"type":"clear_thinking_20251015","cleared_thinking_turns":1,"cleared_input_tokens":2}]}}"#
+    let reply = claude_reply(claude_frames(claude_says("Hi"), delta, []))?
+    let data = reply.provider_metadata.get("anthropic") ?? .Null
+    assert json_text(data, "stopSequence") == "END" && json_text(data, "serviceTier") == "batch"
+    assert data.get("container")? == std.json.Value.parse(r#"{"expiresAt":"2030","id":"c","skills":null}"#)?
+    assert data.get("stopDetails")? == std.json.Value.parse(r#"{"type":"refusal","recommendedModel":"m"}"#)?
+    assert data.get("contextManagement")? == std.json.Value.parse(r#"{"appliedEdits":[{"type":"clear_thinking_20251015","clearedThinkingTurns":1,"clearedInputTokens":2}]}"#)?
+}

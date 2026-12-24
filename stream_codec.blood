@@ -594,7 +594,7 @@ priv fn finish_claude_member(mut stream: Stream, index: u64) -> bool fails { Err
         if entry.closed || entry.index != index || entry.member.is_empty() { continue }
         let raw = std.mem.take(mut entry.call.arguments)
         let member = std.mem.take(mut entry.member)
-        let input = std.json.Value.parse(if raw.is_empty() { "{}" } else { raw }) catch {
+        let input = parse_json(if raw.is_empty() { "{}" } else { raw }) catch {
             _ => {
                 let issue = SDKError.invalid_response_data(.Str(raw.clone()), .Some("Invalid toolset member input JSON."))
                 let _ = claude_member_failure(mut stream, issue)?
@@ -695,7 +695,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
     if kind == "error" { fail .StreamFailed }
     if kind == "message_start" {
         let message = root.field("message")?
-        if stream.sdk && stream.message_started {
+        if stream.sdk && stream.message_started && !between_messages(stream) {
             let incoming = message.opt_str("id")?
             if incoming == stream.result.response_id { return "" }
             let current = if stream.result.response_id is .Some(id) { std.json.encode(id) } else { "undefined" }
@@ -706,8 +706,11 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             fail .StreamFailed
         }
         stream.message_started = true
+        let again = between_messages(stream)
+        mark_stopped(mut stream, false)
         read_metadata(mut stream.result, message)?
         if stream.sdk {
+            start_claude_reply(mut stream.claude, std.json.Value.parse(std.text.from_utf8_lossy(message.raw()?))?)
             stream.result.finish_reason = message.opt_str("stop_reason")?
             if message.opt_field("content")? is .Some(content) {
                 let index: u64 = 0
@@ -733,6 +736,12 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         }
         if message.opt_field("usage")? is .Some(usage) {
             anthropic_usage(mut stream.result, usage)?
+        }
+        if again {
+            // A later message starts between the parts of the reply.
+            let start = anthropic_message_start(stream.result)
+            queue_part(mut stream, .Custom(ResponseText { custom_kind: .Some(json_text(start, "kind")), text: "",
+                after_calls: closed_calls(stream), provider_metadata: start.get("providerMetadata") ?? .Null }))
         }
     } else if kind == "content_block_start" {
         let block = root.field("content_block")?
@@ -822,6 +831,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             stream.annotations = []
             stream.end_annotations = []
             stream.anthropic_text = root.opt_u64("index")?
+            stream.open_texts.push(root.field("index")?.as_u64()?)
             stream.next_metadata = anthropic_compaction_metadata(value)
             stream.boundary = .Start
             if stream.parts {
@@ -843,6 +853,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.end_annotations = []
                 stream.next_metadata = .Null
                 stream.anthropic_text = root.opt_u64("index")?
+                stream.open_texts.push(root.field("index")?.as_u64()?)
             } else {
                 restart_provider_text(mut stream)
             }
@@ -872,6 +883,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             stream.anthropic_text = .None
             text = true
         }
+        if stream.sdk && root.opt_u64("index")? is .Some(index) { stream.open_texts.retain { open => open != index } }
         if text { stream.boundary = .End }
         if stream.sdk && !stream.pending.is_empty() {
             let index = root.field("index")?.as_u64()?
@@ -909,6 +921,10 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 queue_part(mut stream, .ReasonDelta { text: "", metadata })
             }
         }
+        else if stream.sdk && delta.str_or("type", "")? == "thinking_delta" {
+            let metadata = anthropic_reasoning("estimatedTokens", google_field(delta, "estimated_tokens")?)
+            late_delta(mut stream, "reasoning", root.field("index")?.as_u64()?, delta.field("thinking")?.as_str()?, metadata)
+        }
         if delta.str_or("type", "")? == "input_json_delta" {
             if stream.output_index.is_some() && stream.output_index == root.opt_u64("index")? {
                 return delta.field("partial_json")?.as_str()?
@@ -944,9 +960,24 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             }
             if !provider && (!stream.sdk || has_open_input(stream, index)) { fragment(mut stream, index, "", "", raw) }
         }
-        if stream.sdk && delta.field("type")?.as_str()? == "compaction_delta" { return delta.opt_str("content")? ?? "" }
+        if stream.sdk && delta.field("type")?.as_str()? == "compaction_delta" {
+            let content = delta.opt_str("content")?
+            let index = root.field("index")?.as_u64()?
+            if content is .Some(text) && !stream.open_texts.contains(index) {
+                late_delta(mut stream, "text", index, text, .Null)
+                return ""
+            }
+            return content ?? ""
+        }
         if delta.field("type")?.as_str()? == "text_delta" {
-            if stream.output_tool.is_none() { return delta.field("text")?.as_str()? }
+            if stream.output_tool.is_none() {
+                let text = delta.field("text")?.as_str()?
+                if !stream.sdk { return text }
+                let index = root.field("index")?.as_u64()?
+                if stream.open_texts.contains(index) { return text }
+                late_delta(mut stream, "text", index, text, .Null)
+                return ""
+            }
             if stream.sdk {
                 let index = root.field("index")?.as_u64()?
                 for item in mut stream.held { if item.index == index { item.text.push(delta.field("text")?.as_str()?) } }
@@ -969,6 +1000,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         stream.ping = stream.reports_pings
     } else if kind == "message_delta" {
         stream.result.finish_reason = root.field("delta")?.opt_str("stop_reason")?
+        if stream.sdk { update_claude_reply(mut stream.claude, std.json.Value.parse(std.text.from_utf8_lossy(root.raw()?))?) }
         if stream.sdk && stream.result.finish_reason == .Some("max_tokens") { close_client_inputs(mut stream) }
         if root.opt_field("usage")? is .Some(usage) {
             let previous = stream.result.raw_usage.clone()
@@ -992,9 +1024,11 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 }
             }
         }
-        stream.done = true
         // A recoverable parse error can precede a valid usage and stop frame.
-        if stream.sdk { generation_metadata(mut stream.result,.Anthropic,Options.sdk()) }
+        if stream.sdk {
+            stream.result.provider_metadata = claude_reply_metadata(stream.claude, std.json.Value.parse(stream.result.raw_usage ?? "null")?)
+            stream.stopped = .Some(stopped_message(stream.result))
+        } else { stream.done = true }
         if !stream.output_from_tool && stream.result.finish_reason != .Some("pause_turn") && stream.result.finish_reason != .Some("tool_use") {
             release_held_text(mut stream)
             release_calls(mut stream)

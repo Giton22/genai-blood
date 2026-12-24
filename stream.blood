@@ -154,6 +154,11 @@ pub struct Stream {
     priv rejected: Option<Response> = .None,
     priv error_frame: std.json.Value = .Null,
     priv message_started: bool = false,
+    /// Claude's last complete message. The connection can carry more events.
+    priv stopped: Option<StoppedMessage> = .None,
+    priv claude: ClaudeReply = ClaudeReply {},
+    /// Claude text blocks that started and did not end.
+    priv open_texts: Vec<u64> = [],
     priv continued: bool = false,
     priv holds_calls: bool = false,
     priv reports_pings: bool = false,
@@ -325,6 +330,9 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let opened_ms = if previews.agent_parts { StreamTransport.wall_ms() } else { 0 }
         if previews.agent_parts { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
+        let complete = settle_stopped(mut stream)
+        // A server that keeps the connection open does not undo a complete message.
+        if complete && outcome is .Err(.Timeout) { outcome = .Ok(()) }
         if outcome.is_ok() { stream.release_frames()? }
         if Observer.cancelled() { fail .Cancelled }
         if outcome.is_ok() && stream.chat_tools.waiting.len() > 0 { fail .InvalidResponse }
@@ -502,6 +510,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         // A visible proposal cannot turn a failed step into a tool finish.
         if proposals && !result.calls.is_empty() && result.stream_error.is_some() { result.finish = .Error }
         if stream.sdk && !incomplete { result = sdk_finish(model.provider, move result) }
+        // The agent runs no tools after an error finish, but these calls were complete.
+        if result.calls.is_empty() && failed_late(stream) { result.finish = .Error }
         result.request_metadata = metadata.clone()
         if stream.output_from_tool && result.finish == .ToolCalls && (format == .Anthropic || result.calls.is_empty()) {
             result.finish = .Stop
@@ -597,7 +607,10 @@ pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { E
     for b in chunk {
         // Stop at the same protocol boundary regardless of network chunk size.
         if stream.done { return }
-        if event_byte(mut stream.events, b)? is .Some(data) { stream.accept_data(data)? }
+        if event_byte(mut stream.events, b)? is .Some(data) {
+            stream.accept_data(data)?
+            close_stopped(mut stream)
+        }
     }
 }
 
@@ -624,6 +637,7 @@ priv fn Stream.invalid_event(mut stream: Stream, move issue: SDKError) needs { O
         fail .StreamFailed
     }
     stream.invalid_frame = true
+    mark_stopped(mut stream, true)
     if stream.may_replay(issue) {
         stream.result.stream_error = .Some(move issue)
         fail .StreamFailed
@@ -682,8 +696,8 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             stream.result.ms_to_first_chunk = .Some(after-before)
         }
     }
-    if stream.format == .Chat && data == "[DONE]" {
-        stream.done = true
+    if data == "[DONE]" && (stream.format == .Chat || stream.sdk) {
+        if stream.format == .Chat { stream.done = true }
         return
     }
     let parsed: Result<std.json.Value,SDKError> = if stream.event_provider.is_some() || stream.raw_chunks {

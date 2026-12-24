@@ -7,8 +7,8 @@ const json=body=>({status:200,headers:{'content-type':'application/json'},body:J
 const sse=frames=>({status:200,headers:{'content-type':'text/event-stream'},body:frames.map(frame=>'data: '+JSON.stringify(frame)+'\n\n').join('')});
 const settings=[undefined,{store:false},{conversation:'c'},{previousResponseId:'r'},{previousResponseId:'r',store:false}];
 
-async function inPages(compare,operation,rows,size=200){
-  for(let start=0;start<rows.length;start+=size)await compare(operation,rows.slice(start,start+size),run,project);
+async function inPages(compare,operation,rows,view=project,size=200){
+  for(let start=0;start<rows.length;start+=size)await compare(operation,rows.slice(start,start+size),run,view);
 }
 
 /** OpenAI Responses: saved approval IDs, MCP names, and items whose ID is empty. */
@@ -104,6 +104,77 @@ export async function testResponsesGaps(compare){
   await compareRequests(compare,requests);
 }
 
+/** Anthropic: events after message_stop, late text, toolset inputs and breakpoints on approvals. */
+// An unusable toolset call breaks the SDK's stream, while a native run reports
+// the error as its last part. parity/anthropic-tools.mjs compares the errors.
+const brokenStream=trace=>trace.stream.some(event=>event[0]==='failed'||event[0]==='ui'&&event[1].type==='error')?{requests:trace.requests,broken:true}:trace;
+
+export async function testClaudeGaps(compare){
+  const head={type:'message_start',message:{id:'m1',type:'message',role:'assistant',model:'claude',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}};
+  const end=(stop_reason='end_turn',output_tokens=2)=>[{type:'message_delta',delta:{stop_reason,stop_sequence:null},usage:{output_tokens}},{type:'message_stop'}];
+  const start=(index,content_block)=>({type:'content_block_start',index,content_block}),stop=index=>({type:'content_block_stop',index});
+  const delta=(index,text)=>({type:'content_block_delta',index,delta:{type:'text_delta',text}}),input=(index,partial_json)=>({type:'content_block_delta',index,delta:{type:'input_json_delta',partial_json}});
+  const says=(index,...parts)=>[start(index,{type:'text',text:''}),...parts.map(part=>delta(index,part)),stop(index)];
+  const thinks=index=>[start(index,{type:'thinking',thinking:''}),{type:'content_block_delta',index,delta:{type:'thinking_delta',thinking:'plan'}},stop(index)];
+  const uses=(index,id='a')=>[start(index,{type:'tool_use',id,name:'lookup',input:{}}),input(index,'{"city":"Rome"}'),stop(index)];
+  const failure={type:'error',error:{type:'overloaded_error',message:'Overloaded'}},ping={type:'ping'},next={...head,message:{...head.message,id:'m2',usage:{input_tokens:7,output_tokens:0}}};
+  const second={attempts:[sse([head,...says(0,'ok'),...end()]),sse([head,...says(0,'ok'),...end()])]};
+  const base={provider:'anthropic',id:'claude-opus-4-6'};
+  const first=[[head,...says(0,'Hi'),...end()],[head,...uses(0),...end('tool_use')],[head,...thinks(0),...says(1,'Hi'),...end()],[head,...end()]];
+  const tails={ping:[ping],error:[failure],stop:[{type:'message_stop'}],delta:end('max_tokens',9).slice(0,1),again:end('max_tokens',9),text:says(5,'late'),open:[start(5,{type:'text',text:''}),delta(5,'late')],
+    stray:[delta(0,'late')],tool:uses(5,'b'),think:thinks(5),message:[next,...says(0,'more'),...end('end_turn',4)],reopened:[next,...says(0,'more')],begun:[next],calls:[next,...uses(0,'b'),...end('tool_use',4)],
+    same:[head,...says(0,'more'),...end()],failed:[next,failure],unknown:[{type:'future'}]};
+  const rows=[];
+  // The SDK starts a tool as soon as its message stops. Blood starts it when the stream has ended, so after a
+  // tool call only the tails that leave the reply as it is are the same on both sides.
+  const calm=[tails.ping,tails.stop,tails.delta];
+  for(const body of first)for(const tail of body===first[1]?calm:Object.values(tails))for(const noReplay of body===first[1]?[true]:[true,undefined])rows.push({...base,noReplay,first:{attempts:[sse([...body,...tail]),sse([head,...says(0,'ok'),...end()])]},second});
+  for(const body of first)for(const extra of ['data: {bad\n\n','data: [DONE]\n\n',': note\n\n'].slice(body===first[1]?1:0)){const reply=sse(body);rows.push({...base,noReplay:true,first:{attempts:[{...reply,body:reply.body+extra}]},second});}
+  // Metadata that a stream reports in pieces and a buffered reply reports at once.
+  const until={id:'c',expires_at:'2030-01-01T00:00:00Z'},edits=[{type:'clear_tool_uses_20250919',cleared_tool_uses:1,cleared_input_tokens:2,x:1},{type:'clear_thinking_20251015',cleared_thinking_turns:1,cleared_input_tokens:2},{type:'compact_20260112'}];
+  const guard=[{type:'g',status:{type:'done',tool_uses:{a:{type:'t',outcome:null,explanation:'e',x:1},b:{type:'t'}}},x:1},{type:'g',status:{type:'done'}}],changed=[{type:'t',path:'p',reason:'r',x:1}];
+  const deltas=[{stop_sequence:'END'},{container:until},{container:{...until,skills:[{type:'custom',skill_id:'s',version:'1',x:1}]}},{container:{...until,skills:null}},{stop_details:{type:'refusal',category:'x',explanation:'y',recommended_model:'m',x:1}},
+    {stop_details:{type:'refusal',category:null}},{safeguard_results:guard},{safeguard_results:[]},{safeguard_results:null}];
+  const events=[{context_management:{applied_edits:edits}},{context_management:{applied_edits:[]}},{context_management:null},{input_transformations:changed},{input_transformations:null},{usage:{output_tokens:2,service_tier:'batch'}},{usage:{output_tokens:2,service_tier:null}}];
+  const starts=[{},{service_tier:'standard'},{service_tier:'standard',usage:{input_tokens:3,output_tokens:1,service_tier:'priority'}},{container:until},{stop_reason:'end_turn'},{input_transformations:changed}];
+  const report=(message,extra,event,more=[])=>rows.push({...base,noReplay:true,first:{attempts:[sse([{...head,message:{...head.message,...message}},...says(0,'Hi'),{type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null,...extra},usage:{output_tokens:2},...event},...more,{type:'message_stop'}])]},second});
+  for(const message of starts)for(const extra of [{},...deltas])report(message,extra,{});
+  for(const message of starts)for(const event of events)report(message,{},event);
+  for(const extra of deltas)for(const event of events)report({},extra,event,[end('end_turn',5)[0]]);
+  for(const extra of [{},...starts.slice(1),...deltas,...events.filter(event=>!event.usage)])
+    rows.push({...base,buffered:true,first:{attempts:[json({...head.message,content:[{type:'text',text:'Hi'}],stop_reason:'end_turn',usage:{input_tokens:3,output_tokens:2},...extra})]},second:{attempts:[json({...head.message,content:[{type:'text',text:'ok'}],stop_reason:'end_turn'})]}});
+  // Text for a block that ended, never began, or is another kind.
+  const texts={ended:[...says(0,'a'),delta(0,'b')],twice:[...says(0,'a'),delta(0,'b'),delta(0,'c')],between:[...says(0,'a'),start(1,{type:'text',text:''}),delta(1,'x'),delta(0,'b'),delta(1,'y'),stop(1)],after:[...says(0,'a'),delta(0,'b'),...says(1,'c')],
+    never:[delta(3,'b')],nevers:[...says(0,'a'),delta(3,'b'),...says(1,'c')],stopped:[...says(0,'a'),stop(0)],empty:[...says(0,'a'),delta(0,'')],thinking:[...thinks(0),delta(0,'b')],within:[start(0,{type:'thinking',thinking:''}),delta(0,'b'),stop(0)],
+    tool:[...uses(0),delta(0,'b')],reused:[...says(0,'a'),...says(0,'b')],cited:[...says(0,'a'),{type:'content_block_delta',index:0,delta:{type:'citations_delta',citation:{type:'char_location',cited_text:'x',document_index:0,document_title:null,start_char_index:0,end_char_index:1}}}],
+    thought:[...thinks(0),{type:'content_block_delta',index:0,delta:{type:'thinking_delta',thinking:'more'}},...says(1,'c')],input:[...uses(0),input(0,'x')]};
+  for(const [name,blocks] of Object.entries(texts))for(const noReplay of [true,undefined])for(const finish of [true,false])
+    rows.push({...base,noReplay,first:{attempts:[sse([head,...blocks,...(finish?end(name==='tool'||name==='input'?'tool_use':'end_turn'):[])]),sse([head,...says(0,'ok'),...end()])]},second});
+  // Inputs that the SDK's parser refuses inside a toolset call.
+  const members=[],toolset={screen:{id:'anthropic.computer_toolset_20260801',args:{displayWidthPx:1024,displayHeightPx:768}}};
+  for(const raw of ['{"__proto__":{"a":1}}','{"a":{"__proto__":1}}','{"\\u005f_proto__":1}','{"constructor":{"prototype":1}}','{"constructor":{"a":1}}','{"constructor":1}','{"a":"__proto__"}','{"a":[{"__proto__":null}]}','{"prototype":1}','','[]','null','{bad','{"region":[1,2,3,4]}'])
+    for(const split of [false,true])members.push({...base,id:'claude-opus-5-6',noReplay:true,hosted:toolset,outputs:{screen:'done'},limit:2,first:{attempts:[sse([head,start(0,{type:'tool_use',id:'c1',name:'zoom',input:{},toolset_name:'computer'}),
+      ...(split?[input(0,raw.slice(0,7)),input(0,raw.slice(7))]:[input(0,raw)]),stop(0),...end('tool_use')])]},second});
+  // The same inputs for ordinary tools and Claude's code tool.
+  for(const raw of ['{"city":"Rome","__proto__":{"a":1}}','{"city":"Rome","constructor":{"prototype":1}}'])rows.push({...base,noReplay:true,wide:true,first:{attempts:[sse([head,start(0,{type:'tool_use',id:'a',name:'lookup',input:{}}),input(0,raw),stop(0),...end('tool_use')])]},second});
+  for(const raw of ['{"code":"1","__proto__":{"a":1}}','{"code":"1"}'])rows.push({...base,noReplay:true,hosted:{run:{id:'anthropic.code_execution_20250825',args:{}}},first:{attempts:[sse([head,start(0,{type:'server_tool_use',id:'s',name:'code_execution',input:{}}),input(0,raw),stop(0),...end()])]},second});
+  await inPages(compare,'replay-agent',rows);
+  await inPages(compare,'replay-agent',members,trace=>brokenStream(project(trace)));
+
+  // Breakpoints on tool messages with approval answers.
+  const mark={cacheControl:{type:'ephemeral'}},on=(part,marked=true)=>marked?{...part,providerOptions:{anthropic:mark}}:part;
+  const call=id=>({type:'tool-call',toolCallId:id,toolName:'lookup',input:{city:'Rome'}}),ask=id=>({type:'tool-approval-request',approvalId:'ap_'+id,toolCallId:id});
+  const answer=(id,approved=true)=>({type:'tool-approval-response',approvalId:'ap_'+id,approved}),result=id=>({type:'tool-result',toolCallId:id,toolName:'lookup',output:{type:'text',value:id}});
+  const requests=[];
+  for(const parts of [[answer('a'),result('a')],[result('a'),answer('a')],[on(answer('a')),result('a')],[on(answer('a')),on(result('a'))],[on(result('a')),on(answer('a'))]])for(const whole of [false,true])for(const before of [0,2,3,4])for(const split of [false,true]){
+    const marked=Array.from({length:before},(_,i)=>on(text('t'+i)));
+    const tool=split?[on(toolTurn([parts[0]]),whole),on(toolTurn([parts[1]]),whole)]:[on(toolTurn(parts),whole)];
+    requests.push({provider:'anthropic',tools:true,messages:[user([text('Hi'),...marked]),assistant([call('a'),ask('a')]),...tool,user([on(text('end'))])]});
+  }
+  await compareRequests(compare,requests);
+}
+
 export async function testWireGaps(compare){
   await testResponsesGaps(compare);
+  await testClaudeGaps(compare);
 }

@@ -1,0 +1,104 @@
+namespace genai
+
+/// The fields of a Claude reply that streams report in pieces.
+priv struct ClaudeReply {
+    service_tier: std.json.Value = .Null,
+    stop_sequence: std.json.Value = .Null,
+    stop_details: std.json.Value = .Null,
+    transformations: std.json.Value = .Null,
+    safeguards: std.json.Value = .Null,
+    container: std.json.Value = .Null,
+    context: std.json.Value = .Null,
+}
+
+priv fn keep_reported(mut field: std.json.Value, source: std.json.Value, key: str) {
+    let value = source.get(key) ?? .Null
+    if !value.is_null() { field = move value }
+}
+
+priv fn start_claude_reply(mut reply: ClaudeReply, message: std.json.Value) {
+    reply.service_tier = .Null
+    keep_reported(mut reply.service_tier, message, "service_tier")
+    keep_reported(mut reply.service_tier, message.get("usage") ?? .Null, "service_tier")
+    keep_reported(mut reply.transformations, message, "input_transformations")
+    keep_reported(mut reply.container, message, "container")
+}
+
+// The last delta decides on the stop fields and the container, even by
+// leaving them out. The other fields keep their last value.
+priv fn update_claude_reply(mut reply: ClaudeReply, event: std.json.Value) {
+    let delta = event.get("delta") ?? .Null
+    reply.stop_sequence = delta.get("stop_sequence") ?? .Null
+    reply.stop_details = delta.get("stop_details") ?? .Null
+    reply.container = delta.get("container") ?? .Null
+    keep_reported(mut reply.safeguards, delta, "safeguard_results")
+    keep_reported(mut reply.context, event, "context_management")
+    keep_reported(mut reply.transformations, event, "input_transformations")
+    keep_reported(mut reply.service_tier, event.get("usage") ?? .Null, "service_tier")
+}
+
+priv fn claude_body_metadata(body: std.json.Value, usage: std.json.Value) -> std.json.Value {
+    let reply = ClaudeReply {}
+    start_claude_reply(mut reply, body)
+    update_claude_reply(mut reply, with_field(with_field(body, "delta", body), "usage", usage))
+    claude_reply_metadata(reply, usage)
+}
+
+priv fn claude_reply_metadata(reply: ClaudeReply, usage: std.json.Value) -> std.json.Value {
+    let data = std.json.object()
+    data.push("usage", usage)
+    data.push("stopSequence", reply.stop_sequence)
+    if !reply.service_tier.is_null() { data.push("serviceTier", reply.service_tier) }
+    if !reply.stop_details.is_null() {
+        data.push("stopDetails", renamed_fields(reply.stop_details,
+            [("type", "type"), ("category", "category"), ("explanation", "explanation"), ("recommended_model", "recommendedModel")]))
+    }
+    if !reply.transformations.is_null() {
+        data.push("inputTransformations", each_item(reply.transformations, { item => project_fields(item, ["type", "path", "reason"]) }))
+    }
+    if !reply.safeguards.is_null() { data.push("safeguardResults", each_item(reply.safeguards, { item => claude_safeguard(item) })) }
+    data.push("iterations", usage_iterations(usage.get("iterations") ?? .Null))
+    data.push("container", claude_container(reply.container))
+    data.push("contextManagement", claude_context(reply.context))
+    with_field(.Null, "anthropic", data.finish())
+}
+
+priv fn each_item(list: std.json.Value, change: fn(std.json.Value) -> std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { out.push(change(list.at(i) ?? .Null)) }
+    .List(out.items)
+}
+
+priv fn claude_safeguard(item: std.json.Value) -> std.json.Value {
+    let status = item.get("status") ?? .Null
+    let kept = project_fields(status, ["type", "tool_uses"])
+    if status.get_view("tool_uses") is .Some(uses) && uses is .Object { keys, values } {
+        let calls = std.json.object()
+        for i in 0..keys.len() { calls.push(keys[i], project_fields(values[i], ["type", "outcome", "explanation"])) }
+        kept = with_field(kept, "tool_uses", calls.finish())
+    }
+    with_field(project_fields(item, ["type"]), "status", kept)
+}
+
+priv fn claude_container(container: std.json.Value) -> std.json.Value {
+    if container.is_null() { return .Null }
+    let skills = container.get("skills") ?? .Null
+    let out = std.json.object()
+    out.push("expiresAt", container.get("expires_at") ?? .Null)
+    out.push("id", container.get("id") ?? .Null)
+    out.push("skills", if skills.is_null() { .Null } else {
+        each_item(skills, { skill => renamed_fields(skill, [("type", "type"), ("skill_id", "skillId"), ("version", "version")]) })
+    })
+    out.finish()
+}
+
+priv fn claude_context(context: std.json.Value) -> std.json.Value {
+    if context.is_null() { return .Null }
+    with_field(.Null, "appliedEdits", each_item(context.get("applied_edits") ?? .Null, { edit =>
+        renamed_fields(edit, match json_text(edit, "type") {
+            "clear_tool_uses_20250919" => [("type", "type"), ("cleared_tool_uses", "clearedToolUses"), ("cleared_input_tokens", "clearedInputTokens")],
+            "clear_thinking_20251015" => [("type", "type"), ("cleared_thinking_turns", "clearedThinkingTurns"), ("cleared_input_tokens", "clearedInputTokens")],
+            _ => [("type", "type")],
+        })
+    }))
+}
