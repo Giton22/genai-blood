@@ -13,6 +13,7 @@ const web=(fields={})=>({kind:'web',fields});
 const file=(fields={})=>({kind:'file',fields});
 const code=(fields={},options={})=>({kind:'code',fields,...options});
 const image=(fields={},options={})=>({kind:'image',fields,...options});
+const computer=(fields={},options={})=>({kind:'computer',fields,...options});
 const call=(id)=>({kind:'call',id});
 const webFields=(fields={})=>({type:'web_search_call',id:'ws_1',status:'completed',
   action:{type:'search',query:'blood',sources:[
@@ -31,6 +32,8 @@ const fileFields=(fields={})=>({type:'file_search_call',id:'fs_1',queries:['q1',
 const codeFields=(fields={})=>({type:'code_interpreter_call',id:'ci_1',code:'print(1)',container_id:'cntr',
   outputs:[{type:'logs',logs:'1'}],status:'completed',...fields});
 const imageFields=(fields={})=>({type:'image_generation_call',id:'ig_1',result:'FBASE64',...fields});
+const computerFields=(fields={})=>({type:'computer_call',id:'cu_1',call_id:'cc_1',status:'completed',
+  action:{type:'click',button:'left',x:1,y:2},actions:null,pending_safety_checks:[],...fields});
 
 function outputItem(block,index) {
   if(block.kind==='text') return {type:'message',role:'assistant',id:'msg_'+index,
@@ -43,6 +46,7 @@ function outputItem(block,index) {
   }
   if(block.kind==='code') return codeFields(block.fields??{});
   if(block.kind==='image') return imageFields(block.fields??{});
+  if(block.kind==='computer') return computerFields(block.fields??{});
   return fileFields(block.fields??{});
 }
 function response(blocks,extra={}) {
@@ -92,6 +96,11 @@ function frames(blocks,{lateAnnotations=false,complete=true,error=null,omitDone=
       if(!block.partialFirst&&!block.partialAfter)output.push(...partials);
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
       if(block.partialAfter)output.push(...partials);
+    } else if(block.kind==='computer') {
+      const added={type:'computer_call',id:item.id,status:item.status};
+      if(item.call_id!==undefined)added.call_id=item.call_id;
+      output.push({type:'response.output_item.added',output_index:index,item:added});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
     } else {
       output.push({type:'response.output_item.added',output_index:index,item});
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
@@ -157,6 +166,27 @@ function searchRows(){
   add([image(),call('a')]);
   add([call('a'),image(),text('after')]);
   add([image({id:'ig_1'}),image({id:'ig_2',result:'two'})]);
+  add([text('before'),computer(),text('after')]);
+  add([computer({id:'cu_2',call_id:null,status:'completed',action:null,actions:null,pending_safety_checks:null})]);
+  add([computer({id:'cu_3',call_id:undefined,status:'incomplete',action:undefined,actions:undefined,pending_safety_checks:undefined})]);
+  add([computer({id:'cu_4',call_id:'cc_4',status:'in_progress',action:{
+    type:'click',button:'wheel',x:1.5,y:-2,keys:['A','B']},
+    actions:[
+      {type:'click',button:'right',x:3,y:4,keys:[]},
+      {type:'double_click',x:5,y:6,keys:null},
+      {type:'drag',path:[{x:1,y:2},{x:3,y:4}],keys:['CTRL']},
+      {type:'keypress',keys:['ENTER']},
+      {type:'move',x:7,y:8,keys:null},
+      {type:'screenshot'},
+      {type:'scroll',x:9,y:10,scroll_x:11,scroll_y:12,keys:['SHIFT']},
+      {type:'type',text:'hi'},
+      {type:'wait'}],
+    pending_safety_checks:[{id:'s1',code:null,message:null},{id:'s2',code:'c2',message:'m2'},{id:'s3'}]})]);
+  add([computer({id:'cu_5',call_id:'cc_5',action:null,actions:[]})]);
+  add([computer(),call('a')]);
+  add([computer({id:'cu_6',call_id:null}),call('a')]);
+  add([call('a'),computer({id:'cu_7',call_id:null}),text('after')]);
+  add([computer({id:'cu_1'}),computer({id:'cu_2',call_id:'cc_2',action:{type:'wait'},status:'incomplete'})]);
   // A stream that fails after a provider item must retry cleanly.
   const failed=[...frames([web()],{complete:false}),{type:'error',sequence_number:1,code:'server_error',message:'failed',param:null}];
   const ok=frames([text('ok')]);
@@ -167,6 +197,7 @@ function searchRows(){
   const open=[[web()],[file()],[code()],[code({},{codeDone:false})],[web(),text('ok')],[file(),text('ok')],[text('ok'),web()],
     [code(),text('ok')],[text('ok'),code()],[code(),call('a')],[call('a'),code()],
     [image()],[image(),text('ok')],[image(),call('a')],
+    [computer({id:'cu_9',call_id:null})],
     [web(),file(),call('a')],[call('a'),web()],[call('a'),file(),text('ok')],
     [call('a')],[call('a'),call('b')],[text('ok'),call('a')],[call('a'),web(),call('b')]];
   for(const blocks of open)for(const [omitDone,block] of blocks.entries()){
@@ -180,6 +211,9 @@ function searchRows(){
     item:{type:'code_interpreter_call',id:'ci_1',code:null,container_id:'cntr',outputs:null,status:'in_progress'}};
   const codeError={type:'error',sequence_number:1,code:'server_error',message:'failed',param:null};
   rows.push({buffered:response([text('ok')]),streams:[events([codeAdded,codeError]),events([codeAdded])]});
+  const computerAdded={type:'response.output_item.added',output_index:0,
+    item:{type:'computer_call',id:'cu_x',call_id:'cc_x',status:'in_progress'}};
+  rows.push({buffered:response([text('ok')]),streams:[events([computerAdded,codeError]),events([computerAdded])]});
   return rows;
 }
 

@@ -587,3 +587,86 @@ test "Responses image generation results replay as references only when stored" 
         }
     }
 }
+
+test "Responses buffered computer calls map actions and client inputs" {
+    let body = r#"{"id":"resp","status":"completed","output":[
+      {"type":"computer_call","id":"cu_1","call_id":"cc_1","status":"completed","action":{"type":"click","button":"left","x":1,"y":2,"keys":["CTRL"]},"actions":null,"pending_safety_checks":[{"id":"s1","code":null,"message":"ok"},{"id":"s2"}]},
+      {"type":"computer_call","id":"cu_2","call_id":"cc_2","status":"in_progress","action":null,"actions":[
+        {"type":"double_click","x":3,"y":4,"keys":null},{"type":"drag","path":[{"x":1,"y":2},{"x":3,"y":4}],"keys":["SHIFT"]},
+        {"type":"keypress","keys":["ENTER"]},{"type":"move","x":5,"y":6},{"type":"screenshot"},
+        {"type":"scroll","x":7,"y":8,"scroll_x":9,"scroll_y":10,"keys":[]},{"type":"type","text":"hi"},{"type":"wait"}]},
+      {"type":"computer_call","id":"cu_3","call_id":null,"status":"incomplete","action":{"type":"wait"},"actions":null,"pending_safety_checks":null}
+    ],"usage":{"input_tokens":1,"output_tokens":1}}"#
+    let step = search_buffered(body)?
+    assert step.finish == .ToolCalls && step.calls.len() == 3 && step.provider_results.len() == 1
+    let first = tool_input(step.calls[0])?
+    assert step.calls[0].id == "cc_1" && step.calls[0].name == "computer" && !step.calls[0].provider_executed
+    assert json_text(first, "status") == "completed"
+    assert json_text((first.get("actions") ?? .Null).at(0) ?? .Null, "type") == "click" &&
+        ((first.get("actions") ?? .Null).at(0) ?? .Null).get("keys")?.len() == 1
+    assert json_text((first.get("pendingSafetyChecks") ?? .Null).at(0) ?? .Null, "id") == "s1" &&
+        json_text((first.get("pendingSafetyChecks") ?? .Null).at(0) ?? .Null, "message") == "ok" &&
+        ((first.get("pendingSafetyChecks") ?? .Null).at(0) ?? .Null).get_view("code").is_none()
+    let settings = step.calls[0].provider_metadata.get("openai") ?? .Null
+    assert json_text(settings, "itemId") == "cu_1"
+    let second = tool_input(step.calls[1])?
+    let actions = second.get("actions") ?? .Null
+    assert actions.len() == 8 &&
+        json_text(actions.at(1) ?? .Null, "type") == "drag" &&
+        (((actions.at(2) ?? .Null).get("keys") ?? .Null).at(0) ?? .Null).as_str() == .Some("ENTER") &&
+        (actions.at(5) ?? .Null).get("scrollX")?.as_f64() == .Some(9.0) &&
+        (actions.at(5) ?? .Null).get_view("scrollX").is_some() &&
+        json_text(actions.at(6) ?? .Null, "text") == "hi"
+    assert step.calls[2].id == "cu_3" && step.calls[2].name == "computer_use" &&
+        step.calls[2].provider_executed && step.calls[2].arguments == ""
+    assert step.provider_results[0].after_calls == 3 && step.provider_results[0].name == "computer_use"
+    assert json_text(step.provider_results[0].value, "type") == "computer_use_tool_result" &&
+        json_text(step.provider_results[0].value, "status") == "incomplete"
+}
+
+test "Responses streamed computer calls emit client input and provider results" {
+    let client: Vec<str> = [
+        response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"computer_call","id":"cu_1","call_id":"cc_1","status":"in_progress"}}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"computer_call","id":"cu_1","call_id":"cc_1","status":"completed","action":{"type":"scroll","x":7,"y":8,"scroll_x":9,"scroll_y":10},"actions":null,"pending_safety_checks":[]}}"#),
+        response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#),
+    ]
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { Silent, MockStream(move client) } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],Options.sdk())?
+        assert step.calls.len() == 1 && step.calls[0].id == "cc_1" &&
+            step.calls[0].name == "computer" && step.provider_results.is_empty()
+        let input = tool_input(step.calls[0])?
+        let action = (input.get("actions") ?? .Null).at(0) ?? .Null
+        assert json_text(action, "type") == "scroll" && action.get("scrollX")?.as_f64() == .Some(9.0)
+        let settings = step.calls[0].provider_metadata.get("openai") ?? .Null
+        assert json_text(settings, "itemId") == "cu_1"
+    }
+    let provider: Vec<str> = [
+        response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"computer_call","id":"cu_2","call_id":null,"status":"in_progress"}}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"computer_call","id":"cu_2","call_id":null,"status":"completed","action":null,"actions":null,"pending_safety_checks":null}}"#),
+        response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#),
+    ]
+    provide { Silent, MockStream(move provider) } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],Options.sdk())?
+        assert step.calls.len() == 1 && step.calls[0].id == "cu_2" &&
+            step.calls[0].name == "computer_use" && step.calls[0].provider_executed &&
+            step.calls[0].arguments == ""
+        assert step.provider_results.len() == 1 && step.provider_results[0].after_calls == 1
+        assert json_text(step.provider_results[0].value, "type") == "computer_use_tool_result" &&
+            json_text(step.provider_results[0].value, "status") == "completed"
+        let part = responses_computer_use_result_part(step.provider_results[0])
+        assert json_text(part, "type") == "tool-result" && json_text(part, "toolName") == "computer_use" &&
+            (part.get("input") ?? .Null).as_str() == .Some("")
+    }
+}
+
+test "Responses streamed computer call that never finishes emits only the input start" {
+    let chunks: Vec<str> = [
+        response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"computer_call","id":"cu_3","call_id":"cc_3","status":"in_progress"}}"#),
+    ]
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { Silent, MockStream(move chunks) } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],Options.sdk())?
+        assert step.calls.is_empty() && step.provider_results.is_empty() && step.interrupted
+    }
+}

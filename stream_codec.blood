@@ -142,7 +142,7 @@ priv fn Stream.code_done(mut stream: Stream, index: u64, item: std.json.Value) {
     stream.input_closed = true
 }
 
-priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor, output_index: u64) fails { std.json.Bad, Error } {
+priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor, output_index: u64) needs { Observer } fails { std.json.Bad, Error } {
     let value = responses_cursor_value(item)?
     let kind = json_text(value, "type")
     if kind == "code_interpreter_call" {
@@ -176,6 +176,35 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
         stream.emitted = true
         emit_provider_part(mut stream, move part)
         stream.result.provider_results.push(result)
+    } else if kind == "computer_call" {
+        let call_id = value.get("call_id") ?? .Null
+        if call_id.is_null() {
+            let call = responses_computer_use_call(value)
+            stream.result.calls.push(call)
+            let result = responses_computer_use_result(value, stream.result.calls.len())
+            let part = responses_computer_use_result_part(result)
+            stream.emitted = true
+            if stream.agent_start.is_some() && !stream.replayable { record_output(mut stream.timing) }
+            if stream.replayable {
+                stream.deferred.push(.InputEnd)
+                stream.deferred.push(.Raw { part })
+            } else {
+                stream.closed_inputs += 1
+                emit_provider_part(mut stream, part)
+            }
+            stream.result.provider_results.push(result)
+        } else {
+            let input = responses_computer_input(value)
+            let delta = std.json.object()
+            delta.push("type", .Str("tool-input-delta"))
+            delta.push("id", .Str(json_text(value, "call_id")))
+            delta.push("delta", .Str(input.clone()))
+            emit_provider_part(mut stream, delta.finish())
+            stream.result.calls.push(ToolCall { id: json_text(value, "call_id"),
+                name: "computer", arguments: input,
+                provider_metadata: responses_computer_client_call(value).provider_metadata })
+            stream.input_closed = true
+        }
     } else if kind == "web_search_call" {
         let result = responses_web_result(value, stream.result.calls.len())
         let call: Option<ToolCall> = .None
@@ -263,6 +292,18 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.result.calls.push(call)
                 start_step_now(mut stream)?
                 stream.input_closed = true
+            } else if stream.sdk && item_type == "computer_call" {
+                let value = responses_cursor_value(item)?
+                let call_id = value.get("call_id") ?? .Null
+                let tool_call_id = if call_id.is_null() { json_text(value, "id") } else { json_text(value, "call_id") }
+                let index = root.opt_u64("output_index")? ?? 0
+                stream.pending.push(PendingCall { index,
+                    call: ToolCall { id: tool_call_id.clone(), name: "computer", arguments: "" } })
+                let part = v4_boundary("tool-input-start", tool_call_id)
+                part = with_field(part, "toolName", .Str("computer"))
+                part = with_field(part, "dynamic", .Bool(false))
+                decorate_input_start(mut part, stream.input_tools, "computer")
+                emit_provider_part(mut stream, part)
             }
             if item_type == "message" {
                 if stream.sdk {
@@ -314,6 +355,9 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     let index = root.opt_u64("output_index")? ?? 0
                     stream.response_provider_done(item, index)?
                 } else if item_type == "image_generation_call" {
+                    let index = root.opt_u64("output_index")? ?? 0
+                    stream.response_provider_done(item, index)?
+                } else if item_type == "computer_call" {
                     let index = root.opt_u64("output_index")? ?? 0
                     stream.response_provider_done(item, index)?
                 }
