@@ -209,6 +209,27 @@ For the SDK's raw `jsonSchema` behavior, use `Output.object_schema(schema)` or `
 
 OpenAI requests default to strict schemas. Set `Options.strict_json_schema` to false to relax them. Set `Options.compatible_structured_outputs` to true for compatible servers with schema support. Anthropic and Gemini can use a provider-internal JSON tool. Its arguments become text for the output decoder. The [request comparisons](../parity/output-wire.mjs) cover the model IDs, fallback rules and schema conversions tested.
 
+### Dedicated object APIs
+
+The pinned SDK deprecates `generateObject` and `streamObject` in favor of the text APIs with an output specification. Use the dedicated Blood functions when you need their repair callback, lifecycle events or array stream format.
+
+```blood
+provide { std.sys.Host, genai.Curl, genai.DefaultObjectHooks } {
+    let spec = genai.Output.choice(["cat","dog"])
+    let answer = genai.generate_object(model,"Which animal barks?",spec)?
+    let animal = answer.object()?
+    let response = answer.json_response()?
+}
+```
+
+Both functions take a string prompt and an optional fourth argument of type `Options`. Pass the output specification only once. `answer.json_response()?` returns an HTTP response containing the validated value. `answer.json()?` includes the request, response and usage. These fields can contain sensitive prompts and provider data.
+
+For streaming, provide your `Observer` layer and `genai.StreamCurl` in place of `genai.Curl`, then call `genai.stream_object(model,prompt,spec)?`. A changed snapshot produces `Event.Partial` before `Event.Delta`. For arrays, the text represents the projected list and `on_element` receives each new validated item. Fail an observer callback with `Error.Cancelled` to stop delivery. Implement `object_clock_ms()` with a monotonic millisecond clock to include `msToFirstChunk` in the step event.
+
+Snapshots are provisional. A provider can fail after producing text, and final validation can fail after `Event.Finish`. Always check the returned `answer.object()?`. Buffered generation raises validation failures directly.
+
+Replace `DefaultObjectHooks` with an `ObjectHooks` layer to observe `onStart`, `onStepStart`, `onStepEnd`, `onFinish` and streaming `onError` events. Its `repair_text(text,cause)` can return replacement JSON once after a parse or validation failure. Returning `.None` preserves the failure. A repair changes the final value only, leaving previous stream events intact.
+
 ### Existing schema option
 
 For local JSON Schema validation, keep using `Options.output_schema`. Specify only one of `output` and `output_schema` per request.

@@ -1,0 +1,52 @@
+namespace parity
+
+priv layer ObjectFrames(move input: std.json.Value): genai.StreamTransport needs { genai.Observer, std.sys.Stdio } {
+    fn wall_ms() -> i64 { 1234 }
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        completion_event("post",std.json.Value.parse(request.body) catch { _ => fail .InvalidOutput })
+        let headers = std.json.Value.parse(r#"{"content-type":"text/event-stream","x-test":"ok"}"#) ?? .Null
+        let frames = (input.get("frames") ?? .Null).as_str() ?? ""
+        if (input.get("status") ?? .Null).as_u64() is .Some(status) {
+            let rejected = std.json.Value.parse(r#"{"content-type":"application/json","x-test":"ok"}"#) ?? .Null
+            return stream.begin(genai.Response { status, headers: rejected, body: frames.clone() })?
+        }
+        stream.begin(genai.Response { status: 200, headers, body: "" })?
+        stream.feed(frames)?
+    }
+}
+
+priv layer ObjectObserver: genai.Observer needs { std.sys.Stdio } {
+    fn object_clock_ms() -> Option<u64> { .Some(100) }
+    fn on_event(event: genai.Event) fails { genai.Error } {
+        match event {
+            .Delta(text) => completion_event("text-delta",.Str(text.clone())),
+            .Partial(value) => completion_event("object",std.json.Value.parse(value) catch { _ => fail .InvalidOutput }),
+            .Finish(answer) => completion_event("finish",.Str(answer.finish_reason_label())),
+            .Arguments { .. } => fail .InvalidOutput,
+            _ => (),
+        }
+    }
+    fn on_element(value: std.json.Value) { completion_event("element",value) }
+    fn on_stream_error(issue: genai.SDKError) { completion_event("stream-error",issue.object_stream_fields()) }
+}
+
+priv fn streamed_object(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random, genai.ObjectHooks, genai.StreamTransport, genai.Observer }
+    fails { genai.Error, genai.SDKError }
+{
+    let result = genai.stream_object(output_model(input),"hello",output_fixture(input)?,object_settings(input))?
+    completion_event("result",result.json()?)
+}
+
+priv fn test_stream_object(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error,std.sys.IoError } {
+    std.sys.Stdio.write_out("[\"object-stream\"")?
+    provide { ObjectEvents(input.clone()), ObjectObserver, ObjectFrames(input.clone()) } {
+        streamed_object(input) catch {
+            genai.SDKError { name, message, details, kind } => {
+                let issue = genai.SDKError { name, message, details, kind }
+                completion_event("failed",if kind == .Some(.StreamProvider) { issue.object_stream_fields() } else { issue.json() })
+            },
+            _ => ?,
+        }
+    }
+    std.sys.Stdio.write_out("]\n")?
+}

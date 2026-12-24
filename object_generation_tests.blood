@@ -46,3 +46,59 @@ test "Responses select the last final answer and keep all messages available" {
         assert text.response_body.is_null()
     }
 }
+
+priv layer ObjectArrayFrames: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.feed("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"elements\\\":[\\\"a\\\",\\\"b\\\"]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv layer ObjectArrayObserver(stop: bool): Observer needs { OutputAudit } {
+    fn on_event(event: Event) {
+        match event {
+            .Partial(json) => {
+                assert OutputAudit.count() == 0 && json == r#"["a","b"]"#
+                OutputAudit.delivered()
+            },
+            .Delta(text) => {
+                assert OutputAudit.count() == 1 && text == r#"["a","b"]"#
+                OutputAudit.delivered()
+            },
+            .Finish(_) => {
+                assert !stop && OutputAudit.count() == 4
+                OutputAudit.delivered()
+            },
+            _ => (),
+        }
+    }
+    fn on_element(value: std.json.Value) fails { Error } {
+        assert value.as_str() == .Some(if OutputAudit.count() == 2 { "a" } else { "b" })
+        OutputAudit.delivered()
+        if stop { fail .Cancelled }
+    }
+}
+
+test "stream_object delivers a snapshot, projected text and elements before finish" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { std.sys.Host, DefaultObjectHooks, OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),
+        ObjectArrayObserver(false), ObjectArrayFrames } {
+        let reply = stream_object(model,"hello",Output.array(Shape.scalar("string")))?
+        assert OutputAudit.count() == 5 && reply.object()?.encode() == r#"["a","b"]"#
+        assert reply.generation.ms_to_first_chunk.is_none()
+    }
+}
+
+test "stream_object respects cancellation between elements in the same frame" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { std.sys.Host, DefaultObjectHooks, OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),
+        ObjectArrayObserver(true), ObjectArrayFrames } {
+        let _ = stream_object(model,"hello",Output.array(Shape.scalar("string"))) catch {
+            Error.Cancelled => {
+                assert OutputAudit.count() == 3
+                return
+            },
+            _ => ?,
+        }
+        fail Error.InvalidOutput
+    }
+}

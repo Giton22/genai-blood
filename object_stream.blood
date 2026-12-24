@@ -1,0 +1,150 @@
+namespace genai
+
+/// The object stream exposes the current prefix while an enum is ambiguous.
+priv fn partial_enum(spec: Output, raw: std.json.Value) -> Option<std.json.Value> {
+    let .Some(prefix) = (raw.get("result") ?? .Null).as_str() else { return .None }
+    if prefix.is_empty() { return .None }
+    let choice: Option<std.json.Value> = .None
+    for name in spec.choices {
+        if !name.starts_with(prefix) { continue }
+        if choice.is_some() { return .Some(.Str(prefix.clone())) }
+        choice = .Some(.Str(name.clone()))
+    }
+    choice
+}
+
+priv fn partial_object_array(spec: Output, raw: std.json.Value, complete: bool) -> Option<std.json.Value> {
+    let .Some(elements) = raw.get_view("elements") else { return .None }
+    if !elements.is_array() { return .None }
+    let count = elements.len()
+    if !complete && count > 0 { count -= 1 }
+    let items: Vec<std.json.Value> = []
+    for i in 0..count {
+        let .Ok(value) = try validate_item(spec,elements.at(i) ?? .Null) else { return .None }
+        items.push(value.clone())
+    }
+    .Some(.List(items.items))
+}
+
+priv fn array_text_delta(previous: Option<std.json.Value>, value: std.json.Value, complete: bool) -> str {
+    let start: u64 = 0
+    let text = ""
+    if previous is .Some(items) {
+        start = items.len()
+        if start > 0 { text.push(",") }
+    } else { text.push("[") }
+    if start < value.len() {
+        for i in start..value.len() {
+            if i > start { text.push(",") }
+            text.push((value.at(i) ?? .Null).encode())
+        }
+    }
+    if complete { text.push("]") }
+    text
+}
+
+priv fn object_prefix(mut parser: ArrayPrefix, spec: Output, accumulated: str, delta: str,
+    mut candidate: Option<std.json.Value>, previous: Option<std.json.Value>)
+    -> PartialJson
+{
+    if spec.mode == .Array && parser.phase != .Fallback {
+        if scan_array_prefix(mut parser,spec,delta,true) {
+            if parser.phase == .Prefix || parser.published == .Some(parser.values.len()) {
+                return PartialJson { state: "unchanged" }
+            }
+            parser.published = .Some(parser.values.len())
+            return PartialJson { state: if parser.phase == .Done { "successful-parse" } else { "repaired-parse" },
+                value: .Some(.List(parser.values.clone().items)) }
+        }
+        parser.phase = .Fallback
+    }
+    let parsed = parse_partial_json(.Some(accumulated.clone()))
+    let .Some(raw) = parsed.value else { return parsed }
+    // The fallback parser compares the original JSON as well as the
+    // projected result. Closing a repaired array can leave that JSON equal.
+    if previous is .Some(before) {
+        if is_deep_equal_data(before,raw) { return PartialJson { state: "unchanged" } }
+    }
+    candidate = .Some(raw.clone())
+    if spec.mode == .Choice { return PartialJson { state: parsed.state.clone(), value: partial_enum(spec,raw) } }
+    if spec.mode == .Array {
+        return PartialJson { state: parsed.state.clone(), value: partial_object_array(spec,raw,parsed.state == "successful-parse") }
+    }
+    parsed
+}
+
+// streamObject emits the object before its text delta. The public text
+// stream for arrays represents the elements, with the envelope removed.
+priv fn object_delta(mut progress: OutputProgress, accumulated: str, move delta: str)
+    needs { Observer } fails { Error }
+{
+    let .Some(spec) = progress.spec else { fail .InvalidOutput }
+    let candidate: Option<std.json.Value> = .None
+    let snapshot = object_prefix(mut progress.parser,spec,accumulated,delta,mut candidate,progress.last_raw)
+    progress.delta.push(delta)
+    let .Some(value) = snapshot.value else { return }
+    if progress.latest is .Some(previous) {
+        if is_deep_equal_data(value,previous) { return }
+    }
+    let array = spec.mode == .Array
+    let chunk = if array { array_text_delta(progress.latest,value,snapshot.state == "successful-parse") }
+        else { std.mem.take(mut progress.delta) }
+    progress.delta = ""
+    Observer.on_event(.Partial(value.encode()))?
+    Observer.on_event(.Delta(move chunk))?
+    if array {
+        while progress.emitted < value.len() {
+            if Observer.cancelled() { fail .Cancelled }
+            Observer.on_element(value.at(progress.emitted) ?? .Null)?
+            progress.emitted += 1
+        }
+    }
+    progress.last_raw = move candidate
+    progress.latest = .Some(value.clone())
+}
+
+priv fn object_open_failed(generation: Generation) -> bool {
+    let .Some(issue) = generation.stream_error else { return false }
+    issue.kind == .Some(.ApiCall) || issue.kind == .Some(.Retry)
+}
+
+/// SDK streamObject forwards provider error payloads as plain data.
+/// Keep the typed SDKError for Blood callers and project it for callbacks.
+pub fn SDKError.object_stream_fields(issue: SDKError) -> std.json.Value {
+    if issue.kind == .Some(.StreamProvider) { return with_field(issue.details,"message",.Str(issue.message.clone())) }
+    issue.fields()
+}
+
+/// The stream remains readable when only final validation fails. Inspect
+/// ObjectResult.object() for the final object or typed validation error.
+pub fn stream_object(model: Model, prompt: str, spec: Output, options: Options = Options.sdk())
+    -> ObjectResult needs { StreamTransport, Observer, ObjectHooks, std.sys.Random } fails { Error, SDKError }
+{
+    let config = options.clone()
+    object_config(spec,mut config)?
+    let step = object_start(model,prompt,spec,config,true)?
+    let messages: Vec<Message> = [Message { role: .User, text: prompt.clone() }]
+    let req = prepare_stream(model,messages,config)?
+    let metadata = object_request(req,model.provider)
+    let ids: Set<str> = Set.new()
+    let previews = InputPreviews {}
+    let generation = prepared_stream(model,messages,config,true,mut ids,mut previews,[],move req,true)?
+    if model.provider is .Compatible { .. } && generation.provider_metadata.is_null() {
+        generation.provider_metadata = with_field(.Null,config.compatible_name,std.json.object().finish())
+    }
+    let result = object_result(model,move generation,metadata,StreamTransport.wall_ms(),true)?
+    if result.generation.stream_error is .Some(issue) {
+        result.generation.output_error = .Some(issue.clone())
+        object_notice("onError",with_field(.Null,"error",issue.object_stream_fields()))
+        if object_open_failed(result.generation) { return result }
+    } else {
+        let context = object_context(result,true)
+        match move (try spec.parse_object(result.generation.text,context)) {
+            .Ok(value) => { result.generation.output = .Some(move value) },
+            .Err(issue) => { result.generation.output_error = .Some(move issue) },
+        }
+    }
+    object_step_end(step,result)
+    object_finish(step,result)
+    result
+}

@@ -14,6 +14,7 @@ pub enum Event {
 pub service Observer {
     fn on_event(event: Event) fails { Error }
     fn on_element(_element: std.json.Value) fails { Error } {}
+    fn object_clock_ms() -> Option<u64> { .None }
     fn on_element_error(_issue: SDKError) fails { Error } {}
     /// In SDK mode opt in to text and tool input parts with provider IDs
     /// and step starts. on_model_start/finish replace Start and Finish,
@@ -147,11 +148,18 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
     needs { StreamTransport, Observer } fails { Error }
 {
     let request = prepare_stream(model, messages, options)?
+    prepared_stream(model,messages,options,collect,mut ids,mut previews,steering,move request,false)?
+}
+
+priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, collect: bool, mut ids: Set<str>,
+    mut previews: InputPreviews, steering: Vec<SteeringMessage>, move request: Request, object_api: bool)
+    -> Generation needs { StreamTransport, Observer } fails { Error }
+{
     request.capture_headers = options.sdk_defaults || options.stream_retries.is_some() || options.output.is_some()
     let retry = StreamRetries { call: RetryState.new(options.max_retries) }
     let format = wire(model.provider)?
     if Observer.cancelled() { fail .Cancelled }
-    let parts = request.capture_headers && Observer.model_parts()
+    let parts = !object_api && request.capture_headers && Observer.model_parts()
     if !previews.agent && !(options.tool_choice is .None) && Observer.input_previews() {
         previews.allowed = filter_active_tools(options.tools, options.active_tools)
     }
@@ -191,6 +199,8 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         stream.structured = !options.output_schema.is_empty()
         stream.output_tool = request.output_tool.clone()
         stream.output_progress.spec = options.output.clone()
+        stream.output_progress.object_api = object_api
+        if object_api { stream.output_progress.started_at = Observer.object_clock_ms() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
         if Observer.cancelled() { fail .Cancelled }
         let missing_finish = outcome.is_ok() && stream.report_errors && stream.result.stream_error.is_none() &&
@@ -233,6 +243,8 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             stream.result.stream_error = .Some(move terminal)
             stream.result.finish_reason = .None
             stream.result.finish = .Error
+            // A rejected model call produces an error without a finish part.
+            if object_api && object_open_failed(stream.result) { return move stream.result }
         } else {
             stream.begin_step()?
             stream.flush_deferred()?
@@ -278,7 +290,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         if stream.buffer_transform { apply_transforms(mut result, options.transforms)? }
         if !incomplete {
             verify_generation(mut result, options)?
-            resolve_stream_output(mut result, model, options)?
+            if !object_api { resolve_stream_output(mut result, model, options)? }
         }
         if stream.buffer_transform && !result.text.is_empty() {
             stream.start_output()?
@@ -288,6 +300,10 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             } else { stream.output_delta(result.text.clone())? }
             stream.end_output()?
         } else if close && stream.pipeline.stages.is_empty() { stream.close_text()? }
+        if object_api && !stream.output_progress.delta.is_empty() {
+            let tail = std.mem.take(mut stream.output_progress.delta)
+            Observer.on_event(.Delta(move tail))?
+        }
         if incomplete {
             for item in result.following_previews {
                 emit_preview(mut stream.previews, item.name, item.id, item.delta, item.start)?
@@ -321,6 +337,11 @@ pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { E
 
 priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fails { Error } {
     if Observer.cancelled() { fail .Cancelled }
+    if stream.output_progress.started_at is .Some(before) && stream.result.ms_to_first_chunk.is_none() {
+        if Observer.object_clock_ms() is .Some(after) && after >= before {
+            stream.result.ms_to_first_chunk = .Some(after-before)
+        }
+    }
     if stream.format == .Chat && data == "[DONE]" {
         stream.done = true
         return
@@ -537,6 +558,9 @@ priv fn Stream.accept_text(mut stream: Stream, move delta: str) needs { Observer
 }
 
 priv fn Stream.structured_delta(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {
+    if stream.output_progress.object_api {
+        return object_delta(mut stream.output_progress,stream.result.text,move delta)?
+    }
     let .Some(spec) = stream.output_progress.spec else { fail .InvalidOutput }
     let snapshot = output_snapshot(mut stream.output_progress.parser, spec, stream.result.text, delta)
     stream.output_progress.delta.push(delta)
@@ -650,6 +674,7 @@ priv fn Stream.output_delta(mut stream: Stream, move delta: str) needs { Observe
 }
 
 priv fn Stream.end_output(mut stream: Stream) needs { Observer } fails { Error } {
+    if stream.output_progress.object_api { return }
     if stream.output_progress.spec.is_some() {
         stream.output_progress.done = true
         if !stream.output_progress.delta.is_empty() {
@@ -662,6 +687,7 @@ priv fn Stream.end_output(mut stream: Stream) needs { Observer } fails { Error }
 }
 
 priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { Observer } fails { Error } {
+    if stream.output_progress.object_api { return }
     if !stream.previews.allowed.is_empty() {
         notify_tool_input(mut stream.previews, fragment, stream.closed_inputs, mut stream.result.following_previews)?
         if !stream.parts && fragment.delta.is_empty() { return }
