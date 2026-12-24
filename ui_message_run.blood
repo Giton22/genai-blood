@@ -1,0 +1,189 @@
+namespace genai
+
+/// Host callbacks for one UI message stream. They cannot fail, so a broken
+/// callback never cuts the reply.
+pub service UIMessageHooks {
+    /// Metadata for this SDK stream part. Null adds none.
+    fn metadata(_part: std.json.Value) -> std.json.Value { .Null }
+    /// The reply so far, before its finish-step chunk is written.
+    fn on_step_end(_event: std.json.Value) {}
+    /// The complete reply and its outcome, once.
+    fn on_end(_event: std.json.Value) {}
+}
+
+pub layer DefaultUIMessageHooks: UIMessageHooks {}
+
+pub struct UIMessageStreamOptions {
+    /// Without response_message_id a new reply gets no ID. The agent supplies
+    /// the tools, and the hooks supply the metadata.
+    pub chunk: UIChunkOptions = UIChunkOptions {},
+    /// Replaces the validated request messages in IDs and events.
+    pub original_messages: std.json.Value = .Null,
+    /// Keep the reply for on_step_end and on_end.
+    pub track: bool = false,
+}
+
+/// Converts one agent run. Provide `UIMessages(options)` around UIMessageObserver.
+pub service UIMessageStream {
+    fn begin(tools: std.json.Value, messages: std.json.Value, redact: bool) fails { Error }
+    /// Convert, record and write one SDK stream part.
+    fn part(part: std.json.Value) fails { Error }
+    /// The complete error of the `error` part that follows.
+    fn source_error(error: std.json.Value)
+    /// Send the end event. True means that the client can still read.
+    fn finish(gone: bool) -> bool
+}
+
+pub layer UIMessages(move options: UIMessageStreamOptions): UIMessageStream needs { UISink, UIMessageHooks } {
+    let state: std.sync.Mutex<UIMessageRun> = new_message_run()
+    defer drop_message_run(move state)
+    fn begin(tools: std.json.Value, messages: std.json.Value, redact: bool) fails { Error } {
+        let original = if options.original_messages.is_null() { messages.clone() } else { options.original_messages.clone() }
+        let config = options.chunk.clone()
+        let next = ui_chunk_state(mut config, original, options.track)?
+        let run = UIMessageRun { state: move next, tools: tools.clone(), message_id: config.response_message_id.clone(), redact }
+        state.with { mut held => replace_message_run(mut held, run) }
+    }
+    fn part(part: std.json.Value) fails { Error } { write_message_part(state, options.chunk, part)? }
+    fn source_error(error: std.json.Value) { state.with { mut run => run.source_error = error.clone() } }
+    fn finish(gone: bool) -> bool { finish_message_run(state, gone) }
+}
+
+/// Provide this between UIMessages and the stream transport.
+pub layer UIMessageObserver: Observer needs { UISink, UIMessageStream } {
+    fn agent_parts() -> bool { true }
+    fn retry_stream(error: SDKError) -> bool { UISink.retry_stream(error) }
+    fn new_part_id(serial: u64) -> str fails { Error } { UISink.new_part_id(serial)? }
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { UISink.new_tool_call_id(serial)? }
+    fn new_source_id(serial: u64) -> Option<str> fails { Error } { UISink.new_source_id(serial)? }
+    fn on_event(_event: Event) {}
+    fn on_model_part(part: std.json.Value) fails { Error } { UIMessageStream.part(part)? }
+    fn on_stream_error(error: SDKError) fails { Error } { UIMessageStream.source_error(error.json()) }
+    fn cancelled() -> bool { UISink.cancelled() }
+}
+
+// The options hold functions, which a lock cannot share.
+priv struct UIMessageRun {
+    state: UIChunkState,
+    tools: std.json.Value = .Null,
+    message_id: Option<str> = .None,
+    redact: bool = false,
+    /// An invalid call, held until the next part brings its error text.
+    held: Option<HeldPart> = .None,
+    /// The last source error with its message, which its part leaves out.
+    source_error: std.json.Value = .Null,
+}
+
+priv struct HeldPart { part: std.json.Value, metadata: std.json.Value }
+
+priv fn new_message_run() -> std.sync.Mutex<UIMessageRun> {
+    std.sync.Mutex.new(UIMessageRun { state: UIChunkState { reader: UIReader.new(), track: false, invalid: Set.new() } })
+}
+
+priv fn drop_message_run(move state: std.sync.Mutex<UIMessageRun>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn replace_message_run(mut held: UIMessageRun, run: UIMessageRun) { held = run.clone() }
+
+priv fn converted_part(mut run: UIMessageRun, options: UIChunkOptions, part: std.json.Value, metadata: std.json.Value)
+    -> Result<Vec<std.json.Value>, Error>
+{
+    let config = options.clone()
+    config.tools = run.tools.clone()
+    config.response_message_id = run.message_id.clone()
+    if run.redact && config.redact_tool_errors.is_none() { config.redact_tool_errors = .Some(true) }
+    try {
+        let chunks: Vec<std.json.Value> = []
+        let waiting = run.held.clone()
+        if waiting is .Some(call) {
+            run.held = .None
+            let ready = with_call_error(call.part, part, config.redact_tool_errors ?? config.on_error.is_some())
+            for chunk in push_chunk_part(mut run.state, config, ready, call.metadata)? { chunks.push(chunk.clone()) }
+        }
+        if json_text(part, "type") == "tool-call" && json_flag(part, "invalid") && !json_flag(part, "providerExecuted") {
+            run.held = .Some(HeldPart { part: part.clone(), metadata: metadata.clone() })
+        } else if json_text(part, "type") == "error" && !run.source_error.is_null() {
+            let ready = with_field(part, "error", run.source_error)
+            run.source_error = .Null
+            for chunk in push_chunk_part(mut run.state, config, ready, metadata)? { chunks.push(chunk.clone()) }
+        } else {
+            for chunk in push_chunk_part(mut run.state, config, part, metadata)? { chunks.push(chunk.clone()) }
+        }
+        chunks
+    }
+}
+
+// The wire form of an SDK error has no message. The tool-error part that
+// follows an invalid call has its text.
+priv fn with_call_error(call: std.json.Value, next: std.json.Value, redact: bool) -> std.json.Value {
+    if json_text(next, "type") != "tool-error" || json_text(next, "toolCallId") != json_text(call, "toolCallId") { return call.clone() }
+    let text = json_text(next, "error")
+    if !redact { return with_field(call, "error", .Str(text)) }
+    let error = call.get("error") ?? .Null
+    let name = json_text(error, "name")
+    let message = if name == "" { text } else { text.strip_prefix("$name: ") ?? text }
+    with_field(call, "error", with_field(error, "message", .Str(message)))
+}
+
+priv fn write_message_part(state: std.sync.Mutex<UIMessageRun>, options: UIChunkOptions, part: std.json.Value)
+    needs { UISink, UIMessageHooks } fails { Error }
+{
+    // A part that the client no longer reads does not belong in its reply.
+    if UISink.cancelled() { fail .Cancelled }
+    let metadata = UIMessageHooks.metadata(part)
+    let chunks = state.with { mut run => converted_part(mut run, options, part, metadata) }?
+    for chunk in chunks {
+        if UISink.cancelled() { fail .Cancelled }
+        if json_text(chunk, "type") == "finish-step" {
+            let event = state.with { run => chunk_snapshot(run.state) }
+            if event is .Some(step) { UIMessageHooks.on_step_end(step) }
+        }
+        write_agent_chunk(chunk)?
+    }
+}
+
+priv fn finish_message_run(state: std.sync.Mutex<UIMessageRun>, gone: bool) -> bool needs { UIMessageHooks } {
+    let failed = state.with { run => run.state.fatal }
+    let event = state.with { mut run => finish_chunk_state(mut run.state, gone) }
+    if event is .Some(end) { UIMessageHooks.on_end(end) }
+    !gone && !failed
+}
+
+/// Run the agent and send its reply with the SDK's UI message stream options.
+/// Validation errors fail before the first write. A later error is sent to the
+/// client and on_end runs before the call fails.
+pub fn DirectChatTransport.stream(client: DirectChatTransport, request: ChatRequest) -> AgentRun
+    needs { StreamTransport, Observer, Tools, Middleware, UISink, UIMessageStream, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let config = client.agent.options.clone()
+    check_agent_ui_config(config)?
+    let validated = direct_checked_messages(client, request)?
+    let messages = direct_model_messages(client, validated)?
+    let tools = std.json.object()
+    for tool in config.options.tools {
+        tools.push(tool.name, if tool.dynamic { with_field(.Null, "type", .Str("dynamic")) } else { std.json.object().finish() })
+    }
+    UIMessageStream.begin(tools.finish(), validated, config.redact_tool_errors)?
+    try {
+        let run = stream_text_with_tools(client.agent.model, with_field(.Null, "prompt", .List(messages.items)), config)?
+        end_message_stream(.None, false)?
+        run
+    } catch {
+        SDKError { name, message, details, kind } => {
+            let issue = SDKError { name, message, details, kind }
+            end_message_stream(.Some(with_field(with_field(.Null, "type", .Str("error")), "error", issue.json())), false)?
+            fail issue
+        },
+        err => {
+            let part = if err == .Cancelled { with_field(.Null, "type", .Str("abort")) }
+                       else { with_field(with_field(.Null, "type", .Str("error")), "error", with_field(.Null, "name", .Str("Error"))) }
+            end_message_stream(.Some(part), err == .ConsumerFailed)?
+            fail err
+        },
+    }
+}
+
+priv fn end_message_stream(failure: Option<std.json.Value>, disconnected: bool) needs { UISink, UIMessageStream } fails { Error } {
+    let gone = disconnected || UISink.cancelled()
+    if !gone && failure is .Some(part) { UIMessageStream.part(part)? }
+    if UIMessageStream.finish(gone) { UISink.write("data: [DONE]\n\n")? }
+}

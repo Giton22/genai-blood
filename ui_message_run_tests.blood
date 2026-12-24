@@ -1,0 +1,133 @@
+namespace genai
+
+// Frames and hook calls share one channel, so their order is visible.
+priv layer RunSink(log: view std.sync.Channel<str>, seen: view std.sync.Atomic<u64>, move limit: u64, move broken: bool): UISink {
+    fn write(bytes: str) fails { Error } { run_write(log, seen, broken, bytes)? }
+    fn cancelled() -> bool { run_full(seen, limit) }
+}
+
+priv fn run_write(log: std.sync.Channel<str>, seen: std.sync.Atomic<u64>, broken: bool, bytes: str) fails { Error } {
+    if broken { fail .ConsumerFailed }
+    let _ = seen.fetch_add(1, .AcqRel)
+    let _ = log.send(bytes.trim().clone())
+}
+
+priv fn run_full(seen: std.sync.Atomic<u64>, limit: u64) -> bool { limit > 0 && seen.load(.Acquire) >= limit }
+
+priv layer RunHooks(log: view std.sync.Channel<str>): UIMessageHooks {
+    fn metadata(part: std.json.Value) -> std.json.Value {
+        if json_text(part, "type") == "finish" { with_field(.Null, "done", .Bool(true)) } else { .Null }
+    }
+    fn on_step_end(event: std.json.Value) { let _ = log.send("step ${event.encode()}") }
+    fn on_end(event: std.json.Value) { let _ = log.send("end ${event.encode()}") }
+}
+
+priv layer RunReply(move status: u64, move body: str): StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.begin(Response { status, body: body.clone() })?
+        if status == 200 { stream.feed(body)? }
+    }
+}
+
+priv layer RunTools: Tools {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+}
+
+priv struct RunLog { lines: Vec<str>, error: str }
+
+priv fn run_outcome(client: DirectChatTransport, request: ChatRequest) -> str
+    needs { StreamTransport, Observer, Tools, Middleware, UISink, UIMessageStream, std.tasks.Tasks }
+{
+    let _ = client.stream(request) catch {
+        SDKError { name, .. } => return name.clone(),
+        err => return if err == .Cancelled { "cancelled" } else if err == .ConsumerFailed { "disconnected" } else { "other" },
+    }
+    ""
+}
+
+priv fn run_reply(move options: UIMessageStreamOptions, status: u64, body: str, limit: u64, broken: bool) -> RunLog
+    needs { std.tasks.Tasks }
+{
+    let config = Options.sdk()
+    config.max_retries = 0
+    let model = Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
+    let client = DirectChatTransport { agent: Agent { model, options: AgentOptions { options: config } } }
+    let user = std.json.Value.parse(r#"{"id":"u","role":"user","parts":[{"type":"text","text":"Hi"}]}"#) ?? .Null
+    let request = ChatRequest { id: "chat", messages: [user] }
+    let log = std.sync.Channel.new<str>(64)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let error = ""
+    provide { RunSink(log, seen, limit, broken), RunHooks(log), UIMessages(options), UIMessageObserver, RunReply(status, body.clone()), RunTools,
+        DefaultMiddleware } {
+        error = run_outcome(client, request)
+    }
+    let lines: Vec<str> = []
+    let next = log.try_recv().ok()
+    while next is .Some(line) {
+        lines.push(line)
+        next = log.try_recv().ok()
+    }
+    std.sync.Channel.release(move log)
+    RunLog { lines, error }
+}
+
+priv fn run_body() -> str {
+    "data: {\"id\":\"r\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"r\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+priv fn run_last(log: RunLog) -> str { log.lines[log.lines.len() - 1].clone() }
+
+test "a UI message stream runs its hooks in order and adds metadata" {
+    let options = UIMessageStreamOptions { chunk: UIChunkOptions { response_message_id: .Some("reply") }, track: true }
+    let log = provide { std.tasks.PoolTasks } { run_reply(move options, 200, run_body(), 0, false) }
+    assert log.error == ""
+    assert log.lines[0] == "data: {\"type\":\"start\",\"messageId\":\"reply\"}"
+    let step: u64 = 0
+    while step + 2 < log.lines.len() && !log.lines[step].starts_with("step ") { step += 1 }
+    assert log.lines[step].contains("\"text\":\"Hello\"")
+    assert log.lines[step + 1].contains("\"type\":\"finish-step\"")
+    let count = log.lines.len()
+    assert log.lines[count - 3].contains("\"messageMetadata\":{\"done\":true}")
+    assert log.lines[count - 2].starts_with("end ")
+    assert log.lines[count - 2].contains("\"outcome\":{\"status\":\"completed\"}")
+    assert run_last(log) == "data: [DONE]"
+}
+
+test "a UI message stream leaves out start and finish and sends no events when untracked" {
+    let options = UIMessageStreamOptions { chunk: UIChunkOptions { send_start: false, send_finish: false } }
+    let log = provide { std.tasks.PoolTasks } { run_reply(move options, 200, run_body(), 0, false) }
+    assert log.error == ""
+    assert !log.lines.any { line => line.starts_with("step ") || line.starts_with("end ") }
+    assert !log.lines.any { line => line.contains("\"type\":\"start\"") || line.contains("\"type\":\"finish\"") }
+}
+
+priv fn run_error_text(error: std.json.Value) -> str { "${json_text(error, "name")}: ${json_text(error, "message")}" }
+
+test "a UI message stream gives on_error and on_end the full request error" {
+    let chunk = UIChunkOptions { on_error: .Some(run_error_text) }
+    let reply = "{\"error\":{\"message\":\"bad request\",\"type\":\"invalid\"}}"
+    let log = provide { std.tasks.PoolTasks } { run_reply(UIMessageStreamOptions { chunk, track: true }, 400, reply, 0, false) }
+    assert log.lines.any { line => line.contains("\"errorText\":\"AI_APICallError: bad request\"") }
+    let count = log.lines.len()
+    assert log.lines[count - 2].contains("\"status\":\"failed\"")
+    assert log.lines[count - 2].contains("\"message\":\"bad request\"")
+    assert run_last(log) == "data: [DONE]"
+    let masked = provide { std.tasks.PoolTasks } { run_reply(UIMessageStreamOptions { track: true }, 400, reply, 0, false) }
+    assert !masked.lines.any { line => line.starts_with("data: ") && line.contains("bad request") }
+}
+
+test "a UI message stream stops and reports a cancelled reader once" {
+    let log = provide { std.tasks.PoolTasks } { run_reply(UIMessageStreamOptions { track: true }, 200, run_body(), 3, false) }
+    assert log.error == "cancelled"
+    assert log.lines.len() == 4
+    assert run_last(log).starts_with("end ")
+    assert run_last(log).contains("\"isCancelled\":true")
+    assert !run_last(log).contains("Hello")
+}
+
+test "a UI message stream reports a failed sink as a cancelled reader" {
+    let log = provide { std.tasks.PoolTasks } { run_reply(UIMessageStreamOptions { track: true }, 200, run_body(), 0, true) }
+    assert log.error == "disconnected"
+    assert log.lines.len() == 1
+    assert run_last(log).contains("\"isCancelled\":true")
+}

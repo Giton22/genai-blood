@@ -1,0 +1,122 @@
+namespace parity
+
+// Runner side of parity/ui-stream-options.mjs.
+
+priv layer UimSink(frames: view std.sync.Channel<str>, seen: view std.sync.Atomic<u64>, move limit: u64): genai.UISink {
+    fn write(bytes: str) fails { genai.Error } { uim_write(frames, seen, bytes)? }
+    fn cancelled() -> bool { uim_full(seen, limit) }
+}
+
+priv fn uim_write(frames: std.sync.Channel<str>, seen: std.sync.Atomic<u64>, bytes: str) fails { genai.Error } {
+    let _ = seen.fetch_add(1, .AcqRel)
+    if frames.send(bytes.clone()).is_err() { fail .ConsumerFailed }
+}
+
+priv fn uim_full(seen: std.sync.Atomic<u64>, limit: u64) -> bool { limit > 0 && seen.load(.Acquire) >= limit }
+
+priv layer UimTape(move replies: std.json.Value, serial: view std.sync.Atomic<u64>): genai.StreamTransport needs { genai.Observer } {
+    fn send(_request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let reply = uim_reply(replies, serial)?
+        stream.begin(reply)?
+        if reply.status == 200 { stream.feed(reply.body)? }
+    }
+}
+
+priv fn uim_reply(replies: std.json.Value, serial: std.sync.Atomic<u64>) -> genai.Response fails { genai.Error } {
+    let reply = replies.at(serial.fetch_add(1, .AcqRel)) ?? .Null
+    if reply.is_null() { fail .InvalidInput("unexpected request") }
+    genai.Response { status: (reply.get("status") ?? .Null).as_u64() ?? 200, headers: reply.get("headers") ?? .Null, body: uig_text(reply, "body") }
+}
+
+priv layer UimTools: genai.Tools {
+    fn decision(call: genai.ToolCall, _history: Vec<genai.Message>) -> genai.ApprovalDecision {
+        genai.ApprovalDecision { status: if call.name == "ask" { .UserApproval } else { .NotApplicable } }
+    }
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
+        if call.id.starts_with("bad") { fail .InvalidOutput }
+        "{\"found\":true}"
+    }
+    fn execution_error(_call: genai.ToolCall, _issue: genai.Error) -> Option<std.json.Value> { .Some(.Str("work failed")) }
+}
+
+priv layer UimHooks(events: view std.sync.Channel<str>, move mode: str): genai.UIMessageHooks {
+    fn metadata(part: std.json.Value) -> std.json.Value {
+        let kind = uig_text(part, "type")
+        let out = std.json.object()
+        out.push("part", .Str(kind.clone()))
+        if mode == "all" { return out.finish() }
+        if mode == "ends" && (kind == "start" || kind == "finish-step" || kind == "finish") {
+            if kind == "finish" { out.push("total", (part.get("totalUsage") ?? .Null).get("totalTokens") ?? .Null) }
+            return out.finish()
+        }
+        .Null
+    }
+    fn on_step_end(event: std.json.Value) { let _ = events.send("[\"step\",${event.encode()}]") }
+    fn on_end(event: std.json.Value) { let _ = events.send("[\"end\",${event.encode()}]") }
+}
+
+priv fn uim_drain(channel: std.sync.Channel<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let next = channel.try_recv().ok()
+    while next is .Some(text) {
+        out.push(std.json.Value.parse(text) ?? .Str(text))
+        next = channel.try_recv().ok()
+    }
+    out
+}
+
+priv fn uim_client(input: std.json.Value) -> genai.DirectChatTransport {
+    let options = genai.Options.sdk()
+    options.max_retries = 0
+    options.compatible_name = "test"
+    let names = input.get("tools") ?? .Null
+    for i in 0..names.len() {
+        let name = (names.at(i) ?? .Null).as_str() ?? ""
+        let tool = genai.Tool { name: name.clone(),
+            schema: r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"# }
+        tool.zod_type_errors = true
+        tool.dynamic = name == "live"
+        options.tools.push(tool)
+    }
+    let config = genai.AgentOptions { options, recover_invalid_tools: true, approvals: .Some(genai.AgentApprovals {}) }
+    config.execute_prompt_approvals = true
+    let model = if uig_text(input, "provider") == "compatible" {
+        genai.Model { provider: .Compatible { base_url: "https://example.invalid/v1" }, id: "test", api_key: "synthetic" }
+    } else { genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" } }
+    genai.DirectChatTransport { agent: genai.Agent { model, options: config } }
+}
+
+priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks } {
+    let settings = input.get("settings") ?? .Null
+    let options = genai.UIMessageStreamOptions { chunk: uig_ui_options(settings), track: (settings.get("track") ?? .Null).as_bool() ?? false,
+        original_messages: settings.get("originalMessages") ?? .Null }
+    let request = gaps_direct_request(input)
+    let client = uim_client(input)
+    let frames = std.sync.Channel.new<str>(4096)
+    let events = std.sync.Channel.new<str>(4096)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let serial = std.sync.Atomic.new<u64>(0)
+    let error = ""
+    provide { UimSink(frames, seen, (input.get("cancelAfter") ?? .Null).as_u64() ?? 0), UimHooks(events, uig_text(settings, "metadata")),
+        genai.UIMessages(options), genai.UIMessageObserver, UimTape(input.get("replies") ?? .Null, serial), UimTools, genai.DefaultMiddleware } {
+        let _ = client.stream(request) catch {
+            genai.SDKError { name, .. } => { error = name.clone(); fail_marker() },
+            // The caller cancelled its own reader. The SDK reports no error for that.
+            genai.Error.Cancelled if input.get_view("cancelAfter").is_some() => fail_marker(),
+            err => { error = uig_error_tag(err); fail_marker() },
+        }
+    }
+    let requests = serial.load(.Acquire)
+    let list = uim_drain(frames)
+    let notes = uim_drain(events)
+    std.sync.Channel.release(move frames)
+    std.sync.Channel.release(move events)
+    let out = std.json.object()
+    out.push("frames", .List(list.items))
+    out.push("events", .List(notes.items))
+    out.push("requests", .Number(std.json.Number { text: "$requests" }))
+    out.push("error", .Str(error))
+    out.finish().encode()
+}
+
+priv fn fail_marker() -> genai.AgentRun { genai.AgentRun { history: [] } }
