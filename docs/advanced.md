@@ -74,9 +74,25 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 }
 ```
 
-The [agent](../agent.blood) uses buffered chat. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. Denied approval fails with `.Denied(id)`, which differs from the SDK's continuation behavior.
+The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. Denied approval fails with `.Denied(id)`, which differs from the SDK's continuation behavior.
 
 Replace `DefaultMiddleware` to prepare each step, observe usage and finish reasons, request cancellation between operations or stop after a tool batch. The host chooses how to export telemetry. Cancellation cannot undo side effects or interrupt an already running synchronous tool.
+
+Use `Options.active_tools` to restrict the current step to an explicit list of names. The SDK-style `AgentOptions.stop_when` accepts a list of conditions such as `[.StepCount(4), .HasToolCall(["lookup", "search"])]`. The first match ends the run after the tool batch. The maximum step count still applies. Read `run.usage.snapshot()` to persist per-step usage and `genai.TokenUsage.restore(snapshot)?` to resume accounting.
+
+### Stream an agent to a UI client
+
+With a `UISink` called `HttpBody` and the same tool policy as above, send the SSE headers from `genai.UIStream.new("reply-1", false).headers()` and run the agent.
+
+```blood
+provide { std.sys.Host, HttpBody, genai.AgentUI, genai.StreamCurl, Lookup, genai.DefaultMiddleware, std.tasks.PoolTasks } {
+    let _ = genai.stream_agent_ui("reply-1", model, history, genai.AgentOptions { options: options })?
+}
+```
+
+This emits one assistant message with per-step boundaries, text deltas, validated tool inputs and tool outputs. The host resolves approvals before dispatch. A connected client receives a sanitized error or abort if a step fails.
+
+To consume those frames in Blood, keep one `genai.UIReader.new()` and `genai.EventDecoder.new()` per stream. Call `reader.feed(mut decoder, bytes)?` on each small body chunk for a list of published snapshots. Check `decoder.done` at EOF. For decoded events, call `reader.push(chunk)?` and take `reader.snapshot()` when it returns true. The reader expects validated chunks and fails on stream errors.
 
 ### MCP tool sessions
 

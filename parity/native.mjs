@@ -184,3 +184,20 @@ compare('active',[null,[],['other'],['third','lookup'],['missing','other','other
   assert.deepEqual(selected,ai.experimental_filterActiveTools({tools,activeTools}));
   return Object.keys(selected);
 });
+
+const frames = execFileSync(runner,['agent-ui'],{cwd,encoding:'utf8'}).trim().split(/\r?\n\r?\n/);
+assert.equal(frames.pop(),'data: [DONE]');
+const agentChunks = frames.map(line=>JSON.parse(line.slice(6)));
+assert.equal(agentChunks.filter(c=>c.type==='start-step').length,2);
+assert.equal(agentChunks.filter(c=>c.type==='finish-step').length,2);
+assert.equal(agentChunks.filter(c=>c.type==='finish').length,1);
+const agentSnapshots = [];
+for await (const message of ai.readUIMessageStream({
+  stream:ReadableStream.from(agentChunks),terminateOnError:true,
+})) agentSnapshots.push(JSON.parse(JSON.stringify(message)));
+const final = agentSnapshots.at(-1);
+assert.equal(final.id,'agent-1');
+assert.equal(final.parts.find(p=>p.type==='tool-lookup').output.weather,'sunny');
+assert.equal(final.parts.filter(p=>p.type==='text').map(p=>p.text).join(''),'Nice day');
+assert.ok(agentSnapshots.some(m=>m.parts.some(p=>p.text==='Nice ')));
+compare('reader',[agentChunks],()=>agentSnapshots);

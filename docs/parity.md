@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 49 verified, 56 partial, 26 delegated and 128 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 49 verified, 61 partial, 26 delegated and 123 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -60,6 +60,8 @@ The 259 entries currently include 49 verified, 56 partial, 26 delegated and 128 
 - [Sampling comparisons](../parity/sampling.mjs) check 426 buffered request bodies across Chat Completions, Responses, Messages and Gemini using two parameter sets, model names from pinned package catalogs and an unknown ID. This includes omitted settings, limits, and system vs developer roles. No live model or warning parity is implied.
 
 - [Controls](../controls.blood) compare SDK timeout getters for integer milliseconds and missing, numeric, global and per-tool overrides. They also compare step counts, multiple latest-step tool names and the never-stop predicate on finite histories. `Options.active_tools` filters local functions. Provider-managed history tools and interrupting a running tool remain unsupported.
+
+- [Streaming agents](../stream_agent.blood) use the buffered loop's tool policy, history, stop conditions and usage. A two-step tool fixture compares intermediate snapshots against `readUIMessageStream`, with a single finish and terminal marker. HTTP headers and connection ownership belong to the host.
 
 ## Version matrix
 

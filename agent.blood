@@ -39,12 +39,12 @@ pub service Middleware {
 
 pub layer DefaultMiddleware: Middleware {}
 
-priv fn check_cancel() needs { Middleware } fails { Error } {
-    if Middleware.cancelled() { fail .Cancelled }
+priv fn check_cancel() needs { Middleware, AgentDriver } fails { Error } {
+    if Middleware.cancelled() || AgentDriver.cancelled() { fail .Cancelled }
 }
 
 priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool) -> Vec<ToolResult>
-    needs { Tools, std.tasks.Tasks, Middleware } fails { Error }
+    needs { Tools, std.tasks.Tasks, Middleware, AgentDriver } fails { Error }
 {
     let results: Vec<ToolResult> = []
     check_cancel()?
@@ -68,6 +68,25 @@ priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool) -> Vec<ToolResult>
 pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
+    provide { BufferedDriver } { agent_loop(model, history, config)? }
+}
+
+priv service AgentDriver {
+    fn generate(model: Model, history: Vec<Message>, options: Options) -> Generation fails { Error }
+    fn inputs(_calls: Vec<ToolCall>) fails { Error } {}
+    fn outputs(_results: Vec<ToolResult>) fails { Error } {}
+    fn cancelled() -> bool { false }
+}
+
+priv layer BufferedDriver: AgentDriver needs { Transport } {
+    fn generate(model: Model, history: Vec<Message>, options: Options) -> Generation fails { Error } {
+        chat(model, history, options)?
+    }
+}
+
+priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
+    needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
     if config.max_steps == 0 { fail .InvalidInput("max_steps") }
     let session = ToolSession.new()
     let run = AgentRun { history: history.clone() }
@@ -76,7 +95,7 @@ pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> A
         let options = config.options.clone()
         Middleware.prepare(i, mut run.history, mut options)?
         check_cancel()?
-        let step = chat(model, run.history, options)?
+        let step = AgentDriver.generate(model, run.history, options)?
         let info = StepInfo {
             step: i, finish: step.finish, input_tokens: step.input_tokens,
             output_tokens: step.output_tokens, calls: step.calls.len(),
@@ -92,8 +111,10 @@ pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> A
         step.calls = calls.clone()
         run.history.push(Message { role: .Assistant, text: step.text.clone(), calls: calls.clone() })
         run.steps.push(move step)
+        AgentDriver.inputs(calls)?
         if calls.is_empty() { return run }
         let results = execute_batch(calls, config.parallel)?
+        AgentDriver.outputs(results)?
         run.history.push(Message { role: .User, results })
         if Middleware.stop(info) {
             run.stop = .Tool

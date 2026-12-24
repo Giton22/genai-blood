@@ -1,0 +1,81 @@
+namespace genai
+
+/// Delivers one native Start..Finish sequence per model step.
+pub fn stream_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
+    needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    provide { StreamDriver } { agent_loop(model, history, config)? }
+}
+
+priv layer StreamDriver: AgentDriver needs { StreamTransport, Observer } {
+    fn generate(model: Model, history: Vec<Message>, options: Options) -> Generation fails { Error } {
+        stream_text(model, history, options)?
+    }
+
+    fn cancelled() -> bool { Observer.cancelled() }
+}
+
+/// Use together with stream_agent_ui. The driver owns the message and step
+/// boundaries so retries and individual model finishes never end the whole run.
+pub layer AgentUI: Observer needs { UISink } {
+    fn cancelled() -> bool { UISink.cancelled() }
+
+    fn on_event(event: Event) fails { Error } {
+        match event {
+            .Start => UISink.write("data: {\"type\":\"text-start\",\"id\":\"t0\"}\n\n")?,
+            .Delta(text) => UISink.write(event_frame(.Text(text.clone()))?)?,
+            .Partial(json) => UISink.write(event_frame(.Data { name: "partial", json: json.clone() })?)?,
+            .Finish { .. } => UISink.write("data: {\"type\":\"text-end\",\"id\":\"t0\"}\n\n")?,
+            _ => (),
+        }
+    }
+}
+
+priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink } {
+    fn generate(model: Model, history: Vec<Message>, options: Options) -> Generation fails { Error } {
+        UISink.write("data: {\"type\":\"start-step\"}\n\n")?
+        stream_text(model, history, options)?
+    }
+
+    fn inputs(calls: Vec<ToolCall>) fails { Error } {
+        for call in calls {
+            UISink.write(event_frame(.ToolInput {
+                name: call.name.clone(), id: call.id.clone(), json: call.arguments.clone(),
+            })?)?
+        }
+        if calls.is_empty() { UISink.write("data: {\"type\":\"finish-step\"}\n\n")? }
+    }
+
+    fn outputs(results: Vec<ToolResult>) fails { Error } {
+        for result in results {
+            UISink.write(event_frame(.ToolOutput { id: result.id.clone(), json: result.json.clone() })?)?
+        }
+        UISink.write("data: {\"type\":\"finish-step\"}\n\n")?
+    }
+
+    fn cancelled() -> bool { UISink.cancelled() || Observer.cancelled() }
+}
+
+pub fn stream_agent_ui(id: str, model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
+    needs { StreamTransport, Observer, UISink, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    if id.is_empty() { fail .InvalidInput("id") }
+    if UISink.cancelled() { fail .Cancelled }
+    UISink.write("data: {\"type\":\"start\",\"messageId\":${std.json.encode(id)}}\n\n")?
+    let outcome = provide { UIDriver } { try agent_loop(model, history, config) }
+    match move outcome {
+        .Ok(run) => {
+            UISink.write(event_frame(.Finish(run.steps[run.steps.len() - 1].finish))?)?
+            UISink.write("data: [DONE]\n\n")?
+            run
+        },
+        .Err(err) => {
+            if !UISink.cancelled() && err != .ConsumerFailed {
+                let frame = if err == .Cancelled { UIEvent.Abort } else { UIEvent.Error("Agent failed") }
+                UISink.write(event_frame(frame)?)?
+                UISink.write("data: [DONE]\n\n")?
+            }
+            fail err
+        },
+    }
+}
