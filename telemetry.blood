@@ -10,30 +10,90 @@ pub struct TraceEvent {
     pub kind: str,
     pub phase: TracePhase,
     pub step: Option<u64>,
+    pub call_id: Option<str> = .None,
+    pub operation_id: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+}
+
+priv fn trace_emit(kind: str, phase: TracePhase, step: Option<u64>, call_id: Option<str>,
+    operation_id: Option<str>, provider: Option<str>, model: Option<str>) needs { Middleware } {
+    Middleware.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, TraceEvent {
+        kind: kind.clone()
+        phase: phase
+        step: step
+        call_id: call_id.clone()
+        operation_id: operation_id.clone()
+        provider: provider.clone()
+        model: model.clone()
+    })
 }
 
 priv fn trace_event(kind: str, phase: TracePhase, step: Option<u64>) needs { Middleware } {
-    Middleware.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, TraceEvent { kind: kind.clone(), phase, step })
+    trace_emit(kind, phase, step, .None, .None, .None, .None)
 }
 
-priv fn traced_model(model: Model, history: Vec<Message>, options: Options, _index: u64, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation
+priv fn trace_call_id(call_id: Option<str>) -> str {
+    if call_id is .Some(value) {
+        if !value.is_empty() { return value.clone() }
+    }
+    "call-000000000000000000000000"
+}
+
+priv fn trace_provider(model: Model, options: Options) -> str {
+    match model.provider {
+        .OpenAI => "openai.chat", .Responses => "openai.responses", .Gemini => "google.generative-ai",
+        .Anthropic => "anthropic.messages", .Compatible { .. } => "${options.compatible_name}.chat", .Custom { .. } => "custom",
+    }
+}
+
+priv fn trace_run_event(kind: str, phase: TracePhase, model: Model, options: Options, call_id: Option<str>)
+    needs { Middleware }
+{
+    let operation = match kind {
+        "generateText" => "ai.generateText",
+        "streamText" => "ai.streamText",
+        _ => "",
+    }
+    trace_emit(kind, phase, .None, .Some(trace_call_id(call_id)), .Some(operation),
+        .Some(trace_provider(model, options)), .Some(model.id.clone()))
+}
+
+priv fn trace_step_event(phase: TracePhase, step: u64, call_id: Option<str>) needs { Middleware } {
+    trace_emit("step", phase, .Some(step), .Some(trace_call_id(call_id)), .None, .None, .None)
+}
+
+priv fn trace_model_event(phase: TracePhase, model: Model, options: Options, call_id: Option<str>)
+    needs { Middleware }
+{
+    trace_emit("languageModelCall", phase, .None, .Some(trace_call_id(call_id)), .None,
+        .Some(trace_provider(model, options)), .Some(model.id.clone()))
+}
+
+priv fn trace_tool_event(phase: TracePhase, call_id: Option<str>) needs { Middleware } {
+    trace_emit("executeTool", phase, .None, .Some(trace_call_id(call_id)), .None, .None, .None)
+}
+
+priv fn traced_model(model: Model, history: Vec<Message>, options: Options, _index: u64, mut ids: Set<str>,
+    steering: Vec<SteeringMessage>, mut previews: InputPreviews, call_id: Option<str>) -> Generation
     needs { Middleware, AgentDriver } fails { Error }
 {
-    trace_event("languageModelCall", .Start, .None)
-    defer trace_event("languageModelCall", .Finish, .None)
+    trace_model_event(.Start, model, options, call_id)
+    defer trace_model_event(.Finish, model, options, call_id)
+    check_cancel()?
     AgentDriver.generate(model, history, options, mut ids, steering, mut previews)?
 }
 
 priv fn run_search(call: ToolCall, active: Vec<Tool>, config: AgentOptions, descriptions: ToolDescriptions, execution: ToolExecution)
     -> ToolResult needs { Middleware, Tools } fails { Error }
 {
-    trace_event("executeTool", .Start, .None)
-    defer trace_event("executeTool", .Finish, .None)
+    trace_tool_event(.Start, config.call_id)
+    defer trace_tool_event(.Finish, config.call_id)
     agent_search(prepare_search(call, active, config, descriptions)?, execution)?
 }
 
 priv fn traced_tool(call: ToolCall, bindings: Vec<BoundCaller>, execution: ToolExecution) -> ToolResult needs { Middleware, Tools, AgentDriver } fails { Error } {
-    trace_event("executeTool", .Start, .None)
-    defer trace_event("executeTool", .Finish, .None)
+    trace_tool_event(.Start, execution.call_id)
+    defer trace_tool_event(.Finish, execution.call_id)
     provide { LiveProgress } { agent_invoke(call, bindings, execution)? }
 }

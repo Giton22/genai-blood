@@ -592,3 +592,4 @@ await (await import('./structured-gaps.mjs')).testStructuredGaps(compare, compar
 await (await import('./gateway-gaps.mjs')).testGatewayGaps(compare, compareAsync);
 await (await import('./model-gaps.mjs')).testModelGaps(compare, compareAsync);
 await (await import('./wire-gaps.mjs')).testWireGaps(compareAsync);
+await (await import('./service-gaps.mjs')).testServiceGaps(compare, compareAsync);

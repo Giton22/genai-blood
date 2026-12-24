@@ -1,0 +1,129 @@
+namespace parity
+
+priv layer ServiceTrace(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move cancel: bool,
+    move observe: bool): genai.Middleware {
+    fn trace(channel: str, event: genai.TraceEvent) {
+        if channel != genai.AI_SDK_TELEMETRY_TRACING_CHANNEL { return }
+        let phase = if event.phase == .Start { "start" } else { "finish" }
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.str("trace")
+        w.str(event.kind)
+        w.str(phase)
+        match event.step {
+            .Some(n) => w.value(std.json.Value.Number(std.json.Number { text: "$n" })),
+            .None => w.value(std.json.Value.Null),
+        }
+        match event.call_id {
+            .Some(text) => w.value(std.json.Value.Str(text.clone())),
+            .None => w.value(std.json.Value.Null),
+        }
+        match event.operation_id {
+            .Some(text) => w.value(std.json.Value.Str(text.clone())),
+            .None => w.value(std.json.Value.Null),
+        }
+        match event.provider {
+            .Some(text) => w.value(std.json.Value.Str(text.clone())),
+            .None => w.value(std.json.Value.Null),
+        }
+        match event.model {
+            .Some(text) => w.value(std.json.Value.Str(text.clone())),
+            .None => w.value(std.json.Value.Null),
+        }
+        w.end_array()
+        let row = w.finish()
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+    }
+    fn observe(info: genai.StepInfo) {
+        if !observe { return }
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.str("observe")
+        w.value(std.json.Value.Number(std.json.Number { text: "${info.step}" }))
+        w.str(genai.finish_label(info.finish))
+        match info.input_tokens {
+            .Some(n) => w.value(std.json.Value.Number(std.json.Number { text: "$n" })),
+            .None => w.value(std.json.Value.Null),
+        }
+        match info.output_tokens {
+            .Some(n) => w.value(std.json.Value.Number(std.json.Number { text: "$n" })),
+            .None => w.value(std.json.Value.Null),
+        }
+        w.value(std.json.Value.Number(std.json.Number { text: "${info.calls}" }))
+        w.end_array()
+        let row = w.finish()
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+    }
+    fn cancelled() -> bool { cancel }
+}
+
+priv layer ServiceTools(move fail_tool: bool): genai.Tools {
+    fn execute(_call: genai.ToolCall) -> str fails { genai.Error } {
+        if fail_tool { fail .Timeout }
+        "42"
+    }
+    fn execution_error(_call: genai.ToolCall, error: genai.Error) -> Option<std.json.Value> {
+        if fail_tool && error == .Timeout { return .Some(.Str("tool failed")) }
+        .None
+    }
+}
+
+priv layer ServiceTape(move behavior: str, move count: std.sync.Atomic<u64>): genai.Transport {
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let calls = count.load(.Acquire)
+        count.store(calls + 1, .Release)
+        if behavior == "error" || (behavior == "retry" && calls == 0) {
+            return genai.Response { status: 500, body: r#"{"error":{"message":"boom","type":"internal_server_error"}}"# }
+        }
+        if behavior == "invalid" { return genai.Response { status: 200, body: "{" } }
+        if (behavior == "tool" || behavior == "tool-error") && !request.body.contains("tool_call_id") {
+            return genai.Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"tool_calls":[{"id":"c","type":"function","function":{"name":"t","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"# }
+        }
+        genai.Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"# }
+    }
+}
+
+priv fn service_telemetry(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let handle = log.share()
+    let behavior = (input.get("behavior") ?? .Null).as_str() ?? "ok"
+    let cancel = behavior == "abort"
+    let observe = (input.get("observe") ?? .Null).as_bool() ?? true
+    let limit = (input.get("limit") ?? .Null).as_u64() ?? 20
+    let max_retries = (input.get("maxRetries") ?? .Null).as_u64() ?? 0
+    let call_id = (input.get("callId") ?? .Null).as_str() ?? ""
+    let fail_tool = behavior == "tool-error"
+    let count = std.sync.Atomic.new<u64>(0)
+    let model = genai.Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let history: Vec<genai.Message> = [genai.Message { role: .User, text: "hi" }]
+    let config = genai.AgentOptions {
+        max_steps: limit,
+        call_id: if call_id.is_empty() { .None } else { .Some(call_id.clone()) },
+        options: genai.Options { max_retries, tools: [
+            genai.Tool { name: "t", schema: r#"{"type":"object"}"# }] },
+    }
+    let outcome: Result<genai.AgentRun, genai.Error> = provide {
+        ServiceTrace(handle, cancel, observe), ServiceTape(behavior.clone(), count),
+        ServiceTools(fail_tool),
+    } {
+        try genai.run_agent(model, history, config)
+    }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items =>
+        for i in 0..items.len() { rows.push(items[i].clone()) }
+    }
+    std.sync.Shared.release_mutex(move log)
+    let failed = outcome.is_err()
+    let joined = std.text.join(rows, ",")
+    if failed { print_line("{\"events\":[$joined],\"failed\":true}")? }
+    else { print_line("{\"events\":[$joined],\"failed\":false}")? }
+}
+
+pub fn test_service_gap(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, genai.Error } {
+    let kind = (input.get("kind") ?? .Null).as_str() ?? ""
+    if kind == "telemetry" {
+        service_telemetry(input)?
+        return
+    }
+    fail .InvalidInput("kind")
+}
