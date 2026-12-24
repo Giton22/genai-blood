@@ -1,0 +1,182 @@
+namespace genai
+
+/// The Vercel deployment that sends a request. The host fills it in, because
+/// Blood does not read the environment or the request context by itself.
+pub struct GatewayObservability {
+    pub deployment_id: Option<str> = .None,
+    pub environment: Option<str> = .None,
+    pub region_id: Option<str> = .None,
+    /// The x-vercel-id header of the request that the host answers.
+    pub request_id: Option<str> = .None,
+    pub project_id: Option<str> = .None,
+}
+
+/// These replace every other header of the same name, as in the SDK.
+priv fn gateway_observed(headers: Vec<str>, about: GatewayObservability) -> Vec<str> fails { Error } {
+    let rows: Vec<str> = []
+    let fields: Vec<(str, Option<str>)> = [
+        ("deployment-id", about.deployment_id.clone()), ("environment", about.environment.clone()),
+        ("region", about.region_id.clone()), ("request-id", about.request_id.clone()), ("project-id", about.project_id.clone()),
+    ]
+    for (name, value) in fields {
+        if value is .Some(text) && !text.is_empty() {
+            if !is_visible(text) { fail .InvalidInput("observability") }
+            rows.push("ai-o11y-$name: $text")
+        }
+    }
+    gateway_merge_headers(headers, rows)?
+}
+
+priv struct GatewayPost {
+    request: Request,
+    auth_method: Option<str>,
+}
+
+priv fn gateway_post(settings: GatewaySettings, key: str, endpoint: Endpoint, family: str, fields: std.json.Value,
+    body: std.json.Value, attempt: u64) -> GatewayPost fails { Error }
+{
+    let defaults: Vec<str> = [
+        "Content-Type: application/json", "Authorization: Bearer $key",
+        "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
+    ]
+    let headers = gateway_merge_headers(defaults, settings.headers)?
+    let auth_method = gateway_auth_method(headers)
+    let agent = json_text(fields, "user-agent")
+    let named: Map<str,str> = Map.new()
+    normalized_headers(mut named, with_field(fields, "user-agent", .Str("$agent ai-sdk-provider-utils/5.0.99 genai-blood/0.1.0")))?
+    let extra: Vec<str> = []
+    for name in named.keys_view() { extra.push("$name: ${named.lookup(name) ?? ""}") }
+    headers = gateway_merge_headers(headers, extra)?
+    headers = gateway_merge_headers(headers, ["ai-model-id: ${endpoint.model}", "ai-${family}-model-specification-version: 4"])?
+    headers = gateway_observed(headers, settings.observability)?
+    let url = "${gateway_base_url(settings)?}/${family}-model"
+    GatewayPost { request: Request { url, headers, body: body.encode(), attempt, capture_headers: true }, auth_method }
+}
+
+priv struct GatewayAnswer {
+    body: std.json.Value,
+    response: std.json.Value,
+    warnings: Vec<std.json.Value> = [],
+}
+
+/// One call of a Gateway model. The checked operation around it makes the retries.
+priv fn gateway_model_call(settings: GatewaySettings, key: str, endpoint: Endpoint, family: str, fields: std.json.Value,
+    body: std.json.Value, attempt: u64, valid: fn(std.json.Value) -> bool) -> GatewayAnswer needs { ParallelTransport } fails { SDKError }
+{
+    if endpoint.provider != "gateway" { fail SDKError { name: "Error", message: "Unsupported Gateway provider." } }
+    if key.is_empty() || !is_visible(key) { fail SDKError.load_api_key("Missing or invalid API key.") }
+    if endpoint.model.is_empty() || !is_visible(endpoint.model) {
+        fail SDKError.invalid_argument("model", .Str(endpoint.model.clone()), "Missing or invalid model ID.")
+    }
+    let post = gateway_post(settings, key, endpoint, family, fields, body, attempt) catch {
+        _ => fail SDKError.invalid_argument("settings", .Null, "Invalid Gateway URL or HTTP headers."),
+    }
+    let sent = try ParallelTransport.post(post.request)
+    let reply = match move sent {
+        .Ok(reply) => move reply,
+        .Err(err) => {
+            if err == .Cancelled { fail SDKError.abort() }
+            if gateway_transport_error(err) is .Some(issue) { fail gateway_failure(issue, .Null) }
+            fail SDKError { name: "Error", message: "Gateway request failed." }
+        },
+    }
+    if reply.status >= 200 && reply.status < 300 {
+        if (try gateway_model_reply(reply, valid)) is .Ok(answer) { return answer.clone() }
+    }
+    fail gateway_failure(gateway_parse_http_error(reply.status, reply.body, post.auth_method), reply.headers)
+}
+
+priv fn gateway_model_reply(reply: Response, valid: fn(std.json.Value) -> bool) -> GatewayAnswer fails { Error } {
+    let body = parse_json(reply.body) catch { _ => fail .InvalidResponse }
+    if !body.is_object() || !valid(body) { fail .InvalidResponse }
+    gateway_provider_metadata(body, false)?
+    let warnings: Vec<std.json.Value> = []
+    let reported = gateway_response_warnings(body, false)?
+    for i in 0..reported.len() { warnings.push(reported.at(i) ?? .Null) }
+    let response = std.json.object()
+    response.push("headers", if reply.headers.is_null() { std.json.object().finish() } else { reply.headers.clone() })
+    response.push("body", body)
+    GatewayAnswer { body, response: response.finish(), warnings }
+}
+
+priv fn valid_gateway_embeddings(body: std.json.Value) -> bool {
+    let usage = body.get("usage") ?? .Null
+    if !usage.is_null() && (usage.get("tokens") ?? .Null).as_u64().is_none() { return false }
+    let .List(rows) = body.get("embeddings") ?? .Null else { return false }
+    for i in 0..rows.len() {
+        let .List(row) = rows[i] else { return false }
+        for j in 0..row.len() { if row[j].as_f64().is_none() { return false } }
+    }
+    true
+}
+
+priv fn valid_gateway_ranking(body: std.json.Value) -> bool {
+    let .List(rows) = body.get("ranking") ?? .Null else { return false }
+    for i in 0..rows.len() { if !rank_numbers(rows[i], ["index", "relevanceScore"], true) { return false } }
+    true
+}
+
+/// The Gateway as the model of embed_checked and embed_many_checked. Longer lists are
+/// split into parallel calls of 2,048 values. max_retries comes from EmbeddingOptions.
+pub layer GatewayEmbedding(move settings: GatewaySettings, move key: str): EmbeddingModel needs { ParallelTransport } {
+    fn limits(_endpoint: Endpoint) -> EmbeddingLimits { EmbeddingLimits { max_values: .Some(2048), parallel: true } }
+    fn observe() -> bool { ParallelTransport.observe_embeddings() }
+    fn event(name: str, event: std.json.Value) { ParallelTransport.embedding_event(name, event) }
+    fn trace(channel: str, event: TraceEvent) { ParallelTransport.trace(channel, event) }
+    fn cancelled() -> bool { ParallelTransport.cancelled() }
+    fn pause(ms: u64) { ParallelTransport.pause(ms) }
+    fn wall_ms() -> i64 { ParallelTransport.wall_ms() }
+    fn offset_seconds() -> i64 { ParallelTransport.offset_seconds() }
+    fn do_embed(endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        let body = std.json.object()
+        body.push("values", .List(call.values.map { value => std.json.Value.Str(value.clone()) }.items))
+        if call.dimensions_value is .Some(value) { body.push("dimensions", value) }
+        else if call.dimensions is .Some(n) { body.push("dimensions", .Number(std.json.Number { text: "$n" })) }
+        if !call.provider_options.is_null() { body.push("providerOptions", call.provider_options) }
+        let answer = gateway_model_call(settings, key, endpoint, "embedding", call.headers, body.finish(), call.attempt, valid_gateway_embeddings)?
+        let rows: Vec<Vec<f64>> = std.json.decode((answer.body.get("embeddings") ?? .Null).encode()) catch {
+            _ => fail SDKError.invalid_response_data(answer.body),
+        }
+        let metadata = answer.body.get("providerMetadata") ?? .Null
+        EmbeddingBatch { embeddings: rows, tokens: ((answer.body.get("usage") ?? .Null).get("tokens") ?? .Null).as_u64(),
+            warnings: answer.warnings.clone(), provider_metadata: metadata, response: answer.response.clone() }
+    }
+}
+
+/// The Gateway as the model of rerank_checked, for text and object documents.
+pub layer GatewayReranking(move settings: GatewaySettings, move key: str): RerankingModel needs { ParallelTransport } {
+    fn observe() -> bool { ParallelTransport.observe_reranking() }
+    fn event(name: str, event: std.json.Value) { ParallelTransport.reranking_event(name, event) }
+    fn trace(channel: str, event: TraceEvent) { ParallelTransport.trace(channel, event) }
+    fn cancelled() -> bool { ParallelTransport.cancelled() }
+    fn pause(ms: u64) { ParallelTransport.pause(ms) }
+    fn do_rerank(endpoint: Endpoint, call: RerankCall) -> RerankBatch fails { SDKError } {
+        let body = project_fields(call.json(), ["documents", "query", "topN", "providerOptions"])
+        for name in ["topN", "providerOptions"] {
+            if (body.get(name) ?? .Null).is_null() { body = without_fields(body, [name.clone()]) }
+        }
+        let answer = gateway_model_call(settings, key, endpoint, "reranking", call.headers, body, call.attempt, valid_gateway_ranking)?
+        let ranking: Vec<std.json.Value> = []
+        let rows = answer.body.get("ranking") ?? .Null
+        for i in 0..rows.len() { ranking.push(project_fields(rows.at(i) ?? .Null, ["index", "relevanceScore"])) }
+        RerankBatch { ranking, warnings: answer.warnings.clone(), response: answer.response.clone(),
+            provider_metadata: answer.body.get("providerMetadata") ?? .Null }
+    }
+}
+
+priv fn is_gateway_failure(issue: SDKError) -> bool {
+    issue.kind.is_none() && issue.name.starts_with("Gateway") && issue.details.get_view("statusCode").is_some()
+}
+
+/// RetryState.failed_at, which also knows the retryable failures of the Gateway.
+priv fn operation_retry(mut retry: RetryState, issue: SDKError, now_ms: i64, offset_seconds: i64) -> f64 fails { SDKError } {
+    if !is_gateway_failure(issue) { return retry.failed_at(issue, now_ms, offset_seconds)? }
+    retry_failure(mut retry, issue, now_ms, offset_seconds, json_flag(issue.details, "isRetryable")) catch {
+        // Attempts report what GatewayError.json does. Reply headers only set the delay.
+        err => {
+            if err.kind == .Some(.Retry) { fail gateway_retry(err) }
+            err.details = without_fields(err.details, ["responseHeaders"])
+            fail err
+        },
+    }
+}

@@ -1,0 +1,103 @@
+namespace genai
+
+/// Answers every value "vN" with the vector [N, 1] and records the size of each request.
+priv layer VectorGateway(move sizes: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): ParallelTransport {
+    fn post(request: Request) -> Response fails { Error } {
+        let body = parse_json(request.body) catch { _ => fail .InvalidInput("body") }
+        let values = body.get("values") ?? .Null
+        if !request.headers.contains("ai-o11y-region: fra1") || !request.url.ends_with("/embedding-model") {
+            fail .InvalidInput("request")
+        }
+        let size = values.len()
+        std.sync.Shared.with_mutex(sizes) { mut rows => rows.push(size) }
+        let rows: Vec<str> = []
+        for i in 0..values.len() {
+            let text = (values.at(i) ?? .Null).as_str() ?? "v"
+            rows.push("[${text[1..text.len()]},1]")
+        }
+        Response { status: 200, body: "{\"embeddings\":[${std.text.join(rows, ",")}],\"usage\":{\"tokens\":${values.len()}}}" }
+    }
+}
+
+test "Gateway embeddings split long lists into parallel requests and keep the order" {
+    let sizes = std.sync.Shared.new_mutex<Vec<u64>>(Vec.new())
+    let values: Vec<str> = []
+    for i in 0..5000 { values.push("v$i") }
+    let settings = GatewaySettings { observability: GatewayObservability { region_id: .Some("fra1") } }
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let found: Option<EmbeddingResult> = .None
+    provide { std.tasks.PoolTasks, std.sys.Host, VectorGateway(sizes.share()), GatewayEmbedding(move settings, "synthetic") } {
+        let outcome: Option<EmbeddingResult> = try embed_many_checked(endpoint, values)
+        found = move outcome
+    }
+    let seen: Vec<u64> = []
+    std.sync.Shared.with_mutex(sizes) { mut rows => seen = std.mem.take(mut rows) }
+    std.sync.Shared.release_mutex(move sizes)
+    seen.sort()
+    assert seen == [904, 2048, 2048]
+    let .Some(result) = found else { fail Error.InvalidInput("the embeddings failed") }
+    assert result.embeddings.len() == 5000
+    for i in 0..5000 { assert result.embeddings[i][0] == i.to_f64() }
+    assert result.tokens == .Some(5000)
+    assert result.responses.len() == 3
+}
+
+priv layer NoGateway: ParallelTransport {
+    fn post(_request: Request) -> Response fails { Error } { fail .InvalidInput("the request must not be sent") }
+}
+
+test "Gateway models refuse unsafe settings before they send the key" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let unsafe: Vec<GatewaySettings> = [
+        GatewaySettings { base_url: "http://example.invalid" },
+        GatewaySettings { headers: ["X-Demo: a\r\nX-Other: b"] },
+        GatewaySettings { observability: GatewayObservability { request_id: .Some("a\r\nX-Other: b") } },
+    ]
+    for settings in unsafe {
+        provide { std.tasks.PoolTasks, std.sys.Host, NoGateway, GatewayEmbedding(settings.clone(), "synthetic") } {
+            let refused = ""
+            let _: EmbeddingResult = embed_many_checked(endpoint, ["one"]) catch {
+                SDKError { message, .. } => {
+                    refused = message
+                    EmbeddingResult { values: [] }
+                },
+                _ => ?,
+            }
+            assert refused.contains("Invalid Gateway URL or HTTP headers.")
+        }
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host, NoGateway, GatewayEmbedding(GatewaySettings {}, "") } {
+        let keyless: Option<EmbeddingResult> = try embed_many_checked(endpoint, ["one"])
+        assert keyless.is_none()
+    }
+}
+
+priv layer ObjectGateway: ParallelTransport {
+    fn post(request: Request) -> Response fails { Error } {
+        let body = parse_json(request.body) catch { _ => fail .InvalidInput("body") }
+        let documents = body.get("documents") ?? .Null
+        if json_text(documents, "type") != "object" || (documents.get("values") ?? .Null).len() != 2 { fail .InvalidInput("documents") }
+        Response { status: 200, body: r#"{"ranking":[{"index":1,"relevanceScore":0.75}]}"# }
+    }
+}
+
+test "Gateway reranking sends object documents and returns the originals" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let documents: Vec<std.json.Value> = [parse_json(r#"{"title":"one"}"#)?, parse_json(r#"{"title":"two"}"#)?]
+    provide { std.sys.Host, ObjectGateway, GatewayReranking(GatewaySettings {}, "synthetic") } {
+        let result = rerank_checked(endpoint, "q", documents)?
+        assert result.reranked_documents()[0].encode() == r#"{"title":"two"}"#
+    }
+}
+
+test "number text changes to an exponent where JavaScript does" {
+    let cases: Vec<(f64, str)> = [
+        (1e20, "100000000000000000000"), (123456789012345680000.0, "123456789012345680000"), (1e21, "1e+21"),
+        (1.5e21, "1.5e+21"), (-1e21, "-1e+21"), (1.7976931348623157e308, "1.7976931348623157e+308"),
+        (0.000001, "0.000001"), (0.0000015, "0.0000015"), (1e-7, "1e-7"), (-1.25e-7, "-1.25e-7"), (5e-324, "5e-324"),
+        (0.1, "0.1"), (12.5, "12.5"), (100.0, "100"), (1200.0, "1200"), (0.05, "0.05"), (-0.0, "0"), (1.0, "1"),
+    ]
+    for (value, text) in cases {
+        assert ui_js_number_string(value) == text
+    }
+}

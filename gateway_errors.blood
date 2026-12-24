@@ -7,6 +7,7 @@ pub struct GatewaySettings {
     /// "Name: value" lines. They replace default headers, except the model ID and version.
     pub headers: Vec<str> = [],
     pub max_retries: u64 = 2,
+    pub observability: GatewayObservability = GatewayObservability {},
 }
 
 /// The SDK GatewayError fields for a failed Gateway request.
@@ -39,6 +40,13 @@ priv fn GatewayError.sdk_error(error: GatewayError) -> SDKError {
         if error.details.get_view(name) is .Some(value) { out.push(name, value.to_owned()) }
     }
     SDKError { name: error.name.clone(), message: error.message.clone(), details: out.finish() }
+}
+
+/// The failure of a model call. The reply headers only set the delay of the next attempt.
+priv fn gateway_failure(issue: GatewayError, headers: std.json.Value) -> SDKError {
+    let error = issue.sdk_error()
+    if !headers.is_null() { error.details = with_field(error.details, "responseHeaders", headers) }
+    error
 }
 
 priv fn gateway_auth_message(auth_method: Option<str>) -> str {
@@ -234,12 +242,33 @@ priv fn gateway_attempts(move request: Request, auth_method: Option<str>, max_re
     }
 }
 
-pub fn gateway_embed(settings: GatewaySettings, endpoint: Endpoint, key: str, values: Vec<str>)
+/// Sends at most 2,048 values in one request and the rest in later ones.
+/// GatewayEmbedding makes these requests in parallel and also reports usage.
+pub fn gateway_embed(settings: GatewaySettings, endpoint: Endpoint, key: str, values: Vec<str>,
+    dimensions: Option<u64> = .None) -> Vec<Vec<f64>> needs { Transport } fails { Error, GatewayError }
+{
+    if dimensions == .Some(0) { fail .InvalidInput("dimensions") }
+    let rows: Vec<Vec<f64>> = []
+    let start: u64 = 0
+    while start < values.len() {
+        let end = std.num.min(values.len(), start + 2048)
+        let part = gateway_embed_part(settings, endpoint, key, values.slice(start, end), dimensions)?
+        for row in part {
+            if !rows.is_empty() && row.len() != rows[0].len() { fail .InvalidResponse }
+            rows.push(row.clone())
+        }
+        start = end
+    }
+    rows
+}
+
+priv fn gateway_embed_part(settings: GatewaySettings, endpoint: Endpoint, key: str, values: Vec<str>, dimensions: Option<u64>)
     -> Vec<Vec<f64>> needs { Transport } fails { Error, GatewayError }
 {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("values", std.json.Value.List(values.map { value => std.json.Value.Str(value.clone()) }.items))
+    if dimensions is .Some(n) { w.field_u64("dimensions", n) }
     w.end_object()
     let raw = gateway_request(settings, endpoint, key, "embed", w.finish())?
     let rows: Vec<Vec<f64>> = std.json.decode(raw) catch { std.json.Bad { .. } => fail .InvalidResponse }

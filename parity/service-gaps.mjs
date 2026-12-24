@@ -282,8 +282,19 @@ const headerLines = lines => Object.fromEntries(lines.map(line => {
 }));
 
 // Header lines and serialized bodies become objects. Every value stays as sent.
-const projectBloodGateway = value => value.trace ? { ...value, trace: value.trace.map(entry => !Array.isArray(entry.headers) ? entry
-  : { ...entry, headers: headerLines(entry.headers), body: JSON.parse(entry.body) }) } : value;
+// As in the reference, the user agent (it names the runtime) and the clock time of a response are left out.
+const projectBloodGateway = value => {
+  if (!value.trace) return value;
+  const trace = value.trace.map(entry => {
+    if (!Array.isArray(entry.headers)) return entry;
+    const { 'user-agent': _agent, ...headers } = headerLines(entry.headers);
+    return { ...entry, headers, body: JSON.parse(entry.body) };
+  });
+  if (value.result?.response?.timestamp === undefined) return { ...value, trace };
+  const { timestamp, ...response } = value.result.response;
+  assert.ok(!Number.isNaN(Date.parse(timestamp)));
+  return { ...value, trace, result: { ...value.result, response } };
+};
 
 const gatewayFailure = error => {
   if (ai.RetryError.isInstance(error)) {
@@ -427,7 +438,26 @@ const projectBatchCall = value => {
   return projectBloodGateway(value);
 };
 
-async function gatewayReference(input) {
+// Vercel describes the deployment in the environment and the request in a global.
+const requestContext = Symbol.for('@vercel/request-context');
+function withDeployment(about, run) {
+  const names = { VERCEL_DEPLOYMENT_ID: about?.deploymentId, VERCEL_ENV: about?.environment,
+    VERCEL_REGION: about?.region, VERCEL_PROJECT_ID: about?.projectId };
+  const before = Object.keys(names).map(name => [name, process.env[name]]);
+  const context = globalThis[requestContext];
+  const set = (name, value) => { if (value === undefined) delete process.env[name]; else process.env[name] = value; };
+  for (const [name, value] of Object.entries(names)) set(name, value);
+  globalThis[requestContext] = { get: () => ({ headers: { 'x-vercel-id': about?.requestId } }) };
+  return run().finally(() => {
+    for (const [name, value] of before) set(name, value);
+    if (context === undefined) delete globalThis[requestContext];
+    else globalThis[requestContext] = context;
+  });
+}
+
+const gatewayReference = input => withDeployment(input.observability, () => gatewayCall(input));
+
+async function gatewayCall(input) {
   const trace = [];
   const abort = new AbortController();
   let index = 0, jobKey;
@@ -463,8 +493,11 @@ async function gatewayReference(input) {
         })) });
       const settings = { maxRetries: input.maxRetries, abortSignal: abort.signal };
       if (input.operation === 'embed') {
-        return { trace, result: (await ai.embedMany({ ...settings,
-          model: api.embeddingModel('openai/demo'), values: ['one', 'two'] })).embeddings };
+        const result = await ai.embedMany({ ...settings,
+          model: api.embeddingModel('openai/demo'), values: ['one', 'two'], ...input.payload });
+        if (!input.model) return { trace, result: result.embeddings };
+        const { values, embeddings, usage, warnings, providerMetadata, responses } = result;
+        return { trace, result: { values, embeddings, usage, warnings, providerMetadata, responses } };
       }
       if (input.operation === 'image') {
         const { image } = await ai.generateImage({ ...settings, model: api.image('openai/demo'), prompt: 'Hi' });
@@ -480,8 +513,12 @@ async function gatewayReference(input) {
         return { trace, result: input.operation !== 'video' ? JSON.parse(JSON.stringify(result))
           : { data: result.video.base64, mediaType: result.video.mediaType } };
       }
-      const { ranking } = await ai.rerank({ ...settings, model: api.rerankingModel('openai/demo'),
-        query: 'q', documents: ['one', 'two'], topN: 1 });
+      const { ranking, originalDocuments, response, providerMetadata } = await ai.rerank({ ...settings,
+        model: api.rerankingModel('openai/demo'), ...(input.payload ?? { query: 'q', documents: ['one', 'two'], topN: 1 }) });
+      if (input.model) {
+        return { trace, result: { originalDocuments, providerMetadata, response: { ...response, timestamp: undefined },
+          ranking: ranking.map(({ originalIndex, score, document }) => ({ originalIndex, score, document })) } };
+      }
       return { trace, result: ranking.map(entry => ({ index: entry.originalIndex, score: entry.score })) };
     } catch (error) {
       return { trace, error: gatewayFailure(error) };
@@ -654,6 +691,96 @@ function gatewayCases() {
     for (const method of ['api-key', 'oidc', 'OIDC', 'other', '']) {
       add([failure(401, 'authentication_error')], { headers: [`ai-gateway-auth-method: ${method}`] });
     }
+  }
+  return cases;
+}
+
+const gatewayAbout = { deploymentId: 'dpl_1', environment: 'preview', region: 'fra1', requestId: 'fra1::demo-1', projectId: 'prj_1' };
+
+function gatewayModelCases() {
+  const cases = [];
+  const reply = (body, headers) => ({ status: 200, body: JSON.stringify(body), ...(headers && { headers }) });
+  const failure = (status, type, extra) => ({ status, body: JSON.stringify({ error: { message: type, type }, ...extra }) });
+  const busy = failure(503, 'internal_server_error', { generationId: 'gen-5' });
+  const add = (operation, payload, replies, fields) => cases.push({ kind: 'gateway', operation, payload, replies, ...fields });
+  const both = (...args) => { for (const model of [false, true]) add(args[0], args[1], args[2], { ...args[3], model }); };
+  const vectors = (from, to) => Array.from({ length: to - from }, (_, i) => [from + i + 0.5, 1]);
+  const texts = count => Array.from({ length: count }, (_, i) => `v${i}`);
+  const two = { embeddings: [[0.5], [0.25]], warnings: [] };
+
+  for (const dimensions of [undefined, 1, 256, 3072]) both('embed', { values: ['one', 'two'], dimensions }, [reply(two)]);
+  for (const sizes of [[2047], [2048], [2048, 1], [2048, 2048], [2048, 2048, 7]]) {
+    const total = sizes.reduce((sum, size) => sum + size, 0);
+    let from = 0;
+    const replies = sizes.map(size => reply({ embeddings: vectors(from, from += size), usage: { tokens: size }, warnings: [] }));
+    both('embed', { values: texts(total), maxParallelCalls: 1, dimensions: 2 }, replies);
+    if (sizes.length === 1) continue;
+    both('embed', { values: texts(total), maxParallelCalls: 1 }, [replies[0], busy, ...replies.slice(1)]);
+    both('embed', { values: texts(total), maxParallelCalls: 1 }, [replies[0], failure(400, 'invalid_request_error')]);
+  }
+  both('embed', { values: [] }, []);
+
+  const article = { title: 'one', text: 'first', nested: { a: [1, null] } };
+  const ranking = (...rows) => ({ ranking: rows.map(([index, relevanceScore]) => ({ index, relevanceScore })), warnings: [] });
+  for (const documents of [['one', 'two'], [article, { title: 'two' }], [{}, {}], [[1], ['a']]]) {
+    for (const topN of [1, 2, undefined]) {
+      add('rerank', { query: 'q', documents, topN }, [reply(ranking([1, 0.75], [0, 0.5]))], { model: true });
+      if (topN !== undefined) add('rerank', { query: 'q', documents, topN }, [reply(ranking([1, 0.75]))]);
+    }
+  }
+
+  // The model layers also report usage, warnings, metadata and responses.
+  const warnings = [{ type: 'unsupported', feature: 'dimensions' }, { type: 'other', message: 'slow' }];
+  for (const [operation, payload, body] of [['embed', { values: ['one', 'two'] }, two],
+    ['rerank', { query: 'q', documents: ['one', 'two'] }, ranking([1, 0.75])]]) {
+    const model = (replies, fields, extra) => add(operation, { ...payload, ...extra }, replies, { model: true, ...fields });
+    for (const extra of [{ warnings }, { warnings: null }, { usage: { tokens: 3 } }, { usage: null }, { providerMetadata: { gateway: { cost: '0.1' } } },
+      { providerMetadata: {} }, { other: 1 }]) model([reply({ ...body, ...extra }, { 'x-demo': 'a' })]);
+    for (const providerOptions of [{}, { gateway: { order: ['openai'] } }, { openai: { user: 'u' }, gateway: {} }]) {
+      model([reply(body)], {}, { providerOptions });
+    }
+    for (const headers of [{ 'X-Demo': 'a' }, { authorization: 'Bearer other' }, { 'ai-model-id': 'other' },
+      { 'ai-o11y-region': 'other' }]) {
+      model([reply(body)], {}, { headers });
+      model([reply(body)], { observability: gatewayAbout }, { headers });
+    }
+    model([busy, busy, reply(body)]);
+    model([busy, busy, busy]);
+    model([busy], { maxRetries: 0 });
+    model([busy, failure(400, 'invalid_request_error')]);
+    model([failure(400, 'invalid_request_error')]);
+    model([failure(404, 'model_not_found')]);
+    model([failure(403, 'forbidden')]);
+    model([{ ...busy, headers: { 'retry-after': '3' } }, reply(body)]);
+    model([{ ...failure(429, 'rate_limit_exceeded'), headers: { 'retry-after-ms': '1500' } }, reply(body)]);
+    for (const network of ['refused', 'timeout']) model([{ status: 0 }, reply(body)], { network });
+    model([{ status: 0 }, { status: 0 }, { status: 0 }], { network: 'refused' });
+    model([busy, reply(body)], { abort: 'request' });
+    model([reply(body)], { abort: 'request' });
+    for (const bad of [{}, { embeddings: 'x', ranking: 'x' }, { embeddings: [['x']], ranking: [{ index: 'x' }] },
+      { ...body, warnings: 'x' }, { ...body, warnings: [{ type: 'future' }] }, { ...body, providerMetadata: 'x' }]) {
+      model([reply(bad)], { maxRetries: 0 });
+    }
+    for (const bad of ['', 'oops', '[]', 'null']) model([{ status: 200, body: bad }], { maxRetries: 0 });
+  }
+
+  // Each operation sends the headers of its deployment.
+  const abouts = [gatewayAbout, { region: 'fra1' }, { requestId: 'r' }, { deploymentId: '', environment: 'production' }];
+  const ready = [
+    ['embed', undefined, two], ['rerank', undefined, ranking([1, 0.75])],
+    ['video-start', { prompt: 'Hi' }, { operation: { id: 'v' } }], ['video-status', { operation: { id: 'v' } }, { status: 'pending' }],
+    ['batch-status', { batch: { version: 1, provider: 'gateway.batch', id: 'b' } }, { status: 'pending' }],
+  ];
+  for (const observability of abouts) {
+    for (const [operation, payload, body] of ready) {
+      add(operation, payload, [reply(body)], { observability });
+      add(operation, payload, [reply(body)], { observability, headers: ['ai-o11y-region: host', 'X-Demo: a'] });
+    }
+  }
+  // Numbers of the reply in the text of an error, as String(number) writes them.
+  for (const generationId of [1e20, 123456789012345680000, 1e21, 1.5e21, 123456789012345680000000, 1.7976931348623157e308,
+    1e-5, 0.000001, 1.5e-6, 1e-7, 1.25e-7, 5e-324, -1e21, -1e-7, 0.1, 100, 12.5]) {
+    add('embed', undefined, [{ status: 403, body: JSON.stringify({ error: { message: 'm', type: 'forbidden' }, generationId }) }], {});
   }
   return cases;
 }
@@ -999,6 +1126,7 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', telemetryCases(), telemetryReference, projectTelemetry);
     await compareAsync('service-gap', spanCases(), spanReference);
     await compareAsync('service-gap', gatewayCases(), gatewayReference, projectBloodGateway);
+    await compareAsync('service-gap', gatewayModelCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBatchCall);
     await compareAsync('service-gap', steeringCases(), steeringReference);
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);
