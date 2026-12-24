@@ -47,6 +47,12 @@ async function run(input,delays){
   const agent=new ToolLoopAgent({model,include:input.include,toolCallConcurrency:wait?2:1,onError(){},
     maxRetries:input.retry?1:0,streamRetries:input.retry?1:undefined,
     stopWhen:stepCountIs(input.limit??20),
+    prepareStep:input.edit?({messages,stepNumber})=>{
+      if(!stepNumber)return;
+      const updated={role:'user',content:'Updated'};
+      return {messages:input.edit==='replace'?[updated,...messages.slice(1)]:
+        [updated,{role:'assistant',content:'OK'},...messages]};
+    }:undefined,
     toolApproval:input.decision?()=>({type:input.decision,reason:'policy'}):undefined,
     tools:{lookup:(input.dynamic?dynamicTool:tool)({
       ...(input.dynamic?{title:'City',metadata:{origin:'host'}}:{}),
@@ -90,8 +96,9 @@ function project([,...trace]){
   const requests=[],parts=[],approvals=new Map(),textIds=new Map(),responseIds=new Set();
   for(const [kind,event] of trace){
     if(kind==='post'||kind==='wait'){requests.push(event);continue}
-    if(kind==='messages'){
-      for(const {content} of event)for(const part of content){
+    const messages=kind==='messages'?event:kind==='request'?event.messages:event.request?.messages;
+    if(messages){
+      for(const {content} of messages)for(const part of Array.isArray(content)?content:[]){
         if(part.type==='tool-approval-request'){
           assert.ok(part.approvalId);
           if(!approvals.has(part.approvalId))approvals.set(part.approvalId,part.toolCallId);
@@ -330,15 +337,20 @@ export async function testAgentInclude(compare){
       const call=id=>({id,args:['{"city":"Rome"}']});
       const failure={status:503,statusText:'Failure',headers:{'content-type':'text/plain'},body:'failure'};
       for(const requestBody of [false,true])for(const responseBody of [false,true]){
-        const include={requestBody,responseBody};
-        const add=(blocks,extra={})=>cases.push({provider,id,buffered:isBuffered,include,...extra,
-          first:{attempts:[...(extra.retry?[failure]:[]),reply(provider,blocks)]},
-          second:{attempts:[reply(provider,['ok'])]}});
-        add(['ok']);
-        add([call('a')]);
-        add([call('a'),call('failed')],{dynamic:true});
-        add([call('a')],{retry:true});
-        add([call('a')],{decision:'denied'});
+        for(const requestMessages of [false,true]){
+          const include={requestBody,responseBody,requestMessages};
+          const add=(blocks,extra={})=>cases.push({provider,id,buffered:isBuffered,include,...extra,
+            first:{attempts:[...(extra.retry?[failure]:[]),reply(provider,blocks)]},
+            second:{attempts:[reply(provider,['ok'])]}});
+          add(['ok']);
+          add([call('a')]);
+          add([call('a'),call('failed')],{dynamic:true});
+          add([call('a')],{retry:true});
+          add([call('a')],{decision:'denied'});
+          if(requestMessages)for(const edit of ['replace','prepend']){
+            add([call('a')],{decision:'approved',edit});
+          }
+        }
       }
     }
   }

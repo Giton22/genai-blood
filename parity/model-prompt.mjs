@@ -29,7 +29,7 @@ async function capture(input){
     trace.push(['post',{url:String(url),body:JSON.parse(init.body)}]);
     return new Response(attempts[0].body,attempts[0]);
   });
-  const config={model,maxRetries:0,allowSystemInMessages:trusted,onError:()=>{}};
+  const config={model,include:{requestMessages:true},maxRetries:0,allowSystemInMessages:trusted,onError:()=>{}};
   if(input.unstored)config.providerOptions={openai:{store:false}};
   const tools=input.registered?{weather:tool({inputSchema:jsonSchema(input.schema)})}:undefined;
   if(input.local){
@@ -54,6 +54,7 @@ async function capture(input){
           if(input.local&&['tool-result','tool-error'].includes(part.type))trace.push(['tool',part]);
         }
       }
+      trace.push(['request',(await result.request).messages]);
       trace.push(['result',await result.text]);
     }
   }catch(error){trace.push(['failed',{...error,message:error.message}])}

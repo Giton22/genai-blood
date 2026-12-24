@@ -196,3 +196,40 @@ test "agent response messages retain structured tool results and exclude host co
         assert !messages[1].encode().contains("private")
     }
 }
+
+test "opt-in request messages preserve original prompt turns until native edits" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    let input = std.json.Value.parse(r#"{"instructions":"host","messages":[{"role":"user","content":[{"type":"text","text":"old"}]},{"role":"assistant","content":"first"},{"role":"user","content":"last"}]}"#)?
+    let options = Options.sdk()
+    assert prepare_prompt(model,input,options.clone())?.messages[0].request_snapshot.is_none()
+    options.include.request_messages = true
+    let history = prepare_prompt(model,input,options)?.messages
+    let original = request_messages(history)?
+    assert original.encode() == input.get("messages")?.encode()
+    assert !original.encode().contains("host")
+    history[0].text = "updated"
+    let changed = request_messages(history)?
+    assert json_text(changed.at(0)?,"content") == "updated"
+    assert !changed.encode().contains("old")
+    assert original.encode().contains("old")
+    let _ = history.pop()?
+    assert request_messages(history)?.len() == 2
+}
+
+test "request snapshots follow edits to tool results and preserve earlier steps" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    let options = Options.sdk()
+    options.tools = [lookup_tool()]
+    options.include.request_messages = true
+    provide { TwoSteps, Lookup, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = run_agent(model,history(),AgentOptions { options })?
+        let before = run.steps[0].request_metadata.get("messages")?
+        let after = run.steps[1].request_metadata.get("messages")?
+        assert before.len() == 3 && after.len() == 5
+        assert after.at(3)?.encode() == run.steps[0].response_messages[0].encode()
+        assert after.at(4)?.encode() == run.steps[0].response_messages[1].encode()
+        run.history[4].results[0].json = r#"{"weather":"rain"}"#
+        assert request_messages(run.history)?.encode().contains("rain")
+        assert !after.encode().contains("rain")
+    }
+}

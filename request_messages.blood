@@ -1,0 +1,96 @@
+namespace genai
+
+/// Original SDK turns may be coalesced or converted into provider blocks.
+/// Keep them only for include.request_messages. If middleware edits the
+/// corresponding native turns, project the current history instead.
+pub struct RequestSnapshot {
+    priv native: Vec<str>,
+    priv original: Vec<std.json.Value>,
+}
+
+priv fn request_turn(message: Message) -> std.json.Value fails { Error } {
+    if !message.results.is_empty() || !message.provider_approvals.is_empty() {
+        let parts: Vec<std.json.Value> = []
+        let cursor: u64 = 0
+        for i in 0..(message.results.len()+1) {
+            while cursor < message.provider_approvals.len() && message.provider_approvals[cursor].after_results == i {
+                let item = message.provider_approvals[cursor]
+                let answer = compatible_block("tool-approval-response","approvalId",.Str(item.id.clone()))
+                answer = with_field(answer,"approved",.Bool(item.approved))
+                parts.push(with_field(answer,"providerExecuted",.Bool(true)))
+                cursor += 1
+            }
+            if i < message.results.len() { parts.push(result_message_part(message.results[i])?) }
+        }
+        return model_message("tool",parts)
+    }
+    let role = if message.role == .User { "user" } else { "assistant" }
+    if message.calls.is_empty() && message.response_text.is_empty() && message.parts.is_empty() && message.attachments.is_empty() {
+        return with_field(with_field(.Null,"role",.Str(role)),"content",.Str(message.text.clone()))
+    }
+    let content: Vec<std.json.Value> = []
+    if message.response_text.is_empty() && !message.text.is_empty() { content.push(extracted_part("text",message.text)) }
+    let file: u64 = 0
+    for i in 0..(message.parts.len()+message.attachments.len()) {
+        if file < message.attachments.len() && message.attachments[file].position == i {
+            content.push(message.attachments[file].block.clone())
+            file += 1
+        } else if i-file < message.parts.len() {
+            match message.parts[i-file] {
+                .Text(text) => content.push(extracted_part("text",text)),
+                .Image { media_type, data } => {
+                    let part = compatible_block("file","mediaType",.Str(media_type.clone()))
+                    content.push(with_field(part,"data",.Str(std.enc.base64_str(data,.Standard))))
+                },
+            }
+        }
+    }
+    let next: u64 = 0
+    for i in 0..(message.calls.len()+1) {
+        while next < message.response_text.len() && message.response_text[next].after_calls == i {
+            let item = message.response_text[next]
+            if item.provider_item is .Some(entry) { content.push(entry.block.clone()) }
+            else { content.push(assistant_content(item)) }
+            next += 1
+        }
+        if i < message.calls.len() { content.push(call_message_part(message.calls[i])?) }
+    }
+    model_message(role,content)
+}
+
+// Attach the snapshot to its first turn so that prepending or pruning
+// earlier turns cannot detach a tool result from its approval metadata.
+priv fn remember_turns(mut history: Vec<Message>, start: u64, move original: Vec<std.json.Value>) fails { Error } {
+    let native: Vec<str> = []
+    for i in start..history.len() { native.push(request_turn(history[i])?.encode()) }
+    history[start].request_snapshot = .Some(RequestSnapshot { native, original:move original })
+}
+
+priv fn request_messages(history: Vec<Message>) -> std.json.Value fails { Error } {
+    let output: Vec<std.json.Value> = []
+    let index: u64 = 0
+    while index < history.len() {
+        if history[index].request_snapshot is .Some(snapshot) && !snapshot.native.is_empty() &&
+            snapshot.native.len() <= history.len()-index {
+            let same = for i in 0..snapshot.native.len() {
+                if request_turn(history[index+i])?.encode() != snapshot.native[i] { break false }
+            } else { true }
+            if same {
+                for item in snapshot.original { output.push(item.clone()) }
+                index += snapshot.native.len()
+                continue
+            }
+        }
+        output.push(request_turn(history[index])?)
+        index += 1
+    }
+    .List(output.items)
+}
+
+priv fn text_request(req: Request, provider: Provider, history: Vec<Message>, options: Options)
+    -> std.json.Value fails { Error }
+{
+    let metadata = generation_request(req,provider,options.include.request_body)
+    if !options.include.request_messages { return metadata }
+    with_field(metadata,"messages",request_messages(history)?)
+}
