@@ -28,14 +28,23 @@ priv struct UIPath {
     id: Option<str> = .None,
 }
 
-priv fn ui_validation_error(value: std.json.Value, path: UIPath, reason: str) -> SDKError {
+// The SDK reports a missing value as undefined, without a value field.
+priv fn ui_validation_error(value: Option<std.json.Value>, path: UIPath, cause: ErrorCause) -> SDKError {
     let context = std.json.Value.Null
     if path.field is .Some(field) {
         context = with_field(context, "field", .Str(field.clone()))
         if path.name is .Some(name) { context = with_field(context, "entityName", .Str(name.clone())) }
         if path.id is .Some(id) { context = with_field(context, "entityId", .Str(id.clone())) }
     }
-    SDKError.type_validation(value, .Value(.Str(reason.clone())), context)
+    let issue = SDKError.type_validation(value ?? .Null, cause, context)
+    if value.is_none() {
+        let text = cause.text()
+        let tail = "null.\nError message: $text"
+        let head = issue.message[0..issue.message.len() - tail.len()].clone()
+        issue.message = "${head}undefined.\nError message: $text"
+        issue.details = without_fields(issue.details, ["value"])
+    }
+    issue
 }
 
 priv fn project_ui_tool(item: std.json.Value) -> std.json.Value {
@@ -110,40 +119,54 @@ priv fn dynamic_part(part: std.json.Value, name: str) -> std.json.Value {
     with_field(dynamic,"dynamic",.Bool(false))
 }
 
+// A missing value passes only an optional shape. None means a refusal.
+priv fn ui_checked(shape: Shape, value: Option<std.json.Value>) -> Option<Option<std.json.Value>> {
+    let .Some(present) = value else { return if shape.optional { .Some(.None) } else { .None } }
+    let .Some(parsed) = (try shape.parse(present)).ok() else { return .None }
+    .Some(.Some(parsed))
+}
+
+// Check the input, or rebuild it from the input that the approval recorded.
+priv fn tool_input_error(part: std.json.Value, tool: UIToolSchema, path: UIPath) -> Option<SDKError> {
+    let input = (try part.get("input")).ok()
+    let original = (try (part.get("approval") ?? .Null).get("inputSchemaInput")).ok()
+    let source = if original.is_some() { original.clone() } else { input.clone() }
+    if source.is_none() && json_text(part, "state") == "output-error" { return .None }
+    let .Some(checked) = ui_checked(tool.input, source) else {
+        return .Some(ui_validation_error(source, path, .Value(.Str("Invalid tool input."))))
+    }
+    if original.is_none() { return .None }
+    let rebuilt = checked ?? .Null
+    if tool.refine is .Some(refine) {
+        let .Some(value) = refine(rebuilt).clone().ok() else {
+            return .Some(ui_validation_error(source, path, .Exception { name: "Error", message: "Tool input refinement failed." }))
+        }
+        rebuilt = value
+    }
+    if input is .Some(current) && is_deep_equal_data(rebuilt, current) { return .None }
+    .Some(ui_validation_error(input, path, .Value(.Str("Tool input does not match the output reconstructed from inputSchemaInput."))))
+}
+
 priv fn checked_ui_tool(part: std.json.Value, tools: Vec<UIToolSchema>, path: str) -> std.json.Value fails { SDKError } {
     let name = get_static_tool_name(part)
     let id = json_text(part,"toolCallId")
     let state = json_text(part,"state")
-    let input = part.get("input") ?? .Null
-    let approval = part.get("approval") ?? .Null
-    let original = approval.get_view("inputSchemaInput")
-    let supplied = original.is_some() || part.get_view("input").is_some()
-    let source = approval.get("inputSchemaInput") ?? input
+    let input_path = UIPath { field: .Some("$path.input"), name: .Some(name.clone()), id: .Some(id.clone()) }
     for tool in tools {
         if name != tool.name { continue }
         let dynamic = false
-        if state != "input-streaming" && (state != "output-error" || supplied) {
-            let parsed = (try tool.input.parse(source)).ok()
-            let valid = supplied && parsed.is_some()
-            let reason = "Invalid tool input."
-            if valid && original.is_some() {
-                reason = "Tool input does not match the output reconstructed from inputSchemaInput."
-                let normalized = parsed ?? .Null
-                if tool.refine is .Some(refine) {
-                    let result = refine(normalized).clone()
-                    valid = result.is_ok() && is_deep_equal_data(result.ok() ?? .Null,input)
-                } else { valid = is_deep_equal_data(normalized,input) }
-            }
-            if !valid {
-                if state == "output-error" || (state == "output-available" && input.is_object() && input.len() == 0) { dynamic = true }
-                else { fail ui_validation_error(input,UIPath { field: .Some("$path.input"), name: .Some(name.clone()), id: .Some(id.clone()) },reason) }
+        if state != "input-streaming" {
+            if tool_input_error(part, tool, input_path) is .Some(issue) {
+                let input = part.get("input") ?? .Null
+                if state != "output-error" && !(state == "output-available" && input.is_object() && input.len() == 0) { fail issue }
+                dynamic = true
             }
         }
         if state == "output-available" {
             if tool.output is .Some(schema) {
-                let value = part.get("output") ?? .Null
-                if part.get_view("output").is_none() || (try schema.parse(value)).is_err() {
-                    fail ui_validation_error(value,UIPath { field: .Some("$path.output"), name: .Some(name.clone()), id: .Some(id.clone()) },"Invalid tool output.")
+                let value = (try part.get("output")).ok()
+                if ui_checked(schema, value).is_none() {
+                    fail ui_validation_error(value,UIPath { field: .Some("$path.output"), name: .Some(name.clone()), id: .Some(id.clone()) },.Value(.Str("Invalid tool output.")))
                 }
             }
         }
@@ -151,7 +174,7 @@ priv fn checked_ui_tool(part: std.json.Value, tools: Vec<UIToolSchema>, path: st
         return part.clone()
     }
     if state.starts_with("output-") { return dynamic_part(part,name) }
-    fail ui_validation_error(input,UIPath { field: .Some("$path.input"), name: .Some(name.clone()), id: .Some(id.clone()) },"No tool schema found for tool part $name")
+    fail ui_validation_error((try part.get("input")).ok(),input_path,.Value(.Str("No tool schema found for tool part $name")))
 }
 
 priv fn data_part_id(part: std.json.Value) -> Option<str> {
@@ -162,17 +185,16 @@ priv fn data_part_id(part: std.json.Value) -> Option<str> {
 
 pub fn UIMessageSchema.parse(schema: UIMessageSchema, messages: std.json.Value) -> std.json.Value fails { SDKError } {
     if messages.is_null() { fail SDKError.invalid_argument("messages",messages,"messages parameter must be provided") }
-    if !validate_ui_messages(messages) { fail ui_validation_error(messages,UIPath {},"Invalid UI messages.") }
+    if !validate_ui_messages(messages) { fail ui_validation_error(.Some(messages.clone()),UIPath {},.Value(.Str("Invalid UI messages."))) }
     let results: Vec<std.json.Value> = []
     for i in 0..messages.len() {
         let item = messages.at(i) ?? .Null
         let msg = project_fields(item,["id","role","metadata"])
         if schema.metadata is .Some(shape) {
-            let value = item.get("metadata") ?? .Null
-            let err = ui_validation_error(value,UIPath { field: .Some("messages[$i].metadata"), id: .Some(json_text(item,"id")) },"Invalid metadata.")
-            if item.get_view("metadata").is_none() { fail err }
-            let parsed = shape.parse(value) catch { _ => fail err }
-            msg = with_field(msg,"metadata",parsed)
+            let value = (try item.get("metadata")).ok()
+            let err = ui_validation_error(value,UIPath { field: .Some("messages[$i].metadata"), id: .Some(json_text(item,"id")) },.Value(.Str("Invalid metadata.")))
+            let .Some(checked) = ui_checked(shape, value) else { fail err }
+            if checked is .Some(parsed) { msg = with_field(msg,"metadata",parsed) }
         }
         results.push(msg)
     }
@@ -188,18 +210,18 @@ pub fn UIMessageSchema.parse(schema: UIMessageSchema, messages: std.json.Value) 
                 if schema.data is .Some(definitions) {
                     let kind = json_text(part,"type")
                     let name = kind[5..kind.len()]
-                    let value = part.get("data") ?? .Null
+                    let value = (try part.get("data")).ok()
                     let found = false
                     for definition in definitions {
                         if definition.name != name { continue }
                         found = true
-                        let parsed = definition.shape.parse(value) catch {
-                            _ => fail ui_validation_error(value,UIPath { field: .Some("$path.data"), name: .Some(name.clone()), id: data_part_id(part) },"Invalid data.")
+                        let .Some(checked) = ui_checked(definition.shape, value) else {
+                            fail ui_validation_error(value,UIPath { field: .Some("$path.data"), name: .Some(name.clone()), id: data_part_id(part) },.Value(.Str("Invalid data.")))
                         }
-                        part = with_field(part,"data",parsed)
+                        if checked is .Some(parsed) { part = with_field(part,"data",parsed) }
                         break
                     }
-                    if !found { fail ui_validation_error(value,UIPath { field: .Some("$path.data"), name: .Some(name.clone()), id: data_part_id(part) },"No data schema found for data part $name") }
+                    if !found { fail ui_validation_error(value,UIPath { field: .Some("$path.data"), name: .Some(name.clone()), id: data_part_id(part) },.Value(.Str("No data schema found for data part $name"))) }
                 }
             }
             cleaned.push(move part)

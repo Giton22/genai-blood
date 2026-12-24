@@ -774,4 +774,6 @@ export async function testUIGaps(compare, compareAsync) {
     const result = await ai.safeValidateWebSocketChatTransportRequest({value:input.value});
     return result.success ? {valid:true,data:result.data} : {valid:false,error:plain({name:result.error.name,message:result.error.message})};
   });
+
+  await (await import('./ui-shape-gaps.mjs')).testUIShapes(compareAsync);
 }

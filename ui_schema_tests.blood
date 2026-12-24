@@ -61,3 +61,41 @@ test "unavailable tool results cannot silently re-enter model history" {
     assert messages[1].encode().contains("no longer available")
     assert !messages[1].encode().contains("private detail")
 }
+
+priv fn refuse_input(_value: std.json.Value) -> Result<std.json.Value,Error> { .Err(.InvalidOutput) }
+
+priv fn refusal(schema: UIMessageSchema, raw: str) -> str {
+    let .Some(issue) = (try schema.parse(parse_json(raw) ?? .Null)).err() else { return "accepted" }
+    let shown = if issue.details.get_view("value") is .Some(value) { value.encode() } else { "undefined" }
+    "$shown | ${issue.message}"
+}
+
+test "UI validation reports the input it checked and a missing value as undefined" {
+    let shape = Shape.scalar("string")
+    let schema = UIMessageSchema { metadata: .Some(shape.clone()) }
+    let plain = r#"[{"id":"m","role":"user","parts":[{"type":"text","text":"Hi"}]}]"#
+    assert refusal(schema, plain) ==
+        "undefined | Type validation failed for messages[0].metadata (id: \"m\"): Value: undefined.\nError message: Invalid metadata."
+    schema.metadata = .Some(Shape.optional_field(shape))
+    assert refusal(schema, plain) == "accepted"
+
+    let tools = UIMessageSchema { tools: .Some([UIToolSchema { name: "run", input: shape, refine: .Some(refuse_input) }]) }
+    let call = r#"[{"id":"m","role":"assistant","parts":[{"type":"tool-run","toolCallId":"c","state":"approval-responded","input":"new","approval":{"id":"a","approved":true,"inputSchemaInput":RAW}}]}]"#
+    let prefix = "Type validation failed for messages[0].parts[0].input (run, id: \"c\"): Value: "
+    assert refusal(tools, call.replace("RAW", "5")) == "5 | ${prefix}5.\nError message: Invalid tool input."
+    assert refusal(tools, call.replace("RAW", "\"old\"")) ==
+        "\"old\" | $prefix\"old\".\nError message: Error: Tool input refinement failed."
+    let missing = call.replace("\"input\":\"new\",", "").replace("RAW", "\"old\"")
+    tools.tools = .Some([UIToolSchema { name: "run", input: Shape.scalar("string") }])
+    assert refusal(tools, missing).starts_with("undefined | ${prefix}undefined.")
+}
+
+test "UI validation accepts citation positions in any whole number spelling" {
+    let raw = r#"[{"id":"m","role":"assistant","parts":[{"type":"text","text":"Hi","citations":[{"source":{"type":"source","sourceType":"url","id":"s","url":"u"},"startIndex":AT}]}]}]"#
+    for good in ["0", "1.0", "2e2", "9007199254740991"] {
+        assert validate_ui_messages(std.json.Value.parse(raw.replace("AT", good))?)
+    }
+    for bad in ["-1", "1.5", "9007199254740992", "null", "\"1\""] {
+        assert !validate_ui_messages(std.json.Value.parse(raw.replace("AT", bad))?)
+    }
+}
