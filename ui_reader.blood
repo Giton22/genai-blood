@@ -7,12 +7,13 @@ pub struct UIReader {
     priv metadata: Option<std.json.Value> = .None,
     priv parts: Vec<std.json.Value> = [],
     priv active: Map<str, u64>,
+    priv pending_tools: Map<str, std.json.Value>,
     priv step: u64 = 0,
     pub aborted: bool = false,
     pub finish_reason: Option<str> = .None,
 }
 
-pub fn UIReader.new() -> UIReader { UIReader { active: Map.new() } }
+pub fn UIReader.new() -> UIReader { UIReader { active: Map.new(), pending_tools: Map.new() } }
 
 pub fn UIReader.snapshot(reader: UIReader) -> std.json.Value {
     let obj = std.json.object()
@@ -83,7 +84,7 @@ priv fn UIReader.text_part(mut r: UIReader, chunk: std.json.Value, kind: str) fa
     r.parts[index] = move part
 }
 
-priv fn UIReader.tool_index(r: UIReader, chunk: std.json.Value, response: bool) -> Option<u64> {
+priv fn ui_tool_index(r: UIReader, chunk: std.json.Value, response: bool) -> Option<u64> {
     for i in 0..r.parts.len() {
         let part = r.parts[i]
         if !is_tool_ui_part(part) { continue }
@@ -107,7 +108,7 @@ priv fn UIReader.tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) fa
         "tool-output-denied" => "output-denied",
         _ => fail .ProtocolError,
     }
-    let index = r.tool_index(chunk, kind == "tool-approval-response") ?? r.parts.len()
+    let index = ui_tool_index(r,chunk, kind == "tool-approval-response") ?? r.parts.len()
     let fresh = index == r.parts.len()
     let part = std.json.object().finish()
     if fresh {
@@ -119,20 +120,33 @@ priv fn UIReader.tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) fa
         } else { part = with_field(part, "type", .Str("tool-$name")) }
         copy_json_field(mut part, chunk, "toolCallId")
     } else { part = r.parts[index].clone() }
+    let id = json_text(chunk,"toolCallId")
     part = with_field(part, "state", .Str(state))
     if kind == "tool-input-delta" {
-        let raw = json_text(part, "rawInput")
+        let .Some(previous) = r.pending_tools.get_view(id) else { fail .ProtocolError }
+        let raw = json_text(previous, "rawInput")
         raw.push(json_text(chunk, "inputTextDelta"))
-        let parsed = parse_partial_json(.Some(raw.clone()))
-        part = with_field(part, "rawInput", .Str(raw))
-        if parsed.value is .Some(value) { part = with_field(part, "input", value) }
+        part = without_fields(part, ["input","output","preliminary","errorText"])
+        copy_json_field(mut part, previous, "inputEncoding")
+        part = with_field(part, "rawInput", .Str(raw.clone()))
+        if json_text(previous,"inputEncoding") == "text" {
+            part = with_field(part, "input", .Str(raw))
+        } else {
+            let parsed = parse_partial_json(.Some(raw))
+            if parsed.value is .Some(value) { part = with_field(part, "input", value) }
+        }
+        r.pending_tools.insert(id.clone(), project_fields(part, ["rawInput","inputEncoding"]))
     } else if kind.starts_with("tool-approval-") {
         let approval = std.json.object().finish()
         approval = with_field(approval, "id", .Str(json_text(chunk, "approvalId")))
         for key in ["approved", "reason", "signature"] { copy_json_field(mut approval, chunk, key) }
         part = with_field(part, "approval", approval)
     } else {
-        part = without_fields(part, ["rawInput", "errorText", "preliminary", "output"])
+        part = without_fields(part, ["rawInput", "errorText", "preliminary", "output", "inputEncoding"])
+        if kind == "tool-input-start" {
+            copy_json_field(mut part, chunk, "inputEncoding")
+            r.pending_tools.insert(id.clone(), project_fields(part, ["inputEncoding"]))
+        }
         for key in ["input", "output", "errorText", "providerExecuted", "title", "toolMetadata", "preliminary"] {
             copy_json_field(mut part, chunk, key)
         }
@@ -152,7 +166,7 @@ pub fn UIReader.push(mut r: UIReader, chunk: std.json.Value) -> bool fails { Err
             let publish = false
             if kind == "start" && chunk.get_view("messageId").is_some() {
                 let id = json_text(chunk, "messageId")
-                if !r.id.is_empty() && id != r.id { r = UIReader.new() }
+                if id != r.id { r = UIReader.new() }
                 r.id = id.clone()
                 publish = true
             }
@@ -172,12 +186,11 @@ pub fn UIReader.push(mut r: UIReader, chunk: std.json.Value) -> bool fails { Err
             r.step = r.parts.len()
             return false
         },
-        "finish-step" => {
-            r.active = Map.new()
-            return false
-        },
+        "finish-step" => return acknowledge_step(mut r, chunk)?,
         "reset-step" => {
             r.active = Map.new()
+            r.pending_tools = Map.new()
+            if r.step >= r.parts.len() { return false }
             r.parts = r.parts.slice(0, r.step)
         },
         "text-start" | "text-delta" | "text-end" | "reasoning-start" | "reasoning-delta" | "reasoning-end" =>

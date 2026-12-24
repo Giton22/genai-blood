@@ -1,0 +1,95 @@
+namespace genai
+
+/// Restore the last assistant snapshot. Only the latest step may contain
+/// pending tool inputs. Text and reasoning IDs require explicit start chunks.
+pub fn UIReader.resume(message: std.json.Value) -> UIReader fails { Error } {
+    let reader = UIReader.new()
+    reader.id = json_text(message, "id")
+    if json_text(message, "role") != "assistant" { return reader }
+    if message.get_view("metadata") is .Some(metadata) { reader.metadata = .Some(metadata.to_owned()) }
+    let .Some(parts) = message.get_view("parts") else { fail .ProtocolError }
+    if !parts.is_array() { fail .ProtocolError }
+    for i in 0..parts.len() {
+        let .Some(item) = parts.at_view(i) else { fail .ProtocolError }
+        if json_text(item, "type") == "step-start" {
+            reader.step = i + 1
+            reader.pending_tools = Map.new()
+        }
+        if is_tool_ui_part(item) && json_text(item, "state") == "input-streaming" {
+            reader.pending_tools.insert(json_text(item, "toolCallId"), project_fields(item, ["rawInput","inputEncoding"]))
+        }
+        reader.parts.push(item.to_owned())
+    }
+    reader
+}
+
+priv fn step_append(mut reader: UIReader, before: u64, key: str, values: Vec<std.json.Value>) {
+    let i = before
+    while i > 0 {
+        i -= 1
+        let part = reader.parts[i]
+        if json_text(part, "type") != "step-start" { continue }
+        let entries: Vec<std.json.Value> = []
+        if part.get_view(key) is .Some(list) {
+            for j in 0..list.len() { entries.push(list.at(j) ?? .Null) }
+        }
+        for value in values { entries.push(value.clone()) }
+        reader.parts[i] = with_field(part,key,.List(entries.items))
+        return
+    }
+}
+
+priv fn acknowledge_step(mut reader: UIReader, chunk: std.json.Value) -> bool fails { Error } {
+    let publish = false
+    if chunk.get_view("runningToolResults") is .Some(results) {
+        if !results.is_array() { fail .ProtocolError }
+        for i in 0..results.len() {
+            let .Some(value) = results.at_view(i) else { fail .ProtocolError }
+            if ui_tool_index(reader,value,false) is .Some(index) {
+                step_append(mut reader,index,"runningToolResults",[value.to_owned()])
+            }
+        }
+        publish = true
+    }
+    if chunk.get_view("lateToolCallIds") is .Some(ids) {
+        let values = std.json.decode<Vec<std.json.Value>>(ids.encode()) catch { _ => fail .ProtocolError }
+        let end = reader.parts.len()
+        step_append(mut reader,end,"lateToolCallIds",values)
+        publish = true
+    }
+    publish
+}
+
+priv fn chunk_issue(chunk: std.json.Value) -> SDKError {
+    let kind = json_text(chunk, "type")
+    let id = json_text(chunk, "id")
+    let message = "Invalid UI message chunk."
+    if kind == "error" {
+        return SDKError { name: "Error", message: json_text(chunk, "errorText") }
+    }
+    if kind == "tool-approval-response" {
+        id = json_text(chunk,"approvalId")
+        message = "No tool invocation found for approval ID \"$id\"."
+    } else if kind.starts_with("tool-") && kind != "tool-input-delta" {
+        id = json_text(chunk,"toolCallId")
+        kind = "tool-invocation"
+        message = "No tool invocation found for tool call ID \"$id\"."
+    } else if kind.ends_with("-delta") || kind.ends_with("-end") {
+        let category = if kind.starts_with("reasoning-") { "reasoning" } else { "text" }
+        let missing = "$category part"
+        if kind == "tool-input-delta" {
+            category = "tool-input"
+            missing = "tool call"
+            id = json_text(chunk,"toolCallId")
+        }
+        message = "Received $kind for missing $missing with ID \"$id\". Ensure a \"$category-start\" chunk is sent before any \"$kind\" chunks."
+    }
+    let details = std.json.object()
+    details.push("chunkId", .Str(id))
+    details.push("chunkType", .Str(kind))
+    SDKError { name: "AI_UIMessageStreamError", message, details: details.finish() }
+}
+
+pub fn UIReader.push_checked(mut reader: UIReader, chunk: std.json.Value) -> bool fails { SDKError } {
+    reader.push(chunk) catch { _ => fail chunk_issue(chunk) }
+}
