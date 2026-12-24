@@ -1,0 +1,181 @@
+namespace genai
+
+/// Operate on SDK message JSON to preserve provider-specific parts and metadata.
+priv fn with_field(original: std.json.Value, name: str, replacement: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    if original is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { obj.push(keys.get(i), values.get(i)) }
+        }
+    }
+    obj.push(name, replacement)
+    obj.finish()
+}
+
+pub fn mark_summary_message(message: std.json.Value) -> std.json.Value {
+    with_field(message, "summary", .Bool(true))
+}
+
+pub fn create_summary_message(content: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("role", .Str("user"))
+    obj.push("content", content)
+    obj.push("summary", .Bool(true))
+    obj.finish()
+}
+
+pub fn is_summary_message(message: std.json.Value) -> bool { json_flag(message, "summary") }
+
+pub struct ExtractedSummary {
+    pub summary: Option<std.json.Value> = .None,
+    pub summary_index: i64 = -1,
+    pub messages: Vec<std.json.Value> = [],
+}
+
+pub fn extract_summary(messages: Vec<std.json.Value>) -> ExtractedSummary {
+    let result = ExtractedSummary {}
+    for i in 0..messages.len() {
+        if is_summary_message(messages[i]) {
+            result.summary = .Some(messages[i].clone())
+            result.summary_index = i.to_i64()
+        } else {
+            result.messages.push(messages[i].clone())
+        }
+    }
+    result
+}
+
+pub struct Exchange {
+    pub kind: str,
+    pub start: u64,
+    pub end: u64,
+    pub messages: Vec<std.json.Value>,
+}
+
+priv fn custom_only(message: std.json.Value) -> bool {
+    let .Some(content) = message.get_view("content") else { return false }
+    let .List(items) = content else { return false }
+    if items.len() == 0 { return false }
+    for i in 0..items.len() {
+        if json_text(items.get(i), "type") != "custom" { return false }
+    }
+    true
+}
+
+priv struct PendingExchange {
+    calls: Set<str>,
+    approvals: Set<str>,
+}
+
+priv fn PendingExchange.update(mut pending: PendingExchange, message: std.json.Value, index: u64, results: Map<str, u64>) -> bool {
+    let .Some(content) = message.get_view("content") else { return false }
+    let .List(items) = content else { return false }
+    let active = false
+    for i in 0..items.len() {
+        let part = items.get(i)
+        let id = json_text(part, "toolCallId")
+        match json_text(part, "type") {
+            "tool-call" => {
+                if !json_flag(part, "providerExecuted") || (results.get(id) ?? 0) > index {
+                    let _ = pending.calls.insert(id.clone())
+                    active = true
+                }
+            },
+            "tool-approval-request" => {
+                let _ = pending.approvals.insert(json_text(part, "approvalId"))
+                active = true
+            },
+            "tool-result" => { let _ = pending.calls.remove(id) },
+            "tool-approval-response" => { let _ = pending.approvals.remove(json_text(part, "approvalId")) },
+            _ => (),
+        }
+    }
+    active
+}
+
+pub fn group_message_exchanges(messages: Vec<std.json.Value>) -> Vec<Exchange> {
+    let results: Map<str, u64> = Map.new()
+    for i in 0..messages.len() {
+        let .Some(content) = messages[i].get_view("content") else { continue }
+        let .List(items) = content else { continue }
+        for j in 0..items.len() {
+            let item = items.get(j)
+            if json_text(item, "type") == "tool-result" { results.insert(json_text(item, "toolCallId"), i) }
+        }
+    }
+    let groups: Vec<Exchange> = []
+    let i: u64 = 0
+    while i < messages.len() {
+        let start = i
+        let kind = json_text(messages[start], "role")
+        i += 1
+        if kind == "assistant" && custom_only(messages[start]) { kind = "custom" }
+        if kind == "tool" {
+            kind = "tool-exchange"
+            while i < messages.len() && json_text(messages[i], "role") == "tool" { i += 1 }
+        } else if kind == "assistant" {
+            let pending = PendingExchange { calls: Set.new(), approvals: Set.new() }
+            if pending.update(messages[start], start, results) || (i < messages.len() && json_text(messages[i], "role") == "tool") {
+                kind = "tool-exchange"
+                while i < messages.len() {
+                    let role = json_text(messages[i], "role")
+                    let open = pending.calls.len() > 0 || pending.approvals.len() > 0
+                    if role != "tool" && !(open && role == "assistant") { break }
+                    let _ = pending.update(messages[i], i, results)
+                    i += 1
+                }
+            }
+        }
+        groups.push(Exchange { kind, start, end: i, messages: messages.slice(start, i) })
+    }
+    groups
+}
+
+pub struct HistoryWindow {
+    pub system: Vec<std.json.Value>,
+    pub custom: Vec<std.json.Value>,
+    pub older: Vec<std.json.Value>,
+    pub recent: Vec<std.json.Value>,
+}
+
+@derive(Copy)
+pub struct SplitOptions {
+    pub keep_current_turn: bool = true,
+    pub keep_recent_exchanges: u64 = std.u64.MAX,
+    pub max_recent_tokens: Option<u64> = .None,
+    pub count_tokens: Option<fn(Vec<std.json.Value>) -> u64> = .None,
+}
+
+pub fn split_messages(messages: Vec<std.json.Value>, options: SplitOptions) -> HistoryWindow fails { Error } {
+    let groups = group_message_exchanges(messages)
+    let system: u64 = 0
+    while system < groups.len() && groups[system].kind == "system" { system += 1 }
+    let prefix = system
+    while prefix < groups.len() && groups[prefix].kind == "custom" { prefix += 1 }
+    let recent = messages.len()
+    let current = messages.len()
+    let kept: u64 = 0
+    let i = groups.len()
+    while i > prefix {
+        i -= 1
+        let group = groups[i]
+        if options.keep_current_turn && current == messages.len() && group.kind == "user" && !is_summary_message(messages[group.start]) {
+            current = group.start
+        }
+        if kept >= options.keep_recent_exchanges { continue }
+        if options.max_recent_tokens is .Some(limit) {
+            let .Some(count) = options.count_tokens else { fail .InvalidInput("count_tokens") }
+            if count(messages.slice(group.start, messages.len())) > limit {
+                kept = options.keep_recent_exchanges
+                continue
+            }
+        }
+        recent = group.start
+        kept += 1
+    }
+    recent = std.num.min(current, recent)
+    HistoryWindow {
+        system: messages.slice(0, system), custom: messages.slice(system, prefix),
+        older: messages.slice(prefix, recent), recent: messages.slice(recent, messages.len()),
+    }
+}

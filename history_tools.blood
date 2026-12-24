@@ -1,0 +1,179 @@
+namespace genai
+
+pub struct ToolResultContext {
+    pub tool_name: str,
+    pub tool_call_id: str,
+    pub output: std.json.Value,
+    pub role: str,
+    pub message_index: u64,
+    pub part_index: u64,
+    pub exchanges_from_end: u64,
+}
+
+priv fn history_parts(message: std.json.Value) -> Vec<std.json.Value> {
+    let .Some(content) = message.get_view("content") else { return [] }
+    let .List(items) = content else { return [] }
+    Vec { items: items.clone() }
+}
+
+priv fn replace_parts(message: std.json.Value, move parts: Vec<std.json.Value>) -> std.json.Value {
+    with_field(message, "content", .List(parts.items))
+}
+
+pub fn map_tool_results(messages: Vec<std.json.Value>, transform: fn(ToolResultContext) -> Option<std.json.Value>) -> Vec<std.json.Value> {
+    let groups = group_message_exchanges(messages)
+    let out = messages.clone()
+    let offsets: Vec<u64> = []
+    let total: u64 = 0
+    for group in groups {
+        offsets.push(total)
+        let found = false
+        for message in group.messages {
+            for part in history_parts(message) {
+                if json_text(part, "type") == "tool-result" { found = true }
+            }
+        }
+        if found { total += 1 }
+    }
+    for g in 0..groups.len() {
+        for i in groups[g].start..groups[g].end {
+            let role = json_text(messages[i], "role")
+            if role != "assistant" && role != "tool" { continue }
+            let parts = history_parts(messages[i])
+            let changed = false
+            for j in 0..parts.len() {
+                if json_text(parts[j], "type") != "tool-result" { continue }
+                let context = ToolResultContext {
+                    tool_name: json_text(parts[j], "toolName"), tool_call_id: json_text(parts[j], "toolCallId"),
+                    output: parts[j].get("output") ?? .Null, role: role.clone(),
+                    message_index: i, part_index: j, exchanges_from_end: total - offsets[g] - 1,
+                }
+                if transform(context) is .Some(replacement) {
+                    let part = with_field(parts[j], "output", replacement)
+                    parts[j] = move part
+                    changed = true
+                }
+            }
+            if changed { out[i] = replace_parts(messages[i], move parts) }
+        }
+    }
+    out
+}
+
+pub struct PruneRule {
+    pub keep_last: u64 = 0,
+    pub tools: Option<Vec<str>> = .None,
+}
+
+@derive(Copy)
+pub enum PruneReasoning { None, All, BeforeLast }
+
+pub struct PruneOptions {
+    pub reasoning: PruneReasoning = .None,
+    pub tool_calls: Vec<PruneRule> = [],
+    pub keep_empty: bool = false,
+}
+
+priv struct PruneIndex {
+    names: Map<str, str>,
+    approvals: Map<str, str>,
+    retained_calls: Set<str>,
+    retained_approvals: Set<str>,
+}
+
+priv fn prune_index(messages: Vec<std.json.Value>, boundary: u64) -> PruneIndex {
+    let index = PruneIndex { names: Map.new(), approvals: Map.new(), retained_calls: Set.new(), retained_approvals: Set.new() }
+    for i in 0..messages.len() {
+        let role = json_text(messages[i], "role")
+        if role != "assistant" && role != "tool" { continue }
+        for part in history_parts(messages[i]) {
+            let kind = json_text(part, "type")
+            let call = json_text(part, "toolCallId")
+            if kind == "tool-call" || kind == "tool-result" {
+                index.names.insert(call.clone(), json_text(part, "toolName"))
+                if i >= boundary { let _ = index.retained_calls.insert(call.clone()) }
+            } else if kind == "tool-approval-request" || kind == "tool-approval-response" {
+                let id = json_text(part, "approvalId")
+                if kind == "tool-approval-request" { index.approvals.insert(id.clone(), call.clone()) }
+                if i >= boundary { let _ = index.retained_approvals.insert(id.clone()) }
+            }
+        }
+    }
+    for id in index.retained_approvals.items_view() {
+        if index.approvals.lookup(id) is .Some(call) { let _ = index.retained_calls.insert(call.clone()) }
+    }
+    index
+}
+
+priv fn retain_part(part: std.json.Value, index: PruneIndex, rule: PruneRule) -> bool {
+    let kind = json_text(part, "type")
+    let name = json_text(part, "toolName")
+    if kind == "tool-call" || kind == "tool-result" {
+        if index.retained_calls.contains(json_text(part, "toolCallId")) { return true }
+    } else if kind == "tool-approval-request" || kind == "tool-approval-response" {
+        let id = json_text(part, "approvalId")
+        if index.retained_approvals.contains(id) { return true }
+        let .Some(call) = index.approvals.lookup(id) else { return false }
+        let .Some(tool) = index.names.lookup(call) else { return false }
+        name = tool.clone()
+    } else { return true }
+    let .Some(tools) = rule.tools else { return false }
+    !tools.contains(name)
+}
+
+priv fn reasoning_part(part: std.json.Value) -> bool {
+    is_reasoning_ui_part(part) || is_reasoning_file_ui_part(part)
+}
+
+/// Remove reasoning with the content it describes, preserving trailing reasoning.
+priv fn prune_parts(parts: Vec<std.json.Value>, index: PruneIndex, rule: PruneRule, assistant: bool) -> Vec<std.json.Value> {
+    let kept: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let start = i
+        while assistant && i < parts.len() && reasoning_part(parts[i]) { i += 1 }
+        let content = i
+        let following: Vec<std.json.Value> = []
+        while i < parts.len() && (!assistant || !reasoning_part(parts[i])) {
+            if retain_part(parts[i], index, rule) { following.push(parts[i].clone()) }
+            i += 1
+        }
+        if content == i || !following.is_empty() {
+            for j in start..content { kept.push(parts[j].clone()) }
+        }
+        for part in move following { kept.push(move part) }
+    }
+    kept
+}
+
+pub fn prune_messages(messages: Vec<std.json.Value>, options: PruneOptions) -> Vec<std.json.Value> {
+    let out = messages.clone()
+    if !(options.reasoning is .None) {
+        for i in 0..messages.len() {
+            if json_text(messages[i], "role") != "assistant" { continue }
+            if (options.reasoning is .BeforeLast) && i + 1 == messages.len() { continue }
+            let parts = history_parts(messages[i])
+            if parts.is_empty() { continue }
+            let kept = parts.filter { p => !reasoning_part(p) }
+            out[i] = replace_parts(messages[i], move kept)
+        }
+    }
+    for rule in options.tool_calls {
+        let boundary = out.len() - std.num.min(out.len(), rule.keep_last)
+        let index = prune_index(out, boundary)
+        for i in 0..boundary {
+            let role = json_text(out[i], "role")
+            if role != "assistant" && role != "tool" { continue }
+            let parts = history_parts(out[i])
+            if parts.is_empty() { continue }
+            let kept = prune_parts(parts, index, rule, role == "assistant")
+            let message = replace_parts(out[i], move kept)
+            out[i] = move message
+        }
+    }
+    if options.keep_empty { return out }
+    out.filter { message =>
+        let content = message.get("content") ?? .Null
+        if content.is_str() { !(content.as_str() ?? "").is_empty() } else { content.len() > 0 }
+    }
+}

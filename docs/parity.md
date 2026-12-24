@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 31 verified, 52 partial, 28 delegated and 148 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 39 verified, 52 partial, 28 delegated and 140 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -50,6 +50,8 @@ The 259 entries currently include 31 verified, 52 partial, 28 delegated and 148 
 - [UI part guards, tool names and completion checks](../ui_parts.blood) cover both `ai` and `ai/ui` on decoded UI messages. The suite compares static and dynamic names, output errors, preliminary and provider-executed results, approval states, step boundaries and trailing text. Deep equality covers ordinary JSON values only. Schema enums now use the same recursive comparison.
 
 - [Native embeddings and reranking](../bridge/tests/native.mjs) compare requests, credentials and vectors or scores with injected SDK adapters. Cosine similarity covers equal-length finite numeric vectors, zero norms, empty inputs and mismatched dimensions.
+
+- [History operations](../history.blood) accept SDK model messages as `Vec<std.json.Value>` and preserve arbitrary JSON fields. Tests cover summary extraction, custom and system prefixes, deferred results, approvals, orphan tool runs, token counts, current-turn retention, [tool result transforms and pruning](../history_tools.blood). Use nonnegative integer limits and pure callbacks. `PruneRule.keep_last = 0` removes all selected calls.
 
 ## Version matrix
 

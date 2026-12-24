@@ -58,3 +58,49 @@ compare('cosine',[[[],[]],[[0],[2]],[[1,2],[-1,-2]],[[1,0],[0,2]],[[1,1],[1,2]],
     try { return ai.cosineSimilarity(a,b); }
     catch (e) { assert.ok(ai.InvalidArgumentError.isInstance(e)); return null; }
   });
+
+const user = {role:'user',content:'question'};
+const answer = {role:'assistant',content:'answer'};
+const summary = ai.createSummaryMessage('summary');
+const system = {role:'system',content:'instructions'};
+const custom = {role:'assistant',content:[{type:'custom',kind:'test.checkpoint'}]};
+const tool = {toolCallId:'x',toolName:'weather'};
+const call = {type:'tool-call',...tool,input:{}};
+const result = {type:'tool-result',...tool,output:{type:'text',value:'sunny'}};
+const approval = {type:'tool-approval-request',toolCallId:'x',approvalId:'approval'};
+const response = {type:'tool-approval-response',approvalId:'approval',approved:true};
+const assistant = (...content)=>({role:'assistant',content});
+const outputs = (...content)=>({role:'tool',content});
+const histories = [
+  [], [summary], [system,custom], [system,system,custom,summary,user,answer],
+  [summary,user,answer,user,answer,summary], [user,assistant(call),outputs(result),answer],
+  [user,assistant(call,approval),outputs(response),assistant(result),answer],
+  [outputs(result),outputs(response),answer], [user,assistant(call),answer,user],
+  [user,assistant({...call,providerExecuted:true}),answer,assistant(result),answer],
+  [user,assistant({...call,providerExecuted:true},result),answer],
+  [user,assistant(approval),answer,outputs(response),answer],
+  [user,answer,outputs(result),user,custom,answer],
+  [user,assistant({type:'reasoning',text:'r'},{type:'reasoning-file'},call),outputs(result),
+    assistant({...call,toolCallId:'b'}),outputs({...result,toolCallId:'b'})],
+  [assistant({type:'reasoning',text:'r'},call,{type:'text',text:'hello'},{type:'reasoning',text:'r2'})],
+  [assistant(call,approval),outputs(response)], [user,assistant(),{role:'assistant',content:''}],
+];
+compare('history',histories,messages=>{
+  const mapped = ai.mapToolResults(messages,c=>({type:'text',
+    value:[c.toolName,c.toolCallId,c.role,c.messageIndex,c.partIndex,c.exchangesFromEnd].join('/')}));
+  const pruned = [];
+  for(const reasoning of ['none','all','before-last-message']) {
+    for(const toolCalls of ['none','all','before-last-message','before-last-2-messages'])
+      pruned.push(ai.pruneMessages({messages,reasoning,toolCalls}));
+    pruned.push(ai.pruneMessages({messages,reasoning,emptyMessages:'keep',
+      toolCalls:[{type:'all',tools:['other']},{type:'before-last-message',tools:['weather']}]}));
+  }
+  const windows = [];
+  for(const keepRecentExchanges of [0,1,3,10]) for(const keepCurrentTurn of [true,false]) {
+    const opts = {messages,keepRecentExchanges,keepCurrentTurn};
+    windows.push(ai.splitMessages(opts),ai.splitMessages({...opts,maxRecentTokens:5,countTokens:m=>2*m.length}));
+  }
+  return JSON.parse(JSON.stringify({...ai.extractSummary(messages),created:ai.createSummaryMessage('memo'),
+    marked:messages.length?ai.markSummaryMessage(messages[0]):undefined,
+    exchanges:ai.groupMessageExchanges(messages),windows,mapped,pruned}));
+});
