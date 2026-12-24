@@ -23,3 +23,93 @@ test "OpenAI batch GET configuration has no implicit POST data" {
         assert (try preview(endpoint, .BatchCancel, wrong)).err() == .Some(Error.InvalidInput("batch"))
     }
 }
+
+priv layer GatewayBatchOptionsTape: Transport {
+    fn post(request: Request) -> Response {
+        assert request.headers.contains("idempotency-key: key")
+        assert request.body.contains("\"callbackUrl\":\"https://example.invalid/hook\"")
+        assert !request.body.contains("idempotencyKey")
+        assert request.body.contains("\"providerOptions\":{\"gateway\":{\"tags\":[\"x\"]}}")
+        Response { status: 200, body: "{\"batchId\":\"b1\",\"status\":\"pending\"}" }
+    }
+}
+
+priv layer GatewayBatchEmptyTape: Transport {
+    fn post(request: Request) -> Response {
+        assert !request.body.contains("providerOptions")
+        assert !request.body.contains("callbackUrl")
+        Response { status: 200, body: "{\"batchId\":\"b1\",\"status\":\"pending\"}" }
+    }
+}
+
+test "Gateway batch start forwards webhook and idempotency options" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture",
+        provider_options: r#"{"gateway":{"idempotencyKey":"key","tags":["x"]}}"# }
+    let payload = r#"{"requests":[{"type":"text","model":"m","prompt":"a","id":"a"}],"webhookUrl":"https://example.invalid/hook"}"#
+    provide { Native("gateway","test"), GatewayBatchOptionsTape } {
+        let result = preview(endpoint, .BatchStart, payload)?
+        assert result.get_view("warnings") is .Some(.List(items)) && items.len() == 0
+    }
+}
+
+test "Gateway batch omits empty options and null webhook" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let payload = r#"{"requests":[{"type":"text","model":"m","prompt":"a","id":"a"}],"webhookUrl":null}"#
+    provide { Native("gateway","test"), GatewayBatchEmptyTape } {
+        let result = preview(endpoint, .BatchStart, payload)?
+        assert result.get_view("status") is .Some(.Str("pending"))
+    }
+}
+
+test "Gateway batch results project fields, preserve nulls and normalize timestamps" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let body = "{\"type\":\"text\",\"id\":\"r1\",\"status\":\"failed\",\"error\":null,\"providerMetadata\":null,\"extra\":2}\n{\"type\":\"text\",\"id\":\"r2\",\"status\":\"succeeded\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"finishReason\":{\"unified\":\"stop\",\"raw\":null},\"usage\":{\"inputTokens\":{\"total\":2,\"noCache\":null},\"outputTokens\":{\"total\":null},\"raw\":null},\"response\":{\"id\":\"x\",\"timestamp\":\"2026-01-02T01:00:00+01:00\"},\"providerMetadata\":null}}\n"
+    let payload = r#"{"batch":{"id":"b","provider":"gateway.batch"}}"#
+    provide { Native("gateway","test"), MockTransport(Response { status: 200, body }) } {
+        let rows = preview(endpoint, .BatchResults, payload)?
+        let first = rows.at(0) ?? .Null
+        let second = rows.at(1) ?? .Null
+        assert first.get_view("extra").is_none() && first.get_view("error") is .Some(.Null)
+        assert first.get_view("providerMetadata") is .Some(.Null)
+        assert second.get_view("rawFinishReason") is .Some(.Null)
+        assert second.get_view("providerMetadata") is .Some(.Null)
+        assert second.get("text")?.as_str() == .Some("hi")
+        let usage = second.get("usage") ?? .Null
+        assert usage.get("inputTokens")?.as_u64() == .Some(2)
+        assert usage.get_view("outputTokens") is .Some(.Null)
+        assert usage.get_view("raw") is .Some(.Null)
+        assert (usage.get("inputTokenDetails") ?? .Null).get_view("noCacheTokens") is .Some(.Null)
+        let response = second.get("response") ?? .Null
+        assert response.get("timestamp")?.as_str() == .Some("2026-01-02T00:00:00.000Z")
+    }
+}
+
+priv layer BatchGet(move response: Response): Transport {
+    fn get(_request: Request) -> Response { response.clone() }
+    fn post(_request: Request) -> Response { response.clone() }
+}
+
+test "OpenAI batch timestamps support fractions and extended years" {
+    let endpoint = Endpoint { provider: "openai", model: "fixture" }
+    let body = r#"{"id":"b","status":"in_progress","created_at":-1.5,"expires_at":253402300800,"request_counts":{"total":1,"completed":0,"failed":0}}"#
+    let payload = r#"{"batch":{"id":"b","provider":"openai.batch"}}"#
+    provide { Native("openai","test"), BatchGet(Response { status: 200, body }) } {
+        let result = preview(endpoint, .BatchStatus, payload)?
+        assert result.get("createdAt")?.as_str() == .Some("1969-12-31T23:59:58.500Z")
+        assert result.get("expiresAt")?.as_str() == .Some("+010000-01-01T00:00:00.000Z")
+    }
+}
+
+test "Batch response schemas reject malformed warnings, errors and pagination" {
+    let gateway = Endpoint { provider: "gateway", model: "fixture" }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200, body: r#"{"batchId":"b","status":"pending","warnings":"bad"}"# }) } {
+        assert (try preview(gateway, .BatchStart, r#"{"requests":[{"type":"text","model":"m","prompt":"a","id":"a"}]}"#)).err() == .Some(Error.InvalidResponse)
+    }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200, body: r#"{"status":"failed","error":{"code":"x"}}"# }) } {
+        assert (try preview(gateway, .BatchStatus, r#"{"batch":{"id":"b","provider":"gateway.batch"}}"#)).err() == .Some(Error.InvalidResponse)
+    }
+    let openai = Endpoint { provider: "openai", model: "fixture" }
+    provide { Native("openai","test"), BatchGet(Response { status: 200, body: r#"{"object":"list","data":[]}"# }) } {
+        assert (try preview(openai, .BatchList, "{}")).err() == .Some(Error.InvalidResponse)
+    }
+}

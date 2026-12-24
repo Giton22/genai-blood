@@ -1,18 +1,67 @@
 namespace genai
 
+priv fn optional_nullable_string(value: std.json.Value, key: str) -> bool {
+    let .Some(child) = value.get_view(key) else { return true }
+    child.is_null() || child.is_str()
+}
+
+priv fn optional_nullable_number(value: std.json.Value, key: str) -> bool {
+    let .Some(child) = value.get_view(key) else { return true }
+    child.is_null() || is_json_number(child)
+}
+
+priv fn validate_openai_batch(row: std.json.Value) fails { Error } {
+    if !row.is_object() || !string_fields(row, ["id", "status"]) { fail .InvalidResponse }
+    if !optional_nullable_string(row, "output_file_id") ||
+        !optional_nullable_string(row, "error_file_id") ||
+        !optional_nullable_number(row, "created_at") ||
+        !optional_nullable_number(row, "expires_at") { fail .InvalidResponse }
+    if row.get_view("request_counts") is .Some(counts) && !counts.is_null() {
+        if !counts.is_object() { fail .InvalidResponse }
+        for field in ["total", "completed", "failed"] {
+            if !optional_nullable_number(counts, field) { fail .InvalidResponse }
+        }
+    }
+    if row.get_view("errors") is .Some(errors) && !errors.is_null() {
+        if !errors.is_object() { fail .InvalidResponse }
+        if errors.get_view("data") is .Some(data) && !data.is_null() {
+            if !data.is_array() { fail .InvalidResponse }
+            let .List(items) = data else { fail .InvalidResponse }
+            for i in 0..items.len() {
+                let error = items.get(i)
+                if !error.is_object() { fail .InvalidResponse }
+                if !optional_nullable_string(error, "code") ||
+                    !optional_nullable_string(error, "message") { fail .InvalidResponse }
+            }
+        }
+    }
+}
+
+priv fn validate_openai_batch_list(reply: std.json.Value) fails { Error } {
+    if !reply.is_object() { fail .InvalidResponse }
+    let .Some(rows) = reply.get_view("data") else { fail .InvalidResponse }
+    if !rows.is_array() { fail .InvalidResponse }
+    let .Some(more) = reply.get_view("has_more") else { fail .InvalidResponse }
+    if !more.is_bool() { fail .InvalidResponse }
+    if !optional_nullable_string(reply, "last_id") { fail .InvalidResponse }
+    let .List(items) = rows else { fail .InvalidResponse }
+    for i in 0..items.len() {
+        let row = items.get(i)
+        validate_openai_batch(row)?
+    }
+}
+
 priv fn openai_batch(key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
     let url = "https://api.openai.com/v1/batches"
     let headers: Vec<str> = ["Authorization: Bearer $key"]
     if op == "batch-list" {
-        if input.get_view("limit") is .Some(limit) {
-            let .Some(n) = limit.as_u64() else { fail .InvalidInput("limit") }
-            if n == 0 { fail .InvalidInput("limit") }
-            url.push("?limit=$n")
+        if input.get_view("limit") is .Some(limit) && !limit.is_null() {
+            url.push(if url.contains("?") { "&limit=" } else { "?limit=" })
+            std.enc.push_percent(mut url, js_string(limit), .Form)
         }
-        if input.get_view("cursor") is .Some(cursor) {
-            let .Some(text) = cursor.as_str() else { fail .InvalidInput("cursor") }
+        if input.get_view("cursor") is .Some(cursor) && !cursor.is_null() {
             url.push(if url.contains("?") { "&after=" } else { "?after=" })
-            std.enc.push_percent(mut url, text, .Form)
+            std.enc.push_percent(mut url, js_string(cursor), .Form)
         }
     } else {
         let id = batch_id(input, "openai.batch")?
@@ -31,16 +80,20 @@ priv fn openai_batch(key: str, op: str, input: std.json.Value) -> str needs { Tr
     let reply = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
     let w = std.json.Writer.new()
     if op == "batch-list" {
-        let rows = reply.get("data") ?? .Null
-        if !rows.is_array() { fail .InvalidResponse }
+        validate_openai_batch_list(reply)?
+        let .List(rows) = reply.get("data") ?? .Null else { fail .InvalidResponse }
         w.begin_object()
         w.key("batches")
         w.begin_array()
-        for i in 0..rows.len() { write_openai_batch(mut w, rows.at(i) ?? .Null, true)? }
+        for i in 0..rows.len() {
+            let row = rows.get(i)
+            write_openai_batch(mut w, row, true)?
+        }
         w.end_array()
         if json_flag(reply,"has_more") { copy_setting(mut w, reply, "last_id", "nextCursor")? }
         w.end_object()
     } else {
+        validate_openai_batch(reply)?
         write_openai_batch(mut w, reply, false)?
         if op == "batch-cancel" { return "{}" }
     }
@@ -48,14 +101,14 @@ priv fn openai_batch(key: str, op: str, input: std.json.Value) -> str needs { Tr
 }
 
 priv fn unix_timestamp(row: std.json.Value, field: str) -> Option<str> {
-    let .Some(seconds) = (row.get(field) ?? .Null).as_i64() else { return .None }
-    if seconds < -9223372036 || seconds > 9223372036 { return .None }
-    let date = std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 })
-    .Some(date.replace("Z", ".000Z"))
+    if !row.is_object() { return .None }
+    let .Some(value) = row.get_view(field) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(seconds) = value.as_f64() else { return .None }
+    unix_timestamp_iso(seconds)
 }
 
 priv fn write_openai_batch(mut w: std.json.Writer, row: std.json.Value, listed: bool) fails { Error } {
-    if !string_fields(row, ["id","status"]) { fail .InvalidResponse }
     let raw = json_text(row, "status")
     let status = match raw {
         "completed" => "completed",
