@@ -104,3 +104,15 @@ compare('history',histories,messages=>{
     marked:messages.length?ai.markSummaryMessage(messages[0]):undefined,
     exchanges:ai.groupMessageExchanges(messages),windows,mapped,pruned}));
 });
+
+const initial = ai.tokenUsage();
+initial.record({inputTokens:2,outputTokens:4,inputTokenDetails:{cacheWriteTokens:1},
+  outputTokenDetails:{reasoningTokens:3}},{stepNumber:0,label:'first'});
+compare('usage',[initial.toJSON(),{records:[]}],snapshot=>{
+  const ledger = ai.tokenUsage({snapshot});
+  ledger.onStepEnd({usage:{inputTokens:8,inputTokenDetails:{cacheReadTokens:4}},stepNumber:1});
+  const record = ledger.record({outputTokens:3,totalTokens:5},{label:'end'});
+  const result = {record,totals:ledger.totals,snapshot:ledger.toJSON()};
+  ledger.reset();
+  return {...result,reset:ledger.totals};
+});

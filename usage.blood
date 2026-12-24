@@ -1,0 +1,142 @@
+namespace genai
+
+priv fn token_sum(a: u64, b: u64) -> u64 fails { Error } {
+    std.u64.checked_add(a, b) catch { std.Overflow => fail .InvalidResponse }
+}
+
+// The first stream frame can report only input, and the final one only output.
+priv fn anthropic_usage(mut result: Generation, usage: std.json.Cursor) fails { std.json.Bad, Error } {
+    result.raw_usage = .Some(std.text.from_utf8_lossy(usage.raw()?))
+    let input = usage.opt_u64("input_tokens")?
+    let output = usage.opt_u64("output_tokens")?
+    if usage.opt_field("iterations")? is .Some(iterations) {
+        let executor = false
+        let fallback = false
+        let x: u64 = 0
+        let y: u64 = 0
+        while iterations.next_elem()? is .Some(item) {
+            let kind = item.field("type")?.as_str()?
+            if kind == "fallback_message" { fallback = true }
+            if kind == "message" || kind == "compaction" {
+                executor = true
+                x = token_sum(x, item.field("input_tokens")?.as_u64()?)?
+                y = token_sum(y, item.field("output_tokens")?.as_u64()?)?
+            }
+        }
+        if executor && !fallback {
+            input = .Some(x)
+            output = .Some(y)
+        }
+    }
+    let old_cache = token_sum(result.cached_tokens ?? 0, result.cache_write_tokens ?? 0)?
+    if usage.opt_u64("cache_read_input_tokens")? is .Some(n) { result.cached_tokens = .Some(n) }
+    if usage.opt_u64("cache_creation_input_tokens")? is .Some(n) { result.cache_write_tokens = .Some(n) }
+    if input.is_none() && result.input_tokens is .Some(n) {
+        if n < old_cache { fail .InvalidResponse }
+        input = .Some(n - old_cache)
+    }
+    if input is .Some(n) {
+        let cache = token_sum(result.cached_tokens ?? 0, result.cache_write_tokens ?? 0)?
+        result.input_tokens = .Some(token_sum(n, cache)?)
+    }
+    if output.is_some() { result.output_tokens = output }
+    if usage.opt_field("output_tokens_details")? is .Some(details) {
+        result.reasoning_tokens = details.opt_u64("thinking_tokens")?
+    }
+}
+
+pub struct UsageRecord {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub total_tokens: Option<u64> = .None,
+    pub cached_input_tokens: Option<u64> = .None,
+    pub cache_write_tokens: Option<u64> = .None,
+    pub reasoning_tokens: Option<u64> = .None,
+    pub step_number: Option<u64> = .None,
+    pub label: Option<str> = .None,
+}
+
+pub fn UsageRecord.json(entry: UsageRecord) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("inputTokens", entry.input_tokens)
+    w.field_u64("outputTokens", entry.output_tokens)
+    w.field_opt("totalTokens", entry.total_tokens)
+    w.field_opt("cachedInputTokens", entry.cached_input_tokens)
+    w.field_opt("cacheWriteTokens", entry.cache_write_tokens)
+    w.field_opt("reasoningTokens", entry.reasoning_tokens)
+    w.field_opt("stepNumber", entry.step_number)
+    w.field_opt("label", entry.label)
+    w.end_object()
+    w.finish()
+}
+
+pub struct TokenUsage {
+    priv entries: Vec<UsageRecord> = [],
+    priv sum: UsageRecord = UsageRecord {
+        total_tokens: .Some(0), cached_input_tokens: .Some(0), cache_write_tokens: .Some(0), reasoning_tokens: .Some(0),
+    },
+}
+
+pub fn TokenUsage.record(mut ledger: TokenUsage, record: UsageRecord) -> UsageRecord fails { Error } {
+    let entry = record.clone()
+    let total = if entry.total_tokens is .Some(n) { n } else { token_sum(entry.input_tokens, entry.output_tokens)? }
+    entry.total_tokens = .Some(total)
+    let sum = ledger.sum.clone()
+    sum.input_tokens = token_sum(sum.input_tokens, entry.input_tokens)?
+    sum.output_tokens = token_sum(sum.output_tokens, entry.output_tokens)?
+    sum.total_tokens = .Some(token_sum(sum.total_tokens ?? 0, total)?)
+    sum.cached_input_tokens = .Some(token_sum(sum.cached_input_tokens ?? 0, entry.cached_input_tokens ?? 0)?)
+    sum.cache_write_tokens = .Some(token_sum(sum.cache_write_tokens ?? 0, entry.cache_write_tokens ?? 0)?)
+    sum.reasoning_tokens = .Some(token_sum(sum.reasoning_tokens ?? 0, entry.reasoning_tokens ?? 0)?)
+    ledger.sum = move sum
+    ledger.entries.push(entry.clone())
+    entry
+}
+
+pub fn TokenUsage.on_step_end(mut ledger: TokenUsage, step: Generation, number: Option<u64>) fails { Error } {
+    let _ = ledger.record(UsageRecord {
+        input_tokens: step.input_tokens ?? 0, output_tokens: step.output_tokens ?? 0,
+        cached_input_tokens: step.cached_tokens, cache_write_tokens: step.cache_write_tokens,
+        reasoning_tokens: step.reasoning_tokens, step_number: number,
+    })?
+}
+
+pub fn TokenUsage.last(ledger: TokenUsage) -> Option<UsageRecord> {
+    if ledger.entries.is_empty() { return .None }
+    ledger.entries.get_cloned(ledger.entries.len() - 1)
+}
+
+pub fn TokenUsage.records(ledger: TokenUsage) -> Vec<UsageRecord> { ledger.entries.clone() }
+pub fn TokenUsage.totals(ledger: TokenUsage) -> UsageRecord { ledger.sum.clone() }
+pub fn TokenUsage.reset(mut ledger: TokenUsage) { ledger = TokenUsage {} }
+
+pub fn TokenUsage.snapshot(ledger: TokenUsage) -> str {
+    let rows = ledger.entries.map { entry => entry.json() }
+    "{\"records\":[${std.text.join(rows, ",")}]}"
+}
+
+pub fn TokenUsage.restore(snapshot: str) -> TokenUsage fails { Error } {
+    try {
+        let ledger = TokenUsage {}
+        let stream = std.json.Cursor.new(snapshot)
+        let .Some(root) = stream.next_doc()? else { fail .InvalidInput("snapshot") }
+        let rows = root.field("records")?
+        while rows.next_elem()? is .Some(row) {
+            let _ = ledger.record(UsageRecord {
+                input_tokens: row.field("inputTokens")?.as_u64()?,
+                output_tokens: row.field("outputTokens")?.as_u64()?,
+                total_tokens: row.opt_u64("totalTokens")?,
+                cached_input_tokens: row.opt_u64("cachedInputTokens")?,
+                cache_write_tokens: row.opt_u64("cacheWriteTokens")?,
+                reasoning_tokens: row.opt_u64("reasoningTokens")?,
+                step_number: row.opt_u64("stepNumber")?, label: row.opt_str("label")?,
+            })?
+        }
+        if !stream.at_end() { fail .InvalidInput("snapshot") }
+        ledger
+    } catch {
+        std.json.Bad { .. } => fail .InvalidInput("snapshot"),
+        _ => ?,
+    }
+}

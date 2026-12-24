@@ -6,7 +6,7 @@
 
 | Evidence | What it checks |
 | --- | --- |
-| 1. [Reference runner](../parity/compare.mjs) and [fixture catalog](../parity/fixtures.json) | A V4 mock plus real OpenAI Chat, OpenAI Responses, Anthropic and Google adapters with injected fetch. The Blood runner uses its own replay transport. Seven cases compare HTTP requests, attempts, text, usage counts, normalized and raw finish reasons, or error categories. |
+| 1. [Reference runner](../parity/compare.mjs) and [fixture catalog](../parity/fixtures.json) | A V4 mock plus real OpenAI Chat, OpenAI Responses, Anthropic and Google adapters with injected fetch. The Blood runner uses its own replay transport. Nine cases compare HTTP requests, attempts, text, usage counts, normalized and raw finish reasons, or error categories. |
 | 2. [Registry test](../registry_tests.blood) and [content tests](../parts_tests.blood) | A custom codec round trip, model alias validation, mixed text and image input, provider options, response metadata, warning and usage fields. |
 | 3. [Decoder tests](../stream_tests.blood) | All four SSE formats, split UTF-8, line endings, multi-line data, truncated or malformed input, usage and terminal snapshots. |
 | 3. [Loopback suite](../parity/stream.mjs) | The pinned compatible adapter supplies the expected request and text deltas. A real curl child connects to a temporary local server. The first delta unlocks the final frame. Further cases check 429 retries, 401, cancellation before and during delivery, consumer errors, early EOF, stalls, attempt counts and connection closure. |
@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 39 verified, 52 partial, 28 delegated and 140 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 40 verified, 52 partial, 28 delegated and 139 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -52,6 +52,8 @@ The 259 entries currently include 39 verified, 52 partial, 28 delegated and 140 
 - [Native embeddings and reranking](../bridge/tests/native.mjs) compare requests, credentials and vectors or scores with injected SDK adapters. Cosine similarity covers equal-length finite numeric vectors, zero norms, empty inputs and mismatched dimensions.
 
 - [History operations](../history.blood) accept SDK model messages as `Vec<std.json.Value>` and preserve arbitrary JSON fields. Tests cover summary extraction, custom and system prefixes, deferred results, approvals, orphan tool runs, token counts, current-turn retention, [tool result transforms and pruning](../history_tools.blood). Use nonnegative integer limits and pure callbacks. `PruneRule.keep_last = 0` removes all selected calls.
+
+- [TokenUsage](../usage.blood) supports nonnegative counts, labels, step numbers, SDK snapshots, reset, last and totals. Explicit totals override the sum. The provider fixtures check Anthropic cache accounting and Gemini tool and reasoning token counts.
 
 ## Version matrix
 
