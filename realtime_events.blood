@@ -1,0 +1,104 @@
+namespace genai
+
+priv fn realtime_usage(raw: std.json.Value, transcription: bool) -> std.json.Value {
+    let details = raw.get("input_token_details") ?? .Null
+    let output = raw.get("output_token_details") ?? .Null
+    let cache = details.get("cached_tokens_details") ?? .Null
+    let usage = std.json.object().finish()
+    if transcription && json_text(raw,"type") == "duration" {
+        mapped_field(mut usage,raw,"seconds","seconds")
+        return usage
+    }
+    mapped_field(mut usage,raw,"input_tokens","inputTokens")
+    mapped_field(mut usage,raw,"output_tokens","outputTokens")
+    mapped_field(mut usage,details,"audio_tokens","inputAudioTokens")
+    mapped_field(mut usage,details,"text_tokens","inputTextTokens")
+    if transcription {
+        mapped_field(mut usage,raw,"output_tokens","outputTextTokens")
+    } else {
+        mapped_field(mut usage,details,"cached_tokens","cachedInputTokens")
+        mapped_field(mut usage,output,"audio_tokens","outputAudioTokens")
+        mapped_field(mut usage,output,"text_tokens","outputTextTokens")
+        mapped_field(mut usage,cache,"audio_tokens","cachedInputAudioTokens")
+        mapped_field(mut usage,cache,"text_tokens","cachedInputTextTokens")
+    }
+    usage
+}
+
+pub fn openai_realtime_event(raw: std.json.Value) -> std.json.Value {
+    let name = json_text(raw,"type")
+    let kind = match name {
+        "session.created" => "session-created",
+        "session.updated" => "session-updated",
+        "input_audio_buffer.speech_started" => "speech-started",
+        "input_audio_buffer.speech_stopped" => "speech-stopped",
+        "input_audio_buffer.committed" => "audio-committed",
+        "conversation.item.added" => "conversation-item-added",
+        "conversation.item.input_audio_transcription.completed" => "input-transcription-completed",
+        "response.created" => "response-created",
+        "response.done" => "response-done",
+        "response.output_item.added" => "output-item-added",
+        "response.output_item.done" => "output-item-done",
+        "response.content_part.added" => "content-part-added",
+        "response.content_part.done" => "content-part-done",
+        "response.output_audio.delta" => "audio-delta",
+        "response.output_audio.done" => "audio-done",
+        "response.output_audio_transcript.delta" => "audio-transcript-delta",
+        "response.output_audio_transcript.done" => "audio-transcript-done",
+        "response.output_text.delta" => "text-delta",
+        "response.output_text.done" => "text-done",
+        "response.function_call_arguments.delta" => "function-call-arguments-delta",
+        "response.function_call_arguments.done" => "function-call-arguments-done",
+        "error" => "error",
+        _ => "custom",
+    }
+    let event = with_field(with_field(.Null,"type",.Str(kind.clone())), "raw",raw)
+    match kind {
+        "custom" => mapped_field(mut event,raw,"type","rawType"),
+        "session-created" => mapped_field(mut event,raw.get("session") ?? .Null,"id","sessionId"),
+        "session-updated" => {},
+        "error" => {
+            let error = raw.get("error") ?? .Null
+            let message = (error.get("message") ?? .Null).as_str() ?? (raw.get("message") ?? .Null).as_str() ?? "Unknown error"
+            event = with_field(event,"message",.Str(message))
+            mapped_field(mut event,raw,"code","code")
+            mapped_field(mut event,error,"code","code")
+            mapped_field(mut event,error,"event_id","clientEventId")
+        },
+        "response-created" | "response-done" => {
+            let response = raw.get("response") ?? .Null
+            mapped_field(mut event,raw,"response_id","responseId")
+            mapped_field(mut event,response,"id","responseId")
+            if kind == "response-done" {
+                event = with_field(event,"status",.Str((response.get("status") ?? .Null).as_str() ?? "completed"))
+                let usage = realtime_usage(response.get("usage") ?? .Null, false)
+                if usage.len() > 0 { event = with_field(event,"usage",usage) }
+            }
+        },
+        _ => {
+            mapped_field(mut event,raw,"item_id","itemId")
+            if name.starts_with("response.") { mapped_field(mut event,raw,"response_id","responseId") }
+            if kind.starts_with("output-item-") || kind == "conversation-item-added" {
+                mapped_field(mut event,raw.get("item") ?? .Null,"id","itemId")
+            }
+            if kind == "conversation-item-added" { copy_json_field(mut event,raw,"item") }
+            if kind == "audio-committed" { mapped_field(mut event,raw,"previous_item_id","previousItemId") }
+            if kind == "input-transcription-completed" {
+                event = with_field(event,"transcript",.Str(json_text(raw,"transcript")))
+                let usage = realtime_usage(raw.get("usage") ?? .Null, true)
+                if usage.len() > 0 { event = with_field(event,"usage",usage) }
+            }
+            if kind.ends_with("-delta") { copy_json_field(mut event,raw,"delta") }
+            if kind == "audio-transcript-done" { copy_json_field(mut event,raw,"transcript") }
+            if kind == "text-done" { copy_json_field(mut event,raw,"text") }
+            if kind.starts_with("function-call-") {
+                mapped_field(mut event,raw,"call_id","callId")
+                if kind.ends_with("-done") {
+                    copy_json_field(mut event,raw,"name")
+                    copy_json_field(mut event,raw,"arguments")
+                }
+            }
+        },
+    }
+    event
+}
