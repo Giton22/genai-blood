@@ -1,0 +1,89 @@
+namespace genai
+
+priv fn openai_response_schema(schema: std.json.Value, mut state: ToolEncoding) -> std.json.Value fails { Error } {
+    let changes = SchemaChanges {}
+    let normalized = response_schema(schema, mut changes)?
+    if changes.property_names {
+        tool_warning(mut state, "compatibility", "JSON Schema propertyNames",
+            "OpenAI does not support JSON Schema propertyNames. It was removed before sending the schema, so OpenAI will not enforce property-name constraints.")
+    }
+    if changes.lookaround {
+        tool_warning(mut state, "compatibility", "JSON Schema pattern with regex lookaround",
+            "OpenAI does not support regex lookaround in JSON Schema patterns. The pattern was removed before sending the schema, so OpenAI will not enforce that constraint.")
+    }
+    normalized
+}
+
+priv fn write_output_format(mut w: std.json.Writer, model: Model, options: Options, spec: Output,
+    mut state: ToolEncoding) fails { Error }
+{
+    if spec.mode == .Text { return }
+    let format = spec.response_format()
+    let schema = format.get("schema") ?? .Null
+    if model.provider is .Anthropic {
+        if schema.is_null() {
+            tool_warning(mut state, "unsupported", "responseFormat", "JSON response format requires a schema. The response format is ignored.")
+        } else {
+            let native = with_field(.Null,"type",.Str("json_schema"))
+            native = with_field(native,"schema",provider_output_schema(schema, true)?)
+            w.field("output_config",with_field(.Null,"format",native))
+        }
+        return
+    }
+    let responses = model.provider is .Responses
+    let compatible = model.provider is .Compatible { .. }
+    let fields = with_field(.Null,"type",.Str("json_object"))
+    if !schema.is_null() {
+        if compatible && !options.compatible_structured_outputs {
+            tool_warning(mut state, "unsupported", "responseFormat", "JSON response format schema is only supported with structuredOutputs")
+        } else {
+            let normalized = if compatible { schema.clone() } else { openai_response_schema(schema, mut state)? }
+            let config = with_field(.Null, "schema", normalized)
+            config = with_field(config, "name", .Str(spec.name.clone() ?? "response"))
+            config = with_field(config, "strict", .Bool(options.strict_json_schema))
+            if spec.description is .Some(desc) { config = with_field(config, "description", .Str(desc.clone())) }
+            fields = with_field(.Null, "type", .Str("json_schema"))
+            fields = if responses { overlay(fields, config) } else { with_field(fields,"json_schema",config) }
+        }
+    }
+    if responses { w.field("text",with_field(.Null,"format",fields)) }
+    else { w.field("response_format",fields) }
+}
+
+priv fn resolve_output(mut result: Generation, model: Model, options: Options, streamed: bool = false) fails { Error, SDKError } {
+    let .Some(spec) = options.output else { return }
+    if !streamed && (result.finish == .ToolCalls || (result.finish != .Stop && result.text.is_empty())) { return }
+    let issue = match move (try spec.parse_complete(result.text)) {
+        .Ok(value) => {
+            // The buffered SDK getter rejects both undefined and null.
+            if streamed || !value.is_null() { result.output = .Some(move value) }
+            return
+        },
+        .Err(err) => move err,
+    }
+    let response = std.json.object()
+    if result.response_id is .Some(id) { response.push("id", .Str(id.clone())) }
+    response.push("modelId", .Str(result.model_id.clone() ?? model.id.clone()))
+    if !result.response_headers.is_null() { response.push("headers", result.response_headers) }
+    let context = std.json.object()
+    context.push("response",response.finish())
+    context.push("usage",result.sdk_usage(model.provider)?)
+    context.push("finishReason",.Str(result.finish_reason_label()))
+    issue.details = overlay(issue.details, context.finish())
+    fail issue
+}
+
+pub fn Generation.checked_output(result: Generation) -> std.json.Value fails { SDKError } {
+    if result.output_error is .Some(issue) { fail issue.clone() }
+    if result.output is .Some(value) { return value.clone() }
+    fail SDKError.no_output_generated()
+}
+
+priv fn resolve_stream_output(mut result: Generation, model: Model, options: Options) fails { Error } {
+    resolve_output(mut result, model, options, true) catch {
+        SDKError { name, message, details, kind } => {
+            result.output_error = .Some(SDKError { name, message, details, kind })
+        },
+        _ => ?,
+    }
+}

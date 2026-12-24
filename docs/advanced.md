@@ -180,6 +180,39 @@ The observer sends deltas, partial JSON data, completed tool inputs and the fina
 
 ## Structured output
 
+For the pinned SDK formats, set `Options.output`. This example requests a list of cities and validates each city before returning it.
+
+```blood
+let city = genai.Shape.object()
+city.field("name",genai.Shape.scalar("string"))?
+let spec = genai.Output.array(city)
+spec.bounds(.Some(1),.Some(3))?
+spec.name = .Some("cities")
+spec.description = .Some("Cities along the Danube")
+let options = genai.Options.sdk()
+options.output = .Some(spec)
+let reply = genai.generate_text_checked(model,"List three cities along the Danube.",options)?
+let cities = reply.checked_output()?
+```
+
+| Specification | What the application receives |
+| --- | --- |
+| `Output.text()` | The text as a JSON string |
+| `Output.json()` | Any parsed JSON value |
+| `Output.object(shape)` | A value validated and projected by a Blood `Shape` |
+| `Output.choice(["yes","no"])` | The selected string from the `result` field |
+| `Output.array(shape)` | The validated list from the `elements` field |
+
+For the SDK's raw `jsonSchema` behavior, use `Output.object_schema(schema)` or `Output.array_schema(element)`. These send the supplied schema as a provider hint. They skip local validation of the object or individual elements. Array envelope and length checks still apply. Use `spec.response_format()`, `spec.parse_complete(text)?` and `spec.parse_partial(text)` to use the same codecs directly.
+
+`generate_text_checked` reports parsing and validation failures as `SDKError`. A buffered result with a tool-only turn or a JSON null raises `NoOutputGeneratedError` when read with `checked_output()`. The standalone parser and stream accept JSON null. Stream output failures remain available through `checked_output()` after the text and finish events. Use `Observer.on_event(.Partial(json))` for snapshots of the first text block. Use `Observer.on_element(value)` to consume validated array items and `on_element_error(issue)` to observe a maximum-length violation. A retry restarts the item count, so account for replay before using a preview to change external state.
+
+OpenAI requests default to strict schemas. Set `Options.strict_json_schema` to false to relax them. Set `Options.compatible_structured_outputs` to true for compatible servers with schema support. Anthropic and Gemini can use a provider-internal JSON tool. Its arguments become text for the output decoder. The [request comparisons](../parity/output-wire.mjs) cover the model IDs, fallback rules and schema conversions tested.
+
+### Existing schema option
+
+For local JSON Schema validation, keep using `Options.output_schema`. Specify only one of `output` and `output_schema` per request.
+
 ```blood
 let schema = r#"{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"],"additionalProperties":false}"#
 let reply = genai.chat(model, [

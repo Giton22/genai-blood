@@ -15,6 +15,7 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
     let thought = part.bool_or("thought", false)?
     let signature = part.opt_str("thoughtSignature")?
     if part.opt_str("text")? is .Some(text) {
+        if !thought && stream.output_tool.is_some() { return }
         if !text.is_empty() || signature.is_some() {
             queue_part(mut stream, .GoogleText { text, signature, thought })
         }
@@ -31,8 +32,12 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
             let index = stream.pending.len() + stream.google.active.len()
             let start = Fragment { index, id: tool.id.clone(), name: tool.name.clone(),
                 delta: "", metadata: tool.provider_metadata.clone() }
-            stream.google.active.push(StreamingFunction { index, tool: move tool })
-            queue_part(mut stream, .Arguments(move start))
+            let output = stream.output_tool == .Some(tool.name.clone())
+            // Register a host call before queueing its start so replay can
+            // discard the entire input. A response tool is visible text.
+            stream.google.active.push(StreamingFunction { index, tool: move tool, output })
+            if output { begin_google_output(mut stream, start.id) }
+            else { queue_part(mut stream, .Arguments(move start)) }
         }
         let count = stream.google.active.len()
         if count == 0 || partial.is_null() { return }
@@ -48,7 +53,9 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
             stream.google.active[count-1].args.bytes += delta.len()
             let index = stream.google.active[count-1].index
             let id = stream.google.active[count-1].tool.id.clone()
-            queue_part(mut stream, .Arguments(Fragment { index, id, delta, metadata: google_signature_metadata(signature) }))
+            if stream.google.active[count-1].output {
+                queue_part(mut stream, .Text(move delta))
+            } else { queue_part(mut stream, .Arguments(Fragment { index, id, delta, metadata: google_signature_metadata(signature) })) }
         }
         if !ongoing { finish_google_call(mut stream)? }
         return
@@ -62,6 +69,12 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
     let args = google_field(call, "args")?
     let delta = if args.is_null() { "" } else { args.as_str() ?? args.encode() }
     tool.arguments = if args.is_null() { "{}" } else { delta.clone() }
+    if stream.output_tool == .Some(tool.name.clone()) {
+        begin_google_output(mut stream, tool.id)
+        queue_part(mut stream, .Text(move tool.arguments))
+        queue_part(mut stream, .GoogleEnd)
+        return
+    }
     let input = Fragment { index, delta, id: tool.id.clone(), name: tool.name.clone(), metadata: tool.provider_metadata.clone() }
     queue_part(mut stream, .GoogleEnd)
     stream.pending.push(PendingCall { index, call: move tool })
@@ -69,7 +82,19 @@ priv fn google_stream_part(mut stream: Stream, part: std.json.Cursor) fails { st
     queue_part(mut stream, .InputEnd)
 }
 
+priv fn begin_google_output(mut stream: Stream, id: str) {
+    stream.output_from_tool = true
+    queue_part(mut stream, .GoogleEnd)
+    queue_part(mut stream, .Boundary { boundary: .Start, id: id.clone(), phase: .None })
+}
+
+priv fn pending_google_input(google: GoogleStream) -> bool {
+    for active in google.active { if !active.output { return true } }
+    false
+}
+
 priv struct StreamingFunction {
+    output: bool = false,
     index: u64,
     tool: ToolCall,
     args: GoogleArguments = GoogleArguments {},
@@ -84,6 +109,11 @@ priv fn finish_google_call(mut stream: Stream) fails { Error } {
     let index = active.index
     let metadata = active.tool.provider_metadata.clone()
     let delta = args[start..args.len()].clone()
+    if active.output {
+        if !delta.is_empty() { queue_part(mut stream, .Text(move delta)) }
+        queue_part(mut stream, .GoogleEnd)
+        return
+    }
     let tool = move active.tool
     tool.arguments = move args
     stream.pending.push(PendingCall { index, call: move tool })

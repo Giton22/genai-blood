@@ -3,6 +3,7 @@ namespace genai
 // One encoder per request. Anthropic counts tool results and declarations
 // against the same cache breakpoint limit and deduplicates beta headers.
 priv struct ToolEncoding {
+    priv output_tool: Option<str> = .None,
     priv eager_input: bool = false,
     priv google_signatures: bool = false,
     priv compatible: str = "compatible",
@@ -36,7 +37,10 @@ priv fn verify_generation(mut result: Generation, options: Options) fails { Erro
 }
 
 priv fn check_contract(options: Options) fails { Error } {
-    if !options.output_schema.is_empty() { let _ = parse_schema(options.output_schema)? }
+    if !options.output_schema.is_empty() {
+        if options.output.is_some() { fail .InvalidInput("output and output_schema") }
+        let _ = parse_schema(options.output_schema)?
+    }
     let names: Set<str> = Set.new()
     for tool in options.tools {
         if tool.name.is_empty() || !names.insert(tool.name.clone()) { fail .InvalidInput("tool name") }
@@ -56,7 +60,9 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
     let anthropic = provider is .Anthropic
     let responses = provider is .Responses
     let chat_api = provider is .OpenAI | .Compatible { .. }
-    if !options.output_schema.is_empty() && !gemini {
+    if options.output is .Some(spec) {
+        if !gemini && state.output_tool.is_none() { write_output_format(mut w, model, options, spec, mut state)? }
+    } else if !options.output_schema.is_empty() && !gemini {
         if responses || anthropic {
             w.key(if responses { "text" } else { "output_config" })
             w.begin_object()
@@ -73,7 +79,7 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
         w.end_object()
         w.end_object()
     }
-    if options.tools.is_empty() { return }
+    if options.tools.is_empty() && state.output_tool.is_none() { return }
     if responses { return write_response_tools(mut w, options, model.id, mut state)? }
     w.key("tools")
     w.begin_array()
@@ -83,6 +89,10 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
         w.begin_array()
     }
     for tool in options.tools {
+        if anthropic && state.output_tool.is_some() {
+            if options.tool_choice is .None { continue }
+            if options.tool_choice is .Named(name) && tool.name != name && tool.anthropic_wait.is_none() { continue }
+        }
         w.begin_object()
         if tool.anthropic_wait is .Some(wait) {
             w.field_str("type", "wait_20261101")
@@ -106,6 +116,15 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
         if chat_api { w.end_object() }
         w.end_object()
     }
+    if state.output_tool is .Some(name) && options.output is .Some(spec) {
+        w.begin_object()
+        w.field_str("name", name)
+        let description = if gemini { spec.description.clone() ?? "Respond with a JSON object." } else { "Respond with a JSON object." }
+        w.field_str("description", description)
+        w.field(if gemini { "parametersJsonSchema" } else { "input_schema" }, spec.response_format().get("schema") ?? .Null)
+        if anthropic && state.eager_input { w.field_bool("eager_input_streaming", true) }
+        w.end_object()
+    }
     if gemini {
         w.end_array()
         w.end_object()
@@ -118,14 +137,26 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
         w.begin_object()
         let mode = "AUTO"
         for tool in options.tools { if tool.strict == .Some(true) { mode = "VALIDATED" } }
-        w.field_str("mode", match options.tool_choice { .Auto => mode.clone(), .None => "NONE", _ => "ANY" })
+        w.field_str("mode", if state.output_tool.is_some() { "ANY" }
+            else { match options.tool_choice { .Auto => mode.clone(), .None => "NONE", _ => "ANY" } })
         if options.tool_choice is .Named(name) {
+            w.key("allowedFunctionNames")
+            w.begin_array()
+            w.str(name)
+            w.end_array()
+        } else if options.tool_choice is .None && state.output_tool is .Some(name) {
             w.key("allowedFunctionNames")
             w.begin_array()
             w.str(name)
             w.end_array()
         }
         w.end_object()
+        w.end_object()
+    } else if anthropic && state.output_tool.is_some() {
+        w.key("tool_choice")
+        w.begin_object()
+        w.field_str("type", "any")
+        w.field_bool("disable_parallel_tool_use", true)
         w.end_object()
     } else if options.tool_choice is .Named(name) {
         w.key("tool_choice")

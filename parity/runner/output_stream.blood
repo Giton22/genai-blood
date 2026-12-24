@@ -1,0 +1,46 @@
+namespace parity
+
+priv layer OutputStreamTape(move frames: str): genai.StreamTransport needs { genai.Observer } {
+    fn send(_req: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        stream.feed(frames)?
+    }
+}
+
+priv layer OutputEvents(move details: bool): genai.Observer needs { std.sys.Stdio } {
+    fn on_element(value: std.json.Value) { if details { completion_event("element",value) } }
+    fn on_element_error(issue: genai.SDKError) { if details { completion_event("element-error",issue.json()) } }
+    fn on_event(event: genai.Event) fails { genai.Error } {
+        if event is .Delta(delta) { completion_event("delta",.Str(delta.clone())) }
+        if event is .Arguments { .. } { fail .InvalidOutput }
+        if details && event is .Partial(value) { completion_event("partial",std.json.Value.parse(value) ?? .Null) }
+    }
+}
+
+priv fn test_output_stream(input: std.json.Value) needs { std.sys.Stdio } fails { genai.Error,std.sys.IoError } {
+    let model = output_model(input)
+    let options = output_options(input)?
+    if fixture_flag(input,"replay") { options.stream_retries = .Some(1) }
+    let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "hello" }]
+    std.sys.Stdio.write_out("[\"stream\"")?
+    provide { OutputEvents(fixture_flag(input,"details")), OutputStreamTape((input.get("frames") ?? .Null).as_str() ?? "") } {
+        let result = if fixture_flag(input,"low") { genai.stream_text_low_memory(model,messages,options)? }
+            else { genai.stream_text(model,messages,options)? }
+        completion_event("text",.Str(result.text.clone()))
+        completion_event("finish",.Str(result.finish_reason_label()))
+        assert result.calls.is_empty()
+        match (try result.checked_output()) {
+            .Ok(value) => completion_event("output",value),
+            .Err(issue) => completion_event("error",output_stream_issue(issue)),
+        }
+    }
+    std.sys.Stdio.write_out("]\n")?
+}
+
+priv fn output_stream_issue(issue: genai.SDKError) -> std.json.Value {
+    let error = std.json.object()
+    error.push("name",.Str(issue.name.clone()))
+    for key in ["cause","text","finishReason"] {
+        if issue.details.get_view(key) is .Some(value) { error.push(key,value) }
+    }
+    error.finish()
+}

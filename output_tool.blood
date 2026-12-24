@@ -1,0 +1,118 @@
+namespace genai
+
+priv fn output_tool_name(model: Model, options: Options) -> Option<str> {
+    let .Some(spec) = options.output else { return .None }
+    if spec.mode == .Json || spec.mode == .Text { return .None }
+    if model.provider is .Gemini {
+        if options.tools.is_empty() || (google_call_signatures(model.id) && !(options.tool_choice is .Required | .Named { .. })) {
+            return .None
+        }
+        let names = options.tools.map { tool => tool.name.clone() }
+        let name = "json"
+        let suffix: u64 = 0
+        while names.contains(name) { suffix += 1; name = "json_$suffix" }
+        return .Some(name)
+    }
+    if model.provider is .Anthropic {
+        if !anthropic_structured_tools(model.id) { return .Some("json") }
+        let schema = spec.response_format().get("schema") ?? .Null
+        let stats: Map<str,u64> = Map.new()
+        if optional_properties(schema, schema, mut stats, 0) > 10 { return .Some("json") }
+    }
+    .None
+}
+
+priv fn resolve_local_schema(root: std.json.Value, pointer: str) -> std.json.Value {
+    if pointer == "#" { return root.clone() }
+    if !pointer.starts_with("#/") { return .Null }
+    let value = root.clone()
+    for key in pointer[2..pointer.len()].clone().split("/") {
+        let name = key.replace("~1","/").replace("~0","~")
+        if value.is_array() {
+            let .Some(index) = model_number(name) else { return .Null }
+            value = value.at(index) ?? .Null
+        } else { value = value.get(name) ?? .Null }
+    }
+    value
+}
+
+priv fn includes_text(list: std.json.Value, name: str) -> bool {
+    if !list.is_array() { return false }
+    for i in 0..list.len() {
+        if (list.at(i) ?? .Null).as_str() == .Some(name.clone()) { return true }
+    }
+    false
+}
+
+// A count over ten selects the JSON tool. Use the same sentinel for
+// recursive schemas and maps that native constrained decoding would close.
+priv fn optional_properties(node: std.json.Value, root: std.json.Value, mut stats: Map<str,u64>, depth: u64) -> u64 {
+    if depth > 64 { return 11 }
+    let count: u64 = 0
+    if node is .List(items) {
+        for i in 0..items.len() {
+            count += optional_properties(items[i], root, mut stats, depth+1)
+            if count > 10 { break }
+        }
+        return count
+    }
+    if !node.is_object() { return 0 }
+    let additional = node.get("additionalProperties") ?? .Null
+    if additional.as_bool() == .Some(true) || additional.is_object() || (node.get("patternProperties") ?? .Null).len() > 0 { return 11 }
+    let kind = node.get("type") ?? .Null
+    if (kind.as_str() == .Some("object") || includes_text(kind,"object")) &&
+        node.get_view("properties").is_none() && additional.as_bool() != .Some(false) { return 11 }
+    let reference = json_text(node,r#"$ref"#)
+    if reference.starts_with("#") {
+        if (try stats.get(reference)) is .Ok(known) { count += known }
+        else {
+            stats.insert(reference.clone(),11)
+            let cost = optional_properties(resolve_local_schema(root,reference),root,mut stats,depth+1)
+            stats.insert(reference.clone(),cost)
+            count += cost
+        }
+    }
+    for key in ["additionalProperties","contains","else","if","items","not","then","allOf","anyOf","oneOf","prefixItems"] {
+        if node.get_view(key) is .Some(child) { count += optional_properties(child,root,mut stats,depth+1) }
+        if count > 10 { return 11 }
+    }
+    let required = node.get("required") ?? .Null
+    for key in ["dependentSchemas","properties"] {
+        if (node.get(key) ?? .Null) is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if key == "properties" && !includes_text(required,keys[i]) { count += 1 }
+                count += optional_properties(values[i],root,mut stats,depth+1)
+                if count > 10 { return 11 }
+            }
+        }
+    }
+    count
+}
+
+// Only a tool injected by the request encoder can become output. An
+// application tool with the same name on an ordinary request stays a call.
+priv fn unwrap_output_tool(mut result: Generation, provider: Provider, name: Option<str>) -> bool {
+    let .Some(synthetic) = name else { return false }
+    let parts: Vec<ResponseText> = []
+    let calls: Vec<ToolCall> = []
+    let text = ""
+    for call in move std.mem.take(mut result.calls) {
+        if call.name != synthetic { calls.push(move call); continue }
+        let value = if provider is .Anthropic { (std.json.Value.parse(call.arguments) ?? .Null).encode() }
+            else { call.arguments.clone() }
+        text.push(value)
+        parts.push(ResponseText { text: move value, after_calls: calls.len(), thought_signature: call.thought_signature.clone() })
+    }
+    result.calls = move calls
+    let found = !parts.is_empty()
+    if !found && provider is .Anthropic && result.finish_reason != .Some("pause_turn") && result.finish_reason != .Some("tool_use") {
+        if result.calls.is_empty() { return false }
+        for item in result.response_text {
+            if item.after_calls == result.calls.len() { text.push(item.text); parts.push(item.clone()) }
+        }
+    }
+    result.text = move text
+    result.response_text = move parts
+    result.text_block_ends.clear()
+    found
+}

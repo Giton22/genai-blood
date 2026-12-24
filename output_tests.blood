@@ -27,3 +27,90 @@ test "raw output schema is a provider hint while shape validates the value" {
     assert Output.json().parse_partial("null") == .Some(.Null)
     assert Output.text().parse_complete("null")? == .Str("null")
 }
+
+test "structured output keeps synthetic tools separate from host actions" {
+    let model = Model { provider: .Gemini, id: "gemini-2.5-flash", api_key: "test" }
+    let opts = Options.sdk()
+    opts.output = .Some(Output.choice(["ok"]))
+    opts.tools = [Tool { name: "json", schema: r#"{"type":"object"}"# }]
+    let req = prepare(model,history(),opts)?
+    assert req.output_tool == .Some("json_1")
+    let real = ToolCall { id: "real", name: "json", arguments: "{}" }
+    let internal = ToolCall { id: "internal", name: "json_1", arguments: r#"{"result":"ok"}"# }
+    let step = Generation { text: "ignored", calls: [real,internal] }
+    assert unwrap_output_tool(mut step,model.provider,req.output_tool)
+    assert step.calls.len() == 1 && step.calls[0].id == "real"
+    assert step.text == r#"{"result":"ok"}"#
+    assert !unwrap_output_tool(mut step,model.provider,.None)
+    assert step.calls.len() == 1
+    opts.output_schema = r#"{"type":"object"}"#
+    assert (try prepare(model,history(),opts)).is_err()
+}
+
+test "Anthropic counts optional fields at every reference and checks for recursive and open objects" {
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" }
+    let opts = Options.sdk()
+    let shape = Shape.object()
+    for key in ["a","b","c","d","e"] { shape.field(key,Shape.scalar("string").optional_field())? }
+    let envelope = Shape.object()
+    envelope.field("left",shape)?
+    envelope.field("right",shape)?
+    opts.output = .Some(Output.object(envelope))
+    assert prepare(model,history(),opts)?.output_tool.is_none()
+    envelope.field("extra",Shape.scalar("string").optional_field())?
+    opts.output = .Some(Output.object(envelope))
+    assert prepare(model,history(),opts)?.output_tool == .Some("json")
+    let schema = std.json.Value.parse(r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/reused"},"b":{"$ref":"#/$defs/reused"}},"$defs":{"reused":{"type":"object","properties":{"x":{},"y":{},"z":{},"f":{},"g":{}}}}}"##)?
+    opts.output = .Some(Output.object_schema(schema))
+    assert prepare(model,history(),opts)?.output_tool == .Some("json")
+}
+
+priv layer ArrayRetryTape: StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        if request.attempt == 0 {
+            stream.feed("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"elements\\\":[\\\"first\\\",\\\"unfinished\"}}]}\n\n")?
+            stream.feed("data: {\"error\":{\"message\":\"retry\",\"code\":400}}\n\n")?
+        } else {
+            assert request.attempt == 1
+            stream.feed("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"elements\\\":[\\\"second\\\",\\\"third\\\"]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+        }
+    }
+}
+
+priv layer ArrayEvents: Observer needs { OutputAudit } {
+    fn retry_stream(_issue: SDKError) -> bool { true }
+    fn on_event(event: Event) {
+        if event is .Retry(attempt) { assert attempt == 1 && OutputAudit.count() == 1 }
+    }
+    fn on_element(value: std.json.Value) {
+        let expected: Vec<str> = ["first","second","third"]
+        assert value.as_str() == .Some(expected[OutputAudit.count()].clone())
+        OutputAudit.delivered()
+    }
+}
+
+test "a structured retry resets the array cursor and parsing state before a new attempt" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let opts = Options.sdk()
+    opts.stream_retries = .Some(0)
+    opts.output = .Some(Output.array(Shape.scalar("string")))
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),ArrayEvents,ArrayRetryTape } {
+        let run = stream_text_low_memory(model,history(),opts)?
+        assert run.checked_output()?.encode() == r#"["second","third"]"#
+        assert OutputAudit.count() == 3
+    }
+}
+
+test "checked output errors retain the model response and usage" {
+    let model = Model { provider: .OpenAI, id: "gpt-test", api_key: "test-key" }
+    let opts = Options.sdk()
+    opts.output = .Some(Output.choice(["ok"]))
+    let reply = Generation { text: "{}", finish: .Stop, response_id: .Some("response"), input_tokens: .Some(2) }
+    resolve_stream_output(mut reply,model,opts)?
+    let .Err(issue) = try reply.checked_output() else { fail Error.InvalidOutput }
+    assert issue.kind == .Some(.NoObjectGenerated)
+    assert json_text(issue.details,"finishReason") == "stop"
+    assert json_text(issue.details.get("response") ?? .Null,"id") == "response"
+    assert json_text(issue.details.get("response") ?? .Null,"modelId") == "gpt-test"
+    assert ((issue.details.get("usage") ?? .Null).get("inputTokens") ?? .Null).as_u64() == .Some(2)
+}

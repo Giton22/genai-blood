@@ -13,6 +13,8 @@ pub enum Event {
 
 pub service Observer {
     fn on_event(event: Event) fails { Error }
+    fn on_element(_element: std.json.Value) fails { Error } {}
+    fn on_element_error(_issue: SDKError) fails { Error } {}
     /// In SDK mode opt in to text and tool input parts with provider IDs
     /// and step starts. on_model_start/finish replace Start and Finish,
     /// on_model_part replaces text callbacks and Delta / Arguments.
@@ -103,6 +105,11 @@ pub struct Stream {
     priv pipeline: TextPipeline = TextPipeline {},
     priv extracted_reasoning: str = "",
     priv structured: bool = false,
+    priv output_progress: OutputProgress = OutputProgress {},
+    priv output_tool: Option<str> = .None,
+    priv output_index: Option<u64> = .None,
+    priv held_text: str = "",
+    priv output_from_tool: bool = false,
     priv preview: str = "",
     priv pending: Vec<PendingCall> = [],
     priv fragments: Vec<Fragment> = [],
@@ -128,7 +135,7 @@ pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Ge
 pub fn stream_text_low_memory(model: Model, messages: Vec<Message>, options: Options) -> Generation
     needs { StreamTransport, Observer } fails { Error }
 {
-    let collect = !options.tools.is_empty() || !options.output_schema.is_empty() ||
+    let collect = !options.tools.is_empty() || !options.output_schema.is_empty() || options.output.is_some() ||
         !options.transforms.is_empty() || !(options.tool_choice is .Auto)
     let ids: Set<str> = Set.new()
     let previews = InputPreviews {}
@@ -140,7 +147,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
     needs { StreamTransport, Observer } fails { Error }
 {
     let request = prepare_stream(model, messages, options)?
-    request.capture_headers = options.sdk_defaults || options.stream_retries.is_some()
+    request.capture_headers = options.sdk_defaults || options.stream_retries.is_some() || options.output.is_some()
     let retry = StreamRetries { call: RetryState.new(options.max_retries) }
     let format = wire(model.provider)?
     if Observer.cancelled() { fail .Cancelled }
@@ -182,6 +189,8 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         stream.pipeline = text_pipeline(options.transforms)?
         stream.buffer_transform = !options.transforms.is_empty() && stream.pipeline.stages.is_empty()
         stream.structured = !options.output_schema.is_empty()
+        stream.output_tool = request.output_tool.clone()
+        stream.output_progress.spec = options.output.clone()
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
         if Observer.cancelled() { fail .Cancelled }
         let missing_finish = outcome.is_ok() && stream.report_errors && stream.result.stream_error.is_none() &&
@@ -262,12 +271,21 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         }
         let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text || incomplete)?
         if stream.sdk && !incomplete { result = sdk_finish(model.provider, move result) }
+        if stream.output_from_tool && result.finish == .ToolCalls && (format == .Anthropic || result.calls.is_empty()) {
+            result.finish = .Stop
+        }
         result.sdk_warnings = request.sdk_warnings.clone()
         if stream.buffer_transform { apply_transforms(mut result, options.transforms)? }
-        if !incomplete { verify_generation(mut result, options)? }
+        if !incomplete {
+            verify_generation(mut result, options)?
+            resolve_stream_output(mut result, model, options)?
+        }
         if stream.buffer_transform && !result.text.is_empty() {
             stream.start_output()?
-            stream.output_delta(result.text.clone())?
+            if options.output.is_some() {
+                stream.result.text = result.text.clone()
+                stream.structured_delta(result.text.clone())?
+            } else { stream.output_delta(result.text.clone())? }
             stream.end_output()?
         } else if close && stream.pipeline.stages.is_empty() { stream.close_text()? }
         if incomplete {
@@ -518,8 +536,36 @@ priv fn Stream.accept_text(mut stream: Stream, move delta: str) needs { Observer
     }
 }
 
+priv fn Stream.structured_delta(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {
+    let .Some(spec) = stream.output_progress.spec else { fail .InvalidOutput }
+    let snapshot = output_snapshot(mut stream.output_progress.parser, spec, stream.result.text, delta)
+    stream.output_progress.delta.push(delta)
+    let .Some(value) = snapshot else { return }
+    let json = value.encode()
+    let key = value.as_str() ?? json.clone()
+    if stream.output_progress.last == .Some(key.clone()) { return }
+    stream.output_progress.last = .Some(move key)
+    let chunk = std.mem.take(mut stream.output_progress.delta)
+    stream.output_delta(move chunk)?
+    Observer.on_event(.Partial(move json))?
+    if spec.mode != .Array || stream.output_progress.overflow { return }
+    while stream.output_progress.emitted < value.len() {
+        let index = stream.output_progress.emitted
+        if spec.maximum.as_f64() is .Some(high) && index.to_f64() >= high {
+            stream.output_progress.overflow = true
+            return Observer.on_element_error(array_overflow(value,spec.maximum))?
+        }
+        if Observer.cancelled() { fail .Cancelled }
+        Observer.on_element(value.at(index) ?? .Null)?
+        stream.output_progress.emitted += 1
+    }
+}
+
 priv fn Stream.publish_delta(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {
     if stream.retain_text { stream.result.text.push(delta) }
+    if stream.output_progress.spec.is_some() && !stream.output_progress.done {
+        return stream.structured_delta(move delta)?
+    }
     stream.output_delta(move delta)?
     if stream.structured {
         if partial_json(stream.result.text) is .Some(json) {
@@ -604,6 +650,13 @@ priv fn Stream.output_delta(mut stream: Stream, move delta: str) needs { Observe
 }
 
 priv fn Stream.end_output(mut stream: Stream) needs { Observer } fails { Error } {
+    if stream.output_progress.spec.is_some() {
+        stream.output_progress.done = true
+        if !stream.output_progress.delta.is_empty() {
+            let tail = std.mem.take(mut stream.output_progress.delta)
+            stream.output_delta(move tail)?
+        }
+    }
     if !stream.parts { return Observer.on_text_end()? }
     stream.emit_part(text_edge(stream, "text-end"))?
 }
@@ -646,7 +699,7 @@ priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error }
 }
 
 priv fn queue_part(mut stream: Stream, move part: DeferredPart) {
-    if stream.replayable && (!stream.pending.is_empty() || !stream.google.active.is_empty()) { stream.deferred.push(move part) }
+    if stream.replayable && (!stream.pending.is_empty() || pending_google_input(stream.google)) { stream.deferred.push(move part) }
     else { stream.ready.push(move part) }
 }
 

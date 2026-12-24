@@ -1,0 +1,94 @@
+namespace genai
+
+// Every step and retry starts with a fresh parser. Only the first text
+// block supplies partial output, while all text remains in the generation.
+priv struct OutputProgress {
+    spec: Option<Output> = .None,
+    done: bool = false,
+    delta: str = "",
+    last: Option<str> = .None,
+    parser: ArrayPrefix = ArrayPrefix {},
+    emitted: u64 = 0,
+    overflow: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum ArrayPhase { Prefix, Items, Closing, Done, Fallback }
+
+priv struct ArrayPrefix {
+    phase: ArrayPhase = .Prefix,
+    prefix: str = "",
+    token: str = "",
+    depth: u64 = 0,
+    quoted: bool = false,
+    escaped: bool = false,
+    comma: bool = false,
+    pending: Option<std.json.Value> = .None,
+    values: Vec<std.json.Value> = [],
+    published: Option<u64> = .None,
+}
+
+priv fn ArrayPrefix.commit(mut parser: ArrayPrefix) {
+    if std.mem.take(mut parser.pending) is .Some(value) { parser.values.push(value.clone()) }
+}
+
+// Once delimited, a valid element remains pending until the next starts
+// or the outer object closes. Only a nonstandard envelope needs reparsing.
+priv fn ArrayPrefix.scan(mut parser: ArrayPrefix, spec: Output, delta: str) -> bool {
+    for c in delta.chars() {
+        if parser.phase == .Prefix {
+            if !whitespace(c) { parser.prefix.push(std.text.from_scalar(c)) }
+            if c == '[' {
+                if parser.prefix != r#"{"elements":["# { return false }
+                parser.phase = .Items
+            } else if parser.prefix.len() > 256 { return false }
+            continue
+        }
+        if parser.phase == .Closing || parser.phase == .Done {
+            if whitespace(c) { continue }
+            if parser.phase != .Closing || c != '}' { return false }
+            parser.commit()
+            parser.phase = .Done
+            continue
+        }
+        if !parser.quoted && parser.depth == 0 && (c == ',' || c == ']') {
+            if !parser.token.is_empty() {
+                let .Ok(value) = try parse_json(parser.token) else { return false }
+                parser.pending = (try validate_item(spec,value)).ok()
+                parser.token = ""
+            } else if c == ',' || parser.comma { return false }
+            parser.comma = c == ','
+            if c == ']' { parser.phase = .Closing }
+            continue
+        }
+        if parser.token.is_empty() {
+            if whitespace(c) { continue }
+            parser.commit()
+            parser.comma = false
+        }
+        parser.token.push(std.text.from_scalar(c))
+        if parser.quoted {
+            if parser.escaped { parser.escaped = false }
+            else if c == 92 { parser.escaped = true }
+            else if c == '"' { parser.quoted = false }
+        } else if c == '"' { parser.quoted = true }
+        else if c == '[' || c == '{' { parser.depth += 1 }
+        else if c == ']' || c == '}' {
+            if parser.depth == 0 { return false }
+            parser.depth -= 1
+        }
+    }
+    true
+}
+
+priv fn output_snapshot(mut parser: ArrayPrefix, spec: Output, text: str, delta: str) -> Option<std.json.Value> {
+    if spec.mode == .Array && parser.phase != .Fallback {
+        if parser.scan(spec,delta) {
+            if parser.phase == .Prefix || parser.published == .Some(parser.values.len()) { return .None }
+            parser.published = .Some(parser.values.len())
+            return .Some(.List(parser.values.clone().items))
+        }
+        parser.phase = .Fallback
+    }
+    spec.parse_partial(text)
+}

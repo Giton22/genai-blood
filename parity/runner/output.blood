@@ -34,3 +34,84 @@ priv fn test_output(input: std.json.Value) -> str {
     }
     out.finish().encode()
 }
+
+priv fn output_model(input: std.json.Value) -> genai.Model {
+    let provider: genai.Provider = match (input.get("key") ?? .Null).as_str() ?? "" {
+        "chat" => .OpenAI,
+        "responses" => .Responses,
+        "google" => .Gemini,
+        "anthropic" => .Anthropic,
+        _ => .Compatible("https://example.com/v1"),
+    }
+    genai.Model { provider, id: (input.get("id") ?? .Null).as_str() ?? "", api_key: "fixture" }
+}
+
+priv fn output_options(input: std.json.Value) -> genai.Options fails { genai.Error } {
+    let opts = genai.Options.sdk()
+    opts.output = .Some(output_fixture(input) catch { _ => fail .InvalidInput("output") })
+    opts.compatible_structured_outputs = fixture_flag(input,"supports")
+    opts.strict_json_schema = !fixture_flag(input,"relaxed")
+    opts.compatible_name = "demo"
+    if fixture_flag(input,"tool") {
+        opts.tools = [genai.Tool { name: "work", schema: r#"{"type":"object"}"# }]
+    }
+    if fixture_flag(input,"collision") {
+        for name in ["json","json_1"] { opts.tools.push(genai.Tool { name: name.clone(), schema: r#"{"type":"object"}"# }) }
+    }
+    opts.tool_choice = match (input.get("choice") ?? .Null).as_str() ?? "" {
+        "none" => .None, "required" => .Required, "named" => .Named("work"), _ => .Auto,
+    }
+    opts
+}
+
+priv fn test_output_wire(input: std.json.Value) -> str fails { genai.Error } {
+    let model = output_model(input)
+    let options = output_options(input)?
+    let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "hello" }]
+    let req = if fixture_flag(input,"stream") { genai.prepare_stream(model,messages,options)? }
+        else { genai.prepare(model,messages,options)? }
+    let out = std.json.object()
+    out.push("body",std.json.Value.parse(req.body) catch { _ => fail .InvalidOutput })
+    let prefix = "anthropic-beta: "
+    for header in req.headers {
+        if header.starts_with(prefix) { out.push("beta",.Str(header[prefix.len()..header.len()].clone())) }
+    }
+    out.finish().encode()
+}
+
+priv layer OutputTape(move reply: str): genai.Transport {
+    fn post(_request: genai.Request) -> genai.Response { genai.Response { status: 200, body: reply.clone() } }
+}
+
+priv fn output_summary(result: genai.Generation) -> std.json.Value {
+    let out = std.json.object()
+    out.push("text",.Str(result.text.clone()))
+    out.push("finish",.Str(result.finish_reason_label()))
+    out.push("calls",.List(result.calls.map { call => std.json.Value.Str(call.name.clone()) }.items))
+    if result.finish_reason_label() != "tool-calls" {
+        let value = result.checked_output() catch { issue => return issue.json() }
+        out.push("value",value)
+    }
+    out.finish()
+}
+
+priv fn test_output_result(input: std.json.Value) -> str fails { genai.Error } {
+    let model = output_model(input)
+    let options = output_options(input)?
+    let reply = input.get("reply") ?? .Null
+    provide { OutputTape(reply.encode()) } {
+        let result = genai.generate_text_checked(model,"hello",options) catch {
+            genai.SDKError { name, message, details, .. } => {
+                let err = std.json.object()
+                err.push("error",.Str(name.clone()))
+                err.push("message",.Str(message.clone()))
+                for key in ["text","finishReason","cause"] {
+                    if details.get_view(key) is .Some(value) { err.push(key,value) }
+                }
+                return err.finish().encode()
+            },
+            _ => ?,
+        }
+        output_summary(result).encode()
+    }
+}

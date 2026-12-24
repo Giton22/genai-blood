@@ -1,0 +1,79 @@
+namespace genai
+
+// Preserve the client's original schema for decoding. The two providers
+// support different subsets of JSON Schema on the wire.
+priv fn anthropic_constraints(schema: std.json.Value, mut result: std.json.Value) {
+    let details: Vec<str> = []
+    let names: Vec<str> = ["minimum","maximum","exclusiveMinimum","exclusiveMaximum","multipleOf","minLength",
+        "maxLength","pattern","minItems","maxItems","uniqueItems","minProperties","maxProperties","not"]
+    let labels: Vec<str> = ["minimum","maximum","exclusive minimum","exclusive maximum","multiple of","min length",
+        "max length","pattern","min items","max items","unique items","min properties","max properties","not"]
+    for i in 0..names.len() {
+        let .Some(value) = schema.get_view(names[i]) else { continue }
+        if value.is_null() || value.as_bool() == .Some(false) { continue }
+        let text = value.as_str() ?? value.encode()
+        details.push("${labels[i]}: $text")
+    }
+    if (schema.get("format") ?? .Null).as_str() is .Some(format) {
+        let supported: Vec<str> = ["date-time","time","date","duration","email","hostname","uri","ipv4","ipv6","uuid"]
+        if supported.contains(format) { result = with_field(result,"format",.Str(format.clone())) }
+        else { details.push("format: $format") }
+    }
+    if !details.is_empty() {
+        let prefix = ""
+        if (result.get("description") ?? .Null).as_str() is .Some(description) { prefix = "$description\n" }
+        result = with_field(result,"description",.Str("$prefix${std.text.join(details, "; ")}."))
+    }
+}
+
+priv fn provider_output_schema(schema: std.json.Value, anthropic: bool, depth: u64 = 0)
+    -> std.json.Value fails { Error }
+{
+    if depth > 64 { fail .InvalidInput("output schema depth") }
+    if schema is .List(items) {
+        let mapped: Vec<std.json.Value> = []
+        for i in 0..items.len() { mapped.push(provider_output_schema(items[i],anthropic,depth+1)?) }
+        return .List(mapped.items)
+    }
+    if !schema.is_object() { return schema.clone() }
+    let result = without_fields(schema,["const"])
+    let maps: Vec<str> = [r#"$defs"#,"properties"]
+    let children: Vec<str> = ["items","anyOf","oneOf","additionalProperties"]
+    if anthropic {
+        maps.push("definitions")
+        if !(schema.get(r#"$ref"#) ?? .Null).is_null() {
+            result = project_fields(schema,[r#"$ref"#])
+            maps = [r#"$defs"#,"definitions"]
+            children = []
+        } else {
+            result = project_fields(schema,[r#"$schema"#,r#"$id"#,"title","description","default","const","enum","type"])
+            if json_text(schema,"type") == "object" || schema.get_view("properties").is_some() {
+                result = with_field(result,"additionalProperties",.Bool(false))
+                copy_json_field(mut result,schema,"required")
+            }
+            children = ["items","allOf",if schema.get_view("anyOf").is_some() { "anyOf" } else { "oneOf" }]
+            anthropic_constraints(schema,mut result)
+        }
+    } else if (try schema.get("const")) is .Ok(value) {
+        let choices: Vec<std.json.Value> = [value.clone()]
+        result = with_field(result,"enum",.List(choices.items))
+    }
+    for key in maps {
+        if schema.get_view(key) is .Some(entries) {
+            if entries is .Object { keys, values } {
+                let fields = std.json.object()
+                for i in 0..keys.len() {
+                    fields.push(keys[i],provider_output_schema(values[i],anthropic,depth+1)?)
+                }
+                result = with_field(result,key,fields.finish())
+            }
+        }
+    }
+    for key in children {
+        if schema.get_view(key) is .Some(child) {
+            let name = if anthropic && key == "oneOf" { "anyOf" } else { key.clone() }
+            result = with_field(result,name,provider_output_schema(child,anthropic,depth+1)?)
+        }
+    }
+    result
+}
