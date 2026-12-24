@@ -1,0 +1,82 @@
+namespace genai
+
+/// A signature binds one approval request to a specific call and its input.
+/// The host must still obtain a decision and enforce its own approval policy.
+pub struct ToolApproval {
+    pub id: str,
+    pub call_id: str,
+    pub signature: Option<str> = .None,
+}
+
+priv fn approval_error(approval: ToolApproval, reason: str) -> SDKError {
+    let details = std.json.object()
+    details.push("approvalId", .Str(approval.id.clone()))
+    details.push("toolCallId", .Str(approval.call_id.clone()))
+    if reason == "missing call" {
+        return SDKError { name: "AI_ToolCallNotFoundForApprovalError", details: details.finish(),
+            message: "Tool call \"${approval.call_id}\" not found for approval request \"${approval.id}\"." }
+    }
+    SDKError { name: "AI_InvalidToolApprovalSignatureError", details: details.finish(),
+        message: "Tool approval signature verification failed for approval \"${approval.id}\" (tool call \"${approval.call_id}\"): $reason" }
+}
+
+priv fn input_digest(call: ToolCall) -> str fails { Error } {
+    let value = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidTool(call.name.clone()) }
+    if !safe_payload(value) { fail .InvalidTool(call.name.clone()) }
+    let bytes = std.bytes.of_str(canonical_json(value))
+    std.enc.base64_str(std.crypto.sha256(bytes.view_of()), .UrlNoPad)
+}
+
+priv fn approval_mac(secret: [u8], id: str, call: ToolCall, digest: str) -> [u8;32] {
+    let payload: Vec<str> = ["ai-sdk-tool-approval-v1", id.clone(), call.id.clone(), call.name.clone(), digest.clone()]
+    std.crypto.hmac_sha256(secret, std.bytes.of_str(std.json.encode(payload)).view_of())
+}
+
+pub fn sign_tool_approval(secret: [u8], id: str, call: ToolCall) -> ToolApproval fails { Error } {
+    if secret.len == 0 { fail .InvalidInput("approval secret") }
+    let signature = std.enc.base64_str(approval_mac(secret, id, call, input_digest(call)?), .UrlNoPad)
+    ToolApproval { id: id.clone(), call_id: call.id.clone(), signature: .Some(signature) }
+}
+
+pub fn ToolApproval.verify(approval: ToolApproval, secret: [u8], calls: Vec<ToolCall>) -> ToolCall fails { SDKError } {
+    let matched: Option<ToolCall> = .None
+    for call in calls {
+        if call.id != approval.call_id { continue }
+        if matched.is_some() { fail approval_error(approval, "duplicate call") }
+        matched = .Some(call.clone())
+    }
+    let .Some(call) = matched else { fail approval_error(approval, "missing call") }
+    let .Some(signature) = approval.signature else { fail approval_error(approval, "missing signature") }
+    let invalid = approval_error(approval, "invalid signature")
+    if secret.len == 0 { fail invalid }
+    let bytes = decode_base64(signature.replace("-","+").replace("_","/")) catch { _ => fail invalid }
+    let digest = input_digest(call) catch { _ => fail invalid }
+    let expected = approval_mac(secret, approval.id, call, digest)
+    if std.crypto.ct_eq(expected, bytes.view_of()) { return call.clone() }
+    if !approval.id.contains("\n") && !call.id.contains("\n") && !call.name.contains("\n") {
+        let payload = std.bytes.of_str("${approval.id}\n${call.id}\n${call.name}\n$digest")
+        let legacy = std.crypto.hmac_sha256(secret, payload.view_of())
+        if std.crypto.ct_eq(legacy, bytes.view_of()) { return call.clone() }
+    }
+    fail invalid
+}
+
+pub fn ToolSession.run_signed(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>,
+    approvals: Vec<ToolApproval>, secret: [u8]) -> Vec<ToolResult> needs { Tools } fails { Error, SDKError }
+{
+    let verified: Vec<ToolCall> = []
+    for approval in approvals {
+        let call = approval.verify(secret, calls)?
+        let valid = false
+        for tool in tools {
+            if tool.name == call.name {
+                valid = (try validate_json(tool.schema, call.arguments)).is_ok()
+                break
+            }
+        }
+        // Never allow a repair to substitute new arguments after verification.
+        if !valid { fail .InvalidTool(call.name.clone()) }
+        verified.push(move call)
+    }
+    session.run(tools, verified)?
+}

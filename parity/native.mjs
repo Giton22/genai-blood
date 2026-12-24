@@ -372,3 +372,4 @@ await (await import('./chat-http.mjs')).testChatState(compareAsync,()=>
     .filter(line=>line.startsWith('data: {')).map(line=>JSON.parse(line.slice(6))));
 await (await import('./answers.mjs')).testAnswers(compareAsync);
 await (await import('./inputs.mjs')).testInputs(compareAsync);
+await (await import('./approval.mjs')).testApprovals(compareAsync);
