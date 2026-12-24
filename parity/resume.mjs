@@ -12,8 +12,12 @@ export async function testResume(compareAsync) {
   const text={type:'text-start',id};
   const start={type:'tool-input-start',toolCallId,toolName:'run'};
   const result={type:'tool-output-available',toolCallId,output:1};
-  const running={toolCallId,output:1};
+  const running={type:'tool-result',toolCallId,toolName:'run',output:{type:'text',value:'running'}};
   const cases=[
+    [text,{type:'text-end',id,citations:[{source:{type:'source',sourceType:'url',id:'s',url:'https://example.invalid'}}]}],
+    [input,{type:'tool-approval-request',toolCallId,approvalId:'approval',reason:'why',approvalDescriptor:{ok:false},
+      inputSchemaInput:null,signature:'signed',isAutomatic:true},
+      {type:'tool-approval-response',approvalId:'approval',approved:true,reason:'yes',providerExecuted:true},result],
     [step,reset],[step,input,step,{...done,runningToolResults:[running],lateToolCallIds:['next']}],
     [step,input,{...done,runningToolResults:[running]},{...done,runningToolResults:[running]}],
     [step,input,done,result],[{type:'error',errorText:'oops'},text],

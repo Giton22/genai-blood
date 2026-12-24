@@ -381,3 +381,4 @@ await (await import('./mock-contracts.mjs')).testMocks(compareAsync,mockCases);
 await (await import('./responses.mjs')).testResponses(compareAsync);
 await (await import('./partial.mjs')).testPrefixes(compare);
 await (await import('./resume.mjs')).testResume(compareAsync);
+await (await import('./chunks.mjs')).testChunks(compareAsync);

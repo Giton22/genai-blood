@@ -110,9 +110,63 @@ pub fn validate_ui_messages(messages: std.json.Value) -> bool {
     true
 }
 
+priv fn nested_metadata(value: std.json.Value, key: str) -> bool {
+    let .Some(metadata) = value.get_view(key) else { return true }
+    let .Object { values, .. } = metadata else { return false }
+    for i in 0..values.len() { if !values[i].is_object() { return false } }
+    true
+}
+
+priv fn valid_citations(value: std.json.Value) -> bool {
+    let .Some(citations) = value.get_view("citations") else { return true }
+    if !citations.is_array() { return false }
+    for i in 0..citations.len() {
+        let .Some(citation) = citations.at_view(i) else { return false }
+        let .Some(source) = citation.get_view("source") else { return false }
+        if json_text(source,"type") != "source" || !string_fields(source,["id"]) ||
+            !nested_metadata(source,"providerMetadata") || !optional_string(citation,"citedText") { return false }
+        match json_text(source,"sourceType") {
+            "url" => if !string_fields(source,["url"]) || !optional_string(source,"title") { return false },
+            "document" => if !string_fields(source,["mediaType","title"]) || !optional_string(source,"filename") { return false },
+            _ => return false,
+        }
+        for field in ["startIndex","endIndex"] {
+            if citation.get_view(field) is .Some(index) {
+                let .Some(n) = index.as_u64() else { return false }
+                if n > 9007199254740991 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn valid_ui_step(value: std.json.Value) -> bool {
+    if value.get_view("runningToolResults") is .Some(results) {
+        if !results.is_array() { return false }
+        for i in 0..results.len() {
+            let .Some(result) = results.at_view(i) else { return false }
+            if json_text(result,"type") != "tool-result" || !string_fields(result,["toolCallId","toolName"]) ||
+                !nested_metadata(result,"providerOptions") { return false }
+            let .Some(output) = result.get_view("output") else { return false }
+            if json_text(output,"type") != "text" || !string_fields(output,["value"]) { return false }
+        }
+    }
+    if value.get_view("lateToolCallIds") is .Some(ids) {
+        if !ids.is_array() { return false }
+        for i in 0..ids.len() { if !(ids.at(i) ?? .Null).is_str() { return false } }
+    }
+    true
+}
+
+priv fn valid_encoding(value: std.json.Value) -> bool {
+    if value.get_view("inputEncoding").is_none() { return true }
+    let encoding = json_text(value,"inputEncoding")
+    encoding == "text" || encoding == "json"
+}
+
 pub fn validate_ui_chunk(value: std.json.Value) -> bool {
-    if !valid_ui_fields(value) { return false }
     let kind = json_text(value, "type")
+    let metadata = nested_metadata(value, "providerMetadata")
     match kind {
         "start" => optional_string(value, "messageId"),
         "finish" => {
@@ -124,17 +178,40 @@ pub fn validate_ui_chunk(value: std.json.Value) -> bool {
         },
         "abort" => optional_string(value, "reason"),
         "error" => string_fields(value, ["errorText"]),
-        "start-step" | "finish-step" | "reset-step" | "message-metadata" => true,
-        "reasoning-start" | "text-start" | "reasoning-end" | "text-end" => string_fields(value, ["id"]),
-        "reasoning-delta" | "text-delta" => string_fields(value, ["id", "delta"]),
-        "tool-input-start" | "tool-input-available" => string_fields(value, ["toolCallId", "toolName"]),
-        "tool-input-error" => string_fields(value, ["toolCallId", "toolName", "errorText"]),
-        "tool-input-delta" => string_fields(value, ["toolCallId", "inputTextDelta"]),
-        "tool-approval-request" => string_fields(value, ["toolCallId", "approvalId"]),
-        "tool-approval-response" => string_fields(value, ["approvalId"]) && (value.get("approved") ?? .Null).is_bool(),
-        "tool-output-error" => string_fields(value, ["toolCallId", "errorText"]),
-        "tool-output-available" | "tool-output-denied" => string_fields(value, ["toolCallId"]),
-        _ => ui_shared_part(value, kind),
+        "finish-step" => valid_ui_step(value),
+        "start-step" | "reset-step" | "message-metadata" => true,
+        "text-end" => metadata && string_fields(value, ["id"]) && valid_citations(value),
+        "reasoning-start" | "text-start" | "reasoning-end" => metadata && string_fields(value, ["id"]),
+        "reasoning-delta" | "text-delta" => metadata && string_fields(value, ["id","delta"]),
+        "tool-input-delta" => string_fields(value, ["toolCallId","inputTextDelta"]),
+        "tool-approval-request" => string_fields(value, ["toolCallId","approvalId"]) &&
+            optional_string(value,"reason") && optional_bool(value,"isAutomatic") && optional_string(value,"signature"),
+        "tool-approval-response" => metadata && string_fields(value, ["approvalId"]) && (value.get("approved") ?? .Null).is_bool() &&
+            optional_string(value,"reason") && optional_bool(value,"providerExecuted"),
+        "tool-output-denied" => string_fields(value, ["toolCallId"]),
+        "tool-input-start" | "tool-input-available" | "tool-input-error" | "tool-output-available" | "tool-output-error" => {
+            if !metadata || !string_fields(value,["toolCallId"]) || !optional_bool(value,"providerExecuted") ||
+                !optional_bool(value,"dynamic") { return false }
+            if value.get_view("toolMetadata") is .Some(tool) { if !tool.is_object() { return false } }
+            if kind.starts_with("tool-input-") && (!string_fields(value,["toolName"]) || !optional_string(value,"title")) { return false }
+            if kind.ends_with("-error") && !string_fields(value,["errorText"]) { return false }
+            if kind == "tool-input-start" { return valid_encoding(value) }
+            kind != "tool-output-available" || optional_bool(value,"preliminary")
+        },
+        "file" => metadata && string_fields(value,["url","mediaType"]) && optional_string(value,"filename"),
+        "reasoning-file" => metadata && string_fields(value,["url","mediaType"]),
+        "steering-message" => {
+            if !ui_shared_part(value,kind) { return false }
+            let parts = value.get("parts") ?? .Null
+            for i in 0..parts.len() {
+                if !nested_metadata(parts.at(i) ?? .Null,"providerMetadata") { return false }
+            }
+            true
+        },
+        _ => {
+            if kind.starts_with("data-") { return optional_string(value,"id") && optional_bool(value,"transient") }
+            metadata && ui_shared_part(value,kind)
+        },
     }
 }
 
