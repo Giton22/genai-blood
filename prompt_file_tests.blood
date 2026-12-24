@@ -22,3 +22,54 @@ test "provider references are resolved locally and unrelated provider IDs are ab
     assert req.body.contains("doc-1") && !req.body.contains("other-provider")
     assert req.headers.contains("anthropic-beta: files-api-2025-04-14")
 }
+
+priv layer PromptTestHost: DownloadHost {
+    fn fetch(url: str, mut buffer: DownloadBuffer) fails { SDKError } {
+        assert url == "https://cdn.example.com/doc.pdf"
+        buffer.start(200,"OK",.Some("application/pdf"),.Some(5))?
+        let data: Vec<u8> = [37,80,68,70,45]
+        buffer.write(data.view_of())?
+    }
+}
+
+test "prompt downloads inline a PDF for Chat and leave supported Responses URLs alone" {
+    let source = std.json.Value.parse(r#"{"prompt":[{"role":"user","content":[{"type":"file","mediaType":"application/pdf","data":"https://cdn.example.com/doc.pdf"}]}]}"#)?
+    let chat = Model { provider: .OpenAI, id:"gpt-4.1-mini", api_key:"test" }
+    let responses = Model { provider: .Responses, id:"gpt-4.1-mini", api_key:"test" }
+    provide { PromptTestHost } {
+        let options = Options.sdk()
+        let resolver = Download { max_bytes:5 }
+        options.prompt_assets = .Some(resolver.prompt_assets(chat,source)?)
+        let history = prepare_prompt(chat,source,move options)?
+        assert history.options.prompt_assets.is_none()
+        let req = prepare(chat,history.messages,history.options)?
+        assert req.body.contains("JVBERi0=") && !req.body.contains("cdn.example.com")
+        let remote = Options.sdk()
+        let skip = Download { max_bytes:0 }
+        remote.prompt_assets = .Some(skip.prompt_assets(responses,source)?)
+        let next = prepare_prompt(responses,source,move remote)?
+        let stream = prepare_stream(responses,next.messages,next.options)?
+        assert stream.body.contains("https://cdn.example.com/doc.pdf") && !stream.body.contains("JVBERi0=")
+    }
+}
+
+test "a custom prompt resolver must return one slot per URL and the last actual download wins" {
+    let source = std.json.Value.parse(r#"{"messages":[{"role":"user","content":[{"type":"file","mediaType":"text/plain","data":"https://cdn.example.com/x"},{"type":"file","mediaType":"text/plain","data":"https://cdn.example.com/x"},{"type":"file","mediaType":"text/plain","data":"https://cdn.example.com/x"}]}]}"#)?
+    let model = Model { provider: .Gemini, id:"gemini-2.5-flash", api_key:"test" }
+    let plan = model.prompt_downloads(source)?
+    assert plan.len() == 3 && plan[0].supported_by_model
+    assert (try PromptAssets.from_results(plan,[.None])).is_err()
+    let files = PromptAssets.from_results(plan,[.Some(Downloaded { data:[65] }),.Some(Downloaded { data:[66] }),.None])?
+    let prompt = standardize_prompt(source,false)?
+    let messages = prompt.language_model_messages(.Some(files))?
+    let content = messages[0].get("content") ?? .Null
+    assert content.len() == 3
+    for i in 0..content.len() { assert json_text((content.at(i) ?? .Null).get("data") ?? .Null,"data") == "Qg==" }
+}
+
+test "prompt URLs with embedded credentials cannot enter the download plan" {
+    let source = std.json.Value.parse(r#"{"messages":[{"role":"user","content":[{"type":"file","mediaType":"application/pdf","data":"https://user:pass@cdn.example.com/x"}]}]}"#)?
+    let model = Model { provider: .OpenAI, id:"gpt-4.1-mini", api_key:"test" }
+    let plan: Option<Vec<DownloadRequest>> = try model.prompt_downloads(source)
+    assert plan.is_none()
+}

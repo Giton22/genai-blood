@@ -21,11 +21,7 @@ priv fn prompt_file(part: std.json.Value) -> std.json.Value fails { Error, SDKEr
         let url = kind == "url" || (kind != "data" && (encoded.starts_with("https:") ||
             encoded.starts_with("http:") || encoded.starts_with("data:")))
         if !url && encoded.is_empty() { fail SDKError.invalid_data_content(raw) }
-        if url && !encoded.starts_with("data:") {
-            if !(encoded.starts_with("https://") || encoded.starts_with("http://")) ||
-                encoded.split("/")[2].is_empty() || encoded.split("/")[2].contains("@") ||
-                encoded.contains("\\") || !is_visible(encoded) { fail SDKError.invalid_data_content(.Str(encoded)) }
-        }
+        if url && !encoded.starts_with("data:") { check_prompt_url(encoded)? }
         data = if url { compatible_block("url","url",.Str(encoded)) }
             else { compatible_block("data","data",.Str(encoded)) }
     }
@@ -44,7 +40,17 @@ priv fn system_turn(instruction: std.json.Value) -> std.json.Value fails { Error
     with_field(item,"role",.Str("system"))
 }
 
-priv fn prompt_parts(role: str, content: std.json.Value) -> Vec<std.json.Value> fails { Error, SDKError } {
+priv fn prompt_tool_content(part: std.json.Value) -> std.json.Value fails { Error } {
+    check_metadata(part)?
+    let output = part.get("output") ?? .Null
+    let .List(items) = output.get("value") ?? .Null else { fail .InvalidOutput }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..items.len() { parts.push(checked_content_part(items.get(i))?) }
+    let base = schema_fields(part,["toolCallId","toolName"],[])?
+    with_field(base,"output",result_value("content",.List(parts.items)))
+}
+
+priv fn prompt_parts(role: str, content: std.json.Value, assets: Option<PromptAssets>) -> Vec<std.json.Value> fails { Error, SDKError } {
     let parts: Vec<std.json.Value> = []
     if content.is_str() && role != "tool" {
         return [with_field(with_field(.Null,"type",.Str("text")),"text",content)]
@@ -57,8 +63,11 @@ priv fn prompt_parts(role: str, content: std.json.Value) -> Vec<std.json.Value> 
             (role == "user" || (part.get("providerOptions") ?? .Null).is_null()) { continue }
         if role == "assistant" && kind == "tool-approval-request" { continue }
         if role == "tool" && kind == "tool-approval-response" && !json_flag(part,"providerExecuted") { continue }
-        if role == "user" && (kind == "file" || kind == "image") { parts.push(prompt_file(part)?) }
-        else { parts.push(schema_part(role,part)?) }
+        if role == "user" && (kind == "file" || kind == "image") {
+            parts.push(resolve_prompt_file(prompt_file(part)?,assets)?)
+        } else if role != "user" && kind == "tool-result" && json_text(part.get("output") ?? .Null,"type") == "content" {
+            parts.push(prompt_tool_content(part)?)
+        } else { parts.push(schema_part(role,part)?) }
     }
     parts
 }
@@ -109,7 +118,7 @@ priv fn require_prompt_results(mut ordered: Vec<str>, pending: Map<str,u64>) fai
 }
 
 /// Local model prompt conversion. System trust is checked by standardize_prompt.
-pub fn StandardizedPrompt.language_model_messages(prompt: StandardizedPrompt) -> Vec<std.json.Value> fails { Error, SDKError } {
+pub fn StandardizedPrompt.language_model_messages(prompt: StandardizedPrompt, assets: Option<PromptAssets> = .None) -> Vec<std.json.Value> fails { Error, SDKError } {
     let target: Vec<std.json.Value> = []
     if prompt.instructions is .Some(instructions) {
         if instructions is .List(items) {
@@ -125,7 +134,7 @@ pub fn StandardizedPrompt.language_model_messages(prompt: StandardizedPrompt) ->
         if role == "user" || role == "system" { require_prompt_results(mut ordered,pending)? }
         if role == "system" { target.push(system_turn(message)?); continue }
         if role != "assistant" && role != "tool" && role != "user" { fail SDKError.invalid_message_role(role) }
-        let parts = prompt_parts(role,message.get("content") ?? .Null)?
+        let parts = prompt_parts(role,message.get("content") ?? .Null,assets)?
         for part in parts {
             let kind = json_text(part,"type")
             if role == "assistant" && kind == "tool-call" && !json_flag(part,"providerExecuted") {

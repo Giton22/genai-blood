@@ -1,0 +1,148 @@
+namespace genai
+
+// A plan is paired with its results by position. The final non-null result
+// for a URL also applies to other occurrences of that URL in the prompt.
+priv struct PromptAsset {
+    encoded: str,
+    media_type: Option<str>,
+}
+
+pub struct PromptAssets {
+    priv files: Map<str,PromptAsset>,
+}
+
+pub fn PromptAssets.from_results(requests: Vec<DownloadRequest>, results: Vec<Option<Downloaded>>)
+    -> PromptAssets fails { Error }
+{
+    if results.len() != requests.len() { fail .InvalidInput("download results") }
+    let files: Map<str,PromptAsset> = Map.new()
+    for i in 0..requests.len() {
+        let .Some(file) = results[i] else { continue }
+        files.insert(requests[i].url.clone(),PromptAsset {
+            encoded: std.enc.base64_str(file.data,.Standard), media_type: file.media_type.clone(),
+        })
+    }
+    PromptAssets { files }
+}
+
+priv fn google_video_link(url: str) -> bool {
+    let path = ""
+    let separator: u32 = '&'
+    if url.starts_with("https://youtu.be/") {
+        path = url["https://youtu.be/".len()..url.len()].clone()
+        separator = '?'
+    } else {
+        for prefix in ["https://www.youtube.com/watch?v=", "https://youtube.com/watch?v="] {
+            if url.starts_with(prefix) { path = url[prefix.len()..url.len()].clone(); break }
+        }
+    }
+    let query = false
+    let has_id = false
+    for ch in path.chars() {
+        if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+            has_id = true
+        } else if query {
+            if ch != '&' && ch != '=' && ch != '.' { return false }
+        } else if has_id && ch == separator { query = true }
+        else { return false }
+    }
+    has_id
+}
+
+priv fn google_prompt_url(id: str, url: str, media: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    if url.starts_with("https://generativelanguage.googleapis.com/v1beta/files/") || google_video_link(url) { return true }
+    let external = false
+    for segment in id.split("/") {
+        if segment.starts_with("gemini-2.0") { return false }
+        if segment.starts_with("gemini-") { external = true }
+    }
+    if !external { return false }
+    match media {
+        "text/html" | "text/css" | "text/plain" | "text/xml" | "text/csv" | "text/rtf" | "text/javascript" |
+        "application/json" | "application/pdf" | "image/bmp" | "image/jpeg" | "image/png" | "image/webp" |
+        "video/mp4" | "video/mpeg" | "video/quicktime" | "video/avi" | "video/x-flv" | "video/mpg" |
+        "video/webm" | "video/wmv" | "video/3gpp" => true,
+        _ => false,
+    }
+}
+
+/// Report the adapter's ability to accept a URL. This is separate from
+/// the application's authorization to download that URL.
+pub fn Model.supports_file_url(model: Model, url: str, media_type: str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    let media = std.text.ascii_lower_str(media_type)
+    let image = media == "image" || media.starts_with("image/")
+    match model.provider {
+        .OpenAI => image,
+        .Responses | .Anthropic => image || media == "application/pdf",
+        .Gemini => google_prompt_url(model.id,url,media),
+        _ => false,
+    }
+}
+
+priv fn note_prompt_url(mut requests: Vec<DownloadRequest>, model: Model, part: std.json.Value) fails { Error, SDKError } {
+    let kind = json_text(part,"type")
+    if kind != "file" && kind != "image" && kind != "file-url" && kind != "image-url" { return }
+    let file = if kind == "file" || kind == "image" { prompt_file(part)? }
+        else { normalized_file(part,"")? }
+    let data = file.get("data") ?? .Null
+    if json_text(data,"type") != "url" { return }
+    let url = json_text(data,"url")
+    check_prompt_url(url)?
+    let supported = model.supports_file_url(url,json_text(file,"mediaType"))
+    requests.push(DownloadRequest { url, supported_by_model: supported })
+}
+
+pub fn Model.prompt_downloads(model: Model, input: std.json.Value, allow_system_in_messages: bool = false)
+    -> Vec<DownloadRequest> fails { Error, SDKError }
+{
+    let prompt = standardize_prompt(input,allow_system_in_messages)?
+    let requests: Vec<DownloadRequest> = []
+    for message in prompt.messages {
+        let role = json_text(message,"role")
+        let .List(parts) = message.get("content") ?? .Null else { continue }
+        for i in 0..parts.len() {
+            let item = parts.get(i)
+            if role == "user" { note_prompt_url(mut requests,model,item)? }
+            else if (role == "assistant" || role == "tool") && json_text(item,"type") == "tool-result" {
+                let output = item.get("output") ?? .Null
+                if json_text(output,"type") != "content" { continue }
+                let .List(items) = output.get("value") ?? .Null else { continue }
+                for j in 0..items.len() { note_prompt_url(mut requests,model,items.get(j))? }
+            }
+        }
+    }
+    requests
+}
+
+/// Resolve unsupported URLs with the caller's DownloadHost. Credentials
+/// for the language model never enter the download service.
+pub fn Download.prompt_assets(download: Download, model: Model, input: std.json.Value,
+    allow_system_in_messages: bool = false) -> PromptAssets needs { DownloadHost } fails { Error, SDKError }
+{
+    let plan = model.prompt_downloads(input,allow_system_in_messages)?
+    PromptAssets.from_results(plan,download.many(plan)?)?
+}
+
+priv fn check_prompt_url(url: str) fails { SDKError } {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains("\\") || !is_visible(url) {
+        fail SDKError.invalid_data_content(.Str(url.clone()))
+    }
+    let authority = url.split("/")[2].split("?")[0].split("#")[0]
+    if authority.is_empty() || authority.contains("@") { fail SDKError.invalid_data_content(.Str(url.clone())) }
+}
+
+priv fn resolve_prompt_file(move file: std.json.Value, assets: Option<PromptAssets>) -> std.json.Value fails { Error, SDKError } {
+    let data = file.get("data") ?? .Null
+    if json_text(data,"type") != "url" { return move file }
+    let url = json_text(data,"url")
+    check_prompt_url(url)?
+    let .Some(available) = assets else { return move file }
+    let .Some(found) = available.files.get_view(url) else { return move file }
+    let media = json_text(file,"mediaType")
+    if !full_media(media) { media = found.media_type.clone() ?? media }
+    media = sniff_media(found.encoded,"image")? ?? media
+    file = with_field(file,"mediaType",.Str(media))
+    with_field(file,"data",compatible_block("data","data",.Str(found.encoded.clone())))
+}

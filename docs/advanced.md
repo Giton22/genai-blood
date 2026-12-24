@@ -42,6 +42,18 @@ let reply = genai.generate_text_prompt(model,input)?
 
 Files are prepared for the selected adapter. Use the original prompt when switching providers. Supported media vary by adapter. For example, OpenAI Chat accepts inline PDFs, Responses accepts PDF URLs, and Anthropic uses document blocks with optional titles, context and citations. Prompt conversion itself never fetches a URL.
 
+To inline remote files, provide a `genai.DownloadHost` that authorizes the target and each redirect. The example below runs inside that service binding and the usual `Transport` binding. The resolver fetches only URLs the selected model cannot use directly. The limit applies to each file.
+
+```blood
+let input = std.json.Value.parse(r#"{"prompt":[{"role":"user","content":[{"type":"file","mediaType":"application/pdf","data":"https://cdn.example.com/doc.pdf"}]}]}"#)?
+let resolver = genai.Download { max_bytes: 8388608 }
+let options = genai.Options.sdk()
+options.prompt_assets = .Some(resolver.prompt_assets(model,input)?)
+let reply = genai.generate_text_prompt(model,input,options)?
+```
+
+Use the same model, input and trust setting for planning and generation. For a custom resolver, call `model.prompt_downloads(input)?` and return one optional `Downloaded` per entry to `genai.PromptAssets.from_results(plan,results)?`. Entries include user files and tool result files in order, including repeated URLs. The last nonempty result for a URL applies to every occurrence. Keep assets scoped to a single prompt. Without assets the adapter receives the original URL and may reject it.
+
 ## Streaming with SDK retry defaults
 
 Pass `Options.sdk()` to `stream_text` or `stream_text_low_memory` to share one retry limit across HTTP failures and retryable provider errors before output. With the default limit, an HTTP 429 followed by a retryable Gemini error leaves one final attempt. Once the stream starts delivering text or tool input, automatic retries stop. Inspect `Generation.stream_error` before using the result. The observer receives terminal provider errors via `on_stream_error`. Cancellation and local failures can still raise `genai.Error`.
@@ -269,7 +281,7 @@ let input = std.json.Value.parse(r#"{"instructions":"Choose cat or dog","message
 let answer = genai.generate_object_prompt(model,input,genai.Output.choice(["cat","dog"]))?
 ```
 
-Build the outer input in trusted application code. For client-supplied history, copy only the messages. System messages inside history require an explicit fifth argument of `true` after the options and must precede the conversation. A flag inside the JSON cannot grant that permission. The native adapters accept [file attachments](#prompt-files) and completed local tool exchanges. They do not download remote prompt files. An incomplete tool exchange raises `AI_MissingToolResultsError` before the provider request.
+Build the outer input in trusted application code. For client-supplied history, copy only the messages. System messages inside history require an explicit fifth argument of `true` after the options and must precede the conversation. A flag inside the JSON cannot grant that permission. The native adapters accept [file attachments](#prompt-files) and completed local tool exchanges. Use an explicit `DownloadHost` to inline remote files. An incomplete tool exchange raises `AI_MissingToolResultsError` before the provider request.
 
 For streaming, provide your `Observer` layer and `genai.StreamCurl` in place of `genai.Curl`, then call `genai.stream_object(model,prompt,spec)?`. A changed snapshot produces `Event.Partial` before `Event.Delta`. For arrays, the text represents the projected list and `on_element` receives each new validated item. Fail an observer callback with `Error.Cancelled` to stop delivery. Implement `object_clock_ms()` with a monotonic millisecond clock to include `msToFirstChunk` in the step event.
 

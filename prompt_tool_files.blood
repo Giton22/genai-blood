@@ -1,0 +1,57 @@
+namespace genai
+
+// Preserve the distinction between inline base64 and downloaded Uint8Array
+// values when a provider serializes the tool result itself as a JSON string.
+priv fn serialized_file_data(value: str) -> std.json.Value fails { Error } {
+    let bytes = decode_base64(value)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0..bytes.len() { w.field_u64("$i",bytes[i].to_u64()) }
+    w.end_object()
+    std.json.Value.parse(w.finish()) catch { _ => fail .InvalidOutput }
+}
+
+priv fn downloaded_tool_file(file: std.json.Value, legacy: bool, as_bytes: bool) -> std.json.Value fails { Error } {
+    let raw = json_text(file.get("data") ?? .Null,"data")
+    let data = if as_bytes { serialized_file_data(raw)? } else { std.json.Value.Str(raw) }
+    if legacy && !as_bytes {
+        let item = compatible_block("file-data","data",data)
+        return overlay(item,project_fields(file,["filename","mediaType","providerOptions"]))
+    }
+    let item = with_field(file,"data",compatible_block("data","data",data))
+    if legacy { return project_fields(item,["type","data","filename","mediaType","providerOptions"]) }
+    project_fields(item,["type","mediaType","filename","data","providerOptions"])
+}
+
+priv fn prompt_result(provider: Provider, part: std.json.Value, config: Options) -> ToolResult fails { Error, SDKError } {
+    let result = ToolResult.from_output(prompt_call(part),part.get("output") ?? .Null)?
+    if result.kind != .Content { return result }
+    let items = result.value()?
+    let chat = provider is .OpenAI || (provider is .Compatible { .. } && !config.multipart_tool_content)
+    let id = if provider is .Compatible { .. } { config.compatible_name.clone() } else { "openai" }
+    let parts: Vec<std.json.Value> = []
+    let bytes: Map<u64,std.json.Value> = Map.new()
+    for i in 0..items.len() {
+        let item = items.at(i) ?? .Null
+        let kind = json_text(item,"type")
+        if kind == "file" || kind == "image-url" || kind == "file-url" {
+            let file = normalized_file(item,id)?
+            if json_text(file.get("data") ?? .Null,"type") == "url" {
+                let resolved = resolve_prompt_file(move file,config.prompt_assets)?
+                if json_text(resolved.get("data") ?? .Null,"type") == "data" {
+                    parts.push(downloaded_tool_file(resolved,kind != "file",false)?)
+                    if chat { bytes.insert(i,downloaded_tool_file(resolved,kind != "file",true)?) }
+                    continue
+                }
+            }
+        }
+        parts.push(move item)
+    }
+    result.json = std.json.encode(parts)
+    if !bytes.is_empty() {
+        let normalized = normalized_content(result.value()?,id)?
+        for i in bytes.keys_view() { normalized[i] = bytes.get(i) ?? .Null }
+        result.model_output = .Some(result_value("text",.Str(std.json.encode(normalized))))
+    }
+    result
+}
