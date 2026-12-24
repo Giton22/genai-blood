@@ -111,7 +111,7 @@ test "Responses buffered search errors use tool-error output and empty optional 
         json_text((content.at(1) ?? .Null).get("output") ?? .Null, "type") == "error-json"
     let outputs = responses_provider_parts(step.provider_results, step.calls)?
     assert outputs.len() == 1 && json_text(outputs[0], "type") == "tool-result"
-    let error_part = responses_stream_result_part(failed, step.calls[0], true)?
+    let error_part = responses_stream_result_part(failed, step.calls[0], true)
     assert json_text(error_part, "type") == "tool-error" &&
         json_text(error_part.get("error") ?? .Null, "status") == "in_progress"
     assert error_part.get_view("dynamic").is_none()
@@ -199,7 +199,7 @@ test "Responses streamed incomplete web searches map tool errors without dynamic
         assert step.calls.len() == 1 && step.provider_results.len() == 1
         let result = step.provider_results[0]
         assert result.is_error && json_text(result.value, "status") == "failed"
-        let outputs = responses_stream_result_part(result, step.calls[0], true)?
+        let outputs = responses_stream_result_part(result, step.calls[0], true)
         assert json_text(outputs, "type") == "tool-error" &&
             json_text(outputs.get("error") ?? .Null, "status") == "failed"
         assert outputs.get_view("dynamic").is_none()
@@ -695,5 +695,37 @@ test "agents answer unknown tools after a provider error but stop when the strea
                 assert json_text(step.tool_outputs[0], "type") == "tool-error"
             }
         }
+    }
+}
+
+test "Responses MCP calls keep the provider result and list tools adds nothing" {
+    let body = r#"{"id":"resp","status":"completed","output":[
+      {"type":"mcp_list_tools","id":"list_1","server_label":"srv","tools":[]},
+      {"type":"mcp_call","id":"mc_1","status":"completed","arguments":"","name":"foo","server_label":"srv","output":"OUT","error":null}
+    ],"usage":{"input_tokens":1,"output_tokens":1}}"#
+    let step = search_buffered(body)?
+    assert step.finish == .Stop && step.calls.len() == 1 && step.provider_results.len() == 1
+    assert step.calls[0].name == "mcp.foo" && step.calls[0].provider_executed && step.calls[0].dynamic
+    let result = step.provider_results[0]
+    assert result.id == "mc_1" && json_text(result.value, "output") == "OUT" && result.value.get_view("error").is_none()
+    let settings = result.provider_metadata.get("openai") ?? .Null
+    assert json_text(settings, "itemId") == "mc_1"
+}
+
+test "Responses MCP approval requests get distinct call IDs and stop the agent" {
+    let body = r#"{"id":"resp","created_at":1700000000,"model":"gpt-test","object":"response","status":"completed","output":[
+      {"type":"mcp_approval_request","id":"mcpr_0123456789abcdef_1","server_label":"srv","name":"foo","arguments":"{}"},
+      {"type":"mcp_approval_request","id":"mcpr_0123456789abcdef_2","server_label":"srv","name":"foo","arguments":"{}"}
+    ],"usage":{"input_tokens":3,"output_tokens":2}}"#
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { NoSearchExecution, MockTransport(Response { status:200, body }), DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = run_agent(model, history(), AgentOptions { options: Options.sdk() })?
+        assert run.steps.len() == 1 && run.pending.is_empty()
+        let requests = run.steps[0].provider_approval_requests
+        assert requests.len() == 2 && requests[0].approval_id == "mcpr_0123456789abcdef_1"
+        assert requests[0].call_id == run.steps[0].calls[0].id && requests[1].call_id == run.steps[0].calls[1].id
+        assert requests[0].call_id != requests[1].call_id && requests[0].call_id.len() == 16
+        let content = run.steps[0].response_messages[0].get("content") ?? .Null
+        assert content.len() == 4 && json_text(content.at(1) ?? .Null, "type") == "tool-approval-request"
     }
 }

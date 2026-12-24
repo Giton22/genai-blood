@@ -81,6 +81,15 @@ priv fn Stream.response_provider_start(mut stream: Stream, call: ToolCall) {
     emit_provider_part(mut stream, part.finish())
 }
 
+// Record a call that arrives complete, without any streamed input.
+priv fn Stream.provider_call(mut stream: Stream, index: u64, call: ToolCall) {
+    stream.pending.push(PendingCall { index, call: call.clone() })
+    stream.result.calls.push(call.clone())
+    stream.emitted = true
+    if stream.replayable { stream.deferred.push(.InputEnd) }
+    else { stream.ready.push(.InputEnd) }
+}
+
 priv struct ResponsesCodeCall {
     index: u64, id: str, container_id: str, active: bool = true,
 }
@@ -142,7 +151,7 @@ priv fn Stream.code_done(mut stream: Stream, index: u64, item: std.json.Value) {
     stream.input_closed = true
 }
 
-priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor, output_index: u64) needs { Observer } fails { std.json.Bad, Error } {
+priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor, output_index: u64) needs { Observer } fails { std.json.Bad } {
     let value = responses_cursor_value(item)?
     let kind = json_text(value, "type")
     if kind == "code_interpreter_call" {
@@ -155,7 +164,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
         let found_call = if call is .Some(value) { value } else {
             ToolCall { id: "", name: "", arguments: "{}" }
         }
-        let part = responses_stream_result_part(result, found_call, has_call)?
+        let part = responses_stream_result_part(result, found_call, has_call)
         stream.emitted = true
         emit_provider_part(mut stream, move part)
         stream.result.provider_results.push(result)
@@ -172,7 +181,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
         let found_call = if call is .Some(value) { value } else {
             ToolCall { id: "", name: "", arguments: "{}" }
         }
-        let part = responses_stream_result_part(result, found_call, has_call)?
+        let part = responses_stream_result_part(result, found_call, has_call)
         stream.emitted = true
         emit_provider_part(mut stream, move part)
         stream.result.provider_results.push(result)
@@ -205,6 +214,24 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
                 provider_metadata: responses_computer_client_call(value).provider_metadata })
             stream.input_closed = true
         }
+    } else if kind == "mcp_call" {
+        let call_id = json_text(value, "id")
+        let approval = value.get("approval_request_id") ?? .Null
+        if approval.as_str() is .Some(key) {
+            if stream.approval_call_ids.lookup(key) is .Some(mapped) { call_id = mapped.clone() }
+        }
+        let call = responses_mcp_call(value, call_id)
+        stream.provider_call(output_index, call)
+        let result = responses_mcp_call_result(value, call_id, stream.result.calls.len())
+        emit_provider_part(mut stream, responses_stream_result_part(result, call, true))
+        stream.result.provider_results.push(result)
+    } else if kind == "mcp_approval_request" {
+        let approval_id = responses_mcp_approval_id(value)
+        let call_id = responses_approval_call_id(stream.result, value)
+        stream.provider_call(output_index, responses_mcp_call(value, call_id))
+        stream.result.provider_approval_requests.push(ProviderApprovalRequest {
+            after_calls: stream.result.calls.len(), approval_id: approval_id.clone(), call_id: call_id.clone() })
+        stream.approval_call_ids.insert(approval_id, call_id)
     } else if kind == "web_search_call" {
         let result = responses_web_result(value, stream.result.calls.len())
         let call: Option<ToolCall> = .None
@@ -215,7 +242,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
         let found_call = if call is .Some(value) { value } else {
             ToolCall { id: "", name: "", arguments: "{}" }
         }
-        let part = responses_stream_result_part(result, found_call, has_call)?
+        let part = responses_stream_result_part(result, found_call, has_call)
         stream.emitted = true
         emit_provider_part(mut stream, move part)
         stream.result.provider_results.push(result)
@@ -231,7 +258,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
         let found_call = if call is .Some(value) { value } else {
             ToolCall { id: "", name: "", arguments: "{}" }
         }
-        let part = responses_stream_result_part(result, found_call, has_call)?
+        let part = responses_stream_result_part(result, found_call, has_call)
         stream.emitted = true
         emit_provider_part(mut stream, move part)
         stream.result.provider_results.push(result)
@@ -260,7 +287,12 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
             let item = root.field("item")?
             let item_type = item.str_or("type", "")?
             if stream.sdk {
-                stream.emitted = true
+                // An MCP item accepts the call but adds no output until it
+                // completes, so a failure before then can still be retried.
+                if item_type.starts_with("mcp_") {
+                    stream.response_released = true
+                    stream.check_early_error = false
+                } else { stream.emitted = true }
                 if item_type == "reasoning" { start_response_reasoning(mut stream, item)? }
             }
             if stream.sdk && item_type == "web_search_call" {
@@ -348,16 +380,7 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     }
                     stream.result.calls.push(response_function_call(item, fallback)?)
                     stream.input_closed = true
-                } else if item_type == "web_search_call" || item_type == "file_search_call" {
-                    let index = root.opt_u64("output_index")? ?? 0
-                    stream.response_provider_done(item, index)?
-                } else if item_type == "code_interpreter_call" {
-                    let index = root.opt_u64("output_index")? ?? 0
-                    stream.response_provider_done(item, index)?
-                } else if item_type == "image_generation_call" {
-                    let index = root.opt_u64("output_index")? ?? 0
-                    stream.response_provider_done(item, index)?
-                } else if item_type == "computer_call" {
+                } else {
                     let index = root.opt_u64("output_index")? ?? 0
                     stream.response_provider_done(item, index)?
                 }

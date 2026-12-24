@@ -15,6 +15,9 @@ const code=(fields={},options={})=>({kind:'code',fields,...options});
 const image=(fields={},options={})=>({kind:'image',fields,...options});
 const computer=(fields={},options={})=>({kind:'computer',fields,...options});
 const call=(id,name='lookup')=>({kind:'call',id,name});
+const mcpList=(fields={})=>({kind:'mcpList',fields});
+const mcpCall=(fields={})=>({kind:'mcpCall',fields});
+const mcpApproval=(fields={})=>({kind:'mcpApproval',fields});
 const webFields=(fields={})=>({type:'web_search_call',id:'ws_1',status:'completed',
   action:{type:'search',query:'blood',sources:[
     {type:'url',url:'https://example.test/a'},{type:'api',name:'x'},
@@ -34,6 +37,12 @@ const codeFields=(fields={})=>({type:'code_interpreter_call',id:'ci_1',code:'pri
 const imageFields=(fields={})=>({type:'image_generation_call',id:'ig_1',result:'FBASE64',...fields});
 const computerFields=(fields={})=>({type:'computer_call',id:'cu_1',call_id:'cc_1',status:'completed',
   action:{type:'click',button:'left',x:1,y:2},actions:null,pending_safety_checks:[],...fields});
+const mcpListFields=(fields={})=>({type:'mcp_list_tools',id:'list_1',server_label:'srv',
+  tools:[{name:'foo',description:'d',input_schema:{type:'object'},annotations:{a:1}}],...fields});
+const mcpCallFields=(fields={})=>({type:'mcp_call',id:'mc_1',status:'completed',arguments:'{"a":1}',
+  name:'foo',server_label:'srv',output:'OUT',...fields});
+const mcpApprovalFields=(fields={})=>({type:'mcp_approval_request',id:'ar_1',server_label:'srv',
+  name:'foo',arguments:'{"a":1}',approval_request_id:'req_1',...fields});
 
 function outputItem(block,index) {
   if(block.kind==='text') return {type:'message',role:'assistant',id:'msg_'+index,
@@ -47,6 +56,9 @@ function outputItem(block,index) {
   if(block.kind==='code') return codeFields(block.fields??{});
   if(block.kind==='image') return imageFields(block.fields??{});
   if(block.kind==='computer') return computerFields(block.fields??{});
+  if(block.kind==='mcpList') return mcpListFields(block.fields??{});
+  if(block.kind==='mcpCall') return mcpCallFields(block.fields??{});
+  if(block.kind==='mcpApproval') return mcpApprovalFields(block.fields??{});
   return fileFields(block.fields??{});
 }
 function response(blocks,extra={}) {
@@ -100,6 +112,17 @@ function frames(blocks,{lateAnnotations=false,complete=true,error=null,omitDone=
       const added={type:'computer_call',id:item.id,status:item.status};
       if(item.call_id!==undefined)added.call_id=item.call_id;
       output.push({type:'response.output_item.added',output_index:index,item:added});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else if(block.kind==='mcpList') {
+      output.push({type:'response.output_item.added',output_index:index,item:{type:'mcp_list_tools',id:item.id}});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else if(block.kind==='mcpCall') {
+      const added={type:'mcp_call',id:item.id,status:item.status};
+      if(item.approval_request_id!==undefined)added.approval_request_id=item.approval_request_id;
+      output.push({type:'response.output_item.added',output_index:index,item:added});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else if(block.kind==='mcpApproval') {
+      output.push({type:'response.output_item.added',output_index:index,item:{type:'mcp_approval_request',id:item.id}});
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
     } else {
       output.push({type:'response.output_item.added',output_index:index,item});
@@ -197,18 +220,46 @@ function searchRows(){
     rows.push({buffered:response(blocks,cutoff),streams:[events(frames(blocks)),events(stop(frames(blocks))),
       events(frames(blocks,{complete:false})),events([...frames(blocks,{complete:false}),failure])]});
   }
+  add([text('before'),mcpList(),text('after')]);
+  add([mcpList({id:'list_2',tools:[],error:''})]);
+  add([mcpList({id:'list_3',error:{type:'x',code:1,message:'m',extra:true}})]);
+  add([mcpCall()]);
+  add([mcpCall({id:'mc_2',output:undefined,error:'failed'})]);
+  add([mcpCall({id:'mc_3',status:'failed',arguments:'bad',output:null,
+    error:{type:'mcp',code:'E',message:'no',extra:true}})]);
+  add([mcpCall({id:'mc_4',status:'incomplete',arguments:'',output:'',error:undefined})]);
+  add([mcpCall({id:'mc_5',approval_request_id:'req_none'})]);
+  add([mcpApproval()]);
+  add([mcpApproval({id:'ar_2',approval_request_id:undefined,arguments:'{"b":2}'})]);
+  add([mcpApproval({id:'ar_3',approval_request_id:'req_3',arguments:'bad'})]);
+  add([mcpApproval(),mcpCall({id:'mc_6',approval_request_id:'req_1'})]);
+  add([mcpCall(),call('a')]);
+  add([mcpApproval(),call('a')]);
+  add([mcpList(),call('a')]);
+  add([call('a'),mcpCall({id:'mc_7'}),text('after')]);
+  add([mcpCall({id:'mc_8'}),mcpCall({id:'mc_9',name:'bar',server_label:'srv2'})]);
+  add([mcpApproval({id:'ar_4'}),mcpApproval({id:'ar_5',name:'bar',approval_request_id:'req_5'})]);
   // A stream that fails after a provider item must retry cleanly.
   const failed=[...frames([web()],{complete:false}),{type:'error',sequence_number:1,code:'server_error',message:'failed',param:null}];
   const ok=frames([text('ok')]);
   rows.push({buffered:response([text('ok')]),streams:[events(failed)]});
   rows.push({buffered:response([text('ok')]),streams:[events(frames([text('ok')],{complete:false}))]});
   rows.push({buffered:response([text('ok')]),streams:[events(frames([web(),text('ok')],{omitDone:1}))]});
+  // Cut or fail a mixed stream after every event.
+  for(const blocks of [[text('hi'),web(),file(),call('a')],[mcpList(),mcpApproval(),mcpCall(),call('a')],
+    [mcpCall(),code(),text('ok'),image()],[computer(),mcpCall({id:'mc_2',approval_request_id:'req_1'})]]){
+    const all=frames(blocks,{complete:false}),failure={type:'error',sequence_number:1,code:'server_error',message:'failed',param:null};
+    const streams=[];
+    for(let i=1;i<=all.length;i++)streams.push(events(all.slice(0,i)),events([...all.slice(0,i),failure]));
+    rows.push({buffered:response(blocks),streams});
+  }
   // Items that start but never finish, alone, before text and beside other items.
   const open=[[web()],[file()],[code()],[code({},{codeDone:false})],[web(),text('ok')],[file(),text('ok')],[text('ok'),web()],
     [code(),text('ok')],[text('ok'),code()],[code(),call('a')],[call('a'),code()],
     [image()],[image(),text('ok')],[image(),call('a')],
     [computer({id:'cu_9',call_id:null})],[computer()],[computer(),text('ok')],[text('ok'),computer()],
     [call('a'),computer()],[computer(),call('a')],[web(),code(),image(),computer()],
+    [mcpList()],[mcpCall()],[mcpApproval()],[mcpCall(),text('ok')],[mcpApproval(),text('ok')],
     [web(),file(),call('a')],[call('a'),web()],[call('a'),file(),text('ok')],
     [call('a')],[call('a'),call('b')],[text('ok'),call('a')],[call('a'),web(),call('b')]];
   for(const blocks of open)for(const [omitDone,block] of blocks.entries()){
@@ -229,6 +280,21 @@ function searchRows(){
 }
 
 function normalize(trace){
+  const generatedIds=new Map();
+  const rewrite=(value,key)=>{
+    if(Array.isArray(value))return value.map(item=>rewrite(item));
+    if(value&&typeof value==='object'){
+      const out={};
+      for(const [k,v] of Object.entries(value))out[k]=rewrite(v,k);
+      return out;
+    }
+    if(key==='toolCallId'&&typeof value==='string'&&/^[A-Za-z0-9]{16}$/.test(value)){
+      if(!generatedIds.has(value))generatedIds.set(value,'generated-call-'+generatedIds.size);
+      return generatedIds.get(value);
+    }
+    return value;
+  };
+  trace=rewrite(trace);
   const ids=new Map(),announced=[];
   for(const [kind,event] of trace.slice(1)){
     if(kind!=='sources')continue;
@@ -274,7 +340,8 @@ async function check(compare,provider,rows,second){
       second:{attempts:[okBuffered]}});
     for(const stream of streams)for(const retry of [false,true]){
       const failed=stream.body.includes('"type":"error"');
-      const attempts=retry&&failed?[stream,second]:[stream];
+      // A failure before any output is retried even without stream retries.
+      const attempts=failed?[stream,second]:[stream];
       const item={...base,first:{attempts},second:{attempts:[second]}};
       for(const rawChunks of [false,true])full.push({...item,retry,include:{rawChunks}});
       for(const sendSources of [false,true])ui.push({...item,noReplay:!retry,sendSources});

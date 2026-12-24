@@ -8,6 +8,50 @@ priv fn responses_file_call(item: std.json.Value) -> ToolCall {
     ToolCall { id: json_text(item, "id"), name: "file_search", arguments: "{}", provider_executed: true, input_streamed: false }
 }
 
+priv fn responses_mcp_value(item: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", .Str("call"))
+    out.push("serverLabel", item.get("server_label") ?? .Null)
+    out.push("name", item.get("name") ?? .Null)
+    out.push("arguments", item.get("arguments") ?? .Null)
+    let output = item.get("output") ?? .Null
+    if !output.is_null() { out.push("output", output) }
+    let error = item.get("error") ?? .Null
+    if !error.is_null() { out.push("error", error) }
+    out.finish()
+}
+
+priv fn responses_mcp_call(item: std.json.Value, call_id: str) -> ToolCall {
+    ToolCall { id: call_id.clone(), name: "mcp.${json_text(item, "name")}",
+        arguments: json_text(item, "arguments"), provider_executed: true, dynamic: true, input_streamed: false }
+}
+
+priv fn responses_mcp_call_result(item: std.json.Value, call_id: str, after_calls: u64) -> ProviderResult {
+    let detail = std.json.object()
+    detail.push("itemId", .Str(json_text(item, "id")))
+    ProviderResult { after_calls, id: call_id.clone(), name: "mcp.${json_text(item, "name")}",
+        provider_metadata: with_field(.Null, "openai", detail.finish()),
+        value: responses_mcp_value(item) }
+}
+
+priv fn responses_mcp_approval_id(item: std.json.Value) -> str {
+    (item.get("approval_request_id") ?? .Null).as_str() ?? json_text(item, "id")
+}
+
+// The provider does not name the call it wants approved, and the SDK makes up
+// a random ID. Derive one from the reply so that decoding stays repeatable.
+priv fn responses_approval_call_id(reply: Generation, item: std.json.Value) -> str {
+    call_token("${reply.response_id ?? ""}:${reply.calls.len()}:${json_text(item, "id")}")
+}
+
+priv fn responses_approval_request_part(request: ProviderApprovalRequest) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type", .Str("tool-approval-request"))
+    part.push("approvalId", .Str(request.approval_id.clone()))
+    part.push("toolCallId", .Str(request.call_id.clone()))
+    part.finish()
+}
+
 priv fn responses_code_input(code: std.json.Value, container: std.json.Value) -> str {
     let out = std.json.object()
     out.push("code", code)
@@ -427,6 +471,7 @@ priv fn responses_provider_parts(results: Vec<ProviderResult>, calls: Vec<ToolCa
         part.push("output", result.value)
         part.push("providerExecuted", .Bool(true))
         if call_dynamic { part.push("dynamic", .Bool(true)) }
+        if !result.provider_metadata.is_null() { part.push("providerMetadata", result.provider_metadata) }
         parts.push(part.finish())
     }
     parts
@@ -564,16 +609,26 @@ priv fn responses_web_wire_result(result: ProviderResult) -> Option<std.json.Val
     .Some(out.finish())
 }
 
-priv fn responses_stream_result_part(result: ProviderResult, call: ToolCall, has_call: bool) -> std.json.Value fails { Error } {
+// The input of a call that has not been checked yet.
+priv fn responses_tool_input(call: ToolCall) -> std.json.Value {
+    if call.dynamic && call.arguments.trim().is_empty() { return std.json.object().finish() }
+    match (try parse_json(call.arguments)) {
+        .Ok(value) => value,
+        .Err(_) => .Str(call.arguments.clone()),
+    }
+}
+
+priv fn responses_stream_result_part(result: ProviderResult, call: ToolCall, has_call: bool) -> std.json.Value {
     let part = std.json.object()
     if result.is_error { part.push("type", .Str("tool-error")) }
     else { part.push("type", .Str("tool-result")) }
     part.push("toolCallId", .Str(result.id.clone()))
     part.push("toolName", .Str(result.name.clone()))
-    if has_call { part.push("input", tool_input(call)?) }
+    if has_call { part.push("input", responses_tool_input(call)) }
     if result.is_error { part.push("error", result.value) }
     else { part.push("output", result.value) }
     part.push("providerExecuted", .Bool(true))
+    if !result.provider_metadata.is_null() { part.push("providerMetadata", result.provider_metadata) }
     part.finish()
 }
 
@@ -602,5 +657,3 @@ priv fn responses_provider_message_part(result: ProviderResult) -> std.json.Valu
     if !result.provider_metadata.is_null() { part.push("providerOptions", result.provider_metadata) }
     part.finish()
 }
-
-

@@ -33,6 +33,7 @@ priv fn agent_input_parts(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, foll
     needs { Observer } fails { Error }
 {
     let cursor: u64 = 0
+    let emitted_events: Set<str> = Set.new()
     for i in 0..calls.len() {
         let call = calls[i]
         if call.input_streamed { emit_agent_part(v4_boundary("tool-input-end",call.id))? }
@@ -43,6 +44,7 @@ priv fn agent_input_parts(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, foll
         }
         for event in events {
             if event.request.call_id != call.id { continue }
+            if !emitted_events.insert(event.request.id.clone()) { continue }
             let request = without_fields(event.request_chunk(),["toolCallId"])
             emit_agent_part(with_field(request,"toolCall",part))?
             if event.response_chunk() is .Some(response) {
@@ -85,7 +87,11 @@ priv fn agent_run_finish(run: AgentRun, provider: Provider) needs { Observer } f
     if run.steps.is_empty() || run.start_error.is_some() { return }
     let part = with_field(.Null,"type",.Str("finish"))
     finish_fields(mut part,run.steps[run.steps.len()-1])
-    let reason = if !run.pending.is_empty() { "approval" } else if run.stop == .Complete { "model" } else { "stop-condition" }
+    let last = run.steps[run.steps.len()-1]
+    // A provider's own approval request ends the run unless local calls failed.
+    let asked = run.stop == .Complete && !last.interrupted && !last.provider_approval_requests.is_empty() &&
+        ((last.finish is .ToolCalls | .Stop) || last.calls.all { call => call.provider_executed })
+    let reason = if asked || !run.pending.is_empty() { "approval" } else if run.stop == .Complete { "model" } else { "stop-condition" }
     part = with_field(part,"stoppedBy",.Str(reason))
     let total = run.sdk_total_usage(provider) catch { SDKError { .. } => fail .InvalidOutput, _ => ? }
     emit_agent_part(with_field(part,"totalUsage",total))?
