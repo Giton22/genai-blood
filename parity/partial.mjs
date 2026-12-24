@@ -13,6 +13,13 @@ export async function testPrefixes(compare) {
   prefixes.add(s)
   for(const extra of ['_',',','x','}','[',']','"','.',':','+','0',' ', '\\','é']) prefixes.add(s+extra)
   }}
+  for(const text of [
+    '0','-0','0.0','1e400','-1e400','1e-400','9007199254740993','123456789012345678901234567890',
+    '{"a":1,"a":2}','{"__proto__":42}','{"\\u005f_proto__":1}','{"constr\\u0075ctor":1}',
+    '{"constructor":{"prototype":1}}','{"constructor":null}','{"a":{"__proto__":{}}}',
+    '["\\uD83D\\uDE00","\\u0041\\u2603"]','\ufeff{}','[1,2] trailing','{"a":"\\u0041","b":"unterminated',
+    '['.repeat(300)+'1','['.repeat(800)+'1',
+  ]) prefixes.add(text)
   prefixes=[...prefixes]
   for(const sdk of [ai,ui]) {
     const expected=new Map();

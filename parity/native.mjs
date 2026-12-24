@@ -52,7 +52,13 @@ for (const sdk of [ai,ui]) {
     sdk.lastAssistantMessageIsCompleteWithApprovalResponses({messages}),
   ]);
   const data = [1,'1',true,false,null,{},[],[1,2],[2,1],{a:[],b:1},{b:1,a:[]},{a:[1]}];
-  compare('equal',data.flatMap(a=>data.map(b=>[a,b])),([a,b])=>sdk.isDeepEqualData(a,b));
+  const equalPairs = data.flatMap(a=>data.map(b=>[a,b]));
+  const ctorRaw = ['{"constructor":{}}','{"constructor":[]}','{"constructor":null}','{"constructor":1}',
+    '{"constructor":"x"}','{"constructor":{},"a":1}','{"constructor":null,"a":1}','{"constructor":1,"a":1}',
+    '{"constructor":{"prototype":2}}','{"a":{"constructor":{}}}','{"__proto__":1}','{"__proto__":{}}',
+    '{"0":1,"1":2,"length":2}','[1,2]','{"a":1}'];
+  for(const a of ctorRaw) for(const b of ctorRaw) equalPairs.push([JSON.parse(a),JSON.parse(b)]);
+  compare('equal',equalPairs,([a,b])=>sdk.isDeepEqualData(a,b));
 }
 
 compare('cosine',[[[],[]],[[0],[2]],[[1,2],[-1,-2]],[[1,0],[0,2]],[[1,1],[1,2]],[[1],[]]],
