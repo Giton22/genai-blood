@@ -2,6 +2,17 @@ import * as ai from 'ai';
 import * as mocks from 'ai/test';
 
 export async function testMedia(compareAsync) {
+  const logging = globalThis.AI_SDK_LOG_WARNINGS;
+  globalThis.AI_SDK_LOG_WARNINGS = false;
+  try {
+    await compareMedia(compareAsync);
+  } finally {
+    if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
+    else globalThis.AI_SDK_LOG_WARNINGS = logging;
+  }
+}
+
+async function compareMedia(compareAsync) {
   const cases = [];
   const initial = {timestamp:new Date(0).toISOString(),modelId:'mock-model-id'};
   const metadata={type:'response-metadata',modelId:'specific',headers:{test:'yes'},body:{info:true}};
