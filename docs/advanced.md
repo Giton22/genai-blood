@@ -113,6 +113,14 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 
 The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
+### Reading a live stream
+
+Bind a `StreamSource` to a request. Its `acquire` operation locks the input and registers the host's abort listener. Each `pull(index)` returns `.Chunk(value)`, `.Done` or `.Aborted`. Wake a pending read when the signal fires. The library checks `aborted()` before each pull, calls `cancel(reason)` on early exit, and calls `release()` once after successful acquisition. Remove the listener and release the lock there.
+
+Use `consume_live_stream()?` to drain a stream. Bind `StreamObserver.on_error` to receive read failures or provide `IgnoreStreamErrors`. Acquisition and handler failures propagate to the caller.
+
+Use `read_ui_message_stream(message, terminate_on_error)?` with decoded UI chunks. Both arguments are optional. Provide a `UIMessageSink` whose `publish(snapshot, index)` returns false to cancel. A previous assistant message restores the last step. By default an error chunk goes to the observer and reading continues. With termination enabled, `terminate(cause)` signals the first failure immediately, while the source can still deliver additional errors. The final result is `.Closed`, `.Cancelled` or `.Terminated(cause)`. For applications that already own the read loop, `UIReader.push_checked` accepts one chunk at a time.
+
 ### Prompt validation and typed failures
 
 Use `standardize_prompt(input)?` before converting a JSON prompt into a provider request. A string becomes a user message. A message list can come from `prompt` or `messages`. The result keeps `instructions` separate and falls back to `system` when instructions are absent. Only pass `true` as the second argument if you trust every system message in that list. Untrusted input cannot grant that permission through an `allowSystemInMessages` field. This check covers empty lists, system messages and roles. Use `validate_model_messages` for part and tool exchange checks.

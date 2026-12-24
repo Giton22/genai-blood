@@ -1,0 +1,98 @@
+namespace genai
+
+/// Returning false from publish corresponds to breaking out of the iterator.
+/// Termination signals the first output error immediately. The upstream
+/// transform can still report errors until it finishes or gets cancelled.
+pub service UIMessageSink {
+    fn publish(snapshot: std.json.Value, index: u64) -> bool fails { ErrorCause }
+    fn terminate(_cause: ErrorCause) {}
+}
+
+pub enum UIStreamEnd {
+    Closed,
+    Cancelled,
+    Terminated { cause: ErrorCause },
+}
+
+priv struct UIStreamOutput {
+    reader: UIReader,
+    terminate: bool,
+    failure: Option<ErrorCause> = .None,
+    count: u64 = 0,
+}
+
+@derive(Copy)
+priv enum UIStep { Continue, Stop, Cancel }
+
+priv fn report_ui_failure(mut output: UIStreamOutput, cause: ErrorCause)
+    needs { StreamObserver, UIMessageSink } fails { ErrorCause }
+{
+    StreamObserver.on_error(cause)?
+    if output.terminate && output.failure.is_none() {
+        output.failure = .Some(cause.clone())
+        UIMessageSink.terminate(cause)
+    }
+}
+
+priv fn publish_ui_chunk(mut output: UIStreamOutput, chunk: std.json.Value) -> UIStep
+    needs { StreamObserver, UIMessageSink, StreamSource } fails { ErrorCause }
+{
+    match (try output.reader.push_checked(chunk)) {
+        .Err(issue) => {
+            let cause = ErrorCause.Sdk(issue.clone())
+            report_ui_failure(mut output, cause)?
+            if issue.kind == .Some(.UIMessageStream) {
+                cancel_source(cause)
+                return .Stop
+            }
+        },
+        .Ok(false) => {},
+        .Ok(true) => {
+            if output.failure.is_some() {
+                // Node's Web Streams controller rejects a write after error().
+                let cause = ErrorCause.Sdk(SDKError { name: "TypeError", message: "Invalid state: Controller is already closed",
+                    details: with_field(.Null, "code", .Str("ERR_INVALID_STATE")) })
+                report_ui_failure(mut output, cause)?
+                cancel_source(cause)
+                return .Stop
+            }
+            output.count += 1
+            if !UIMessageSink.publish(output.reader.snapshot(), output.count - 1)? {
+                cancel_source(.Absent)
+                return .Cancel
+            }
+        },
+    }
+    .Continue
+}
+
+/// Read decoded UI chunks. The subscriber receives an independent snapshot
+/// on each write, including snapshots restored from a prior assistant turn.
+pub fn read_ui_message_stream(message: std.json.Value = .Null, terminate_on_error: bool = false)
+    -> UIStreamEnd needs { StreamSource, StreamObserver, UIMessageSink } fails { ErrorCause }
+{
+    let reader = UIReader.resume(message) catch {
+        _ => fail .Exception { name: "TypeError", message: "Invalid assistant message." },
+    }
+    let output = UIStreamOutput { reader: move reader, terminate: terminate_on_error }
+    StreamSource.acquire()?
+    defer StreamSource.release()
+    let index: u64 = 0
+    loop {
+        match (try next_stream_chunk(index)) {
+            .Ok(.Done) => break,
+            .Ok(.Aborted) => { cancel_source(.Absent); return .Cancelled },
+            .Err(cause) => { report_ui_failure(mut output, cause)?; break },
+            .Ok(.Chunk(chunk)) => {
+                match (try publish_ui_chunk(mut output, chunk)) {
+                    .Err(cause) => { cancel_source(cause); fail cause.clone() },
+                    .Ok(.Cancel) => return .Cancelled,
+                    .Ok(.Stop) => break,
+                    .Ok(.Continue) => index += 1,
+                }
+            },
+        }
+    }
+    if output.failure is .Some(cause) { return .Terminated(cause.clone()) }
+    .Closed
+}

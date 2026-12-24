@@ -410,3 +410,4 @@ providerErrors.testProviderErrors(compare);
 await providerErrors.testPromptChecks(compareAsync);
 const liveStreams = await import('./live-streams.mjs');
 await liveStreams.testConsumeStream(compareAsync);
+await liveStreams.testLiveUI(compareAsync);
