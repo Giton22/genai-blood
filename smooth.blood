@@ -26,6 +26,8 @@ pub struct SmoothStream {
     pub chunking: Chunking = .Word,
     priv text: str = "",
     priv id: str = "",
+    priv id_value: Option<std.json.Value> = .None,
+    priv id_key: str = "missing",
     priv kind: str = "",
     priv metadata: Option<std.json.Value> = .None,
 }
@@ -82,7 +84,8 @@ priv fn smooth_prefix(text: str, start: u64, mode: Chunking, search: Option<fn(s
 priv fn SmoothStream.delta(s: SmoothStream, text: str) -> std.json.Value {
     let item = std.json.object()
     item.push("type", .Str(s.kind.clone()))
-    item.push("id", .Str(s.id.clone()))
+    if s.id_value is .Some(raw) { item.push("id", raw) }
+    else { item.push("id", .Str(s.id.clone())) }
     item.push("text", .Str(text.clone()))
     if s.metadata is .Some(meta) { item.push("providerMetadata", meta) }
     item.finish()
@@ -101,22 +104,45 @@ priv struct SmoothBatch {
     detect: bool = false,
 }
 
-priv fn begin_smooth(mut s: SmoothStream, part: std.json.Value) -> SmoothBatch {
+priv fn smooth_type_error(message: str) -> SDKError {
+    SDKError { name: "TypeError", message: message.clone() }
+}
+
+priv fn smooth_text(part: std.json.Value) -> str fails { SDKError } {
+    let .Some(value) = part.get_view("text") else {
+        fail smooth_type_error("Cannot read properties of undefined (reading 'length')")
+    }
+    if value.is_null() {
+        fail smooth_type_error("Cannot read properties of null (reading 'length')")
+    }
+    ui_js_string(value.to_owned())
+}
+
+priv fn begin_smooth(mut s: SmoothStream, part: std.json.Value) -> SmoothBatch fails { SDKError } {
     let kind = json_text(part, "type")
     if kind == "ping" { return SmoothBatch { immediate: [part.clone()] } }
-    let text = json_text(part, "text")
+    if !(kind == "text-delta" || kind == "reasoning-delta") {
+        let out = s.flush()
+        out.push(part.clone())
+        return SmoothBatch { immediate: move out }
+    }
+    let text = smooth_text(part)?
     let meta = (try part.get("providerMetadata")).ok()
     if meta is .Some(value) { if value.is_null() { meta = .None } }
-    if !(kind == "text-delta" || kind == "reasoning-delta") || (text.is_empty() && meta.is_some()) {
+    if text.is_empty() && meta.is_some() {
         let out = s.flush()
         out.push(part.clone())
         return SmoothBatch { immediate: move out }
     }
     let id = json_text(part, "id")
+    let id_value: Option<std.json.Value> = if part.get_view("id") is .Some(raw) { .Some(raw.to_owned()) } else { .None }
+    let id_key = if id_value is .Some(raw) { "present:${raw.encode()}" } else { "missing" }
     let out: Vec<std.json.Value> = []
-    if !s.text.is_empty() && (kind != s.kind || id != s.id || s.metadata.is_some() || meta.is_some()) { out = s.flush() }
+    if !s.text.is_empty() && (kind != s.kind || id_key != s.id_key || s.metadata.is_some() || meta.is_some()) { out = s.flush() }
     s.kind = kind.clone()
     s.id = id.clone()
+    s.id_value = move id_value
+    s.id_key = move id_key
     s.metadata = move meta
     s.text.push(text)
     SmoothBatch { immediate: move out, detect: true }
@@ -140,7 +166,7 @@ priv fn retain_smooth(mut s: SmoothStream, offset: u64) {
 /// Return all available parts for hosts that control their own pacing.
 pub fn SmoothStream.push(mut s: SmoothStream, part: std.json.Value) -> Vec<std.json.Value> fails { Error } {
     if s.failure.is_some() { fail .StreamFailed }
-    let batch = begin_smooth(mut s, part)
+    let batch = begin_smooth(mut s, part) catch { _ => fail .InvalidInput("chunk") }
     if batch.detect {
         let offset: u64 = 0
         loop {
@@ -170,7 +196,7 @@ pub fn SmoothStream.emit(mut s: SmoothStream, part: std.json.Value, delay_ms: Op
 priv fn emit_smooth(mut s: SmoothStream, part: std.json.Value, delay_ms: Option<u64>)
     needs { SmoothSink, std.sys.Clock } fails { SDKError }
 {
-    let batch = begin_smooth(mut s, part)
+    let batch = begin_smooth(mut s, part)?
     for item in batch.immediate { SmoothSink.write(item)? }
     if !batch.detect { return }
     let offset: u64 = 0

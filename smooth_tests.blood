@@ -40,3 +40,44 @@ test "a rejected smooth write stops pacing and cannot replay emitted chunks" {
         assert stream.flush().is_empty()
     }
 }
+
+priv layer NoSmoothWrite: SmoothSink {
+    fn write(_part: std.json.Value) fails { SDKError } {
+        fail SDKError { name: "Error", message: "unexpected write" }
+    }
+}
+
+test "smooth stream rejects missing text and preserves raw ids and coercion" {
+    provide { std.sys.Clock.Test, NoSmoothWrite } {
+        for (text, expected) in [
+            ("missing", "Cannot read properties of undefined (reading 'length')"),
+            ("null", "Cannot read properties of null (reading 'length')"),
+        ] {
+            let stream = SmoothStream.new(.Word)
+            let part = if text == "null" {
+                std.json.Value.parse(r#"{"type":"text-delta","id":"a","text":null}"#)?
+            } else {
+                std.json.Value.parse(r#"{"type":"text-delta","id":"a"}"#)?
+            }
+            let .Err(issue) = try stream.emit(part, .None) else { assert false; return }
+            assert issue.name == "TypeError" && issue.message == expected
+        }
+    }
+    let stream = SmoothStream.new(.Word)
+    let parts = stream.push(std.json.Value.parse(r#"{"type":"text-delta","id":null,"text":"a b "}"#)?)?
+    assert parts.len() == 2
+    assert parts[0].get_view("id") is .Some(.Null)
+    assert json_text(parts[0], "text") == "a "
+    let numeric = SmoothStream.new(.Word)
+    let emitted = numeric.push(std.json.Value.parse(r#"{"type":"text-delta","id":5,"text":"a b "}"#)?)?
+    assert ((emitted[0].get("id") ?? .Null).as_u64()) == .Some(5)
+    let coerced = SmoothStream.new(.Word)
+    assert coerced.push(std.json.Value.parse(r#"{"type":"text-delta","id":"a","text":5}"#)?)?.is_empty()
+    let joined = coerced.push(std.json.Value.parse(r#"{"type":"text-delta","id":"a","text":" b "}"#)?)?
+    assert joined.len() == 2 && json_text(joined[0], "text") == "5 " && json_text(joined[1], "text") == "b "
+    let listed = SmoothStream.new(.Word)
+    let array_text = std.json.Value.parse(r#"{"type":"text-delta","id":"a","text":[1,null,["b"]]}"#)?
+    assert listed.push(array_text)?.is_empty()
+    let array_joined = listed.push(std.json.Value.parse(r#"{"type":"text-delta","id":"a","text":" tail "}"#)?)?
+    assert json_text(array_joined[0], "text") == "1,,b "
+}

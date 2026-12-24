@@ -603,10 +603,83 @@ async function testPartialGaps(compare) {
   compare('partial', inputs, text => expected.get(text));
 }
 
+async function testSmoothGaps(compareAsync) {
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+  const modes = {
+    word: 'word', line: 'line', punctuation: /[!?]/g,
+    emptyMatch: /(?:)/g, scalar: text => Array.from(text)[0],
+    empty: () => '', invalid: () => 'invalid',
+    segment: new Intl.Segmenter('ja', { granularity: 'grapheme' }),
+  };
+  async function paced({ chunks, mode, delayInMs, hideAt }) {
+    const events = ['pace'];
+    let now = 0;
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+      get visibilityState() { return now >= hideAt ? 'hidden' : 'visible'; },
+    } });
+    const chunking = modes[mode];
+    if (chunking instanceof RegExp) chunking.lastIndex = 3;
+    try {
+      const transform = ai.smoothStream({ chunking, delayInMs, _internal: {
+        async delay(ms) { await tick(); now += ms ?? 0; },
+      } })({ tools: {} });
+      for await (const part of ReadableStream.from(chunks).pipeThrough(transform)) {
+        events.push(['write', [now, part]]);
+      }
+    } catch (error) {
+      events.push(['error', { name: error.name, message: error.message }]);
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'document', previous);
+      else delete globalThis.document;
+    }
+    if (chunking instanceof RegExp) chunking.lastIndex = 3;
+    events.push(['time', now]);
+    return events;
+  }
+  const delta = (text, id = 'a', type = 'text-delta', extra = {}) => ({ type, id, text, ...extra });
+  const cases = [];
+  for (const extra of [
+    { extra: 1 }, { providerMetadata: false }, { providerMetadata: 0 },
+    { providerMetadata: '' }, { providerMetadata: [] }, { providerMetadata: { x: 1 } },
+    { providerMetadata: null },
+  ]) {
+    cases.push({ mode: 'word', delayInMs: null, chunks: [
+      delta('a b ', 'a', 'text-delta', extra),
+      { type: 'reasoning-delta', id: 'b', text: 'c d ', providerMetadata: { y: 2 } },
+    ] });
+  }
+  cases.push({ mode: 'word', delayInMs: null, chunks: [
+    delta('a '), { type: 'step-start', extra: 1 }, { type: null }, {}, delta('b '),
+  ] });
+  for (const id of [null, 5, true, { x: 1 }, ['a']]) {
+    cases.push({ mode: 'word', delayInMs: null, chunks: [{ type: 'text-delta', id, text: 'a b ' }] });
+  }
+  for (const text of [null, 5, true, {}, [], ['a', null, ['b']], '']) {
+    cases.push({ mode: 'word', delayInMs: null, chunks: [{ type: 'text-delta', id: 'a', text }] });
+    cases.push({ mode: 'word', delayInMs: null, chunks: [
+      { type: 'text-delta', id: 'a', text }, { type: 'text-delta', id: 'a', text: ' tail ' },
+    ] });
+  }
+  cases.push({ mode: 'word', delayInMs: null, chunks: [{ type: 'text-delta', id: 'a' }] });
+  cases.push({ mode: 'word', delayInMs: null, chunks: [
+    { type: 'text-delta', id: 'a', text: 'a ' },
+    { type: 'text-delta', id: 'a', text: '', providerMetadata: { x: 1 } },
+    { type: 'text-delta', id: 'a', text: 'b ' },
+  ] });
+  for (const mode of ['word', 'line', 'scalar', 'segment', 'punctuation']) {
+    cases.push({ mode, delayInMs: null, chunks: [
+      delta(' \t\n a\r\n\t b  '), delta('c!?d\n', 'b', 'reasoning-delta'), delta('e '),
+    ] });
+  }
+  await compareAsync('smooth-live', cases, paced);
+}
+
 export async function testStructuredGaps(compare, compareAsync) {
   await testOutputGaps(compareAsync);
   await testStreamObjectGaps(compareAsync);
   await testObjectGaps(compare, compareAsync);
   await testShapeGaps(compareAsync);
   await testPartialGaps(compare);
+  await testSmoothGaps(compareAsync);
 }
