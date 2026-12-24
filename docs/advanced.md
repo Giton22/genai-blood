@@ -347,6 +347,12 @@ Snapshots are provisional. A provider can fail after producing text, and final v
 
 Replace `DefaultObjectHooks` with an `ObjectHooks` layer to observe `onStart`, `onStepStart`, `onStepEnd`, `onFinish` and streaming `onError` events. Its `repair_text(text,cause)` can return replacement JSON once after a parse or validation failure. Returning `.None` preserves the failure. A repair changes the final value only, leaving previous stream events intact.
 
+Set `Options.headers` to a JSON object of extra HTTP headers for one object call. A header replaces one with the same name, and `anthropic-beta` values are merged with the betas of the request. Line breaks and values that are not strings are refused.
+
+### Single model calls
+
+`genai.stream_model_call(model,input,options)?` sends one streamed request without retries and without running tools, like the SDK's `experimental_streamLanguageModelCall`. Provide a `ModelCallHost` layer for the parts and `genai.ModelCallParts` as the observer. Tool inputs are parsed, repaired and checked. A rejected request fails, and later errors arrive as `error` parts.
+
 ### Existing schema option
 
 For local JSON Schema validation, keep using `Options.output_schema`. Specify only one of `output` and `output_schema` per request.
