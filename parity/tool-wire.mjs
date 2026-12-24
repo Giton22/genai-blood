@@ -25,7 +25,7 @@ async function capture([key,choice,description,text,output,id,strict,signature])
   if (output) messages.push({ role:'assistant', content:[...(text ? [{ type:'text', text }] : []),call] },
     { role:'tool', content:[{ type:'tool-result', toolCallId:'c',toolName:'lookup',output }] });
   try {
-    await generateText({ model:providers[key](id), messages, maxRetries:0, maxOutputTokens:1024,
+    await generateText({ model:providers[key](id), messages, experimental_download:async requests=>requests.map(()=>null), maxRetries:0, maxOutputTokens:1024,
       tools:{ lookup:tool({ description, strict, inputSchema:jsonSchema(schema) }) },
       toolChoice: choice === 'named' ? { type:'tool', toolName:'lookup' } : choice });
   } catch (error) {
@@ -51,4 +51,47 @@ export async function testToolWire(compareAsync) {
     ]) cases.push([key,choice,'Weather','Check',output,id],[key,choice,undefined,'',output,id]);
   }
   await compareAsync('tool-wire',cases,capture);
+  const reference = {google:'gs-ref',anthropic:'anthropic-ref',openai:'openai-ref',demo:'demo-ref'};
+  const file = (mediaType,data,filename,providerOptions)=>({type:'file',data,mediaType,filename,providerOptions});
+  const inline = (data='AQI=')=>({type:'data',data});
+  const image = file('image/png',inline(),'picture.png',{openai:{imageDetail:'low'},google:{mediaProcessing:'STATIC'}});
+  const pdf = file('application/pdf',inline('JVBERg=='),'a.pdf');
+  const label = {type:'text',text:'Seen 🌺'};
+  const ref = {type:'reference',reference};
+  const custom = {type:'custom',providerOptions:{anthropic:{type:'tool-reference',toolName:'run'}}};
+  const groups = [
+    [],[label],[label,{type:'text',text:'second'}],[{type:'text',text:''}],
+    [image],[pdf],[image,pdf],[label,pdf,image,label],[file('image/png',ref),file('application/pdf',ref)],
+    [file('image/jpeg',inline('iVBORw=='))],[file('application',inline('JVBERg=='))],
+    [file('audio/wav',inline()),file('video/webm',inline())],[file('text/plain',{type:'text',text:'hi'})],
+    [file('image/png',{type:'url',url:'https://example.invalid/a.png'})],
+    [file('application/pdf',{type:'url',url:'https://generativelanguage.googleapis.com/v1beta/files/f'})],
+    [custom],[custom,image,label],[{type:'custom'}],
+    [{type:'file-data',mediaType:'application/pdf',data:'AA==',filename:'legacy.pdf'}],
+    [{type:'image-data',mediaType:'image/png',data:'iVBORw=='}],
+    [{type:'image-url',url:'data:image/png;base64,iVBORw=='}],
+    [{type:'file-url',url:'https://example.invalid/a.PDF?q=1'}],
+    [{type:'image-url',url:'https://example.invalid/image.png'}],
+    [{type:'file-url',mediaType:'application/pdf',url:'https://example.invalid/a'}],
+    [{type:'file-url',url:'https://example.invalid/unknown'}],
+  ];
+  const legacy = [
+    [{type:'file-id',fileId:'fid'}],[{type:'image-file-id',fileId:'img'}],
+    [{type:'file-reference',providerReference:reference}],[{type:'image-file-reference',providerReference:reference}],
+    [{type:'file-id',fileId:reference},{type:'image-file-id',fileId:reference}],
+  ];
+  const content = [];
+  for (const [key,id] of Object.entries(ids)) for (const choice of ['auto','named']) {
+    // Gemini 3 requires a full MIME subtype on file references.
+    for (const value of key==='google3' ? groups : [...groups,...legacy]) {
+      content.push([key,choice,'Weather','Check',{type:'content',value},id]);
+    }
+  }
+  const logging = globalThis.AI_SDK_LOG_WARNINGS;
+  globalThis.AI_SDK_LOG_WARNINGS = false;
+  try { await compareAsync('tool-wire',content,capture); }
+  finally {
+    if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
+    else globalThis.AI_SDK_LOG_WARNINGS = logging;
+  }
 }

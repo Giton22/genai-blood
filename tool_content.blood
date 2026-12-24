@@ -1,0 +1,84 @@
+namespace genai
+
+// Convert both older tool result forms and current file parts to the
+// language-model file representation. URLs are host-resolved references.
+priv fn checked_content_part(part: std.json.Value) -> std.json.Value fails { Error } {
+    let data = part.get("data") ?? .Null
+    if json_text(part, "type") == "file" && json_text(data, "type") == "url" {
+        check_metadata(part)?
+        if !string_fields(data, ["url"]) { fail .InvalidOutput }
+        let base = schema_fields(part, ["mediaType"], ["filename"])?
+        return with_field(base, "data", project_fields(data, ["type","url","originalUrl"]))
+    }
+    result_content(part)?
+}
+
+priv fn check_tool_content(value: std.json.Value) fails { Error } {
+    let .List(items) = value else { fail .InvalidInput("tool content") }
+    for i in 0..items.len() {
+        let _ = checked_content_part(items.get(i)) catch { _ => fail .InvalidInput("tool content part") }
+    }
+}
+
+priv fn normalized_file(part: std.json.Value, provider_id: str) -> std.json.Value fails { Error } {
+    let kind = json_text(part, "type")
+    let data = part.get("data") ?? .Null
+    let media = json_text(part, "mediaType")
+    if kind == "file-data" || kind == "image-data" {
+        data = with_field(with_field(.Null, "type", .Str("data")), "data", data)
+    } else if kind == "file-url" || kind == "image-url" {
+        let url = json_text(part, "url")
+        if kind == "image-url" { media = "image" }
+        else if part.get_view("mediaType").is_none() { media = file_url_type(url) }
+        data = with_field(with_field(.Null, "type", .Str("url")), "url", .Str(url))
+    } else if kind != "file" {
+        let reference = part.get("providerReference") ?? part.get("fileId") ?? .Null
+        if reference.is_str() { reference = with_field(.Null, provider_id, reference) }
+        media = if kind.starts_with("image-") { "image" } else { "application" }
+        data = with_field(with_field(.Null, "type", .Str("reference")), "reference", reference)
+    }
+    if json_text(data, "type") == "url" {
+        let url = json_text(data, "url")
+        if !url.contains(":") { fail .InvalidInput("tool file URL") }
+        if url.starts_with("data:") {
+            let pieces = url.split(",")
+            if pieces.len() != 2 || !pieces[0].ends_with(";base64") { fail .InvalidInput("tool file data URL") }
+            let label = pieces[0].split(";")[0]
+            if label.len() > 5 { media = label[5..label.len()].clone() }
+            data = with_field(with_field(.Null, "type", .Str("data")), "data", .Str(pieces[1].clone()))
+        }
+    }
+    if kind != "file-data" && kind != "image-data" && json_text(data, "type") == "data" {
+        if sniff_media(json_text(data, "data"), "image")? is .Some(found) { media = found.clone() }
+    }
+    // Chat providers serialize this object as text, so key order matters.
+    let out = std.json.object()
+    out.push("type", .Str("file"))
+    if kind == "file" { out.push("mediaType", .Str(media.clone())) }
+    else { out.push("data", data) }
+    if part.get_view("filename") is .Some(filename) { out.push("filename", filename) }
+    if kind == "file" { out.push("data", data) }
+    else { out.push("mediaType", .Str(media.clone())) }
+    if part.get_view("providerOptions") is .Some(options) { out.push("providerOptions", options) }
+    out.finish()
+}
+
+priv fn normalized_content(value: std.json.Value, provider_id: str) -> Vec<std.json.Value> fails { Error } {
+    let .List(items) = value else { fail .InvalidInput("tool content") }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let part = checked_content_part(items.get(i))?
+        let kind = json_text(part, "type")
+        if kind == "text" || kind == "custom" { parts.push(items.get(i).clone()) }
+        else { parts.push(normalized_file(part, provider_id)?) }
+    }
+    parts
+}
+
+priv fn content_reference(data: std.json.Value, key: str) -> str fails { Error } {
+    resolve_provider_reference(key, data.get("reference") ?? .Null) catch { _ => fail .InvalidInput("tool file reference") }
+}
+
+priv fn content_options(part: std.json.Value, key: str) -> std.json.Value {
+    (part.get("providerOptions") ?? .Null).get(key) ?? .Null
+}

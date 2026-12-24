@@ -56,7 +56,9 @@ const styles = [{},{title:'Run',metadata:{origin:'host'}},{dynamic:true},{dynami
 const outputs = [{value:'hello'},{value:null},{value:[1,2]},
   {value:{large:true},mapped:{type:'text',value:'summary'}},
   {value:false,mapped:{type:'json',value:{ok:true}}},
-  {value:0,mapped:{type:'error-json',value:{code:409}}}];
+  {value:0,mapped:{type:'error-json',value:{code:409}}},
+  {value:{id:5},mapped:{type:'content',value:[{type:'text',text:'Snapshot'},
+    {type:'file',mediaType:'image/png',data:{type:'data',data:'iVBORw=='}}]}}];
 const errors = ['unavailable',false,null,42,{code:'missing',retry:false}];
 
 export async function testExecution(compareAsync,cwd,runner) {

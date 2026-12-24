@@ -85,7 +85,7 @@ Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `
 
 By default `.Named("lookup")` rejects a batch containing another tool. With `Options.sdk_tool_choice: true`, a named choice requires at least one matching call, and the same batch can run additional active tools. Use `active_tools: .Some(["lookup"])` to allow only that tool. For raw V4 model content, [ToolChoice.check](../tool_errors.blood) reports a typed SDK error with the provider, model ID, finish reason and original content. Interrupted responses may omit required calls.
 
-Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text` or `execution-denied`. The [provider encoder](../tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. An executed tool that returns a JSON string is sent to the model as text. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
+Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text`, `execution-denied` or `content`. The [provider encoder](../tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. An executed tool that returns a JSON string is sent to the model as text. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
 
 ```blood
 let lookup = genai.Tool {
@@ -136,6 +136,24 @@ fn to_model_output(_call: genai.ToolCall, _output: std.json.Value) -> Option<std
 `execution_error` returns a safe value for a recoverable failure. The default `.None` stops the run. Cancellation, sink failures and invalid output always propagate. A recovered error passes to the model as error text. Set `AgentOptions.redact_tool_errors` to mask the UI error text. The model still receives the original message.
 
 `to_model_output` runs only on success. Return a supported SDK tool output object or `.None` for the default conversion. The UI and step outputs retain the original value. This hook cannot hide private data from the UI.
+
+### Files in tool results
+
+A tool can send multiple text and file parts back to the model. For example, return this JSON value from `to_model_output` after replacing the sample bytes with a real image.
+
+```json
+{
+  "type": "content",
+  "value": [
+    { "type": "text", "text": "Latest snapshot" },
+    { "type": "file", "mediaType": "image/png", "data": { "type": "data", "data": "iVBORw==" } }
+  ]
+}
+```
+
+For file references use `"data": {"type":"reference","reference":{"openai":"file-id"}}` with the correct provider key. For remote files use `"data": {"type":"url","url":"https://example.org/report.pdf"}`. Pass normalized URLs. The native encoder does not fetch files. Use the existing download layer when the provider needs inline bytes. Supply a full MIME type on references, especially for Gemini 3.
+
+OpenAI Chat and compatible endpoints serialize the content array as text by default. Responses, Anthropic and Gemini encode supported file parts directly. Use `Options.compatible_name` when converting legacy string file IDs for a named compatible provider. Check [provider conversions](../tool_content_codec.blood) before relying on a specific media type.
 
 ### Invalid tool calls
 

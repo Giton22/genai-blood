@@ -1,0 +1,171 @@
+namespace genai
+
+priv fn response_content(part: std.json.Value) -> Option<std.json.Value> fails { Error } {
+    let opts = content_options(part, "openai")
+    let out = std.json.object()
+    match json_text(part, "type") {
+        "text" => {
+            out.push("type", .Str("input_text"))
+            out.push("text", .Str(json_text(part, "text")))
+        },
+        "file" => {
+            let image = json_text(part, "mediaType").split("/")[0] == "image"
+            let data = part.get("data") ?? .Null
+            out.push("type", .Str(if image { "input_image" } else { "input_file" }))
+            match json_text(data, "type") {
+                "data" => {
+                    let mime = tool_media(part)?
+                    let body = json_text(data, "data")
+                    if !image { out.push("filename", part.get("filename") ?? .Str("data")) }
+                    out.push(if image { "image_url" } else { "file_data" }, .Str("data:$mime;base64,$body"))
+                },
+                "url" => out.push(if image { "image_url" } else { "file_url" }, .Str(json_text(data, "url"))),
+                "reference" => out.push("file_id", .Str(content_reference(data, "openai")?)),
+                _ => return .None,
+            }
+            if image {
+                if opts.get_view("imageDetail") is .Some(detail) { if !detail.is_null() { out.push("detail", detail) } }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(out.finish())
+}
+
+priv fn anthropic_content(part: std.json.Value) -> Option<std.json.Value> fails { Error } {
+    let kind = json_text(part, "type")
+    if kind == "text" { return .Some(project_fields(part, ["type","text"])) }
+    if kind == "custom" {
+        let options = content_options(part, "anthropic")
+        if json_text(options, "type") != "tool-reference" { return .None }
+        let result = with_field(.Null, "type", .Str("tool_reference"))
+        mapped_field(mut result, options, "toolName", "tool_name")
+        return .Some(result)
+    }
+    let image = json_text(part, "mediaType").split("/")[0] == "image"
+    let data = part.get("data") ?? .Null
+    let source = std.json.object()
+    match json_text(data, "type") {
+        "data" => {
+            let mime = tool_media(part)?
+            if !image && mime != "application/pdf" { return .None }
+            source.push("type", .Str("base64"))
+            source.push("media_type", .Str(mime))
+            source.push("data", .Str(json_text(data, "data")))
+        },
+        "url" => {
+            source.push("type", .Str("url"))
+            source.push("url", .Str(json_text(data, "url")))
+        },
+        "reference" => {
+            source.push("type", .Str("file"))
+            source.push("file_id", .Str(content_reference(data, "anthropic")?))
+        },
+        _ => return .None,
+    }
+    let block = with_field(.Null, "type", .Str(if image { "image" } else { "document" }))
+    .Some(with_field(block, "source", source.finish()))
+}
+
+priv fn google_content_file(part: std.json.Value, modern: bool) -> Option<std.json.Value> fails { Error } {
+    let data = part.get("data") ?? .Null
+    let kind = json_text(data, "type")
+    let out = std.json.object()
+    let content = std.json.object()
+    if kind == "data" {
+        content.push("mimeType", .Str(tool_media(part)?))
+        content.push("data", .Str(json_text(data, "data")))
+        out.push("inlineData", content.finish())
+    } else if modern && (kind == "reference" || kind == "url") {
+        let uri = if kind == "reference" { content_reference(data, "google")? } else { json_text(data, "url") }
+        if kind == "url" && (!full_media(json_text(part, "mediaType")) ||
+            !uri.starts_with("https://generativelanguage.googleapis.com/v1beta/files/")) { return .None }
+        content.push("mimeType", .Str(tool_media(part)?))
+        content.push("fileUri", .Str(uri))
+        out.push("fileData", content.finish())
+    } else { return .None }
+    if modern {
+        let opts = content_options(part, "google")
+        if opts.is_null() { opts = content_options(part, "googleVertex") }
+        if opts.is_null() { opts = content_options(part, "vertex") }
+        for key in ["mediaResolution","mediaProcessing","documentMetadata","spreadsheetMetadata","audioMetadata","videoMetadata","imageMetadata"] {
+            if opts.get_view(key) is .Some(field) { if !field.is_null() { out.push(key, field) } }
+        }
+    }
+    .Some(out.finish())
+}
+
+priv fn google_content_response(mut w: std.json.Writer, result: ToolResult, text: str, files: Vec<std.json.Value>) {
+    w.begin_object()
+    w.key("functionResponse")
+    w.begin_object()
+    w.field_str("id", result.id)
+    w.field_str("name", result.name)
+    w.key("response")
+    w.begin_object()
+    w.field_str("name", result.name)
+    w.field_str("content", text)
+    w.end_object()
+    if !files.is_empty() { w.field("parts", files) }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn google_content(mut w: std.json.Writer, result: ToolResult, parts: Vec<std.json.Value>, modern: bool) fails { Error } {
+    let files: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    for part in parts {
+        let kind = json_text(part, "type")
+        if kind == "file" {
+            if google_content_file(part, modern)? is .Some(file) {
+                if modern { files.push(file.clone()) }
+                else {
+                    w.value(file)
+                    let label = if json_text(part, "mediaType").split("/")[0] == "image" { "image" } else { "file" }
+                    w.begin_object()
+                    w.field_str("text", "Tool executed successfully and returned this $label as a response")
+                    w.end_object()
+                }
+                continue
+            }
+        }
+        let text = if kind == "text" { json_text(part, "text") } else { part.encode() }
+        if modern { lines.push(text.clone()) }
+        else if kind == "text" { google_content_response(mut w, result, text, []) }
+        else {
+            w.begin_object()
+            w.field_str("text", text)
+            w.end_object()
+        }
+    }
+    if modern {
+        let text = if lines.is_empty() { "Tool executed successfully." } else { std.text.join(lines, "\n") }
+        google_content_response(mut w, result, text, files)
+    }
+}
+
+priv fn write_content_result(mut w: std.json.Writer, provider: Provider, result: ToolResult, modern: bool, compatible: str) fails { Error } {
+    let key = match provider {
+        .Gemini => "google", .Anthropic => "anthropic", .Compatible { .. } => compatible.clone(), _ => "openai",
+    }
+    let parts = normalized_content(result.value()?, key)?
+    if provider is .Gemini { return google_content(mut w, result, parts, modern)? }
+    w.begin_object()
+    if provider is .OpenAI | .Compatible { .. } {
+        w.field_str("role", "tool")
+        w.field_str("tool_call_id", result.id)
+        w.field_str("content", std.json.encode(parts))
+    } else {
+        let claude = provider is .Anthropic
+        w.field_str("type", if claude { "tool_result" } else { "function_call_output" })
+        w.field_str(if claude { "tool_use_id" } else { "call_id" }, result.id)
+        w.key(if claude { "content" } else { "output" })
+        w.begin_array()
+        for part in parts {
+            let item = if claude { anthropic_content(part)? } else { response_content(part)? }
+            if item is .Some(block) { w.value(block) }
+        }
+        w.end_array()
+    }
+    w.end_object()
+}

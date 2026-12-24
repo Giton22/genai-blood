@@ -1,0 +1,86 @@
+namespace genai
+
+priv fn file_url_type(url: str) -> str {
+    let path = url.split("?")[0].split("#")[0].lower()
+    let parts = path.split(".")
+    if parts.len() < 2 { return "application/octet-stream" }
+    match parts[parts.len()-1] {
+        "jpeg" | "jpg" => "image/jpeg", "png" => "image/png", "gif" => "image/gif",
+        "webp" => "image/webp", "svg" => "image/svg+xml", "avif" => "image/avif",
+        "heic" => "image/heic", "bmp" => "image/bmp", "tiff" | "tif" => "image/tiff",
+        "pdf" => "application/pdf", "mp4" => "video/mp4", "webm" => "video/webm",
+        "mp3" => "audio/mpeg", "wav" => "audio/wav", "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn file_magic(bytes: [u8], start: u64, signature: Vec<u8>) -> bool {
+    if bytes.len() < start + signature.len() { return false }
+    for i in 0..signature.len() { if bytes[i+start] != signature[i] { return false } }
+    true
+}
+
+priv fn media_signature(bytes: [u8], top: str) -> Option<str> {
+    let riff = file_magic(bytes, 0, [82,73,70,70])
+    let iso = file_magic(bytes, 0, [0,0,0]) && file_magic(bytes, 4, [102,116,121,112])
+    if top == "image" {
+        if file_magic(bytes, 0, [137,80,78,71]) { return .Some("image/png") }
+        if file_magic(bytes, 0, [255,216]) { return .Some("image/jpeg") }
+        if file_magic(bytes, 0, [71,73,70,56,55,97]) || file_magic(bytes, 0, [71,73,70,56,57,97]) { return .Some("image/gif") }
+        if riff && file_magic(bytes, 8, [87,69,66,80]) { return .Some("image/webp") }
+        if file_magic(bytes, 0, [66,77]) && file_magic(bytes, 6, [0,0,0,0]) { return .Some("image/bmp") }
+        if file_magic(bytes, 0, [73,73,42,0]) || file_magic(bytes, 0, [77,77,0,42]) { return .Some("image/tiff") }
+        if iso && file_magic(bytes, 8, [97,118,105,102]) { return .Some("image/avif") }
+        if iso && file_magic(bytes, 8, [104,101,105,99]) { return .Some("image/heic") }
+    }
+    if top == "application" && file_magic(bytes, 0, [37,80,68,70]) { return .Some("application/pdf") }
+    if top == "audio" || top == "video" {
+        if iso { return .Some("$top/mp4") }
+        if file_magic(bytes, 0, [26,69,223,163]) { return .Some("$top/webm") }
+        if top == "video" && riff { return .Some("video/x-msvideo") }
+    }
+    if top == "audio" {
+        if riff && file_magic(bytes, 8, [87,65,86,69]) { return .Some("audio/wav") }
+        if file_magic(bytes, 0, [79,103,103,83]) { return .Some("audio/ogg") }
+        if file_magic(bytes, 0, [102,76,97,67]) { return .Some("audio/flac") }
+        if file_magic(bytes, 0, [64,21,0,0]) { return .Some("audio/aac") }
+        if bytes.len() > 1 && bytes[0] == 255 {
+            return match bytes[1] {
+                240 | 241 | 248 | 249 => .Some("audio/aac"),
+                251 | 250 | 243 | 242 | 227 | 226 => .Some("audio/mpeg"),
+                _ => .None,
+            }
+        }
+    }
+    .None
+}
+
+// Decode a bounded prefix. Some audio inputs have a leading ID3v2 tag.
+priv fn sniff_media(encoded: str, top: str) -> Option<str> fails { Error } {
+    let limit = if encoded.starts_with("SUQz") { 174780 } else { 24 }
+    let cut = std.num.min(encoded.len(), limit)
+    if !encoded.is_char_boundary(cut) { fail .InvalidInput("base64") }
+    let bytes = decode_base64(encoded[0..cut])?
+    let offset: u64 = 0
+    if bytes.len() > 10 && file_magic(bytes.view_of(), 0, [73,68,51]) {
+        for i in 6..10 { offset = offset * 128 + (bytes[i] % 128).to_u64() }
+        offset += 10
+        if offset >= bytes.len() { return .None }
+    }
+    media_signature(bytes.view_of()[offset..bytes.len()], top)
+}
+
+priv fn full_media(media: str) -> bool {
+    let parts = media.split("/")
+    parts.len() > 1 && !parts[1].is_empty() && parts[1] != "*"
+}
+
+priv fn tool_media(part: std.json.Value) -> str fails { Error } {
+    let media = json_text(part, "mediaType")
+    if full_media(media) { return media }
+    let data = part.get("data") ?? .Null
+    if json_text(data, "type") == "data" {
+        if sniff_media(json_text(data, "data"), media.split("/")[0])? is .Some(found) { return found.clone() }
+    }
+    fail .Unsupported("tool file media subtype")
+}
