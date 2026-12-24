@@ -248,7 +248,7 @@ test "Responses provider search call matching a local declaration still never ex
     let options = Options.sdk()
     options.tools = [Tool { name:"web_search", schema:r#"{"type":"object"}"# }]
     provide { NoSearchExecution, MockTransport(Response { status:200, body }), DefaultMiddleware, std.tasks.PoolTasks } {
-        let run = run_agent(model, history(), AgentOptions { options })? 
+        let run = run_agent(model, history(), AgentOptions { options })?
         assert run.steps.len() == 1
         let step = run.steps[0]
         assert step.finish == .Stop && step.calls.len() == 1
@@ -286,7 +286,7 @@ test "Responses provider search results replay as item references before local t
     let options = Options.sdk()
     options.tools = [lookup_tool()]
     provide { Lookup, SearchAgentTape(std.sync.Atomic.new<u64>(0)), DefaultMiddleware, std.tasks.PoolTasks } {
-        let run = run_agent(model, history(), AgentOptions { options })? 
+        let run = run_agent(model, history(), AgentOptions { options })?
         assert run.steps.len() == 2 && run.steps[1].text == "ok"
         let first = run.steps[0]
         assert first.calls.len() == 3 && first.tool_outputs.len() == 3
@@ -300,6 +300,30 @@ test "Responses provider search results replay as item references before local t
             json_text(content.at(2) ?? .Null, "type") == "tool-call" &&
             json_text(content.at(3) ?? .Null, "type") == "tool-result" &&
             json_text(content.at(4) ?? .Null, "type") == "tool-call"
+    }
+}
+
+priv layer FailedSearchStream: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.feed(response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}"#))?
+        stream.feed(response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"blood"}}}"#))?
+        stream.feed(response_sse(r#"{"type":"error","sequence_number":1,"code":"server_error","message":"failed","param":null}"#))?
+    }
+}
+
+test "Responses failed search stream keeps provider outputs in the rejected agent step" {
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { Silent, FailedSearchStream, NoSearchExecution, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = stream_agent(model, history(), AgentOptions { options: Options.sdk() })?
+        assert run.steps.len() == 1
+        let step = run.steps[0]
+        assert step.finish == .Error && step.calls.len() == 1 && step.calls[0].provider_executed
+        assert step.tool_outputs.len() == 1 && json_text(step.tool_outputs[0], "toolCallId") == "ws_1"
+        assert json_text(step.tool_outputs[0], "type") == "tool-result"
+        let messages = step_response_messages(step,[],true)?
+        let content = messages[0].get("content") ?? .Null
+        assert content.len() == 2 && json_text(content.at(0) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(1) ?? .Null, "type") == "tool-result"
     }
 }
 
