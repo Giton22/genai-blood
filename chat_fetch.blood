@@ -13,6 +13,7 @@ pub service ChatHooks {
     fn resolve_body(base: std.json.Value) -> std.json.Value fails { Error } { base.clone() }
     fn resolve_headers(base: std.json.Value) -> std.json.Value fails { Error } { base.clone() }
     fn resolve_credentials(base: Option<str>) -> Option<str> fails { Error } { base.clone() }
+    fn resolve_credentials_null(base_null: bool) -> bool { base_null }
     fn prepare(_operation: ChatOperation, _context: std.json.Value) -> ChatOverrides fails { Error } { ChatOverrides {} }
 }
 
@@ -23,10 +24,12 @@ pub struct ChatFetchPlan {
     pub request: Request,
     /// Browsers interpret this mode. The host fetch adapter owns cookie storage.
     pub credentials: Option<str>,
+    /// An explicit null credentials option (distinct from an absent option).
+    pub credentials_null: bool = false,
 }
 
 priv fn chat_hook_context(client: HttpChatTransport, chat: ChatRequest, operation: ChatOperation,
-    body: std.json.Value, headers: std.json.Value, credentials: Option<str>) -> std.json.Value
+    body: std.json.Value, headers: std.json.Value, credentials: Option<str>, credentials_null: bool = false) -> std.json.Value
 {
     let context = std.json.object()
     context.push("api", .Str(client.api.clone()))
@@ -35,10 +38,12 @@ priv fn chat_hook_context(client: HttpChatTransport, chat: ChatRequest, operatio
     context.push("body", body)
     context.push("headers", headers)
     if credentials is .Some(mode) { context.push("credentials", .Str(mode.clone())) }
+    else if credentials_null { context.push("credentials", .Null) }
     if chat.metadata is .Some(metadata) { context.push("requestMetadata", metadata) }
     if operation == .Send {
         context.push("trigger", .Str(chat.trigger.clone()))
         if chat.message_id is .Some(id) { context.push("messageId", .Str(id.clone())) }
+        else if chat.message_id_null { context.push("messageId", .Null) }
     }
     context.finish()
 }
@@ -49,14 +54,14 @@ pub fn HttpChatTransport.fetch_plan(client: HttpChatTransport, chat: ChatRequest
     let base = ChatHooks.resolve_body(client.body)?
     let fields = ChatHooks.resolve_headers(client.headers)?
     let credentials = ChatHooks.resolve_credentials(client.credentials)?
+    let credentials_null = ChatHooks.resolve_credentials_null(client.credentials_null) &&
+        (if credentials.is_none() { true } else { false })
     let body = spread_body(base, chat.body)
-    let map: Map<str,str> = Map.new()
-    normalized_headers(mut map, fields)?
-    normalized_headers(mut map, chat.headers)?
-    let entries = std.json.object()
-    for key in map.keys_view() { entries.push(key, .Str(map.get(key) ?? "")) }
-    let headers = entries.finish()
-    let context = chat_hook_context(client, chat, operation, body, headers, credentials)
+    let map: Map<str,std.json.Value> = Map.new()
+    normalized_chat_headers(mut map, fields)?
+    normalized_chat_headers(mut map, chat.headers)?
+    let headers = header_record(map)
+    let context = chat_hook_context(client, chat, operation, body, headers, credentials, credentials_null)
     let changes = ChatHooks.prepare(operation, context)?
     let url = if changes.api is .Some(api) { api.clone() }
         else if operation == .Send { client.api.clone() }
@@ -72,10 +77,17 @@ pub fn HttpChatTransport.fetch_plan(client: HttpChatTransport, chat: ChatRequest
         if changes.body is .Some(value) { payload = value.encode() }
         else { payload = chat_body(body, chat).encode() }
     }
-    let selected = changes.headers ?? headers
-    if changes.credentials.is_some() { credentials = changes.credentials.clone() }
-    ChatFetchPlan { operation, credentials,
-        request: Request { url, headers: chat_headers(.Null, selected, operation == .Send)?, body: payload } }
+    if changes.credentials is .Some(selected) {
+        credentials = changes.credentials.clone()
+        credentials_null = false
+    }
+    let selected_headers = if changes.headers is .Some(raw) {
+        let selected: Map<str,std.json.Value> = Map.new()
+        normalized_chat_headers(mut selected, raw)?
+        chat_headers_from(mut selected, operation == .Send)?
+    } else { chat_headers_from(mut map, operation == .Send)? }
+    ChatFetchPlan { operation, credentials, credentials_null,
+        request: Request { url, headers: selected_headers, body: payload } }
 }
 
 /// Status errors intentionally include only the selected URL, status and

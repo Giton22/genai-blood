@@ -74,6 +74,120 @@ async function sdkResponseBody(input) {
   return {ok:true,headers:Object.fromEntries(response.headers),body};
 }
 
+async function sdkChatFetch(input) {
+  const {
+    api='/api/chat',baseBody,baseHeaders,credentials,headers,body,metadata,messages=[],
+    id='test',messageId,trigger='submit-message',reconnect=false,text=false,prepared,
+    status=200,present=true,errorBody='',useClient=false,
+  } = input;
+  let trace;
+  const fetch = async (url, options) => {
+    trace = {
+      url: url.startsWith('{') ? JSON.parse(url) : url,
+      method: options.method,
+      credentials: options.credentials,
+      body: options.body !== undefined ? JSON.parse(options.body) : undefined,
+      ...(input.raw && options.body !== undefined ? {raw:options.body} : {}),
+      headers: [...new Headers(options.headers)].map(([k,v])=>k+': '+v),
+    };
+    const empty = !present || [204,205,304].includes(status);
+    return new Response(empty ? null : status >= 300 ? errorBody : '', {status});
+  };
+  const prepare = async context => {
+    if (prepared === 'echo') return reconnect ? {api:JSON.stringify(context)} : {body:context};
+    return prepared;
+  };
+  const Transport = text ? ai.TextStreamChatTransport : ai.DefaultChatTransport;
+  const options = {
+    api, fetch, resumeStreamIsReplay: input.replay,
+    prepareSendMessagesRequest: prepare, prepareReconnectToStreamRequest: prepare,
+  };
+  if (useClient) {
+    options.body = input.baseBody;
+    options.headers = input.baseHeaders;
+    options.credentials = input.credentials;
+  } else {
+    options.body = () => input.baseBody;
+    options.headers = () => input.baseHeaders;
+    options.credentials = () => input.credentials;
+  }
+  const transport = new Transport(options);
+  const requestOptions = {chatId:id, body, headers, metadata, messages, trigger};
+  if (Object.prototype.hasOwnProperty.call(input, 'messageId')) requestOptions.messageId = messageId;
+  try {
+    const stream = reconnect
+      ? await transport.reconnectToStream(requestOptions)
+      : await transport.sendMessages(requestOptions);
+    if (stream) await Array.fromAsync(stream);
+    return {...trace, active: stream !== null, replay: transport.resumeStreamIsReplay};
+  } catch (error) {
+    if (!['AI_APICallError','AI_EmptyResponseBodyError','AI_InvalidArgumentError'].includes(error.name)) throw error;
+    return {...error,message:error.message};
+  }
+}
+
+async function sdkChatSession(input) {
+  const state = {
+    status:'ready',
+    messages: structuredClone(input.messages ?? []),
+    pushMessage(m){ this.messages.push(m); },
+    popMessage(){ this.messages.pop(); },
+    replaceMessage(i,m){ this.messages[i]=m; },
+    snapshot:x=>structuredClone(x),
+  };
+  let controller;
+  const operations = [];
+  const transport = {
+    sendMessages: async () => new ReadableStream({start(c){ controller = c; }}),
+  };
+  const chat = new ai.AbstractChat({id:'chat',state,transport,generateId:()=>'fallback'});
+  const rows = [];
+  const settle = async () => { await new Promise(resolve=>setImmediate(resolve)); };
+  const record = () => rows.push({
+    status:state.status,
+    messages:structuredClone(state.messages),
+    hasError:state.error != null,
+  });
+  for (const action of input.actions ?? []) {
+    const kind = action.kind;
+    if (kind === 'send') {
+      operations.push(chat.sendMessage(structuredClone(action.message)));
+      await settle();
+    } else if (kind === 'edit') {
+      const message = structuredClone(action.message);
+      operations.push(chat.sendMessage(message));
+      await settle();
+    } else if (kind === 'regen') {
+      const opts = {};
+      if (Object.prototype.hasOwnProperty.call(action,'id')) opts.messageId = action.id;
+      operations.push(chat.regenerate(opts));
+      await settle();
+    } else if (kind === 'chunk') {
+      controller.enqueue(structuredClone(action.chunk));
+      await settle();
+    } else if (kind === 'chunks') {
+      for (const chunk of action.chunks) controller.enqueue(structuredClone(chunk));
+      await settle();
+    } else if (kind === 'stop') {
+      await chat.stop();
+      await settle();
+    } else if (kind === 'finish') {
+      controller.close();
+      await settle();
+      await settle();
+    } else if (kind === 'clear') {
+      chat.clearError();
+    }
+    record();
+  }
+  return rows;
+}
+
+function projectChatSession(rows) {
+  if (!Array.isArray(rows)) return rows;
+  return rows.map(row=>({status:row.status,messages:row.messages,hasError:Boolean(row.hasError)}));
+}
+
 export async function testUIGaps(compare, compareAsync) {
   // Group 1: toUIMessageStream / createUIMessageStream edges.
   const start = {type:'start'}, step = {type:'start-step'}, done = {type:'finish-step'};
@@ -138,4 +252,95 @@ export async function testUIGaps(compare, compareAsync) {
     }
   }
   await compareAsync('ui-gaps',responseCases,sdkResponseBody,projectResponseBody);
+
+  // Group 2: chat transport bodies, credentials, message IDs and header values.
+  const baseChat = {
+    api:'/chat/?mode=fast#here',baseBody:{old:true},baseHeaders:{'X-a':' first '},
+    headers:[['X-B','two']],body:{data:{n:1}},messages:[
+      {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}],
+  };
+  const fetchGaps = [];
+  for (const useClient of [false,true]) {
+    for (const submit of [
+      {baseBody:'ab',body:'cd'},
+      {baseBody:'',body:''},
+      {baseBody:['x','y'],body:'z'},
+      {baseBody:'é?',body:null},
+      {baseBody:{a:1,messageId:'old'},body:{b:2},messageId:null},
+      {baseBody:{a:1,messageId:'old'},body:{b:2}},
+      {baseBody:{a:1},body:{b:2},messageId:''},
+      {baseBody:{a:1},body:{b:2},messageId:'m'},
+      {baseBody:{a:1},body:{b:2},credentials:null},
+      {baseBody:{a:1},body:{b:2},credentials:'include'},
+      {baseBody:{a:1},body:{b:2},baseHeaders:{x:1,y:false,z:['a',null],n:null}},
+      {baseBody:{a:1},body:{b:2},baseHeaders:[['x',2],['y',null],['Z',true]]},
+      {baseBody:{a:1},body:{b:2},baseHeaders:'hi'},
+      {baseBody:{a:1},body:{b:2},headers:{x:3,y:[1,2],z:{a:1}}},
+      {baseBody:{a:1},body:{b:2},headers:{'__proto__':'hidden',x:4}},
+      {baseBody:{a:1},body:{b:2},credentials:null,prepared:{body:'px'}},
+    ]) {
+      fetchGaps.push({what:'chat-fetch',useClient,...baseChat,...submit});
+    }
+    for (const prepared of [undefined,{body:'prepared'},{body:null},
+      {api:'/custom',body:{p:1}},{headers:null},{headers:{'X-New':null,Y:' z '}},
+      {headers:{a:5,b:['c','d'],c:null}},{headers:[['a',6],['b',null]]},
+      {credentials:null},'echo']) {
+      for (const credentials of [undefined,null,'omit']) {
+        fetchGaps.push({what:'chat-fetch',useClient,reconnect:false,text:false,
+          api:'/chat/?mode=fast#here',prepared,credentials,
+          baseBody:'ab',baseHeaders:{x:1,y:null,z:true},
+          headers:[['X-B',2]],body:'cd',metadata:{k:1},
+          messages:[{id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}]});
+        fetchGaps.push({what:'chat-fetch',useClient,reconnect:true,text:false,
+          api:'/chat/?mode=fast#here',prepared,credentials,
+          baseBody:'ab',baseHeaders:{x:1,y:null,z:true},
+          headers:[['X-B',2]],body:'cd',metadata:{k:1}});
+      }
+    }
+  }
+  for (const messageId of [null,'','u',undefined]) {
+    const input = {what:'chat-fetch',useClient:true,...baseChat,body:{b:2},baseBody:{a:1}};
+    if (messageId !== undefined) input.messageId = messageId;
+    fetchGaps.push(input);
+  }
+  for (const baseBody of ['ab',{a:1}]) for (const body of ['cd',{b:2}]) {
+    fetchGaps.push({what:'chat-fetch',useClient:false,...baseChat,baseBody,body,prepared:'echo',raw:true});
+  }
+  await compareAsync('ui-gaps',fetchGaps,sdkChatFetch);
+
+  // Chat state transitions with custom transport chunks.
+  const user = {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]};
+  const assistant = {id:'r',role:'assistant',parts:[{type:'text',text:'Old'}]};
+  const startChunk = {type:'start',messageId:'r'};
+  const textChunks = [
+    startChunk,{type:'start-step'},{type:'text-start',id:'t'},
+    {type:'text-delta',id:'t',delta:'new'},{type:'text-end',id:'t'},
+    {type:'finish-step'},{type:'finish',finishReason:'stop'},
+  ];
+  const sessionCases = [];
+  const session = (actions,messages=[]) => sessionCases.push({what:'chat-session',messages,actions});
+  session([{kind:'send',message:user},{kind:'chunk',chunk:{type:'future-chunk',x:1}},
+    {kind:'chunk',chunk:startChunk},{kind:'chunk',chunk:{type:'text-start',id:'t'}},
+    {kind:'chunk',chunk:{type:'text-delta',id:'t',delta:'x'}},{kind:'finish'}]);
+  session([{kind:'send',message:user},{kind:'chunk',chunk:{type:'future-chunk'}},
+    {kind:'finish'}]);
+  session([{kind:'send',message:user},{kind:'chunk',chunk:startChunk},
+    {kind:'chunk',chunk:{type:'start-step'}},
+    {kind:'chunk',chunk:{type:'tool-input-available',toolCallId:'c',toolName:'run',input:{},
+      providerExecuted:'yes'}},
+    {kind:'chunk',chunk:{type:'finish'}},{kind:'finish'}]);
+  session([{kind:'send',message:user},{kind:'chunk',chunk:startChunk},
+    {kind:'chunk',chunk:{type:'error',errorText:'boom'}},{kind:'stop'},{kind:'clear'}]);
+  session([{kind:'send',message:user},{kind:'chunk',chunk:startChunk},
+    {kind:'chunk',chunk:{type:'abort',reason:'stopped'}},{kind:'finish'}]);
+  session([{kind:'send',message:user},{kind:'chunk',chunk:startChunk},
+    {kind:'chunk',chunk:{type:'message-metadata',messageMetadata:{a:1}}},
+    {kind:'chunk',chunk:{type:'message-metadata',messageMetadata:{b:2}}},{kind:'finish'}]);
+  session([{kind:'send',message:user},...textChunks.map(chunk=>({kind:'chunk',chunk})),
+    {kind:'finish'},{kind:'regen',id:'r'},{kind:'finish'}]);
+  session([{kind:'send',message:user},{kind:'finish'},
+    {kind:'edit',message:{id:'u',messageId:'u',role:'user',parts:[{type:'text',text:'Edited'}]}}]);
+  session([{kind:'send',message:user},{kind:'stop'}],[user,assistant]);
+  await compareAsync('ui-gaps',sessionCases,sdkChatSession,projectChatSession);
+
 }
