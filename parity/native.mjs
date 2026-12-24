@@ -411,6 +411,7 @@ await (await import('./agent-resume.mjs')).testAgentResume(compareAsync);
 await (await import('./agent-resume.mjs')).testResumeUI(cwd,runner);
 (await import('./agent-resume.mjs')).testApprovalErrors(compare);
 await (await import('./tool-execution.mjs')).testExecution(compareAsync,cwd,runner);
+await (await import('./background.mjs')).testBackground(compareAsync);
 await (await import('./tool-errors.mjs')).testToolErrors(compare,compareAsync);
 (await import('./response-errors.mjs')).testResponseErrors(compare);
 const providerErrors = await import('./provider-errors.mjs');

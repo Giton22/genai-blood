@@ -1,0 +1,72 @@
+namespace genai
+
+/// Provider-defined client wait. A timeout bounds the wait, not the work.
+@derive(Copy)
+pub struct AnthropicWait {
+    pub max_wait_seconds: Option<u64> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum AnthropicToolStatus { Running, Completed, Failed }
+
+pub fn AnthropicWait.tool(wait: AnthropicWait) -> Tool fails { Error } {
+    if wait.max_wait_seconds is .Some(n) {
+        if n == 0 || n > 86400 { fail .InvalidInput("maxWaitSeconds") }
+    }
+    Tool { name: "wait", anthropic_wait: .Some(wait),
+        schema: r#"{"type":"object","properties":{"timeout_seconds":{"type":"number","minimum":0}}}"# }
+}
+
+priv fn background_tool(tool: Tool) -> bool {
+    json_flag(tool.provider_options.get("anthropic") ?? .Null, "async")
+}
+
+priv fn wait_tool(tools: Vec<Tool>) -> Option<AnthropicWait> {
+    for tool in tools {
+        if tool.anthropic_wait is .Some(wait) { return .Some(wait) }
+    }
+    .None
+}
+
+priv fn check_async_tools(model: Model, messages: Vec<Message>, options: Options) fails { Error } {
+    let wait = wait_tool(options.tools)
+    if wait.is_some() {
+        if !(model.provider is .Anthropic) { fail .Unsupported("Anthropic wait") }
+        // Unlisted IDs, including dated aliases, have unknown support.
+        let unsupported: Vec<str> = ["claude-opus-4-7","claude-opus-4-6","claude-sonnet-4-6",
+            "claude-opus-4-5","claude-haiku-4-5","claude-sonnet-4-5","claude-opus-4-1","claude-opus-4-0","claude-sonnet-4-0"]
+        if unsupported.contains(model.id) { fail .Unsupported("async tools") }
+        for tool in options.tools {
+            if tool.anthropic_wait is .Some(settings) {
+                if tool.name != "wait" { fail .InvalidInput("wait tool name") }
+                let _ = settings.tool()?
+            }
+        }
+    } else if model.provider is .Anthropic {
+        for tool in options.tools {
+            if background_tool(tool) { fail .InvalidInput("async tools require wait") }
+        }
+        for message in messages {
+            for result in message.results {
+                if running_result(result) { fail .InvalidInput("running tool results require wait") }
+            }
+        }
+    }
+}
+
+priv fn running_result(result: ToolResult) -> bool {
+    if result.anthropic_status != .Some(.Running) { return false }
+    if result.model_output is .Some(mapped) {
+        let kind = json_text(mapped, "type")
+        return kind != "error-text" && kind != "error-json"
+    }
+    !(result.kind is .ErrorJson | .ErrorText)
+}
+
+priv fn write_anthropic_status(mut w: std.json.Writer, result: ToolResult, failed: bool) {
+    if result.anthropic_status is .Some(status) {
+        w.field_str("status", if failed { "failed" } else { match status {
+            .Running => "running", .Completed => "completed", .Failed => "failed",
+        } })
+    } else if failed { w.field_bool("is_error", true) }
+}

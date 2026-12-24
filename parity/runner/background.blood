@@ -1,0 +1,47 @@
+namespace parity
+
+priv fn background_options(input: std.json.Value) -> genai.Options fails { genai.Error } {
+    let opts = genai.Options.sdk()
+    opts.max_tokens = 1024
+    opts.max_retries = 0
+    let work = genai.Tool { name: "work", schema: r#"{"type":"object"}"# }
+    if fixture_flag(input, "async") {
+        work.provider_options = std.json.Value.parse(r#"{"anthropic":{"async":true}}"#) catch { _ => fail .InvalidInput("options") }
+    }
+    opts.tools.push(move work)
+    if !fixture_flag(input, "omit") {
+        let wait = genai.AnthropicWait { max_wait_seconds: (input.get("maxWaitSeconds") ?? .Null).as_u64() }
+        opts.tools.push(wait.tool()?)
+    }
+    opts
+}
+
+priv fn background_model(input: std.json.Value) -> genai.Model {
+    genai.Model { provider: .Anthropic, id: (input.get("model") ?? .Null).as_str() ?? "claude-new", api_key: "fixture" }
+}
+
+priv fn test_wait_wire(input: std.json.Value) -> str fails { genai.Error } {
+    let model = background_model(input)
+    let options = background_options(input) catch { genai.Error.InvalidInput(_) => return "false", _ => ? }
+    let history: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
+    if input.get_view("output") is .Some(output) {
+        let call = genai.ToolCall { name: "work", id: "a", arguments: "{}" }
+        let result = genai.ToolResult.from_output(call, output)?
+        result.anthropic_status = match (input.get("status") ?? .Null).as_str() ?? "" {
+            "running" => .Some(.Running),
+            "completed" => .Some(.Completed),
+            "failed" => .Some(.Failed),
+            _ => .None,
+        }
+        history.push(genai.Message { role: .Assistant, calls: [call] })
+        history.push(genai.Message { role: .User, results: [result] })
+    }
+    let request = genai.prepare(model, history, options) catch { genai.Error.InvalidInput(_) | genai.Error.Unsupported(_) => return "false", _ => ? }
+    let event = std.json.object()
+    event.push("body", std.json.Value.parse(request.body) catch { _ => fail .InvalidResponse })
+    for header in request.headers {
+        let key = "anthropic-beta: "
+        if header.starts_with(key) { event.push("beta", .Str(header[key.len()..header.len()].clone())) }
+    }
+    event.finish().encode()
+}
