@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { ToolLoopAgent, tool } from 'ai';
+import { tracingChannel } from 'node:diagnostics_channel';
+import { ToolLoopAgent, tool, AI_SDK_TELEMETRY_TRACING_CHANNEL as channel } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 import { z } from 'zod';
 
@@ -33,11 +34,21 @@ export async function testAgent(cwd, runner) {
       assert.match(trace.stderr,/Cancelled/);
       assert.equal(count,0);
     } else {
-      const result = await agent.generate({prompt:'hello'});
+      const spans = [];
+      const diagnostics = tracingChannel(channel);
+      const hooks = {start:({type})=>spans.push([channel,'start',type]),
+        asyncEnd:({type})=>spans.push([channel,'finish',type])};
+      diagnostics.subscribe(hooks);
+      let result;
+      try { result = await agent.generate({prompt:'hello'}); }
+      finally { diagnostics.unsubscribe(hooks); }
       if (mode === 'deny') assert.match(trace.stderr,/Denied/);
       else {
         assert.equal(trace.status,0,trace.stderr);
-        assert.deepEqual(JSON.parse(trace.stdout),{input:result.totalUsage.inputTokens,
+        const lines=trace.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+        const generation=lines.pop();
+        assert.deepEqual(lines,spans);
+        assert.deepEqual(generation,{input:result.totalUsage.inputTokens,
           output:result.totalUsage.outputTokens,steps:result.steps.map(s=>s.finishReason),text:result.text});
       }
     }

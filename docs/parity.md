@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 71 verified, 186 partial, 0 delegated and 2 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 72 verified, 186 partial, 0 delegated and 1 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -102,6 +102,7 @@ The 259 entries currently include 71 verified, 186 partial, 0 delegated and 2 un
 - **Native OpenAI realtime** compares 47 incoming and 30 outgoing events including conversation and transcription setup, metadata, usage and function calls. A replay socket exercises connect, receive, history bounds and cleanup. The host supplies the socket. Browser devices, WebRTC, other providers and a complete browser session reducer remain open.
 - **Native uploads.** [Multipart uploads](../upload.blood) match seven [adapter fixtures](../bridge/tests/native.mjs) for OpenAI, Anthropic and xAI files and OpenAI and Anthropic skills. Includes ordered fields, bytes, optional expiration, version lookup, references and warnings. Buffered inputs only. [Loopback](../parity/stream.mjs) checks binary curl delivery. `Curl` requires the host environment service and curl 8.3+ for uploads. Other providers may still need the Node backend.
 - **Native errors.** [Error cases](../parity/errors.mjs) compare absent bodies vs readable empty streams, reconnect 204, unavailable vs upload-only videos, and [retry histories](../retry.blood) from `generateText` across retry limits, status codes and overrides. `RetryState` returns delays to the host and retains explicit JSON diagnostics. Numeric retry headers are supported, HTTP dates and JS error identity are outside these tests. Existing `chat` retry defaults are unchanged.
+- **Native agent traces.** [ToolLoopAgent](../parity/agent.mjs) compares the exported channel identifier and nested start and completion order for generation, model calls, steps and tool execution. [Middleware.trace](../telemetry.blood) emits safe lifecycle fields only. Node async resources, payloads, and global subscribers remain platform-specific.
 
 ## Version matrix
 
