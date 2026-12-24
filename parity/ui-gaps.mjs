@@ -543,6 +543,31 @@ function sessionCases(user,assistant,reply) {
   return cases;
 }
 
+// Saved calls of registered and missing tools, with and without `tools`.
+async function sdkConvertForTools(input) {
+  const tool = input.format ? {toModelOutput:()=>({type:'text',value:'formatted'})} : {};
+  return ai.convertToModelMessages(input.messages,{ignoreIncompleteToolCalls:input.ignore,
+    tools:Object.fromEntries(input.tools.map(name=>[name,tool]))});
+}
+function convertToolCases() {
+  const cases = [], id = 'a', input = {a:1}, user = {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]};
+  const states = [{state:'input-streaming'},{state:'input-available'},{state:'approval-requested',approval:{id}},
+    {state:'approval-responded',approval:{id,approved:true}},{state:'approval-responded',approval:{id,approved:false,reason:'no'}},
+    ...[1,'text',null,{b:[1]}].map(output=>({state:'output-available',output})),
+    {state:'output-available',output:1,preliminary:true},{state:'output-available',output:1,providerExecuted:true},
+    {state:'output-error',errorText:'failed'},{state:'output-error',errorText:'failed',providerExecuted:true},{state:'output-denied',approval:{id,approved:false}}];
+  const forms = [{type:'tool-run'},...[{},{dynamic:true},{dynamic:false}].map(extra=>({type:'dynamic-tool',toolName:'run',...extra}))];
+  for (const form of forms) for (const state of states) for (const tools of [[],['run'],['other'],['other','run']]) for (const ignore of [false,true]) {
+    const saved = {id:'m',role:'assistant',parts:[{type:'step-start'},{...form,toolCallId:'c',input,...state},{type:'text',text:'done'}]};
+    for (const messages of [[user,saved],[user,saved,user]]) {
+      cases.push({what:'convert-tools',messages,tools,ignore,format:false});
+      // A formatter belongs to a registered tool in the SDK.
+      if (tools.includes('run')) cases.push({what:'convert-tools',messages,tools,ignore,format:true});
+    }
+  }
+  return cases;
+}
+
 export async function testUIGaps(compare, compareAsync) {
   // Group 1: toUIMessageStream / createUIMessageStream edges.
   const start = {type:'start'}, step = {type:'start-step'}, done = {type:'finish-step'};
@@ -591,6 +616,7 @@ export async function testUIGaps(compare, compareAsync) {
     parts:[start,step,textStart,{type:'text-delta',id:'t',text:'hi'},textEnd,done,finish]});
   await compareAsync('ui-gaps',cases,sdkToStream);
 
+  await compareAsync('ui-gaps',convertToolCases(),sdkConvertForTools);
   await compareAsync('ui-gaps',writerCases(),sdkWriter);
   await compareAsync('ui-gaps',readerCases(),sdkReadChunks);
 
