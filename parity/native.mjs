@@ -59,6 +59,10 @@ for (const sdk of [ai,ui]) {
     '{"0":1,"1":2,"length":2}','[1,2]','{"a":1}'];
   for(const a of ctorRaw) for(const b of ctorRaw) equalPairs.push([JSON.parse(a),JSON.parse(b)]);
   compare('equal',equalPairs,([a,b])=>sdk.isDeepEqualData(a,b));
+  const rawNumbers=['0','-0','1.0','1e400','1e401','-1e400','1e-400','9007199254740992',
+    '9007199254740993','123456789012345678901234567890','[0,1e400]','[-0]','null','true','"0"'];
+  compare('equal-raw',rawNumbers.flatMap(a=>rawNumbers.map(b=>[a,b])),
+    ([a,b])=>sdk.isDeepEqualData(JSON.parse(a),JSON.parse(b)));
 }
 
 compare('cosine',[[[],[]],[[0],[2]],[[1,2],[-1,-2]],[[1,0],[0,2]],[[1,1],[1,2]],[[1],[]]],
@@ -286,9 +290,28 @@ compare('data-url',['invalid','data:text/plain;base64,YQ','data:text/plain;base6
   'data:text/plain;charset=UTF-8;base64,8J+Mjg==','data:text/plain;base64,###'],url=>{
   try { return ai.getTextFromDataUrl(url); } catch { return null; }
 });
+const idCases = [
+  [null,'-'],['run','-'],['','_'],['run','z'],
+  {alphabet:'z',size:5}, {prefix:null,alphabet:'z',size:5,separator:'-'},
+  {prefix:'',alphabet:'z',size:5,separator:'_'},
+  {prefix:'run',alphabet:'z',size:5,separator:'z'},
+  {prefix:'run',alphabet:'',size:5,separator:'-'},
+  {prefix:'run',alphabet:'',size:0,separator:'-'},
+  {prefix:'run',alphabet:'',size:5,separator:''},
+  {alphabet:'z',size:0,separator:'z'}, {alphabet:'z',size:0,separator:'-'},
+  {prefix:'run',alphabet:'z',size:0,separator:'-'},
+  {prefix:'run',alphabet:'z',size:1,separator:'-'},
+  {prefix:'run',alphabet:'\u00e9',size:2,separator:'-'},
+  {prefix:'run',alphabet:'z',size:5,separator:'--'},
+  {prefix:'run',alphabet:'z',size:5,separator:''},
+  {prefix:'run',alphabet:'z',size:5,separator:null},
+  {prefix:null,alphabet:'z',size:5,separator:'z'},
+  {prefix:'run-z',alphabet:'z',size:2,separator:'-'},
+];
 for(const sdk of [ai,ui]){
-  compare('ids',[[null,'-'],['run','-'],['','_'],['run','z']],([prefix,separator])=>{
-    try{return sdk.createIdGenerator({prefix,alphabet:'z',size:5,separator})();}catch{return null;}
+  compare('ids',idCases,input=>{
+    const options=Array.isArray(input)?{prefix:input[0],alphabet:'z',size:5,separator:input[1]}:input;
+    try{return sdk.createIdGenerator(options)();}catch{return null;}
   });
   assert.match(sdk.generateId(),/^[a-zA-Z0-9]{16}$/);
 }
@@ -298,16 +321,26 @@ const uiMessages = [[],null,[user],[uiUser],[{...uiUser,id:''}],[{...uiUser,part
   [{...uiUser,role:'tool'}],...[{type:'text'},{type:'text',text:'Hi',state:'streaming'},
   {type:'reasoning',text:'demo'},{type:'unknown'},{type:'step-start'},
   {type:'file',url:'data:abc',mediaType:'text/plain'},{type:'data-info',data:true},
+  {type:'tool-test',state:'input-available',toolCallId:'a'},
+  {type:'tool-test',state:'output-available',toolCallId:'a',input:{}},
   {type:'tool-test',state:'output-error',toolCallId:'a',errorText:'oops'},
-  {type:'dynamic-tool',state:'input-available',toolCallId:'a'}].map(part=>[{...uiUser,parts:[part]}])];
+  {type:'dynamic-tool',state:'input-available',toolCallId:'a'},
+  {type:'data-',data:1},{type:'steering-message',id:'s',parts:[]},
+  {type:'text',text:'Hi',citations:[{source:{type:'source',sourceType:'url',id:'s',url:'u'}}]},
+  {type:'file',url:'u',mediaType:'m',providerReference:{a:'b'}}].map(part=>[{...uiUser,parts:[part]}])];
 const baseFrame = {type:'send',requestId:'r',id:'chat',trigger:'submit-message',headers:{},body:{},messages:[uiUser]};
 const resume = {type:'resume',requestId:'r',id:'chat',headers:{x:'a'},body:{}};
 for (const sdk of [ai,ui]) {
   await compareAsync('ui-valid',uiMessages,async messages=>(await sdk.safeValidateUIMessages({messages})).success);
   await compareAsync('ws-valid',[...uiMessages.map(messages=>({...baseFrame,messages})),
     {...baseFrame,trigger:'invalid'},{...baseFrame,messageId:0},{...baseFrame,headers:{bad:1}},
-    {...baseFrame,body:[]},{...baseFrame,trigger:'regenerate-message'},{type:'abort',requestId:'r'},
-    {type:'abort'},resume,...[-1,0,1.5,4,'5',null].map(lastSequence=>({...resume,lastSequence}))],
+    {...baseFrame,headers:[]},{...baseFrame,headers:JSON.parse('{"__proto__":"x"}')},
+    {...baseFrame,body:[]},{...baseFrame,body:JSON.parse('{"__proto__":1}')},
+    {...baseFrame,trigger:'regenerate-message'},{...baseFrame,messages:null},
+    {...baseFrame,messages:[{role:'user',id:'u',parts:[{type:'text',text:'Hi'}]}],extra:1},
+    {type:'abort',requestId:'r',extra:1},{type:'abort',requestId:null},
+    {type:'abort'},resume,...[-1,0,-0,1.5,4,'5',null,9007199254740991,9007199254740992]
+      .map(lastSequence=>({...resume,lastSequence}))],
     async value=>(await sdk.safeValidateWebSocketChatTransportRequest({value})).success);
   await compareAsync('chunk-valid',[...streamCases.flat(),...agentChunks,{type:'fake'},{type:'error'},
     {type:'finish',finishReason:'unsupported'},{type:'text-delta',id:'x'},{type:'data-a',transient:1}],

@@ -60,6 +60,16 @@ export async function testMessages(compareAsync) {
     '[{"id":"m","role":"assistant","metadata":{"name":"Hi"},"parts":[{"type":"tool-run","toolCallId":"c","state":"output-available","input":{"name":"Hi"},"output":true,"toolMetadata":{"__proto__":1,"a":2},"callProviderMetadata":{"__proto__":{"x":1},"x":{"a":1}}}]}]',
   ]) normalized.push([false,JSON.parse(text)]);
   normalized.push([true,JSON.parse('[{"id":"m","role":"assistant","metadata":{"name":"Hi"},"parts":[{"type":"text","text":"Hi","providerMetadata":{"__proto__":{"x":1},"a":{"b":1}}},{"type":"file","url":"u","mediaType":"m","providerReference":{"__proto__":"x","a":"b"}}]}]')]);
+  for(const part of [
+    {type:'tool-run',state:'input-available',toolCallId:'c'},
+    {type:'tool-run',state:'output-available',toolCallId:'c',input:{name:'Hi'}},
+    {type:'tool-run',state:'output-error',toolCallId:'c'},
+    {type:'data-test'}, {type:'data-missing',data:1}, {type:'data-',data:null},
+  ]) normalized.push([false,message(part)],[true,message(part)]);
+  for(const metadata of [null,[],{name:'Hi'}]) {
+    normalized.push([false,[{id:'m',role:'user',parts:[{type:'text',text:'Hi'}],metadata}]],
+      [true,[{id:'m',role:'user',parts:[{type:'text',text:'Hi'}],metadata}]]);
+  }
   const shape=z.object({name:z.string()});
   const options={metadataSchema:shape,dataSchemas:{test:shape},tools:{run:{inputSchema:shape,outputSchema:z.boolean()}}};
   for(const sdk of [ai,ui]) {
