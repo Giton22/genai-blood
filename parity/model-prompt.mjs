@@ -87,6 +87,12 @@ function providerCases(key){
     source([call,{...result,output:{type:'execution-denied',reason:'denied'}}]),
     source([{...call,providerOptions:o},text('a'),{...result,providerOptions:{openai:{itemId:'id2'}}}]),
   ];
+  if(key==='compatible'){
+    const thought=text=>({type:'reasoning',text});
+    rows.push(source([thought('one')]),source([thought(''),text('answer')]),
+      source([thought('one'),text('a'),thought('two'),text('b')]),
+      source([thought('one'),local,thought('two')],answer));
+  }
   if(key==='anthropic'){
     rows.push(
       source(remote('web_search',undefined,json([{type:'web_search_result',url:'https://example.com',title:null,
