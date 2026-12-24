@@ -12,6 +12,38 @@ test "history rewrites cannot silently change pending calls" {
     assert issues[0].tool_call_id == .Some("a")
 }
 
+test "providerExecuted uses JavaScript truthiness while stored calls require boolean true" {
+    let trailing = std.json.Value.parse(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"b","input":{},"providerExecuted":"yes"}]}]"#)?
+    let options = ValidationOptions { allow_trailing: false }
+    assert validate_model_messages(trailing, options).is_empty()
+    let result = std.json.Value.parse(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"b","input":{},"providerExecuted":"yes"},{"type":"tool-result","toolCallId":"a","toolName":"b","output":{"type":"text","value":"ok"}}]}]"#)?
+    let issues = validate_model_messages(result, options)
+    assert issues.len() == 1 && issues[0].code == "orphaned-tool-result"
+    let approval = std.json.Value.parse(r#"[{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"p","approved":true,"providerExecuted":1}]}]"#)?
+    assert validate_model_messages(approval, ValidationOptions {}).is_empty()
+    let falsy = std.json.Value.parse(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"b","input":{},"providerExecuted":0}]}]"#)?
+    assert validate_model_messages(falsy, options).len() == 1
+}
+
+test "history pending calls ignore malformed ids and preserve missing input" {
+    let previous = std.json.Value.parse(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"b","input":{},"providerExecuted":"yes"}]}]"#)?
+    let unchanged = std.json.Value.parse(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"b","input":{}}]}]"#)?
+    let previous_list = std.json.decode<Vec<std.json.Value>>(previous.encode())?
+    let issues = validate_model_messages(unchanged, ValidationOptions { previous: .Some(previous_list) })
+    assert issues.len() == 1 && issues[0].code == "pending-tool-call-changed"
+    let malformed = std.json.Value.parse(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":1,"toolName":"b","input":{}}]}]"#)?
+    let malformed_issues = validate_model_messages(std.json.Value.parse("[]")?, ValidationOptions {
+        previous: .Some(std.json.decode<Vec<std.json.Value>>(malformed.encode())?),
+    })
+    assert malformed_issues.len() == 1 && malformed_issues[0].code == "empty-history"
+    let missing = std.json.Value.parse(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"b"}]}]"#)?
+    let explicit = std.json.Value.parse(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"b","input":null}]}]"#)?
+    let null_issues = validate_model_messages(explicit, ValidationOptions {
+        previous: .Some(std.json.decode<Vec<std.json.Value>>(missing.encode())?),
+    })
+    assert null_issues.len() == 1 && null_issues[0].code == "pending-tool-call-changed"
+}
+
 test "native generation rejects incomplete and mismatched tool exchanges before dispatch" {
     let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
     let assistant = Message { role: .Assistant, calls: [ToolCall { id: "id", name: "lookup", arguments: "{}" }] }
