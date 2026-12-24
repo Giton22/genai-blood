@@ -1,0 +1,126 @@
+namespace genai
+
+/// A provider receives each batch separately. Group indices preserve order
+/// when requests finish out of order. Attempts start at zero per group.
+pub struct ImageCall {
+    pub group: u64,
+    pub attempt: u64 = 0,
+    pub params: std.json.Value,
+}
+
+pub shareable service ImageModel {
+    fn max_images_per_call(_endpoint: Endpoint) -> Option<u64> fails { SDKError } { .None }
+    fn do_generate(endpoint: Endpoint, call: ImageCall) -> std.json.Value fails { SDKError }
+    fn cancelled() -> bool { false }
+    fn pause(ms: u64)
+    fn wall_ms() -> i64 { 0 }
+    fn offset_seconds() -> i64 { 0 }
+}
+
+pub struct ImageOptions {
+    pub prompt: std.json.Value,
+    pub n: f64 = 1.0,
+    pub max_images_per_call: Option<f64> = .None,
+    pub max_retries: u64 = 2,
+    pub size: Option<str> = .None,
+    pub aspect_ratio: Option<str> = .None,
+    pub seed: Option<i64> = .None,
+    pub provider_options: std.json.Value = .Null,
+    pub headers: std.json.Value = .Null,
+}
+
+pub fn ImageOptions.parse(input: std.json.Value) -> ImageOptions fails { Error, SDKError } {
+    let n = 1.0
+    if input.get_view("n") is .Some(value) {
+        let .Some(count) = value.as_f64() else { fail Error.InvalidInput("n") }
+        n = count
+    }
+    ImageOptions {
+        prompt: input.get("prompt") ?? .Null,
+        n,
+        max_images_per_call: (input.get("maxImagesPerCall") ?? .Null).as_f64(),
+        max_retries: RetryState.prepare(input.get("maxRetries") ?? .Null)?.max_retries,
+        size: (input.get("size") ?? .Null).as_str(),
+        aspect_ratio: (input.get("aspectRatio") ?? .Null).as_str(),
+        seed: (input.get("seed") ?? .Null).as_i64(),
+        headers: input.get("headers") ?? .Null,
+        provider_options: input.get("providerOptions") ?? .Null,
+    }
+}
+
+priv fn image_params(endpoint: Endpoint, options: ImageOptions) -> std.json.Value fails { Error, SDKError } {
+    let provider_options = options.provider_options.clone()
+    if provider_options.is_null() {
+        provider_options = std.json.Value.parse(endpoint.provider_options) catch { _ => fail Error.InvalidInput("provider_options") }
+    }
+    let params = image_prompt(options.prompt)?
+    params = with_field(params, "headers", sdk_operation_headers(options.headers)?)
+    params = with_field(params, "providerOptions", provider_options)
+    if options.size is .Some(size) { params = with_field(params, "size", .Str(size.clone())) }
+    if options.aspect_ratio is .Some(ratio) { params = with_field(params, "aspectRatio", .Str(ratio.clone())) }
+    if options.seed is .Some(seed) { params = with_field(params, "seed", .Number(std.json.Number { text: "$seed" })) }
+    params
+}
+
+priv fn generate_image_group(endpoint: Endpoint, params: std.json.Value, group: u64, count: f64, retries: u64)
+    -> Vec<std.json.Value> needs { ImageModel } fails { SDKError }
+{
+    let call = ImageCall { group, params: with_field(params, "n", .Number(std.json.Number { text: "$count" })) }
+    let responses: Vec<std.json.Value> = []
+    let retry = RetryState.new(retries)
+    loop {
+        if ImageModel.cancelled() { fail SDKError.abort() }
+        let delay = match (try ImageModel.do_generate(endpoint, call)) {
+            .Err(error) => retry.failed_at(error, ImageModel.wall_ms(), ImageModel.offset_seconds())?,
+            .Ok(result) => {
+                if ImageModel.cancelled() { fail SDKError.abort() }
+                let empty = (result.get("images") ?? .Null).len() == 0
+                let retryable = (result.get("isRetryable") ?? .Null).as_bool() != .Some(false)
+                responses.push(result.clone())
+                if !empty || !retryable || call.attempt >= retries { return responses }
+                let issue = SDKError { name: "RetryableNoImageResultError", message: "No image generated." }
+                retry_failure(mut retry, issue, ImageModel.wall_ms(), ImageModel.offset_seconds(), true)?
+            },
+        }
+        ImageModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+        call.attempt += 1
+    }
+}
+
+pub fn generate_image_checked(endpoint: Endpoint, options: ImageOptions) -> ImageResult
+    needs { ImageModel, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let limit = options.max_images_per_call ?? (ImageModel.max_images_per_call(endpoint)? ?? 1).to_f64()
+    let result = ImageResult { provider_metadata: std.json.object().finish(), usage: std.json.object().finish() }
+    if options.n > 0.0 && limit >= 0.0 {
+        if limit == 0.0 || options.n / limit > 4294967295.0 {
+            fail SDKError { name: "RangeError", message: "Invalid array length" }
+        }
+        let params = image_params(endpoint, options)?
+        let ratio = options.n / limit
+        let groups = ratio.to_u64()
+        if groups.to_f64() < ratio { groups += 1 }
+        let start: u64 = 0
+        let width = std.num.max(1, std.tasks.Tasks.width())
+        while start < groups {
+            let end = std.num.min(start + width, groups)
+            let indices: Vec<u64> = []
+            for i in start..end { indices.push(i) }
+            let outcomes: Vec<Result<Vec<std.json.Value>,SDKError>> = std.tasks.par_map(indices.view_of()) { group =>
+                let count = if group + 1 == groups { options.n - group.to_f64() * limit } else { limit }
+                try generate_image_group(endpoint, params, group, count, options.max_retries)
+            }
+            for outcome in move outcomes {
+                match move outcome {
+                    .Err(issue) => fail issue,
+                    .Ok(responses) => {
+                        for response in responses { add_image_call(mut result, response)? }
+                    },
+                }
+            }
+            start = end
+        }
+    }
+    if result.images.is_empty() { fail SDKError.no_image_generated(result.json()) }
+    result
+}

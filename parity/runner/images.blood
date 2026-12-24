@@ -1,0 +1,54 @@
+namespace parity
+
+priv layer ImageFixture(move input: std.json.Value): genai.ImageModel needs { std.sys.Stdio } {
+    fn max_images_per_call(endpoint: genai.Endpoint) -> Option<u64> {
+        if fixture_flag(input, "dynamic") { completion_event("limit", .Str(endpoint.model.clone())) }
+        (input.get("limit") ?? .Null).as_u64()
+    }
+    fn do_generate(_endpoint: genai.Endpoint, call: genai.ImageCall) -> std.json.Value fails { genai.SDKError } {
+        if fixture_flag(input, "trace") { completion_event("call", call.params) }
+        let groups = input.get("groups") ?? .Null
+        let group = groups.at(call.group) ?? .Null
+        let response = group.at(call.attempt) ?? .Null
+        if response.get_view("error") is .Some(fields) { fail genai.SDKError.api_call("busy", fields) }
+        let out = std.json.object()
+        if response is .Object { keys, values } {
+            for i in 0..keys.len() { out.push(keys.get(i),values.get(i)) }
+        }
+        let metadata = std.json.object()
+        metadata.push("request", call.params)
+        metadata.push("group", .Number(std.json.Number { text: "${call.group}" }))
+        metadata.push("attempt", .Number(std.json.Number { text: "${call.attempt}" }))
+        out.push("response", metadata.finish())
+        out.finish()
+    }
+    fn pause(ms: u64) {
+        if fixture_flag(input, "trace") { completion_event("wait", .Number(std.json.Number { text: "$ms" })) }
+    }
+}
+
+priv fn checked_image(input: std.json.Value) -> genai.ImageResult
+    needs { genai.ImageModel, std.tasks.Tasks } fails { genai.Error, genai.SDKError }
+{
+    let options = genai.ImageOptions.parse(input)?
+    genai.generate_image_checked(genai.Endpoint { provider: "mock", model: "image-1" }, options)?
+}
+
+priv fn test_images(input: std.json.Value)
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError }
+{
+    provide { ImageFixture(input.clone()) } {
+        std.sys.Stdio.write_out("[\"image\"")?
+        let result = checked_image(input) catch {
+            genai.SDKError { name, kind, message, details } => {
+                let issue = genai.SDKError { name, kind, message, details }
+                completion_event("error", issue.json())
+                return print_line("]")?
+            },
+            _ => ?,
+        }
+        completion_event("first", .Str(result.image()?.data.base64()))
+        completion_event("result", result.json())
+        print_line("]")?
+    }
+}

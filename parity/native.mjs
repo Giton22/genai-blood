@@ -434,5 +434,6 @@ await (await import('./replay-agent.mjs')).testGeminiAgents(compareAsync);
 await (await import('./reasoning-agent.mjs')).testReasoningAgents(compareAsync);
 await (await import('./reasoning-agent.mjs')).testResponsesReasoning(compareAsync);
 await (await import('./replay-agent.mjs')).testReplayUI(compareAsync);
+await (await import('./images.mjs')).testImages(compareAsync);
 await (await import('./embedding.mjs')).testEmbeddings(compareAsync);
 await (await import('./rerank.mjs')).testRerank(compareAsync);

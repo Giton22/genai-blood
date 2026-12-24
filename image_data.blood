@@ -1,0 +1,104 @@
+namespace genai
+
+/// The exposed model boundary represents Uint8Array values as byte lists.
+priv fn image_data(value: std.json.Value) -> DataContent fails { Error } {
+    if value is .Str(text) { return .Base64(text.clone()) }
+    let .List(items) = value else { fail .InvalidInput("image") }
+    let bytes: Vec<u8> = []
+    for i in 0..items.len() {
+        let n = items.get(i).as_u64() ?? 256
+        if n > 255 { fail .InvalidInput("image bytes") }
+        bytes.push(n.to_u8())
+    }
+    .Bytes(move bytes)
+}
+
+priv fn image_prefix(data: DataContent, limit: u64) -> Vec<u8> fails { SDKError } {
+    if data is .Bytes(bytes) { return bytes.slice(0, std.num.min(limit, bytes.len())) }
+    let encoded = data.base64()
+    let end = std.num.min(encoded.len(), ((limit + 2) / 3) * 4)
+    if !encoded.is_char_boundary(end) { fail SDKError.invalid_data_content(.Str(encoded.clone())) }
+    let prefix = DataContent.Base64(encoded[0..end].clone())
+    prefix.bytes_checked()?
+}
+
+priv fn signature(bytes: [u8], offset: u64, expected: Vec<u8>) -> bool {
+    if offset + expected.len() > bytes.len() { return false }
+    for i in 0..expected.len() { if bytes[offset + i] != expected[i] { return false } }
+    true
+}
+
+pub fn DataContent.image_media_type(data: DataContent, explicit: str = "") -> str fails { SDKError } {
+    if !explicit.is_empty() && explicit != "application/octet-stream" { return explicit.clone() }
+    let prefix = image_prefix(data, 18)?
+    let offset: u64 = 0
+    if prefix.len() > 10 && signature(prefix.view_of(), 0, [73,68,51]) {
+        for i in 6..10 { offset = offset * 128 + (prefix[i].to_u64() % 128) }
+        offset += 10
+        if offset > 131072 { return "image/png" }
+        prefix = image_prefix(data, offset + 12)?
+    }
+    let bytes = prefix.view_of()
+    if signature(bytes, offset, [71,73,70,56,55,97]) || signature(bytes, offset, [71,73,70,56,57,97]) { return "image/gif" }
+    if signature(bytes, offset, [255,216]) { return "image/jpeg" }
+    if signature(bytes, offset, [82,73,70,70]) && signature(bytes, offset + 8, [87,69,66,80]) { return "image/webp" }
+    if signature(bytes, offset, [66,77]) && signature(bytes, offset + 6, [0,0,0,0]) { return "image/bmp" }
+    if signature(bytes, offset, [73,73,42,0]) || signature(bytes, offset, [77,77,0,42]) { return "image/tiff" }
+    if signature(bytes, offset, [0,0,0]) && signature(bytes, offset + 4, [102,116,121,112]) {
+        if signature(bytes, offset + 8, [97,118,105,102]) { return "image/avif" }
+        if signature(bytes, offset + 8, [104,101,105,99]) { return "image/heic" }
+    }
+    "image/png"
+}
+
+priv fn image_file(value: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+    let file = std.json.object()
+    if !value.is_str() && !(value is .List(_)) { fail SDKError.invalid_data_content(value) }
+    let content = image_data(value)?
+    let inline = false
+    let mime = ""
+    if value is .Str(text) {
+        if text.starts_with("http") {
+            file.push("type", .Str("url"))
+            file.push("url", value)
+            return file.finish()
+        }
+        if text.starts_with("data:") {
+            let pieces = text.split(",")
+            if pieces.len() >= 2 {
+                let header = pieces[0].split(";")
+                let fields = header[0].split(":")
+                inline = true
+                mime = fields[1].clone()
+                content = .Base64(pieces[1].clone())
+            }
+        }
+    }
+    let bytes = content.bytes_checked() catch {
+        err => {
+            if inline { fail SDKError { name: "InvalidCharacterError", message: "Invalid character" } }
+            fail err.clone()
+        },
+    }
+    let raw = DataContent.Bytes(move bytes)
+    if mime.is_empty() { mime = raw.image_media_type()? }
+    file.push("type", .Str("file"))
+    file.push("mediaType", .Str(mime.clone()))
+    file.push("data", .Str(raw.base64()))
+    file.finish()
+}
+
+priv fn image_prompt(value: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+    if value.is_str() { return with_field(.Null, "prompt", value) }
+    let .Some(images) = value.get_view("images") else { fail Error.InvalidInput("images") }
+    let .List(items) = images else { fail Error.InvalidInput("images") }
+    let files: Vec<std.json.Value> = []
+    for i in 0..items.len() { files.push(image_file(items.get(i))?) }
+    let prompt = std.json.object()
+    if value.get_view("text") is .Some(text) { prompt.push("prompt", text) }
+    prompt.push("files", .List(files.items))
+    if value.get_view("mask") is .Some(mask) {
+        if !mask.is_null() && mask.as_str() != .Some("") { prompt.push("mask", image_file(mask)?) }
+    }
+    prompt.finish()
+}

@@ -170,6 +170,24 @@ See [the comparison callbacks](../parity/runner/model_stream.blood) for examples
 
 `Endpoint.call` remains a raw JSON operation. For a custom transport use `Endpoint.language_request` and `Endpoint.language_result` explicitly. The serialized representation uses URL strings and either base64 strings or byte arrays for binary data. Supply URLs in their serialized form. JavaScript URL parsing and V2 compatibility warning callbacks are outside this adapter.
 
+### Batched image generation
+
+`generate_image_checked` accepts typed `ImageOptions` or the result of `ImageOptions.parse` on SDK-shaped JSON. Provide `std.tasks.PoolTasks` and a shareable `ImageModel`. The [test provider](../image_generation_tests.blood) shows the required methods. The existing `generate_image` convenience call still returns a single `Media` through `Backend`.
+
+```blood
+let options = genai.ImageOptions {
+    prompt: .Str("An ink drawing of a chestnut leaf"),
+    n: 3.0, max_images_per_call: .Some(2.0), size: .Some("1024x1024"),
+}
+let result = genai.generate_image_checked(endpoint, options)?
+let image = result.image()?
+let bytes = image.data.bytes_checked()?
+```
+
+For editing, set `prompt` to an object with `images`, optional `text` and optional `mask`. The host receives files as URLs or base64 strings with media types. Each call includes its group and attempt indices. The model returns a JSON object with `images`, `warnings`, `response` and optional `mediaTypes`, `usage`, `providerMetadata` and `isRetryable`. Supply raw bytes as byte arrays or base64.
+
+The result includes successful images, every returned call including empty attempts, responses, warnings, per-image metadata and totals. An empty call retries unless marked non-retryable. If all groups return no images, `SDKError` carries the calls and responses. Groups run in worker-sized batches and results retain request order.
+
 ### File and skill uploads
 
 ```blood

@@ -1,0 +1,158 @@
+namespace genai
+
+/// A call entry covers one provider response, including empty attempts.
+pub struct ImageResult {
+    pub images: Vec<GeneratedFile> = [],
+    pub calls: Vec<std.json.Value> = [],
+    pub warnings: Vec<std.json.Value> = [],
+    pub responses: Vec<std.json.Value> = [],
+    pub usage: std.json.Value = .Null,
+    pub provider_metadata: std.json.Value = .Null,
+}
+
+pub fn ImageResult.image(result: ImageResult) -> view GeneratedFile from { result } fails { Error } {
+    if result.images.is_empty() { fail .NoImage }
+    result.images[0]
+}
+
+priv fn image_json(file: GeneratedFile) -> std.json.Value {
+    let output = std.json.object()
+    output.push("base64", .Str(file.data.base64()))
+    output.push("mediaType", .Str(file.media_type.clone()))
+    if file.provider_metadata is .Some(meta) { output.push("providerMetadata", meta) }
+    output.finish()
+}
+
+pub fn ImageResult.json(result: ImageResult) -> std.json.Value {
+    let output = std.json.object()
+    output.push("images", .List(result.images.map { file => image_json(file) }.items))
+    output.push("calls", .List(result.calls.clone().items))
+    output.push("warnings", .List(result.warnings.clone().items))
+    output.push("responses", .List(result.responses.clone().items))
+    output.push("usage", result.usage)
+    output.push("providerMetadata", result.provider_metadata)
+    output.finish()
+}
+
+priv fn image_metadata(metadata: std.json.Value, index: u64) -> Option<std.json.Value> {
+    let output = std.json.object()
+    let found = false
+    if metadata is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values.get(i).get_view("images") is .Some(images) {
+                if images.at_view(index) is .Some(image) {
+                    if image.is_object() {
+                        found = true
+                        output.push(keys.get(i), image)
+                    }
+                }
+            }
+        }
+    }
+    if found { return .Some(output.finish()) }
+    .None
+}
+
+priv fn cost_parts(text: str) -> Option<Vec<str>> {
+    let parts = text.split(".")
+    if parts.len() > 2 || !decimal_digits(parts[0]) { return .None }
+    if parts.len() == 1 { parts.push("") }
+    else if !decimal_digits(parts[1]) { return .None }
+    .Some(move parts)
+}
+
+/// Gateway reports decimal strings. Sum digits directly to preserve precision.
+priv fn sum_cost(a: str, b: str) -> Option<str> {
+    let .Some(left) = cost_parts(a) else { return .None }
+    let .Some(right) = cost_parts(b) else { return .None }
+    let precision = std.num.max(left[1].len(), right[1].len())
+    let digits = std.num.max(left[0].len(), right[0].len())
+    let reversed: Vec<u8> = []
+    let carry: u64 = 0
+    for i in 0..precision + digits {
+        if i < precision {
+            let at = precision - 1 - i
+            if at < left[1].len() { carry += left[1].byte(at).to_u64() - 48 }
+            if at < right[1].len() { carry += right[1].byte(at).to_u64() - 48 }
+        } else {
+            let at = i - precision
+            if at < left[0].len() { carry += left[0].byte(left[0].len() - 1 - at).to_u64() - 48 }
+            if at < right[0].len() { carry += right[0].byte(right[0].len() - 1 - at).to_u64() - 48 }
+        }
+        reversed.push((48 + carry % 10).to_u8())
+        carry = carry / 10
+    }
+    if carry > 0 { reversed.push(49) }
+    let end = reversed.len()
+    let start: u64 = 0
+    while end > precision + 1 && reversed[end - 1] == 48 { end -= 1 }
+    while start < precision && reversed[start] == 48 { start += 1 }
+    let result = ""
+    while end > start {
+        if end == precision { result.push(".") }
+        end -= 1
+        result.push(std.text.from_scalar(reversed[end].to_u32()))
+    }
+    .Some(move result)
+}
+
+priv fn image_gateway_metadata(before: std.json.Value, entry: std.json.Value) -> std.json.Value {
+    let out = overlay(before, entry)
+    for key in ["cost","gatewayCost","inferenceCost","inputInferenceCost","marketCost","outputInferenceCost","surchargeCost"] {
+        if sum_cost(json_text(before, key), json_text(entry, key)) is .Some(value) {
+            out = with_field(out, key, .Str(value.clone()))
+        }
+    }
+    if out.get_view("images") is .Some(images) {
+        if images is .List(items) && items.len() == 0 { return without_fields(out, ["images"]) }
+    }
+    out
+}
+
+priv fn merge_image_metadata(mut total: std.json.Value, metadata: std.json.Value) {
+    if metadata is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            let current = total.get(name) ?? .Null
+            let entry = values.get(i)
+            if name == "gateway" {
+                total = with_field(total, name, image_gateway_metadata(current, entry))
+            } else {
+                let images: Vec<std.json.Value> = []
+                for item in [current.clone(),entry.clone()] {
+                    if item.get_view("images") is .Some(data) {
+                        if data is .List(parts) {
+                            for j in 0..parts.len() { images.push(parts.get(j).clone()) }
+                        }
+                    }
+                }
+                total = with_field(total, name, with_field(.Null, "images", .List(images.items)))
+            }
+        }
+    }
+}
+
+priv fn add_image_call(mut result: ImageResult, response: std.json.Value) fails { Error, SDKError } {
+    let .Some(images) = response.get_view("images") else { fail Error.InvalidResponse }
+    let .List(items) = images else { fail Error.InvalidResponse }
+    let types = response.get("mediaTypes") ?? .Null
+    let metadata = response.get("providerMetadata") ?? .Null
+    let files: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let data = image_data(items.get(i))?
+        let mime = data.image_media_type((types.at(i) ?? .Null).as_str() ?? "")?
+        let file = GeneratedFile { data: move data, media_type: move mime, provider_metadata: image_metadata(metadata, i) }
+        files.push(image_json(file))
+        result.images.push(move file)
+    }
+    let call = project_fields(response, ["providerMetadata","response","warnings","usage"])
+    result.calls.push(with_field(call, "images", .List(files.items)))
+    result.responses.push(response.get("response") ?? .Null)
+    if response.get_view("warnings") is .Some(warnings) {
+        if warnings is .List(entries) {
+            for i in 0..entries.len() { result.warnings.push(entries.get(i).clone()) }
+        }
+    }
+    result.usage = merge_token_fields(result.usage, response.get("usage") ?? .Null, ["inputTokens","outputTokens","totalTokens"])?
+    merge_image_metadata(mut result.provider_metadata, metadata)
+}

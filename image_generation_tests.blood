@@ -1,0 +1,55 @@
+namespace genai
+
+priv layer GroupImages(move aborted: bool): ImageModel {
+    fn max_images_per_call(_endpoint: Endpoint) -> Option<u64> { .Some(2) }
+    fn cancelled() -> bool { aborted }
+    fn pause(ms: u64) { assert ms == 2000 }
+    fn do_generate(_endpoint: Endpoint, call: ImageCall) -> std.json.Value {
+        assert !aborted
+        assert json_flag(call.params.get("providerOptions") ?? .Null, "default")
+        assert (call.params.get("n") ?? .Null).as_f64() == .Some(if call.group < 2 { 2.0 } else { 1.0 })
+        if call.group == 0 && call.attempt == 0 {
+            return std.json.Value.parse(r#"{"images":[],"warnings":[],"usage":{"inputTokens":7}}"#) ?? .Null
+        }
+        if call.group == 1 {
+            assert call.attempt == 0
+            return std.json.Value.parse(r#"{"images":[],"warnings":[],"isRetryable":false}"#) ?? .Null
+        }
+        let bytes: Vec<u8> = [call.group.to_u8()]
+        let items: Vec<std.json.Value> = [.Str(std.enc.base64_str(bytes, .Standard))]
+        let result = std.json.Value.parse(r#"{"warnings":[],"usage":{"outputTokens":1}}"#) ?? .Null
+        with_field(result, "images", .List(items.items))
+    }
+}
+
+test "image generation keeps empty attempts and group order during partial success" {
+    let endpoint = Endpoint { provider: "test", model: "image", provider_options: r#"{"default":true}"# }
+    let options = ImageOptions { prompt: .Str("test"), n: 5.0 }
+    provide { std.tasks.PoolTasks, GroupImages(false) } {
+        let result = generate_image_checked(endpoint, options)?
+        assert result.images.len() == 2 && result.calls.len() == 4 && result.responses.len() == 4
+        assert result.image()?.data.base64() == "AA==" && result.images[1].data.base64() == "Ag=="
+        assert (result.usage.get("inputTokens") ?? .Null).as_u64() == .Some(7)
+        assert (result.usage.get("outputTokens") ?? .Null).as_u64() == .Some(2)
+        assert result.usage.get_view("totalTokens").is_none()
+    }
+}
+
+test "image calls check cancellation before submitting a batch" {
+    let model = Endpoint { provider: "test", model: "image" }
+    provide { std.tasks.PoolTasks, GroupImages(true) } {
+        let result = generate_image_checked(model, ImageOptions { prompt: .Str("test") }) catch {
+            SDKError { name, .. } => { assert name == "AbortError"; return },
+            _ => ?,
+        }
+        assert result.images.is_empty()
+    }
+}
+
+test "image gateway additions preserve precision and reject non-decimal costs" {
+    assert sum_cost("999999999999999999.9999","0.0001") == .Some("1000000000000000000")
+    assert sum_cost("0.00100","0001.20") == .Some("1.201")
+    assert sum_cost("01","009") == .Some("10")
+    assert sum_cost("-1","1").is_none()
+    assert sum_cost("1.","0.5").is_none()
+}
