@@ -477,3 +477,4 @@ await (await import('./images.mjs')).testImages(compareAsync);
 await (await import('./native-images.mjs')).testNativeImages(compareAsync);
 await (await import('./embedding.mjs')).testEmbeddings(compareAsync);
 await (await import('./rerank.mjs')).testRerank(compareAsync);
+await (await import('./scope-gaps.mjs')).testScopeGaps(compare, compareAsync);

@@ -65,6 +65,27 @@ export async function testPacing(compareAsync) {
   for (const text of ['👨‍👩‍👦‍👦🇺🇸🇯🇵é','हिन्दी','👍🏽x','각각','a\r\nb']) {
     cases.push({mode:'segment',chunks:[delta(text),finish]});
   }
+  const spaces = ['\t','\n','\v','\f','\r',' ','\u00a0','\u1680','\u2000','\u2001','\u2002',
+    '\u2003','\u2004','\u2005','\u2006','\u2007','\u2008','\u2009','\u200a','\u2028','\u2029',
+    '\u202f','\u205f','\u3000','\ufeff','\u180e','\u200b','\u200c','\u200d','\u2060','\u0301'];
+  for (const w of spaces) {
+    cases.push({mode:'word',chunks:[delta('a'+w+'b'+w),delta('c')],delayInMs:null});
+    cases.push({mode:'line',chunks:[delta('a'+w+'b\n'+w+'\nc')],delayInMs:null});
+  }
+  for (const chunks of [
+    [delta(''),delta(' '),delta('a '),delta('b'),finish],
+    [ping,delta('a'),ping,delta(' b '),ping,finish],
+    [delta('a','a','reasoning-delta'),delta('b','a','reasoning-delta'),delta('c','b','text-delta'),finish],
+    [delta('a'),{...delta(' b'),providerMetadata:{a:1}},delta('c'),{...delta(' '),providerMetadata:{b:2}},delta('d'),finish],
+    [delta('a'),{...delta(''),providerMetadata:{a:1}},delta('b'),finish],
+    [{...delta('a'),providerMetadata:{z:1}},{...delta('b'),providerMetadata:null},finish],
+    [{type:'tool-call',input:{x:1}},delta('a '),{type:'error',error:'bad'},delta('b')],
+    [delta('\ud83d\ude00\ud83d\ude00 '),delta('\u200d'),delta('\u0301a '),finish],
+  ]) {
+    for (const mode of ['word','line','scalar','segment','punctuation']) {
+      cases.push({mode,chunks,delayInMs:null});
+    }
+  }
   await compareAsync('smooth-live',cases,paced);
   const vectors = JSON.parse(readFileSync(new URL('./graphemes.json',import.meta.url),'utf8'));
   assert.equal(vectors.length,766);
