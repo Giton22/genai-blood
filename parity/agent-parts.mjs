@@ -183,13 +183,19 @@ export async function testAgentParts(compare){
 // Random tool IDs must be unique and consistent through the next request.
 function projectChatTools(trace){
   const generated=new Map(),seen=new Set();
+  const record=id=>{
+    assert.ok(id && !seen.has(id),'duplicate or empty tool ID');
+    seen.add(id);
+    if(!['a','b','c','alias'].includes(id)){
+      assert.match(id,/^[a-zA-Z0-9]{16}$/);
+      generated.set(id,'generated-call-'+generated.size);
+    }
+  };
+  const buffered=trace.some(([kind])=>kind==='metadata');
   for(const [kind,event] of trace.slice(1)){
-    if(kind!=='part'||event.type!=='tool-input-start')continue;
-    assert.ok(event.id && !seen.has(event.id),'duplicate or empty tool ID');
-    seen.add(event.id);
-    if(!['a','b','c','alias'].includes(event.id)){
-      assert.match(event.id,/^[a-zA-Z0-9]{16}$/);
-      generated.set(event.id,'generated-call-'+generated.size);
+    if(kind==='part'&&event.type==='tool-input-start')record(event.id);
+    if(buffered&&kind==='messages')for(const message of event){
+      for(const part of message.content)if(part.type==='tool-call')record(part.toolCallId);
     }
   }
   const normalized=JSON.parse(JSON.stringify(trace,(key,v)=>{
@@ -203,7 +209,11 @@ function projectChatTools(trace){
     }
     if(typeof v!=='string')return v;
     if(generated.has(v))return generated.get(v);
-    for(const [id,token] of generated)if(v===JSON.stringify(id))return JSON.stringify(token);
+    for(const [id,token] of generated){
+      if(v===JSON.stringify(id))return JSON.stringify(token);
+      // The buffered compatible adapter exposes a serialized request body.
+      if(key==='body')v=v.replaceAll(JSON.stringify(id),JSON.stringify(token));
+    }
     return v;
   }));
   return project(normalized);
@@ -255,6 +265,28 @@ export async function testChatToolDeltas(compare){
       }
     }
     for(let i=0;i<cases.length;i+=40)await compare('agent-parts',cases.slice(i,i+40),capture,projectChatTools);
+  }
+}
+
+export async function testBufferedChatTools(compare){
+  for(const provider of ['chat','compatible']){
+    const cases=[];
+    for(const idsInReply of [[undefined],[null],[''],['a'],[null,'a',undefined]]){
+      for(const signature of [undefined,'sig'])for(const responseBody of [false,true]){
+        const row=buffered(provider,['ok']);
+        const body=JSON.parse(row.body),choice=body.choices[0];
+        choice.finish_reason='tool_calls';
+        choice.message.tool_calls=idsInReply.map((id,i)=>({
+          id,type:'function',function:{name:'lookup',arguments:JSON.stringify({city:'Rome'+i})},
+          extra_content:signature?{google:{thought_signature:signature+i}}:undefined
+        }));
+        if(provider==='compatible')choice.message.reasoning_content='checking';
+        row.body=JSON.stringify(body);
+        cases.push({provider,id:ids[provider],buffered:true,include:{responseBody,requestBody:true,requestMessages:true},
+          first:{attempts:[row]},second:{attempts:[buffered(provider,['ok'])]}});
+      }
+    }
+    await compare('agent-parts',cases,capture,projectChatTools);
   }
 }
 

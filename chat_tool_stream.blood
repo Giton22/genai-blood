@@ -62,6 +62,7 @@ priv struct ChatTracker {
     indexed: bool = true,
 }
 
+@derive(Copy)
 priv enum ChatMatch { New, Ambiguous, Existing { slot: u64 } }
 
 priv fn choose_chat_call(stream: Stream, candidates: Vec<u64>, name: str, id: str, restart: bool) -> ChatMatch {
@@ -88,11 +89,11 @@ priv fn choose_chat_call(stream: Stream, candidates: Vec<u64>, name: str, id: st
 
 // An ID and an index are independent evidence. A contradictory continuation
 // is ignored rather than supplying arguments to the wrong tool.
-priv fn find_chat_call(stream: Stream, key: str, id: str, name: str, args: str) -> ChatMatch {
+priv fn find_chat_call(stream: Stream, key: str, id: str, name: str, structured: bool, empty: bool) -> ChatMatch {
     let tracker = stream.chat_tools
     let indexed = tracker.by_index.lookup(key)
     let named = !name.is_empty()
-    let restart = named && chat_prefix(args)
+    let restart = named && structured
     if !id.is_empty() {
         if tracker.by_id.lookup(id) is .Some(known) {
             if key.is_empty() { return choose_chat_call(stream,known,name,"",restart) }
@@ -105,7 +106,7 @@ priv fn find_chat_call(stream: Stream, key: str, id: str, name: str, args: str) 
             return choose_chat_call(stream,known,"","",false)
         }
         if restart { return .New }
-        if indexed is .Some(matches) { return choose_chat_call(stream,matches,name,"",named && args.trim().is_empty()) }
+        if indexed is .Some(matches) { return choose_chat_call(stream,matches,name,"",named && empty) }
         return .New
     }
     if indexed is .Some(matches) { return choose_chat_call(stream,matches,name,"",restart) }
@@ -131,21 +132,24 @@ priv fn local_chat_id(serial: u64) -> str {
 priv fn unique_chat_id(mut tracker: ChatTracker, wire: str) -> str needs { Observer } fails { Error } {
     if !wire.is_empty() && tracker.used.insert(wire.clone()) { return wire.clone() }
     let base = Observer.new_tool_call_id(tracker.used.len()+tracker.history.len())?
+    claim_chat_id(mut tracker.used,tracker.history,move base)
+}
+
+priv fn claim_chat_id(mut used: Set<str>, history: Set<str>, move base: str) -> str {
     if base.trim().is_empty() { base = "tool-call" }
     let id = base.clone()
     let n: u64 = 0
-    while tracker.history.contains(id) || tracker.used.contains(id) {
+    while history.contains(id) || used.contains(id) {
         n += 1
         id = "$base-$n"
     }
-    let _ = tracker.used.insert(id.clone())
+    let _ = used.insert(id.clone())
     id
 }
 
-priv fn chat_signature(extra: std.json.Value, provider: str) -> std.json.Value {
-    let value = json_text(extra.get("google") ?? .Null,"thought_signature")
+priv fn chat_signature(value: str, provider: str) -> std.json.Value {
     if value.is_empty() { return .Null }
-    with_field(.Null,provider,with_field(.Null,"thoughtSignature",.Str(value)))
+    with_field(.Null,provider,with_field(.Null,"thoughtSignature",.Str(value.clone())))
 }
 
 priv fn chat_tool_delta(mut stream: Stream, call: std.json.Cursor, compatible: bool)
@@ -183,7 +187,7 @@ priv fn chat_tool_delta(mut stream: Stream, call: std.json.Cursor, compatible: b
     if name.trim().is_empty() { name = "" }
     let args = part.arguments ?? ""
     let slot = stream.pending.len()
-    match find_chat_call(stream,key,id,name,args) {
+    match find_chat_call(stream,key,id,name,chat_prefix(args),args.trim().is_empty()) {
         .Ambiguous => return,
         .Existing(i) => {
             slot = i
@@ -199,7 +203,8 @@ priv fn chat_tool_delta(mut stream: Stream, call: std.json.Cursor, compatible: b
                 fail .InvalidResponse
             }
             let fresh = unique_chat_id(mut stream.chat_tools,id)?
-            let metadata = chat_signature(part.extra,stream.chat_tools.provider)
+            let signature = json_text(part.extra.get("google") ?? .Null,"thought_signature")
+            let metadata = chat_signature(signature,stream.chat_tools.provider)
             let tool = ToolCall { id:fresh.clone(), generated_id:fresh != id, name:name.clone(), arguments:args.clone(),
                 provider_metadata:move metadata }
             stream.fragments.push(Fragment { index:number, id:move fresh, name:name.clone(), delta:args.clone() })
