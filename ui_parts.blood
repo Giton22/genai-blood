@@ -1,0 +1,99 @@
+namespace genai
+
+priv fn json_text(value: std.json.Value, key: str) -> str {
+    let .Some(child) = value.get_view(key) else { return "" }
+    child.as_str() ?? ""
+}
+
+priv fn json_flag(value: std.json.Value, key: str) -> bool {
+    let .Some(child) = value.get_view(key) else { return false }
+    child.as_bool() ?? false
+}
+
+/// Compare decoded JSON data regardless of object key order and number spelling.
+pub fn is_deep_equal_data(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, values } {
+        if !b.is_object() || keys.len() != b.len() { return false }
+        for i in 0..keys.len() {
+            let .Some(other) = b.get_view(keys.get(i)) else { return false }
+            if !is_deep_equal_data(values.get(i), other) { return false }
+        }
+        return true
+    }
+    if a is .List(items) {
+        if !b.is_array() || items.len() != b.len() { return false }
+        for i in 0..items.len() {
+            let .Some(other) = b.at_view(i) else { return false }
+            if !is_deep_equal_data(items.get(i), other) { return false }
+        }
+        return true
+    }
+    if a.as_f64() is .Some(n) { return b.as_f64() == .Some(n) }
+    a == b
+}
+
+pub fn is_text_ui_part(part: std.json.Value) -> bool { json_text(part, "type") == "text" }
+pub fn is_custom_content_ui_part(part: std.json.Value) -> bool { json_text(part, "type") == "custom" }
+pub fn is_file_ui_part(part: std.json.Value) -> bool { json_text(part, "type") == "file" }
+pub fn is_reasoning_file_ui_part(part: std.json.Value) -> bool { json_text(part, "type") == "reasoning-file" }
+pub fn is_reasoning_ui_part(part: std.json.Value) -> bool { json_text(part, "type") == "reasoning" }
+pub fn is_static_tool_ui_part(part: std.json.Value) -> bool { json_text(part, "type").starts_with("tool-") }
+pub fn is_dynamic_tool_ui_part(part: std.json.Value) -> bool { json_text(part, "type") == "dynamic-tool" }
+pub fn is_data_ui_part(part: std.json.Value) -> bool { json_text(part, "type").starts_with("data-") }
+
+pub fn is_tool_ui_part(part: std.json.Value) -> bool {
+    is_static_tool_ui_part(part) || is_dynamic_tool_ui_part(part)
+}
+
+pub fn is_tool_output_error_ui_part(part: std.json.Value) -> bool {
+    is_tool_ui_part(part) && json_text(part, "state") == "output-error"
+}
+
+pub fn get_static_tool_name(part: std.json.Value) -> str {
+    let kind = json_text(part, "type")
+    if !kind.starts_with("tool-") { return "" }
+    kind[5..kind.len()].clone()
+}
+
+pub fn get_tool_name(part: std.json.Value) -> str {
+    if is_dynamic_tool_ui_part(part) { return json_text(part, "toolName") }
+    get_static_tool_name(part)
+}
+
+/// Whether the last assistant step can be submitted after local tool results.
+pub fn complete_with_tool_calls(messages: std.json.Value) -> bool {
+    completed_step(messages, false)
+}
+
+/// Whether all approvals are settled and at least one approval response exists.
+pub fn complete_with_approval_responses(messages: std.json.Value) -> bool {
+    completed_step(messages, true)
+}
+
+priv fn completed_step(messages: std.json.Value, approvals: bool) -> bool {
+    if messages.len() == 0 { return false }
+    let .Some(last) = messages.at_view(messages.len() - 1) else { return false }
+    if json_text(last, "role") != "assistant" { return false }
+    let .Some(parts) = last.get_view("parts") else { return false }
+    let eligible = false
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let .Some(part) = parts.at_view(i) else { return false }
+        let kind = json_text(part, "type")
+        if kind == "step-start" { break }
+        let state = json_text(part, "state")
+        if !approvals && !eligible && kind == "text" && state != "done" { return false }
+        if !is_tool_ui_part(part) || (!approvals && json_flag(part, "providerExecuted")) { continue }
+        if approvals && state == "approval-responded" {
+            eligible = true
+            continue
+        }
+        if approvals && state == "output-denied" { continue }
+        if state != "output-error" && !(state == "output-available" && !json_flag(part, "preliminary")) {
+            return false
+        }
+        if !approvals { eligible = true }
+    }
+    eligible
+}

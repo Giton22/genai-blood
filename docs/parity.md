@@ -41,7 +41,13 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 47 partial, 31 delegated and 181 unmapped entries. No entire export has been certified. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 30 verified, 49 partial, 31 delegated and 149 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+
+## Native comparisons
+
+[Native comparisons](../parity/native.mjs) run against the pinned SDK via a [Blood fixture runner](../parity/runner/native.blood). Verification covers the documented input domain of each named function.
+
+- [UI part guards, tool names and completion checks](../ui_parts.blood) cover both `ai` and `ai/ui` on decoded UI messages. The suite compares static and dynamic names, output errors, preliminary and provider-executed results, approval states, step boundaries and trailing text. Deep equality covers ordinary JSON values only. Schema enums now use the same recursive comparison.
 
 ## Version matrix
 

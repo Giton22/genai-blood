@@ -88,3 +88,5 @@ assert.deepEqual(mcp.map(m=>m.method),
 assert.deepEqual(mcp.map(m=>m.id),[1,undefined,2,3]);
 assert.equal(mcp[3].params.arguments.text,'ok');
 console.log('MCP request and notification envelopes passed');
+
+await import('./native.mjs');
