@@ -77,9 +77,7 @@ async function run(input,delays){
   for await(const part of result.fullStream)trace.push(['part',part]);
   if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
     for(const step of await result.steps)trace.push(['messages',step.response.messages]);
-  }
-  if(input.include){
-    for(const step of await result.steps)trace.push(['request',step.request]);
+    if(input.include)for(const step of await result.steps)trace.push(['request',step.request]);
   }
   if(input.ticks){
     for(const step of await result.steps)trace.push(['timing',step.performance]);
@@ -172,16 +170,20 @@ export async function testAgentParts(compare){
   await compare('agent-parts',cases,capture,project);
 }
 
+function providerError(provider){
+  return {
+    chat:{error:{message:'failure',type:'fatal',code:400}},
+    compatible:{error:{message:'failure',type:'fatal',code:400}},
+    responses:{type:'error',sequence_number:1,code:'invalid_request_error',message:'failure',param:null},
+    gemini:{error:{code:400,status:'INVALID_ARGUMENT',message:'failure'}},
+    anthropic:{type:'error',error:{type:'invalid_request_error',message:'failure'}},
+  }[provider];
+}
+
 export async function testAgentPartErrors(compare){
   const cases=[];
   for(const [provider,id] of Object.entries(ids)){
-    const frame={
-      chat:{error:{message:'failure',type:'fatal',code:400}},
-      compatible:{error:{message:'failure',type:'fatal',code:400}},
-      responses:{type:'error',sequence_number:1,code:'invalid_request_error',message:'failure',param:null},
-      gemini:{error:{code:400,status:'INVALID_ARGUMENT',message:'failure'}},
-      anthropic:{type:'error',error:{type:'invalid_request_error',message:'failure'}},
-    }[provider];
+    const frame=providerError(provider);
     const partial=provider==='responses'?responses(['seen']).slice(0,2):
       provider==='anthropic'?claude(['seen']).slice(0,3):
       provider==='gemini'?[{candidates:[{index:0,content:{role:'model',parts:[{text:'seen'}]}}]}]:
@@ -373,6 +375,52 @@ export async function testAgentMessages(compare){
         }
       }
     }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testAgentRawChunks(compare){
+  for(const suite of [testAgentParts,testAgentPartErrors,testAgentTimings,testAgentMetadata,testAgentMessages]){
+    await suite((op,cases,run,project)=>{
+      const streams=cases.filter(input=>!input.buffered).map(input=>({...input,include:{rawChunks:true}}));
+      return compare(op,streams,run,project);
+    });
+  }
+}
+
+export async function testRawBoundary(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    const add=(attempts,retry=false)=>{
+      for(const rawChunks of [false,true])cases.push({provider,id,include:{rawChunks},retry,
+        first:{attempts},second:{attempts:[stream(provider,['end'])]}});
+    };
+    const call={id:'a',args:['{"city":"Rome"}']};
+    const success=stream(provider,['ok']);
+    const fail=providerError(provider);
+    const start={
+      chat:{choices:[{index:0,delta:{role:'assistant'}}]},
+      compatible:{choices:[{index:0,delta:{role:'assistant'}}]},
+      responses:{type:'response.created',response:{id:'r',model:'returned',created_at:123}},
+      anthropic:{type:'ping'},
+      gemini:{candidates:[]},
+    }[provider];
+    const prefix=provider==='responses'?responses([call]).slice(0,-1):
+      provider==='anthropic'?claude([call]).slice(0,-2):
+      provider==='gemini'?[{candidates:[{index:0,content:{role:'model',
+        parts:[{functionCall:{id:'a',name:'lookup',args:{city:'Rome'}}}]}}]}]:
+        [{choices:[{index:0,delta:{tool_calls:[{index:0,id:'a',type:'function',
+          function:{name:'lookup',arguments:call.args[0]}}]}}]}];
+    for(const frames of [[start,fail],[...prefix,fail]]){
+      const error=events(frames);
+      add([error]);
+      add([error,success],true);
+      add([error,error],true);
+    }
+    add([events(prefix)]);
+    const row=stream(provider,[call]);
+    const preamble=events([{...start,extra:{unknown:1}}]);
+    add([{...row,body:preamble.body+row.body}]);
   }
   await compare('agent-parts',cases,capture,project);
 }

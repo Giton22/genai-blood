@@ -233,3 +233,54 @@ test "request snapshots follow edits to tool results and preserve earlier steps"
         assert !after.encode().contains("rain")
     }
 }
+
+priv layer FailedToolTape(move interrupted: bool): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        assert !request.body.contains("tool_call_id")
+        let call = r#"{"extra":"opaque","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","id":"a","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]}}]}"#
+        let frame = "data: $call\r\n\r\n"
+        for i in 0..frame.len() { stream.feed(frame[i..i+1])? }
+        if interrupted { return }
+        let error = r#"{"error":{"message":"failed","type":"fatal","code":400}}"#
+        stream.feed("data: $error\n\n")?
+    }
+}
+
+priv layer InspectRawInputs: Observer needs { OutputAudit } {
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: Event) { assert false }
+    fn on_model_part(part: std.json.Value) fails { Error } {
+        if json_text(part,"type") != "raw" { return }
+        assert to_ui_message_chunk(part,UIChunkOptions {})?.is_none()
+        let raw = part.get("rawValue") ?? .Null
+        if OutputAudit.count() == 0 { assert json_text(raw,"extra") == "opaque" }
+        else { assert raw.get_view("error").is_some() }
+        OutputAudit.delivered()
+    }
+}
+
+priv layer NoToolDispatch: Tools {
+    fn approve(_call: ToolCall) -> bool { true }
+    fn execute(_call: ToolCall) -> str { assert false; "" }
+}
+
+test "failed and interrupted steps expose proposals without executing them or sending raw frames to the UI" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    for raw in [false,true] {
+        for interrupted in [false,true] {
+            let options = Options.sdk()
+            options.include.raw_chunks = raw
+            options.tools = [lookup_tool()]
+            provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),
+                FailedToolTape(interrupted), InspectRawInputs, NoToolDispatch, DefaultMiddleware, std.tasks.PoolTasks } {
+                let run = stream_agent(model,history(),AgentOptions { options })?
+                assert run.steps.len() == 1 && run.pending.is_empty()
+                let step = run.steps[0]
+                assert step.calls.len() == 1 && step.tool_outputs.is_empty()
+                assert step.finish_reason_label() == (if interrupted { "interrupted" } else { "error" })
+                let expected: u64 = if !raw { 0 } else if interrupted { 1 } else { 2 }
+                assert OutputAudit.count() == expected
+            }
+        }
+    }
+}

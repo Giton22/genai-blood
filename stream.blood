@@ -101,6 +101,9 @@ pub struct Stream {
     priv emitted: bool = false,
     priv sdk: bool = false,
     priv replayable: bool = false,
+    priv raw_chunks: bool = false,
+    priv check_early_error: bool = false,
+    priv raw_prefix: Vec<std.json.Value> = [],
     priv deferred: Vec<DeferredPart> = [],
     priv rejected: Option<Response> = .None,
     priv error_frame: std.json.Value = .Null,
@@ -193,6 +196,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.sdk = request.capture_headers
         stream.summary.stored = options.provider_options is .OpenAI(true)
         stream.parts = parts
+        stream.raw_chunks = parts && options.include.raw_chunks
+        stream.check_early_error = model.provider is .OpenAI | .Responses | .Anthropic
         if previews.agent_parts {
             stream.agent_start = .Some(agent_step_start(request,metadata))
             stream.input_tools = options.tools.clone()
@@ -268,8 +273,13 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 }
             }
             stream.flush_deferred()?
-            if missing_finish { stream.close_text()? }
-            report_stream_error(stream,terminal)?
+            if missing_finish {
+                stream.close_text()?
+                // The compatible adapter closes pending calls before its
+                // missing-finish error. Provider error frames arrive earlier.
+                if previews.agent_parts { stream.closed_inputs = stream.pending.len() }
+            }
+            report_stream_error(mut stream,terminal)?
             stream.result.finish_reason = if format == .Responses && terminal.kind == .Some(.StreamProvider) { .Some("error") } else { .None }
             stream.result.stream_error = .Some(move terminal)
             stream.result.finish = .Error
@@ -290,15 +300,22 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         }
         if stream.sdk { stream.result.step_started = stream.started_step }
         let incomplete = stream.result.interrupted || stream.result.stream_error.is_some()
-        // Never dispatch tool fragments from an incomplete or invalid stream.
-        if incomplete { stream.pending.clear() }
+        // A terminal error or EOF can follow completed tool inputs. Expose
+        // proposals to agent observers without authorizing execution.
+        let proposals = previews.agent_parts && (stream.result.interrupted || missing_finish ||
+            (stream.result.stream_error is .Some(issue) && issue.kind == .Some(.StreamProvider)))
+        if incomplete && !proposals { stream.pending.clear() }
         if stream.sdk && format == .Responses {
-            // Only output_item.done authorizes a completed client function.
+            // Only output_item.done identifies a completed client function.
             stream.pending.clear()
-            if incomplete { stream.result.calls.clear() }
+            if incomplete && !proposals { stream.result.calls.clear() }
         }
         for pending in stream.pending {
-            if pending.call.name.is_empty() || pending.call.id.is_empty() { fail .InvalidResponse }
+            if incomplete && format != .Chat && stream.result.calls.len() >= stream.closed_inputs { break }
+            if pending.call.name.is_empty() || pending.call.id.is_empty() {
+                if incomplete { continue }
+                fail .InvalidResponse
+            }
             stream.result.calls.push(pending.call.clone())
         }
         if previews.agent_parts && stream.started_step {
@@ -328,6 +345,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             stream.extracted_reasoning = ""
         }
         let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text || incomplete)?
+        // A visible proposal cannot turn a failed step into a tool finish.
+        if proposals && !result.calls.is_empty() && result.stream_error.is_some() { result.finish = .Error }
         if stream.sdk && !incomplete { result = sdk_finish(model.provider, move result) }
         result.request_metadata = metadata.clone()
         if stream.output_from_tool && result.finish == .ToolCalls && (format == .Anthropic || result.calls.is_empty()) {
@@ -358,7 +377,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             result.following_previews.clear()
         }
         if stream.parts {
-            if incomplete {
+            if incomplete && result.calls.is_empty() {
                 for item in result.following_inputs { Observer.on_model_part(item.part)? }
                 result.following_inputs.clear()
             }
@@ -409,6 +428,20 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         stream.done = true
         return
     }
+    if stream.raw_chunks {
+        let part = with_field(.Null,"type",.Str("raw"))
+        if (try parse_json(data)) is .Ok(value) { part = with_field(part,"rawValue",value) }
+        // A provider can reject an attempt before returning a stream.
+        // Discard its metadata and error frames along with that attempt.
+        if stream.check_early_error && !stream.emitted && !stream.message_started {
+            stream.raw_prefix.push(move part)
+        } else {
+            stream.begin_step()?
+            if stream.replayable && (!stream.pending.is_empty() || pending_google_input(stream.google)) {
+                stream.deferred.push(.Raw(move part))
+            } else { stream.emit_part(move part)? }
+        }
+    }
     let first_source = stream.result.sources.len()
     let deferred_before = stream.deferred.len()
     let message_open = stream.message_started
@@ -438,7 +471,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
                 fail .StreamFailed
             }
             stream.begin_step()?
-            report_stream_error(stream,issue)?
+            report_stream_error(mut stream,issue)?
             stream.result.stream_error = .Some(issue)
             stream.result.finish = .Error
             stream.emitted = true
@@ -517,6 +550,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
 priv enum TextBoundary { None, Start, End }
 
 priv enum DeferredPart {
+    Raw { part: std.json.Value },
     ReasonStart { id: str, metadata: std.json.Value },
     ReasonDelta { text: str, metadata: std.json.Value },
     ReasonEnd { metadata: std.json.Value },
@@ -535,6 +569,7 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
     for part in move parts {
         if Observer.cancelled() { fail .Cancelled }
         match move part {
+            .Raw(item) => stream.emit_part(move item)?,
             .ReasonStart { id, metadata } => stream.reason_start(id, metadata)?,
             .ReasonDelta { text, metadata } => stream.reason_delta(text, metadata)?,
             .ReasonEnd(metadata) => stream.reason_end(metadata)?,
@@ -737,6 +772,14 @@ priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
 // The agent must validate or repair the completed input before its UI event.
 pub struct AfterInput { pub count: u64, pub part: std.json.Value }
 
+priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observer } fails { Error } {
+    Observer.on_stream_error(issue)?
+    if stream.agent_start.is_some() {
+        if Observer.cancelled() { fail .Cancelled }
+        stream.emit_part(compatible_block("error","error",issue.fields()))?
+    }
+}
+
 priv fn Stream.emit_part(mut stream: Stream, move part: std.json.Value) needs { Observer } fails { Error } {
     if stream.closed_inputs > 0 && (stream.agent_start.is_some() || Observer.ordered_inputs()) {
         stream.result.following_inputs.push(AfterInput { count: stream.closed_inputs, part: move part })
@@ -802,6 +845,13 @@ priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error }
             else { Observer.on_model_part(with_field(.Null, "type", .Str("start-step")))? }
         }
         stream.started_step = true
+    }
+    if !stream.raw_prefix.is_empty() {
+        let frames = std.mem.take(mut stream.raw_prefix)
+        for part in move frames {
+            if Observer.cancelled() { fail .Cancelled }
+            stream.emit_part(move part)?
+        }
     }
 }
 
