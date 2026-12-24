@@ -46,6 +46,8 @@ pub struct WrappedModel {
     pub middleware: Vec<ModelHook> = [],
     pub provider_id: Option<str> = .None,
     pub model_id: Option<str> = .None,
+    /// A provider factory upgrades V2 models to V3 before they are used.
+    pub from_provider: bool = false,
 }
 
 pub struct ProviderMiddleware {
@@ -62,7 +64,9 @@ pub fn ProviderMiddleware.wrap(middleware: ProviderMiddleware, endpoint: Endpoin
 
 /// Resolve aliases before applying the registry's language and image hooks.
 pub fn ProviderRegistry.model(registry: ProviderRegistry, family: ModelFamily, id: str) -> WrappedModel fails { SDKError } {
-    registry.middleware.wrap(registry.resolve(family, id)?, family)
+    let model = registry.middleware.wrap(registry.resolve(family, id)?, family)
+    model.from_provider = !names_custom_model(registry, family, id)
+    model
 }
 
 /// The SDK's wrapProvider exposes fewer factories than a provider registry.
@@ -70,7 +74,9 @@ pub fn ProviderMiddleware.select(middleware: ProviderMiddleware, entry: Provider
     if family == .Video || family == .Decision || family == .Extraction { return .None }
     let resource = family == .Files || family == .Skills
     let .Some(endpoint) = provider_endpoint(entry, family, if resource { "" } else { id.clone() }) else { return .None }
-    .Some(middleware.wrap(endpoint, family))
+    let model = middleware.wrap(endpoint, family)
+    model.from_provider = true
+    .Some(model)
 }
 
 priv fn capability_names(family: ModelFamily) -> Vec<str> {
@@ -204,12 +210,17 @@ priv fn invoke_model(model: WrappedModel, stack: Vec<ModelContext>, start: u64,
         if language && model.endpoint.specification_version != "v4" {
             params = model.endpoint.language_request(params)?
         }
-        let raw = model.endpoint.call(operation, params.encode())?
+        let older_audio = model.family == .Some(.Transcription) && operation == "transcribe" && model.endpoint.specification_version != "v4"
+        let sent = if older_audio { legacy_transcription_request(params) } else { params.clone() }
+        let raw = model.endpoint.call(operation, sent.encode())?
         let result = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail .InvalidResponse }
         if run.live && operation == "stream" && result.get_view("stream").is_none() {
             run.pending = true
         } else if language && model.endpoint.specification_version != "v4" {
             result = model.endpoint.language_result(operation, result)?
+        } else if older_audio {
+            let version = if model.from_provider { "v3" } else { model.endpoint.specification_version }
+            result = legacy_transcription_result(version, params, result)?
         }
         response = .Some(move result)
     }
