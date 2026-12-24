@@ -1,0 +1,136 @@
+namespace genai
+
+/// A Blood schema builder for the JSON subset of Zod 4 input schemas.
+pub struct Shape {
+    priv definition: std.json.Value,
+    priv optional: bool = false,
+}
+
+pub fn Shape.scalar(kind: str) -> Shape {
+    let schema = with_field(.Null, "type", .Str(kind.clone()))
+    if kind == "integer" {
+        schema = with_field(schema, "minimum", .Number(std.json.Number { text: "-9007199254740991" }))
+        schema = with_field(schema, "maximum", .Number(std.json.Number { text: "9007199254740991" }))
+    }
+    Shape { definition: schema }
+}
+
+pub fn Shape.literal(value: str) -> Shape {
+    let shape = Shape.scalar("string")
+    shape.definition = with_field(shape.definition, "const", .Str(value.clone()))
+    shape
+}
+
+pub fn Shape.choices(values: Vec<str>) -> Shape {
+    let shape = Shape.scalar("string")
+    let items = values.map { v => std.json.Value.Str(v.clone()) }
+    shape.definition = with_field(shape.definition, "enum", .List(items.items))
+    shape
+}
+
+pub fn Shape.array(items: Shape) -> Shape {
+    let shape = Shape.scalar("array")
+    shape.definition = with_field(shape.definition, "items", items.definition)
+    shape
+}
+
+pub fn Shape.union(choices: Vec<Shape>) -> Shape {
+    let items = choices.map { shape => shape.definition.clone() }
+    Shape { definition: with_field(.Null,"anyOf",.List(items.items)) }
+}
+
+pub fn Shape.nullable(shape: Shape) -> Shape {
+    let result = Shape.union([shape.clone(),Shape.scalar("null")])
+    result.optional = shape.optional
+    result
+}
+
+pub fn Shape.optional_field(shape: Shape) -> Shape { Shape { definition: shape.definition.clone(), optional: true } }
+
+pub fn Shape.object() -> Shape {
+    let schema = std.json.object()
+    schema.push("type", .Str("object"))
+    schema.push("properties", std.json.object().finish())
+    schema.push("additionalProperties", .Bool(false))
+    Shape { definition: schema.finish() }
+}
+
+pub fn Shape.field(mut shape: Shape, name: str, child: Shape) fails { Error } {
+    let .Some(properties) = shape.definition.get_view("properties") else { fail .InvalidInput("object") }
+    if properties.get_view(name).is_some() { fail .InvalidInput("duplicate property") }
+    let updated = with_field(properties, name, child.definition)
+    shape.definition = with_field(shape.definition, "properties", updated)
+    if !child.optional {
+        let fields: Vec<std.json.Value> = []
+        if shape.definition.get_view("required") is .Some(required) {
+            for i in 0..required.len() { fields.push(required.at(i) ?? .Null) }
+        }
+        fields.push(.Str(name.clone()))
+        shape.definition = with_field(shape.definition, "required", .List(fields.items))
+    }
+}
+
+pub fn Shape.json_schema(shape: Shape) -> std.json.Value {
+    with_field(shape.definition, r#"$schema"#, .Str("http://json-schema.org/draft-07/schema#"))
+}
+
+pub fn as_schema(schema: Option<std.json.Value>) -> std.json.Value {
+    if schema is .Some(value) { return value.clone() }
+    Shape.object().definition
+}
+
+priv fn project_shape(schema: std.json.Value, value: std.json.Value) -> std.json.Value {
+    if schema.get_view("anyOf") is .Some(branches) {
+        for i in 0..branches.len() {
+            let branch = branches.at(i) ?? .Null
+            let projected = project_shape(branch,value)
+            if matches_schema(branch, projected) { return projected }
+        }
+    }
+    if value is .Object { keys, values } {
+        if schema.get_view("properties") is .Some(properties) {
+            let output = std.json.object()
+            for i in 0..keys.len() {
+                if properties.get_view(keys[i]) is .Some(child) {
+                    output.push(keys[i], project_shape(child, values[i]))
+                }
+            }
+            return output.finish()
+        }
+    }
+    if value is .List(items) {
+        if schema.get_view("items") is .Some(child) {
+            let output: Vec<std.json.Value> = []
+            for i in 0..items.len() { output.push(project_shape(child, items[i])) }
+            return .List(output.items)
+        }
+    }
+    value.clone()
+}
+
+pub fn Shape.parse(shape: Shape, value: std.json.Value) -> std.json.Value fails { Error } {
+    if !supported_schema(shape.definition, 0) { fail .InvalidInput("schema") }
+    let normalized = project_shape(shape.definition, value)
+    if !matches_schema(shape.definition, normalized) { fail .InvalidOutput }
+    normalized
+}
+
+pub fn parse_json(text: str) -> std.json.Value fails { SDKError } {
+    let value = std.json.Value.parse(text) catch {
+        _ => fail SDKError { name: "AI_JSONParseError", message: "Invalid JSON.", details: with_field(.Null,"text",.Str(text.clone())) },
+    }
+    if !safe_payload(value) {
+        fail SDKError { name: "AI_JSONParseError", message: "Invalid object property.", details: with_field(.Null,"text",.Str(text.clone())) }
+    }
+    value
+}
+
+pub fn Shape.parse_output(shape: Shape, text: str, context: std.json.Value) -> std.json.Value fails { SDKError } {
+    let details = with_field(project_fields(context, ["usage","response","finishReason"]), "text", .Str(text.clone()))
+    let value = parse_json(text) catch {
+        _ => fail SDKError { name: "AI_NoObjectGeneratedError", details, message: "No object generated: could not parse the response." },
+    }
+    shape.parse(value) catch {
+        _ => fail SDKError { name: "AI_NoObjectGeneratedError", details, message: "No object generated: response did not match schema." },
+    }
+}

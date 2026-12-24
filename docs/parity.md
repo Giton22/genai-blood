@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 70 verified, 176 partial, 3 delegated and 10 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 70 verified, 180 partial, 3 delegated and 6 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -98,6 +98,7 @@ The 259 entries currently include 70 verified, 176 partial, 3 delegated and 10 u
 - **Native input helpers** compare 46 cases for settings, API keys, model versions, embedding limits, provider references, skipped downloads, status handling and declared or streamed byte limits. The host supplies authorized download bytes, redirect and destination checks, and any environment fallback. SDK error details may contain user data. Keep them out of logs.
 
 - **Signed tool approvals** compare v1 signatures, missing and changed inputs and unmatched calls against 36 pinned `generateText` cases. `ToolSession.run_signed` revalidates the signed arguments before applying the host policy and replay checks. Canonicalization has the same number and key ordering limits as tool fingerprints. Interoperability tests are not a security audit.
+- **Native schema builders** compare 58 cases each with `asSchema` and `zodSchema`, including Draft 7 JSON, nested arrays, optional fields, literals, nullable enums, stripped keys and `Output.object` failures. `Shape` represents a subset of Zod 4. Arbitrary JS schemas, refinements, recursive references, Zod issue trees and exact JSON parser messages remain open.
 
 ## Version matrix
 

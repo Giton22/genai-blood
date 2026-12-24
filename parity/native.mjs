@@ -373,3 +373,4 @@ await (await import('./chat-http.mjs')).testChatState(compareAsync,()=>
 await (await import('./answers.mjs')).testAnswers(compareAsync);
 await (await import('./inputs.mjs')).testInputs(compareAsync);
 await (await import('./approval.mjs')).testApprovals(compareAsync);
+await (await import('./shapes.mjs')).testShapes(compareAsync);
