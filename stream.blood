@@ -19,6 +19,9 @@ pub service Observer {
     fn model_parts() -> bool { false }
     fn ordered_inputs() -> bool { false }
     fn input_previews() -> bool { false }
+    fn bind_input_context(_tool: Tool, raw: Option<std.json.Value>) -> Option<std.json.Value> fails { Error } { raw.clone() }
+    fn on_context_preview(_name: str, _id: str, _delta: str, _start: bool, _history: Vec<Message>,
+        _context: Option<std.json.Value>) fails { Error } {}
     fn on_input_preview(_name: str, _id: str, _delta: str, _start: bool, _history: Vec<Message>) fails { Error } {}
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
     /// SDK tool-result parts emitted while an agent tool is still running.
@@ -116,7 +119,8 @@ pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Ge
     needs { StreamTransport, Observer } fails { Error }
 {
     let ids: Set<str> = Set.new()
-    stream_call(model, messages, options, true, mut ids)?
+    let previews = InputPreviews {}
+    stream_call(model, messages, options, true, mut ids, mut previews)?
 }
 
 /// Deltas are consumed exactly once. Plain output has no retained text in
@@ -127,10 +131,12 @@ pub fn stream_text_low_memory(model: Model, messages: Vec<Message>, options: Opt
     let collect = !options.tools.is_empty() || !options.output_schema.is_empty() ||
         !options.transforms.is_empty() || !(options.tool_choice is .Auto)
     let ids: Set<str> = Set.new()
-    stream_call(model, messages, options, collect, mut ids)?
+    let previews = InputPreviews {}
+    stream_call(model, messages, options, collect, mut ids, mut previews)?
 }
 
-priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, collect: bool, mut ids: Set<str>, steering: Vec<SteeringMessage> = [], agent: bool = false) -> Generation
+priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, collect: bool, mut ids: Set<str>,
+    mut previews: InputPreviews, steering: Vec<SteeringMessage> = []) -> Generation
     needs { StreamTransport, Observer } fails { Error }
 {
     let request = prepare_stream(model, messages, options)?
@@ -139,6 +145,9 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
     let format = wire(model.provider)?
     if Observer.cancelled() { fail .Cancelled }
     let parts = request.capture_headers && Observer.model_parts()
+    if !previews.agent && !(options.tool_choice is .None) && Observer.input_previews() {
+        previews.allowed = filter_active_tools(options.tools, options.active_tools)
+    }
     let started_step = false
     if parts { Observer.on_model_start()? }
     else { Observer.on_event(.Start)? }
@@ -149,12 +158,11 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         stream.sdk = request.capture_headers
         stream.summary.stored = options.provider_options is .OpenAI(true)
         stream.parts = parts
-        if !options.tools.is_empty() && !(options.tool_choice is .None) && Observer.input_previews() {
-            stream.previews.agent = agent
+        if !previews.allowed.is_empty() {
+            stream.previews.agent = previews.agent
             stream.previews.history = messages.clone()
-            for tool in filter_active_tools(options.tools, options.active_tools) {
-                let _ = stream.previews.allowed.insert(tool.name.clone())
-            }
+            stream.previews.allowed = previews.allowed.clone()
+            stream.previews.contexts = previews.contexts.clone()
         }
         if stream.sdk && format == .Gemini {
             for message in messages {
@@ -264,7 +272,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         } else if close && stream.pipeline.stages.is_empty() { stream.close_text()? }
         if incomplete {
             for item in result.following_previews {
-                Observer.on_input_preview(item.name, item.id, item.delta, item.start, messages)?
+                emit_preview(mut stream.previews, item.name, item.id, item.delta, item.start)?
             }
             result.following_previews.clear()
         }
@@ -276,6 +284,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             ids = move stream.used_ids
             Observer.on_model_finish(result, stream.started_step)?
         } else { Observer.on_event(.Finish(result.clone()))? }
+        previews.bindings = move stream.previews.bindings
         return result
     }
 }

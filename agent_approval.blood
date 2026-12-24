@@ -58,7 +58,8 @@ priv fn denied_result(call: ToolCall, reason: Option<str>) -> ToolResult {
 
 priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>,
     options: Option<AgentApprovals>, recover: bool = false, restriction: ToolChoice = .Auto,
-    streaming: bool = false, previews: Vec<ToolInputPreview> = [], context: AgentContext = AgentContext {}) -> AgentBatch needs { Tools } fails { Error }
+    streaming: bool = false, previews: Vec<ToolInputPreview> = [], context: AgentContext = AgentContext {},
+    cached: Map<str,PreviewBinding> = Map.new()) -> AgentBatch needs { Tools } fails { Error }
 {
     let batch = AgentBatch {}
     let parsed_calls: Vec<AgentInput> = []
@@ -74,8 +75,9 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
         parsed_calls.push(move parsed)
     }
     let cursor: u64 = 0
+    let bindings = cached.clone()
     for parsed in move parsed_calls {
-        deliver_previews(previews, mut cursor, batch.calls.len(), history)?
+        deliver_previews(previews, mut cursor, batch.calls.len(), history, mut bindings, tools, context.tools_context)?
         let checked = parsed.call
         batch.calls.push(checked.clone())
         if checked.input_error is .Some(err) {
@@ -85,11 +87,12 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
         if restriction is .Named(name) {
             if checked.name != name { fail .InvalidTool(checked.name.clone()) }
         }
-        checked.context = agent_tool_context(tools, checked.name, context.tools_context)?
-        if !streaming {
-            Tools.on_input_preview(checked.name, checked.id, .None, history, checked.context)?
-            Tools.on_input_start(checked.name, checked.id, history)?
+        let early: Option<PendingDecision> = .None
+        if streaming && options.is_some() {
+            early = .Some(begin_decision(checked, history, tools, context)?)
         }
+        checked.context = completed_context(bindings, tools, checked, context.tools_context)?
+        if !streaming { preview_input(checked.name, checked.id, "", true, history, checked.context)? }
         Tools.on_input_available(checked, history)?
         let .Some(policy) = options else {
             for tool in tools {
@@ -99,7 +102,8 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
             continue
         }
         checked.context = .None
-        let decision = context_approval(checked, history, tools, context)?
+        let pending = if early is .Some(status) { status.clone() } else { begin_decision(checked, history, tools, context)? }
+        let decision = finish_decision(pending, checked, history, context.runtime_context)
         if decision.status == .Default {
             decision.status = .NotApplicable
             for tool in tools {
@@ -123,7 +127,7 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
         else { batch.execute.push(move checked) }
         batch.approvals.push(ApprovalEvent { request, decision })
     }
-    deliver_previews(previews, mut cursor, batch.calls.len(), history)?
+    deliver_previews(previews, mut cursor, batch.calls.len(), history, mut bindings, tools, context.tools_context)?
     for call in calls { let _ = session.consumed.insert(call.id.clone()) }
     batch
 }

@@ -33,17 +33,18 @@ async function capture({first,frames,repair,change,stream,replay}){
     return new Response(body,{headers:{'content-type':'text/event-stream'}});
   }}).chat('gpt-4.1-mini');
   const callbacks=name=>{
-    const report=(kind,{toolCallId,messages},data=null)=>trace.push([kind,[name,toolCallId,messages.at(-1).content,data]]);
+    const report=(kind,{toolCallId,messages,context},data=null)=>trace.push([kind,[name,toolCallId,messages.at(-1).content,data,context]]);
     return {
       inputSchema:jsonSchema({type:'object'}),
       onInputStart:async info=>{report('start',info)},
       onInputDelta:async info=>{report('delta',info,info.inputTextDelta)},
       onInputAvailable:async info=>{report('available',info,info.input)},
-      execute:async (_,{toolCallId})=>{trace.push(['run',toolCallId]);return true},
+      execute:async (_,{toolCallId,context})=>{trace.push(['run',[toolCallId,context]]);return true},
     };
   };
   const agent=new ToolLoopAgent({
     model,toolCallConcurrency:1,maxRetries:0,streamRetries:replay?1:undefined,
+    toolsContext:{work:'local-work',other:'local-other',missing:'unavailable'},
     tools:{work:tool(callbacks('work')),other:dynamicTool(callbacks('other'))},
     repairToolCall:repair?async ({toolCall})=>({...toolCall,toolName:'work',input:'{"fixed":true}'}):undefined,
     experimental_refineToolInput:change?{work:()=>({refined:true})}:undefined,

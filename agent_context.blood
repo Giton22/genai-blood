@@ -33,7 +33,12 @@ priv fn context_issue(name: str, raw: Option<std.json.Value>, cause: ErrorCause)
 pub fn Tool.validate_context(tool: Tool, contexts: std.json.Value) -> Option<std.json.Value>
     needs { Tools } fails { SDKError }
 {
-    let raw = (try contexts.get(tool.name)).ok()
+    validate_tool_context(tool, (try contexts.get(tool.name)).ok())?
+}
+
+priv fn validate_tool_context(tool: Tool, raw: Option<std.json.Value>) -> Option<std.json.Value>
+    needs { Tools } fails { SDKError }
+{
     if tool.context_schema is .Some(schema) {
         let valid = if raw is .Some(value) { (try validate_json(schema, value.encode())).is_ok() } else { false }
         if !valid {
@@ -46,28 +51,50 @@ pub fn Tool.validate_context(tool: Tool, contexts: std.json.Value) -> Option<std
     }
 }
 
+priv fn bind_tool_context(tool: Tool, raw: Option<std.json.Value>) -> Option<std.json.Value>
+    needs { Tools } fails { Error }
+{
+    validate_tool_context(tool, raw) catch {
+        issue => {
+            Tools.on_context_error(issue)
+            fail .InvalidInput("tool context")
+        },
+    }
+}
+
 priv fn agent_tool_context(tools: Vec<Tool>, name: str, contexts: std.json.Value)
     -> Option<std.json.Value> needs { Tools } fails { Error }
 {
     for tool in tools {
         if tool.name != name { continue }
-        return tool.validate_context(contexts) catch {
-            issue => {
-                Tools.on_context_error(issue)
-                fail .InvalidInput("tool context")
-            },
-        }
+        return bind_tool_context(tool, (try contexts.get(name)).ok())?
     }
     fail .InvalidTool(name.clone())
 }
 
-priv fn context_approval(call: ToolCall, history: Vec<Message>, tools: Vec<Tool>, context: AgentContext)
-    -> ApprovalDecision needs { Tools } fails { Error }
+// In the streaming pipeline the policy begins when the tool-call chunk is
+// enqueued. A per-tool policy awaits validation while input callbacks finish.
+priv enum PendingDecision {
+    Global { decision: ApprovalDecision },
+    Local { value: Option<std.json.Value> },
+}
+
+priv fn begin_decision(call: ToolCall, history: Vec<Message>, tools: Vec<Tool>, context: AgentContext)
+    -> PendingDecision needs { Tools } fails { Error }
 {
-    if Tools.global_decision(call, history, context) is .Some(decision) { return decision.clone() }
+    if Tools.global_decision(call, history, context) is .Some(decision) { return .Global(decision.clone()) }
+    .Local(agent_tool_context(tools, call.name, context.tools_context)?)
+}
+
+priv fn finish_decision(pending: PendingDecision, call: ToolCall, history: Vec<Message>, runtime: std.json.Value)
+    -> ApprovalDecision needs { Tools }
+{
     let local = call.clone()
-    local.context = agent_tool_context(tools, call.name, context.tools_context)?
-    if Tools.context_decision(local, history, context.runtime_context) is .Some(decision) { return decision.clone() }
+    local.context = match pending {
+        .Global(decision) => return decision.clone(),
+        .Local(value) => value.clone(),
+    }
+    if Tools.context_decision(local, history, runtime) is .Some(decision) { return decision.clone() }
     Tools.decision(local, history)
 }
 

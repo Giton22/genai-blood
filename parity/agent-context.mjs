@@ -8,6 +8,17 @@ function reply(id){
   return {choices:[{index:0,message,finish_reason:id?'tool_calls':'stop'}]};
 }
 
+function streamReply(id){
+  const frames=id?[
+    {tool_calls:[{index:0,id,type:'function',function:{name:'work',arguments:'{'}}]},
+    {tool_calls:[{index:0,function:{arguments:'}'}}]},
+  ]:[{content:'Done'}];
+  return frames.map((delta,i)=>{
+    const finish_reason=i===frames.length-1?(id?'tool_calls':'stop'):null;
+    return 'data: '+JSON.stringify({choices:[{index:0,delta,finish_reason}]})+'\n\n';
+  }).join('')+'data: [DONE]\n\n';
+}
+
 async function capture(fixture){
   const {first,second,end,normalize,schema,dynamic,global,contexts,runtime,next}=fixture;
   const trace=['context'];
@@ -15,6 +26,7 @@ async function capture(fixture){
   const replies=[first,second,end];
   const model=createOpenAI({apiKey:'fixture',fetch:async (_url,init)=>{
     trace.push(['post',JSON.parse(init.body)]);
+    if(fixture.stream)return new Response(replies.shift(),{headers:{'content-type':'text/event-stream'}});
     return Response.json(replies.shift());
   }}).chat('gpt-4.1-mini');
   const validate=value=>{
@@ -44,7 +56,7 @@ async function capture(fixture){
     return 'not-applicable';
   }};
   const agent=new ToolLoopAgent({
-    model,tools:{work},toolApproval,toolsContext:contexts,runtimeContext:runtime,
+    model,tools:{work},streamRetries:fixture.replay?1:undefined,toolApproval,toolsContext:contexts,runtimeContext:runtime,
     maxRetries:0,maxOutputTokens:1024,toolCallConcurrency:1,
     prepareStep:({stepNumber,toolsContext,runtimeContext})=>{
       event('prepare',toolsContext,runtimeContext);
@@ -52,8 +64,11 @@ async function capture(fixture){
     },
   });
   try {
-    const result=await agent.generate({prompt:'hello'});
-    for(const step of result.steps)event('step',step.toolsContext,step.runtimeContext);
+    const result=fixture.stream?await agent.stream({prompt:'hello'}):await agent.generate({prompt:'hello'});
+    if(fixture.stream){
+      for await(const part of result.fullStream)if(part.type==='error')throw part.error;
+    }
+    for(const step of await result.steps)event('step',step.toolsContext,step.runtimeContext);
   } catch(error){
     if(error.name!=='AI_TypeValidationError')throw error;
     trace.push(['failure',{...error,message:error.message}]);
@@ -74,4 +89,7 @@ export async function testAgentContext(compareAsync){
     }
   }
   await compareAsync('agent-context',cases,capture);
+  const streaming=cases.map((entry,i)=>({...entry,stream:true,replay:i%3===0,
+    first:streamReply('first-id'),second:streamReply('second-id'),end:streamReply()}));
+  await compareAsync('agent-context',streaming,capture);
 }

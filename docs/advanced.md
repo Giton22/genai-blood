@@ -242,9 +242,12 @@ Implement these optional methods on your `Tools` layer. Each receives the messag
 
 - `on_input_start(name, id, history)` announces an input. Buffered agents call it for validated calls.
 - `on_input_delta(name, id, delta, history)` receives unvalidated argument text from the stream. Treat it as a preview. The input may be incomplete, rejected or repaired.
+- `on_input_preview(name, id, delta, history, context)` covers both events and supplies the validated tool context. The delta is `.None` on start and `.Some(text)` on each fragment. The same validated value is reused through input availability unless repair changes the tool name.
 - `on_input_available(call, history)` receives the validated and refined call before approval and execution. Both buffered and streaming agents call it. Failed inputs skip this callback.
 
 For streaming starts and deltas, include `genai.ToolInputObserver` after your observer in the same `provide` block as your tool layer and stream transport. For example, use `genai.AgentUI, genai.ToolInputObserver` with a UI sink and `stream_agent_ui`. Existing observers keep their normal events. The wrapper retains the step messages while decoding and discards buffered fragments from retried attempts. When one tool input closes before the next starts, later previews wait until the preceding input is validated. The [callback tests](../tool_input_observer_tests.blood) show how to stop a stream from a callback.
+
+Streaming can start the global approval policy or validate per-tool policy context before `on_input_available`. A per-tool decision sees the completed input. Execution validates context again. Keep context validators deterministic and avoid side effects in preview handlers.
 
 ### Refining tool inputs
 
