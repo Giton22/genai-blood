@@ -62,3 +62,9 @@ if batch.failure is .Some(issue) { fail issue.clone() }
 Handle every batch in order, including the batch from `stream.finish()` on normal EOF. Call `stream.cancel()` on early exit. A parse error has no raw value. A schema error keeps the original value, including JSON null. Both allow the next event to succeed. The parser skips exact `[DONE]` records and ignores an unfinished event at EOF. The older `EventDecoder.feed` stops at `[DONE]`.
 
 The optional second constructor argument limits buffered data to 67,108,864 UTF-16 units by default. The SDK checks incomplete lines and pending data fields after each decoded chunk. A fully dispatched event in one chunk can exceed this number. Use a separate transport limit to bound total response bytes.
+
+## HTTP chat responses
+
+Use `ChatDecoder.new(.Data)` for UI events or `ChatDecoder.new(.Text)` for plain UTF-8. Each `push_checked(bytes)?` returns a `ChatBatch`. Deliver its `chunks` in order, then check `failure`. Even if the same read contains a later invalid record, earlier valid UI chunks remain available. On a failure stop reading. On ordinary EOF call `finish_checked()?` and process that final batch the same way. On consumer cancellation call `cancel()` and close the upstream reader.
+
+The original `push` and `finish` methods still return a vector and fail the whole call on a malformed batch. The data protocol skips `[DONE]` and validates every other dispatched event. Invalid UI chunks report the offending value and an SDK type validation error with a Blood diagnostic.

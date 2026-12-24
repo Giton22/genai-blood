@@ -36,6 +36,11 @@ export async function testMessages(compareAsync) {
     }
   }
   const normalized=[[false,null],[false,message(null)],...[...parts].map(part=>[false,message({...part,unknown:1})])];
+  const {nestedCases}=await import('./chat-decoder.mjs');
+  for(const fields of nestedCases) {
+    const part=fields.type==='text-end' ? {...fields,type:'text',text:'Hi'} : {...fields,type:'step-start'};
+    normalized.push([false,message(part)],[true,message(part)]);
+  }
   for(const part of parts) normalized.push([true,message(part)]);
   for(const state of states) for(const type of ['tool-run','tool-gone']) for(const input of [null,{},'x',{name:'Hi'}]) {
     normalized.push([true,message({...base,...state,type,input})]);

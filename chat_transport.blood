@@ -79,14 +79,13 @@ pub fn HttpChatTransport.reconnect_request(client: HttpChatTransport, chat: Chat
 /// Supply arbitrary wire chunks, including UTF-8 characters split across reads.
 pub struct ChatDecoder {
     priv protocol: ChatProtocol,
-    priv sse: EventDecoder,
-    priv pending: Vec<u8> = [],
-    priv first: bool = true,
+    priv sse: JsonEventStream,
+    priv text: WireTextDecoder = WireTextDecoder {},
     priv started: bool = false,
     priv ended: bool = false,
 }
 
-pub fn ChatDecoder.new(protocol: ChatProtocol) -> ChatDecoder { ChatDecoder { protocol, sse: EventDecoder.new() } }
+pub fn ChatDecoder.new(protocol: ChatProtocol) -> ChatDecoder { ChatDecoder { protocol, sse: JsonEventStream.new() } }
 
 priv fn chat_chunk(kind: str) -> std.json.Value {
     let item = with_field(.Null, "type", .Str(kind.clone()))
@@ -94,45 +93,93 @@ priv fn chat_chunk(kind: str) -> std.json.Value {
     item
 }
 
-pub fn ChatDecoder.push(mut decoder: ChatDecoder, bytes: [u8]) -> Vec<std.json.Value> fails { Error } {
-    if decoder.ended { fail .ProtocolError }
-    if decoder.protocol == .Data {
-        let chunks = decoder.sse.feed(bytes)?
-        for chunk in chunks { if !validate_ui_chunk(chunk) { fail .ProtocolError } }
-        return chunks
-    }
-    let output: Vec<std.json.Value> = []
-    if !decoder.started {
-        for kind in ["start","start-step","text-start"] { output.push(chat_chunk(kind)) }
-        decoder.started = true
-    }
-    let data = std.mem.take(mut decoder.pending)
-    for b in bytes { data.push(b) }
-    let count = std.bytes.utf8_safe_prefix_len(data.view_of(), data.len())
-    decoder.pending = data.slice(count, data.len())
-    if count > 0 {
-        let start: u64 = if decoder.first && count >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { 3 } else { 0 }
-        decoder.first = false
-        if start < count {
-            let text = std.text.from_utf8_lossy(data.view_of()[start..count])
-            output.push(with_field(chat_chunk("text-delta"), "delta", .Str(text)))
+/// Checked decoding exposes already emitted chunks even if a later record in
+/// the same HTTP read fails. Stop reading the source on the first failure.
+pub struct ChatBatch {
+    pub chunks: Vec<std.json.Value> = [],
+    pub failure: Option<SDKError> = .None,
+}
+
+priv fn ChatDecoder.records(mut decoder: ChatDecoder, batch: JsonEventBatch) -> ChatBatch {
+    let output = ChatBatch {}
+    for event in batch.events {
+        match event.result {
+            .Ok(value) => {
+                let chunk = parse_ui_chunk(value) catch {
+                    issue => {
+                        output.failure = .Some(issue)
+                        decoder.cancel()
+                        return output
+                    },
+                }
+                output.chunks.push(move chunk)
+            },
+            .Err(issue) => {
+                output.failure = .Some(issue.clone())
+                decoder.cancel()
+                return output
+            },
         }
     }
+    output.failure = batch.failure.clone()
+    if output.failure.is_some() { decoder.cancel() }
     output
 }
 
-pub fn ChatDecoder.finish(mut decoder: ChatDecoder) -> Vec<std.json.Value> fails { Error } {
-    let empty: Vec<u8> = []
-    let output = decoder.push(empty.view_of())?
-    decoder.ended = true
-    if decoder.protocol == .Text {
-        if !decoder.pending.is_empty() {
-            let text = std.text.from_utf8_lossy(decoder.pending.view_of())
-            output.push(with_field(chat_chunk("text-delta"), "delta", .Str(text)))
-        }
-        for kind in ["text-end","finish-step","finish"] { output.push(chat_chunk(kind)) }
+priv fn ChatDecoder.plain(mut decoder: ChatDecoder, move text: str, final: bool) -> ChatBatch {
+    let batch = ChatBatch {}
+    if !decoder.started {
+        for kind in ["start","start-step","text-start"] { batch.chunks.push(chat_chunk(kind)) }
+        decoder.started = true
     }
-    output
+    if !text.is_empty() { batch.chunks.push(with_field(chat_chunk("text-delta"), "delta", .Str(text))) }
+    if final {
+        for kind in ["text-end","finish-step","finish"] { batch.chunks.push(chat_chunk(kind)) }
+    }
+    batch
+}
+
+pub fn ChatDecoder.push_checked(mut decoder: ChatDecoder, bytes: [u8]) -> ChatBatch fails { Error } {
+    if decoder.ended { fail .ProtocolError }
+    if decoder.protocol == .Data {
+        let batch = decoder.sse.push(bytes)
+        return decoder.records(batch)
+    }
+    let text = wire_decode(mut decoder.text, bytes)
+    decoder.plain(move text, false)
+}
+
+pub fn ChatDecoder.finish_checked(mut decoder: ChatDecoder) -> ChatBatch fails { Error } {
+    if decoder.ended { fail .ProtocolError }
+    decoder.ended = true
+    if decoder.protocol == .Data {
+        let batch = decoder.sse.finish()
+        return decoder.records(batch)
+    }
+    let text = wire_finish(mut decoder.text)
+    decoder.plain(move text, true)
+}
+
+pub fn ChatDecoder.cancel(mut decoder: ChatDecoder) {
+    decoder.ended = true
+    decoder.sse.cancel()
+    decoder.text = WireTextDecoder {}
+}
+
+priv fn chat_chunks(move batch: ChatBatch) -> Vec<std.json.Value> fails { Error } {
+    if batch.failure is .Some(issue) {
+        if issue.kind == .Some(.TypeValidation) { fail .ProtocolError }
+        fail .InvalidResponse
+    }
+    move batch.chunks
+}
+
+pub fn ChatDecoder.push(mut decoder: ChatDecoder, bytes: [u8]) -> Vec<std.json.Value> fails { Error } {
+    chat_chunks(decoder.push_checked(bytes)?)?
+}
+
+pub fn ChatDecoder.finish(mut decoder: ChatDecoder) -> Vec<std.json.Value> fails { Error } {
+    chat_chunks(decoder.finish_checked()?)?
 }
 
 pub fn HttpChatTransport.decode(client: HttpChatTransport, response: Response) -> Vec<std.json.Value> fails { Error } {
