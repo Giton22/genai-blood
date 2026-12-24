@@ -2,9 +2,11 @@ namespace genai
 
 /// Provider settings that the SDK keeps outside providerOptions.
 pub struct GatewaySettings {
+    /// HTTPS, or HTTP on localhost. The request carries the API key.
     pub base_url: str = "https://ai-gateway.vercel.sh/v4/ai",
+    /// "Name: value" lines. They replace default headers, except the model ID and version.
     pub headers: Vec<str> = [],
-    pub max_retries: u64 = 0,
+    pub max_retries: u64 = 2,
 }
 
 /// The SDK GatewayError fields for a failed Gateway request.
@@ -14,22 +16,29 @@ pub struct GatewayError {
     pub status: u64,
     pub is_retryable: bool,
     pub generation_id: Option<str> = .None,
+    /// The reply's generationId as sent, which can be invalid.
     pub generation_id_raw: std.json.Value = .Null,
     pub message: str,
+    /// Fields of single error types: modelId, ruleId, policyIds, removedModels and removedProviders.
+    pub details: std.json.Value = .Null,
+    /// The transport or decoding failure. None for an error status.
+    pub cause: Option<Error> = .None,
+    /// The SDK's RetryError with every attempt, when more than one was made.
+    pub retry: Option<SDKError> = .None,
 }
 
-pub fn GatewayError.json(error: GatewayError) -> std.json.Value {
+pub fn GatewayError.json(error: GatewayError) -> std.json.Value { error.sdk_error().json() }
+
+priv fn GatewayError.sdk_error(error: GatewayError) -> SDKError {
     let out = std.json.object()
-    out.push("name", .Str(error.name.clone()))
     out.push("type", .Str(error.error_type.clone()))
     out.push("statusCode", .Number(std.json.Number { text: "${error.status}" }))
     out.push("isRetryable", .Bool(error.is_retryable))
-    if error.generation_id_raw.is_null() {
-        if error.generation_id is .Some(value) { out.push("generationId", .Str(value.clone())) }
-        else { out.push("generationId", .Null) }
-    } else { out.push("generationId", error.generation_id_raw) }
-    out.push("message", .Str(error.message.clone()))
-    out.finish()
+    if !error.generation_id_raw.is_null() { out.push("generationId", error.generation_id_raw) }
+    for name in ["modelId", "ruleId", "policyIds", "removedModels", "removedProviders"] {
+        if error.details.get_view(name) is .Some(value) { out.push(name, value.to_owned()) }
+    }
+    SDKError { name: error.name.clone(), message: error.message.clone(), details: out.finish() }
 }
 
 priv fn gateway_auth_message(auth_method: Option<str>) -> str {
@@ -40,205 +49,168 @@ priv fn gateway_auth_message(auth_method: Option<str>) -> str {
     }
 }
 
-priv fn gateway_retryable_status(status: u64) -> bool {
-    status == 408 || status == 409 || status == 429 || status >= 500
-}
-
-priv fn gateway_js_truthy(value: std.json.Value) -> bool {
-    match value {
-        .Null => false,
-        .Bool(flag) => flag,
-        .Str(text) => !text.is_empty(),
-        .Number { .. } => {
-            let .Some(n) = value.as_f64() else { return false }
-            n != 0.0
-        },
-        .List(_) | .Object { .. } => true,
+priv fn gateway_error(name: str, kind: str, status: u64, message: str, id: std.json.Value = .Null) -> GatewayError {
+    let suffix = match id {
+        .Null | .Bool(false) => "",
+        .Number { .. } => if id.as_f64() == .Some(0.0) { "" } else { ui_js_string(id) },
+        _ => ui_js_string(id),
+    }
+    // An empty array is truthy in JavaScript, so it still adds its empty text.
+    let shown = !suffix.is_empty() || id.is_array()
+    GatewayError {
+        name: name.clone(), error_type: kind.clone(), status
+        is_retryable: status == 408 || status == 409 || status == 429 || status >= 500
+        generation_id: id.as_str(), generation_id_raw: id.clone()
+        message: if shown { "$message [$suffix]" } else { message.clone() }
     }
 }
 
-priv fn gateway_js_string(value: std.json.Value) -> str {
-    match value {
-        .Str(text) => text.clone(),
-        .Number { .. } => value.encode(),
-        .Bool(flag) => if flag { "true" } else { "false" },
-        .List(_) => {
-            let .List(items) = value else { return "" }
-            let parts: Vec<str> = []
-            for i in 0..items.len() {
-                let item = items.get(i)
-                parts.push(if item.is_null() { "" } else { gateway_js_string(item) })
-            }
-            std.text.join(parts, ",")
-        },
-        .Object { .. } => "[object Object]",
-        .Null => "null",
-    }
+priv fn string_list(value: std.json.Value) -> bool {
+    if !value.is_array() { return false }
+    for i in 0..value.len() { if !(value.at(i) ?? .Null).is_str() { return false } }
+    true
 }
 
-priv fn gateway_with_generation(message: str, generation_id: Option<str>) -> str {
-    if generation_id is .Some(id) {
-        if !id.is_empty() { return "${message} [$id]" }
+// A field with the wrong type drops every detail, as the SDK's schema check does.
+priv fn gateway_details(kind: str, param: std.json.Value) -> std.json.Value {
+    let name = if kind == "model_not_found" { "modelId" } else if kind == "forbidden" { "ruleId" } else { "" }
+    if !name.is_empty() {
+        return if string_fields(param, [name.clone()]) { project_fields(param, [name]) } else { .Null }
     }
-    message.clone()
+    if kind != "access_policy_denied" || !param.is_object() { return .Null }
+    let names: Vec<str> = ["policyIds", "removedModels", "removedProviders"]
+    for field in names {
+        if param.get_view(field) is .Some(value) && !string_list(value) { return .Null }
+    }
+    project_fields(param, names)
 }
 
-/// Parse a non-2xx Gateway response the way createGatewayErrorFromResponse does.
+/// Parse a failed Gateway response the way createGatewayErrorFromResponse does.
 pub fn gateway_parse_http_error(status: u64, body: str, auth_method: Option<str>) -> GatewayError {
-    let root = std.json.Value.parse(body) catch { std.json.Bad { .. } => return gateway_response_error(status, .None, .None, .Null) }
-    if !root.is_object() { return gateway_response_error(status, .None, .None, .Null) }
-    let raw_id: Option<str> = .None
-    let raw_value: std.json.Value = .Null
-    let raw_truthy = false
-    let raw_text = ""
-    if root.get_view("generationId") is .Some(gen_view) {
-        let generation = gen_view.to_owned()
-        raw_value = generation.clone()
-        if gateway_js_truthy(generation) {
-            raw_truthy = true
-            raw_text = gateway_js_string(generation)
-        }
-        if generation.is_str() { raw_id = .Some(json_text(root, "generationId")) }
-    }
-    let bad = false
+    let root = std.json.Value.parse(body) catch { std.json.Bad { .. } => .Null }
+    if !safe_payload(root) { root = .Null }
+    let id = root.get("generationId") ?? .Null
     let error = root.get("error") ?? .Null
-    if error.is_object() {
-        let message = error.get("message") ?? .Null
-        if !message.is_str() { bad = true }
-        if error.get_view("type") is .Some(kind) {
-            if !kind.is_null() && !kind.is_str() { bad = true }
-        }
-        if error.get_view("code") is .Some(code) {
-            if !code.is_null() && !code.is_str() && code.as_f64().is_none() { bad = true }
-        }
-        if root.get_view("generationId") is .Some(gen) {
-            if !gen.is_null() && !gen.is_str() { bad = true }
-        }
-    } else { bad = true }
-    if bad {
-        if raw_truthy { return gateway_response_error(status, raw_id, .Some(raw_text), raw_value) }
-        return gateway_response_error(status, raw_id, .None, raw_value)
+    let kind = error.get("type") ?? .Null
+    let code = error.get("code") ?? .Null
+    let valid = string_fields(error, ["message"]) && (kind.is_null() || kind.is_str()) &&
+        (code.is_null() || code.is_str() || code.as_f64().is_some()) && (id.is_null() || id.is_str())
+    if !valid {
+        return gateway_error("GatewayResponseError", "response_error", status,
+            "Invalid error response format: Gateway request failed", id)
     }
-    let message = json_text(error, "message")
-    let kind = json_text(error, "type")
-    let retryable = gateway_retryable_status(status)
-    let name = match kind {
-        "authentication_error" => "GatewayAuthenticationError",
-        "invalid_request_error" => "GatewayInvalidRequestError",
-        "rate_limit_exceeded" => "GatewayRateLimitError",
-        "model_not_found" => "GatewayModelNotFoundError",
-        "not_found" => "GatewayNotFoundError",
-        "internal_server_error" => "GatewayInternalServerError",
-        "failed_dependency" => "GatewayFailedDependencyError",
-        "forbidden" => "GatewayForbiddenError",
-        "access_policy_denied" => "GatewayAccessPolicyDeniedError",
-        _ => "GatewayInternalServerError",
+    let name = match kind.as_str() ?? "" {
+        "authentication_error" => "Authentication", "invalid_request_error" => "InvalidRequest"
+        "rate_limit_exceeded" => "RateLimit", "model_not_found" => "ModelNotFound", "not_found" => "NotFound"
+        "failed_dependency" => "FailedDependency", "forbidden" => "Forbidden"
+        "access_policy_denied" => "AccessPolicyDenied", _ => "InternalServer",
     }
-    let error_type = match kind {
-        "invalid_request_error" => "invalid_request_error",
-        "rate_limit_exceeded" => "rate_limit_exceeded",
-        "model_not_found" => "model_not_found",
-        "not_found" => "not_found",
-        "failed_dependency" => "failed_dependency",
-        "forbidden" => "forbidden",
-        "access_policy_denied" => "access_policy_denied",
-        "authentication_error" => "authentication_error",
-        _ => "internal_server_error",
-    }
-    let base = if kind == "authentication_error" { gateway_auth_message(auth_method) } else { message }
-    GatewayError {
-        name: name.clone(),
-        error_type: error_type.clone(),
-        status,
-        is_retryable: retryable,
-        generation_id: raw_id.clone(),
-        generation_id_raw: raw_value.clone(),
-        message: gateway_with_generation(base, raw_id),
-    }
+    let label = if name == "InternalServer" { "internal_server_error" } else { kind.as_str() ?? "" }
+    let message = if name == "Authentication" { gateway_auth_message(auth_method) } else { json_text(error, "message") }
+    let issue = gateway_error("Gateway${name}Error", label, status, message, id)
+    issue.details = gateway_details(label, error.get("param") ?? .Null)
+    issue
 }
 
-priv fn gateway_response_error(status: u64, generation_id: Option<str>, raw_text: Option<str>,
-    raw_value: std.json.Value) -> GatewayError {
-    let message = "Invalid error response format: Gateway request failed"
-    if raw_text is .Some(text) {
-        if !text.is_empty() { message = "${message} [$text]" }
+// Only failures of the connection become Gateway errors. The rest are the caller's.
+priv fn gateway_transport_error(err: Error) -> Option<GatewayError> {
+    let issue = match err {
+        .Timeout => gateway_error("GatewayTimeoutError", "timeout_error", 408,
+            "Gateway request timed out: Cannot connect to API: Request timed out\n\n    This is a client-side timeout. To resolve this, increase your timeout configuration: https://vercel.com/docs/ai-gateway/capabilities/video-generation#extending-timeouts-for-node.js"),
+        .TransportFailed(_) => gateway_error("GatewayResponseError", "response_error", 500,
+            "Invalid error response format: Gateway request failed"),
+        _ => return .None,
     }
-    GatewayError {
-        name: "GatewayResponseError",
-        error_type: "response_error",
-        status,
-        is_retryable: gateway_retryable_status(status),
-        generation_id: generation_id.clone(),
-        generation_id_raw: raw_value.clone(),
-        message,
-    }
+    issue.cause = .Some(err.clone())
+    .Some(issue)
 }
 
-/// Merge extra header lines over defaults, matching Headers name precedence.
-pub fn gateway_merge_headers(defaults: Vec<str>, extra: Vec<str>) -> Vec<str> {
-    let rows: Vec<str> = []
-    for line in defaults { rows.push(line.clone()) }
+/// Replace earlier lines of the same name, without case.
+priv fn gateway_merge_headers(defaults: Vec<str>, extra: Vec<str>) -> Vec<str> fails { Error } {
+    let rows = defaults.clone()
     for line in extra {
-        let at = line.find(":") ?? 0xFFFFFFFFFFFFFFFF
-        if at == 0xFFFFFFFFFFFFFFFF { continue }
-        let name = line[0..at].trim().lower()
-        let kept: Vec<str> = []
-        for row in move rows {
-            let cut = row.find(":") ?? 0xFFFFFFFFFFFFFFFF
-            let row_name = if cut == 0xFFFFFFFFFFFFFFFF { "" } else { row[0..cut].trim().lower() }
-            if row_name != name { kept.push(row) }
+        let name = header_name(line)
+        if name.is_empty() || !is_visible(name) || name.starts_with("@") || line.contains("\r") || line.contains("\n") {
+            fail .InvalidInput("headers")
         }
-        rows = kept
+        rows.retain { row => header_name(row) != name }
         rows.push(line.clone())
     }
     rows
 }
 
-pub fn gateway_auth_method(headers: Vec<str>) -> Option<str> {
+priv fn header_name(line: str) -> str {
+    let at = line.find(":") catch { std.NotFound { .. } => return "" }
+    line[0..at].trim().lower()
+}
+
+priv fn gateway_auth_method(headers: Vec<str>) -> Option<str> {
     for line in headers {
-        let at = line.find(":") ?? 0xFFFFFFFFFFFFFFFF
-        if at != 0xFFFFFFFFFFFFFFFF {
-            let name = line[0..at].trim().lower()
-            if name == "ai-gateway-auth-method" {
-                let value = line[at + 1..].trim()
-                if value == "api-key" || value == "oidc" { return .Some(value.clone()) }
-                return .None
-            }
-        }
+        if header_name(line) != "ai-gateway-auth-method" { continue }
+        let value = line["ai-gateway-auth-method".len() + 1..].trim()
+        return if value == "api-key" || value == "oidc" { .Some(value) } else { .None }
     }
     .None
 }
 
-pub fn gateway_base_url(settings: GatewaySettings) -> str {
+priv fn gateway_base_url(settings: GatewaySettings) -> str fails { Error } {
+    compatible_url(settings.base_url)?
     let url = settings.base_url.clone()
-    if url.ends_with("/") {
-        let n = url.len() - 1
-        url = url[0..n].clone()
-    }
+    if url.ends_with("/") { url = "${url[0..url.len() - 1]}" }
     url
 }
-priv fn gateway_send_request(url: str, headers: Vec<str>, payload: str, auth_method: Option<str>,
-    settings: GatewaySettings) -> Response needs { Transport } fails { Error, GatewayError }
+
+// Attempts report what GatewayError.json does. Reply headers only set the delay.
+priv fn gateway_retry(move error: SDKError) -> SDKError {
+    let raw = error.details.get("errors") ?? .Null
+    let attempts: Vec<std.json.Value> = []
+    for i in 0..raw.len() { attempts.push(without_fields(raw.at(i) ?? .Null, ["responseHeaders"])) }
+    error.details = with_field(error.details, "lastError", attempts[attempts.len() - 1])
+    error.details = with_field(error.details, "errors", .List(attempts.items))
+    error
+}
+
+priv fn gateway_attempts(move request: Request, auth_method: Option<str>, max_retries: u64, op: str,
+    input: std.json.Value, validation: Option<AnswerSchema>) -> str needs { Transport } fails { Error, GatewayError }
 {
-    let attempt: u64 = 0
+    let retry = RetryState.new(max_retries)
     loop {
-        let response = try Transport.post(Request { url: url.clone(), headers: headers.clone(), body: payload.clone() })
-        match move response {
-            .Err(err) => fail err,
+        if Transport.cancelled() { fail Error.Cancelled }
+        let sent = try Transport.post(request)
+        if Transport.cancelled() { fail Error.Cancelled }
+        let reply_headers: std.json.Value = .Null
+        let issue = match move sent {
+            .Err(err) => {
+                let .Some(found) = gateway_transport_error(err) else { fail err }
+                found
+            },
             .Ok(reply) => {
-                if reply.status < 200 || reply.status >= 300 {
-                    let issue = gateway_parse_http_error(reply.status, reply.body.clone(), auth_method)
-                    if attempt < settings.max_retries && issue.is_retryable {
-                        let wait = attempt
-                        attempt = attempt + 1
-                        Transport.pause(backoff_ms(wait))
-                        continue
+                let cause: Option<Error> = .None
+                if reply.status >= 200 && reply.status < 300 {
+                    let result = gateway_reply(op, reply, input, validation) catch {
+                        // The SDK reads a reply that it cannot use as an error body.
+                        Error.InvalidResponse => { cause = .Some(.InvalidResponse); "" },
+                        _ => ?,
                     }
-                    fail issue
+                    if cause.is_none() { return result }
                 }
-                return reply
+                reply_headers = reply.headers.clone()
+                let found = gateway_parse_http_error(reply.status, reply.body, auth_method)
+                found.cause = move cause
+                found
             },
         }
+        let known = issue.sdk_error()
+        known.details = with_field(known.details, "responseHeaders", reply_headers)
+        let delay = retry_failure(mut retry, known, Transport.wall_ms(), Transport.offset_seconds(), issue.is_retryable) catch {
+            err => {
+                if err.kind == .Some(.Retry) { issue.retry = .Some(gateway_retry(err)) }
+                fail issue
+            },
+        }
+        // The reference Node timer clamps overlarge delays to a millisecond.
+        Transport.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+        request.attempt += 1
     }
 }
 

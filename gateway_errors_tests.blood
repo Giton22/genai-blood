@@ -2,18 +2,19 @@ namespace genai
 
 priv fn capture_embed_error(response: Response) -> GatewayError fails { Error } {
     let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let settings = GatewaySettings { max_retries: 0 }
+    let found: Option<GatewayError> = .None
     provide { MockTransport(response.clone()) } {
-        let rows = gateway_embed(GatewaySettings {}, endpoint, "synthetic", ["x"]) catch {
-            GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message } => {
-                return GatewayError { name: name.clone(), error_type: error_type.clone(), status, is_retryable,
-                    generation_id: generation_id.clone(), generation_id_raw: generation_id_raw.clone(),
-                    message: message.clone() }
+        let _: Vec<Vec<f64>> = gateway_embed(settings, endpoint, "synthetic", ["x"]) catch {
+            GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
+                found = .Some(GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry })
+                Vec.new<Vec<f64>>()
             },
-            _ => fail .InvalidInput("expected gateway error"),
+            _ => ?,
         }
-        assert rows.len() == 0
-        fail .InvalidInput("expected gateway error")
     }
+    let .Some(issue) = found else { fail .InvalidInput("expected gateway error") }
+    issue
 }
 
 test "native gateway calls keep the legacy HTTP error" {
@@ -99,5 +100,76 @@ test "gateway rerank returns ranking entries" {
     provide { MockTransport(Response { status: 200, body }) } {
         let rows = gateway_rerank(GatewaySettings {}, endpoint, "synthetic", "q", ["one", "two"], 1)?
         assert rows.len() == 1 && rows[0].index == 1 && rows[0].score == 0.8
+    }
+}
+
+priv layer GatewayDown(count: view std.sync.Atomic<u64>, failure: Error): Transport {
+    fn post(request: Request) -> Response fails { Error } {
+        assert next_attempt(count) == request.attempt
+        fail failure.clone()
+    }
+}
+
+test "gateway connection failures retry, then report every attempt" {
+    let endpoint = Endpoint { provider: "gateway", model: "openai/demo" }
+    for failure in [Error.Timeout, Error.TransportFailed(.Some(7))] {
+        let count = std.sync.Atomic.new<u64>(0)
+        let found = 0u64
+        provide { GatewayDown(count, failure.clone()) } {
+            let _: Vec<Vec<f64>> = gateway_embed(GatewaySettings {}, endpoint, "synthetic", ["one"]) catch {
+                GatewayError { name, cause, retry, .. } => {
+                    assert name == if failure == .Timeout { "GatewayTimeoutError" } else { "GatewayResponseError" }
+                    assert cause == .Some(failure.clone())
+                    let .Some(issue) = retry else { fail Error.InvalidInput("retry") }
+                    assert issue.name == "AI_RetryError"
+                    found = (issue.details.get("errors") ?? .Null).len()
+                    Vec.new<Vec<f64>>()
+                },
+                _ => ?,
+            }
+        }
+        assert found == 3 && count.load(.Acquire) == 3
+    }
+}
+
+test "legacy gateway calls keep transport failures and never retry" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    for failure in [Error.Timeout, Error.TransportFailed(.Some(7)), Error.Unsupported("x")] {
+        let count = std.sync.Atomic.new<u64>(0)
+        provide { Native("gateway", "test"), GatewayDown(count, failure.clone()) } {
+            assert (try endpoint.call("embed", r#"{"values":["x"]}"#)).err() == .Some(failure.clone())
+        }
+        assert count.load(.Acquire) == 1
+    }
+    provide { Native("gateway", "test"), MockTransport(Response { status: 200, body: "{" }) } {
+        assert (try endpoint.call("embed", r#"{"values":["x"]}"#)).err() == .Some(Error.InvalidResponse)
+    }
+}
+
+priv layer NeverSent: Transport {
+    fn post(_request: Request) -> Response { assert false; Response { status: 500, body: "" } }
+}
+
+test "gateway settings refuse unsafe URLs and headers before sending the key" {
+    let endpoint = Endpoint { provider: "gateway", model: "openai/demo" }
+    provide { NeverSent } {
+        for base_url in ["http://example.test", "https://user@example.test", "https://", "", "file:///x", "https://a.test/?q"] {
+            let settings = GatewaySettings { base_url: base_url.clone() }
+            let refused = false
+            let _: Vec<Vec<f64>> = gateway_embed(settings, endpoint, "synthetic", ["one"]) catch {
+                Error.InvalidInput(field) => { refused = field == "base_url"; Vec.new<Vec<f64>>() },
+                _ => ?,
+            }
+            assert refused
+        }
+        for line in ["no colon", ": value", "X-A: 1\r\nX-B: 2", "@file: x", "a b: c"] {
+            let settings = GatewaySettings { headers: [line.clone()] }
+            let refused = false
+            let _: Vec<Vec<f64>> = gateway_embed(settings, endpoint, "synthetic", ["one"]) catch {
+                Error.InvalidInput(field) => { refused = field == "headers"; Vec.new<Vec<f64>>() },
+                _ => ?,
+            }
+            assert refused
+        }
     }
 }

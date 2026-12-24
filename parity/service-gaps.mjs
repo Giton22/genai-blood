@@ -3,7 +3,7 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogle } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { createGateway } from '@ai-sdk/gateway';
+import { createGateway, GatewayError } from '@ai-sdk/gateway';
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
 
@@ -179,188 +179,141 @@ function telemetryCases() {
   return cases;
 }
 
-const parseRequestHeaders = raw => {
-  const headers = {};
-  for (const line of raw) {
-    const at = line.indexOf(':');
-    if (at < 0) continue;
-    headers[line.slice(0, at).trim().toLowerCase()] = line.slice(at + 1).trim();
+const headerLines = lines => Object.fromEntries(lines.map(line => {
+  const at = line.indexOf(':');
+  return [line.slice(0, at).trim().toLowerCase(), line.slice(at + 1).trim()];
+}));
+
+// Header lines and serialized bodies become objects. Every value stays as sent.
+const projectBloodGateway = value => value.trace ? { ...value, trace: value.trace.map(entry => !Array.isArray(entry.headers) ? entry
+  : { ...entry, headers: headerLines(entry.headers), body: JSON.parse(entry.body) }) } : value;
+
+const gatewayFailure = error => {
+  if (ai.RetryError.isInstance(error)) {
+    return { name: error.name, message: error.message, reason: error.reason,
+      lastError: gatewayFailure(error.lastError), errors: error.errors.map(gatewayFailure) };
   }
-  return headers;
+  if (!GatewayError.isInstance(error)) return { kind: error.name === 'AbortError' ? 'Cancelled' : error.message };
+  const { name, message, type, statusCode, isRetryable, generationId, modelId, ruleId, policyIds, removedModels, removedProviders } = error;
+  return { name, message, type, statusCode, isRetryable, generationId: generationId ?? undefined,
+    modelId, ruleId, policyIds, removedModels, removedProviders };
 };
-
-const bloodGatewayRequest = raw => ({
-  method: raw.method,
-  url: raw.url,
-  headers: Array.isArray(raw.headers) ? parseRequestHeaders(raw.headers) : raw.headers,
-  body: typeof raw.body === 'string' ? (raw.body === '' ? null : JSON.parse(raw.body)) : raw.body,
-});
-
-const sdkGatewayRequest = (url, init = {}) => {
-  const headers = Object.fromEntries([...new Headers(init.headers)]);
-  delete headers['user-agent'];
-  return {
-    method: init.method ?? 'GET', url: String(url), headers,
-    body: init.body == null || init.body === '' ? null : JSON.parse(init.body),
-  };
-};
-
-const gatewayFailure = error => ({
-  name: error?.name ?? 'Error',
-  type: error?.type ?? null,
-  statusCode: error?.statusCode ?? null,
-  isRetryable: error?.isRetryable ?? null,
-  generationId: error?.generationId ?? null,
-  message: error?.message ?? null,
-});
-
-function projectBloodGateway(value) {
-  if (!value || !Array.isArray(value.requests)) return value;
-  const out = { requests: value.requests.map(bloodGatewayRequest) };
-  if ('result' in value) out.result = value.result;
-  if ('error' in value) {
-    const error = value.error;
-    out.error = error && typeof error.kind === 'string' ? error : {
-      name: error.name, type: error.type, statusCode: error.statusCode,
-      isRetryable: error.isRetryable, generationId: error.generationId ?? null, message: error.message,
-    };
-  }
-  return out;
-}
 
 async function gatewayReference(input) {
-  const requests = [];
-  const responses = input.responses ?? [];
+  const trace = [];
+  const abort = new AbortController();
   let index = 0;
-  const fetch = async (url, init = {}) => {
-    requests.push(sdkGatewayRequest(url, init));
-    const response = responses[Math.min(index++, responses.length - 1)] ?? { status: 500, body: '' };
-    const headers = new Headers({ 'content-type': 'application/json' });
-    for (const [name, value] of Object.entries(response.headers ?? {})) headers.set(name, value);
-    return new Response(response.body ?? '', { status: response.status ?? 200, headers });
-  };
-  const header_object = input.headers
-    ? Object.fromEntries(input.headers.map(line => {
-        const at = line.indexOf(':');
-        return [line.slice(0, at).trim(), line.slice(at + 1).trim()];
-      }))
-    : undefined;
-  const api = createGateway({
-    apiKey: 'synthetic', fetch,
-    ...(input.baseURL !== undefined && { baseURL: input.baseURL }),
-    ...(header_object !== undefined && { headers: header_object }),
-  });
-  const maxRetries = input.maxRetries ?? 0;
-  const payload = input.payload ?? {};
-  const run = async () => {
-    try {
-      let result;
-      if (input.operation === 'embed') {
-        result = (await ai.embedMany({
-          model: api.embeddingModel(input.model), values: payload.values, maxRetries,
-        })).embeddings;
-      } else if (input.operation === 'rerank') {
-        const ranked = await ai.rerank({
-          model: api.rerankingModel(input.model), query: payload.query,
-          documents: payload.documents, topN: payload.topN, maxRetries,
-        });
-        result = ranked.ranking.map(entry => ({ index: entry.originalIndex, score: entry.score }));
-      } else throw new Error('gateway operation');
-      return { requests, result };
-    } catch (error) {
-      return { requests, error: gatewayFailure(error) };
+  const fetch = async (url, init) => {
+    const headers = Object.fromEntries(new Headers(init.headers));
+    // The user agent names the runtime, so it differs by design.
+    delete headers['user-agent'];
+    trace.push({ url: String(url), headers, body: JSON.parse(init.body) });
+    const reply = input.replies[index++];
+    if (input.abort === 'request') abort.abort();
+    if (reply.status === 0) {
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('Request timed out'),
+        { code: input.network === 'timeout' ? 'UND_ERR_HEADERS_TIMEOUT' : 'ECONNREFUSED' }) });
     }
+    return new Response(reply.body, { status: reply.status, headers: { 'content-type': 'application/json', ...reply.headers } });
   };
-  return maxRetries > 0
-    ? await withRetryClock(Date.parse('2026-01-01T00:00:00Z'), run)
-    : await run();
+  return withRetryClock(Date.parse('2026-01-01T00:00:00Z'), async timers => {
+    const push = timers.push;
+    timers.push = ms => { trace.push({ wait: ms }); return push.call(timers, ms); };
+    try {
+      const api = createGateway({ apiKey: 'synthetic', fetch, baseURL: input.baseURL,
+        headers: input.headers && Object.fromEntries(input.headers.map(line => {
+          const at = line.indexOf(':');
+          return [line.slice(0, at).trim(), line.slice(at + 1).trim()];
+        })) });
+      const settings = { maxRetries: input.maxRetries, abortSignal: abort.signal };
+      if (input.operation === 'embed') {
+        return { trace, result: (await ai.embedMany({ ...settings,
+          model: api.embeddingModel('openai/demo'), values: ['one', 'two'] })).embeddings };
+      }
+      const { ranking } = await ai.rerank({ ...settings, model: api.rerankingModel('openai/demo'),
+        query: 'q', documents: ['one', 'two'], topN: 1 });
+      return { trace, result: ranking.map(entry => ({ index: entry.originalIndex, score: entry.score })) };
+    } catch (error) {
+      return { trace, error: gatewayFailure(error) };
+    }
+  });
 }
 
 function gatewayCases() {
   const cases = [];
-  const embedPayload = { values: ['one', 'two'] };
-  const rerankPayload = { query: 'q', documents: ['one', 'two'], topN: 1 };
-  const success = {
-    embed: JSON.stringify({ embeddings: [[0.5], [0.25]], warnings: [] }),
-    rerank: JSON.stringify({ ranking: [{ index: 1, relevanceScore: 0.8 }], warnings: [] }),
+  const good = {
+    embed: { status: 200, body: JSON.stringify({ embeddings: [[0.5], [0.25]], warnings: [] }) },
+    rerank: { status: 200, body: JSON.stringify({ ranking: [{ index: 1, relevanceScore: 0.8 }], warnings: [] }) },
   };
-  const add = (operation, input) => cases.push({
-    kind: 'gateway', operation, model: 'openai/demo',
-    payload: operation === 'embed' ? embedPayload : rerankPayload, ...input,
-  });
-
-  const bodies = [
-    { error: { message: 'bad request', type: 'invalid_request_error' } },
-    { error: { message: 'auth failed', type: 'authentication_error' } },
-    { error: { message: 'rate limited', type: 'rate_limit_exceeded' } },
-    { error: { message: 'missing model', type: 'model_not_found', param: { modelId: 'm1' } } },
-    { error: { message: 'missing', type: 'not_found' } },
-    { error: { message: 'server', type: 'internal_server_error' } },
-    { error: { message: 'dependency', type: 'failed_dependency' } },
-    { error: { message: 'rule', type: 'forbidden', param: { ruleId: 'r1' } } },
-    { error: { message: 'policy', type: 'access_policy_denied', param: { policyIds: ['p1'], removedModels: ['m'], removedProviders: ['x'] } } },
-    { error: { message: 'unknown', type: 'future_type' } },
-    { error: { message: 'null type', type: null } },
-    { error: { message: 'missing type' } },
-    { error: { message: '', type: 'invalid_request_error' } },
-    { error: { message: 'with generation', type: 'invalid_request_error' }, generationId: 'gen-1' },
-    { error: { message: 'with generation', type: 'authentication_error' }, generationId: 'gen-2' },
-    { error: { message: 'empty generation', type: 'invalid_request_error' }, generationId: '' },
-    { error: { message: 'null generation', type: 'invalid_request_error' }, generationId: null },
-    { error: { message: 'code number', type: 'invalid_request_error', code: 42 } },
-    { error: { message: 'code string', type: 'invalid_request_error', code: 'E_BAD' } },
-    { error: { message: 'code null', type: 'invalid_request_error', code: null } },
-    { error: { message: 'param any', type: 'invalid_request_error', param: ['a'] } },
-    { error: { message: 5, type: 'invalid_request_error' } },
-    { error: { type: 'invalid_request_error' } },
-    { error: { message: 'bad type', type: 5 } },
-    { error: { message: 'bad code', type: 'invalid_request_error', code: true } },
-    { error: 'text' },
-    {},
-    { generationId: 'gen-invalid' },
-    { generationId: '' },
-    { generationId: null },
-    { error: { message: 'bad generation', type: 'invalid_request_error' }, generationId: true },
-    'oops', '{', 'null', '[]', '"text"', '5', '',
-  ];
-  const statuses = [400, 401, 403, 404, 408, 409, 424, 429, 500, 502, 503];
-  for (const body of bodies) {
-    const text = typeof body === 'string' ? body : JSON.stringify(body);
-    for (const status of statuses) {
-      for (const operation of ['embed', 'rerank']) {
-        add(operation, {
-          maxRetries: 0, responses: [{ status, body: text }],
-        });
-      }
+  const failure = (status, type, extra) => ({ status, body: JSON.stringify({ error: { message: type, type }, ...extra }) });
+  const bodies = [];
+  for (const type of ['invalid_request_error', 'authentication_error', 'rate_limit_exceeded', 'model_not_found', 'not_found',
+    'internal_server_error', 'failed_dependency', 'forbidden', 'access_policy_denied', 'future_type', null, undefined]) {
+    bodies.push({ error: { message: 'm', type } }, { error: { message: 'm', type }, generationId: 'gen-1' });
+  }
+  const lists = { policyIds: ['p'], removedModels: ['m'], removedProviders: ['x'] };
+  for (const type of ['model_not_found', 'forbidden', 'access_policy_denied', 'not_found']) {
+    for (const param of [{ modelId: 'm1', extra: 1 }, { modelId: 5 }, { ruleId: 'r1' }, { ruleId: null }, lists, {},
+      { ...lists, removedModels: null }, { ...lists, policyIds: [1] }, { policyIds: [] }, [], 'text', null]) {
+      bodies.push({ error: { message: 'm', type, param } });
     }
   }
+  for (const generationId of ['', null, true, false, 0, 5, 1.50, [], [1, null, 'a'], {}, { a: 1 }]) {
+    bodies.push({ generationId }, { error: { message: 'm', type: 'forbidden' }, generationId });
+  }
+  for (const code of [42, 'E_BAD', null, true, []]) bodies.push({ error: { message: 'm', type: 'forbidden', code } });
+  bodies.push({ error: { message: '', type: 'forbidden' } }, { error: { message: 5 } }, { error: { type: 'forbidden' } },
+    { error: { message: 'm', type: 5 } }, { error: 'text' }, { error: null }, { error: [] }, {}, [], 'text', 5, null,
+    '{"error":{"message":"m","type":"forbidden"},"__proto__":{"a":1}}',
+    '{"error":{"message":"m","type":"forbidden","constructor":{"prototype":{}}},"generationId":"g"}',
+    'oops', '{', '');
+  const text = body => typeof body === 'string' && body !== 'text' ? body : JSON.stringify(body);
 
   for (const operation of ['embed', 'rerank']) {
-    for (const baseURL of [undefined, 'https://example.test/api', 'https://example.test/api/',
-      'https://example.test/api///', 'https://example.test']) {
-      for (const headers of [undefined, ['X-Test: yes'], ['Authorization: Bearer override'],
-        ['ai-model-id: custom-model'], ['content-type: text/plain']]) {
-        add(operation, {
-          maxRetries: 0, ...(baseURL !== undefined && { baseURL }),
-          ...(headers !== undefined && { headers }),
-          responses: [{ status: 200, body: success[operation] }],
-        });
-      }
+    const add = (replies, fields = {}) => cases.push({ kind: 'gateway', operation, replies, ...fields });
+    for (const body of bodies) add([{ status: 400, body: text(body) }], { maxRetries: 0 });
+    for (const status of [301, 401, 403, 404, 408, 409, 424, 429, 500, 503, 599]) {
+      add([failure(status, 'forbidden')], { maxRetries: 0 });
+      add([failure(status, 'forbidden'), good[operation]]);
+      add([{ status, body: 'oops' }, good[operation]]);
     }
-    for (const headers of [['ai-gateway-auth-method: oidc'], ['ai-gateway-auth-method: bad']]) {
-      add(operation, {
-        maxRetries: 0, headers,
-        responses: [{ status: 401, body: JSON.stringify({ error: { message: 'no', type: 'authentication_error' } }) }],
-      });
+    // A reply that the SDK cannot use is read as an error body.
+    for (const body of ['', 'oops', '{', '{}', 'null', '[]', '{"embeddings":1,"ranking":1}',
+      '{"embeddings":[1],"ranking":[1]}', '{"embeddings":[["a"],[1]],"ranking":[{"index":"0","relevanceScore":1}]}',
+      '{"embeddings":[[null],[1]],"ranking":[{"index":0}]}', '{"generationId":"gen-3"}',
+      JSON.stringify({ error: { message: 'late', type: 'rate_limit_exceeded' }, generationId: 'gen-2' })]) {
+      add([{ status: 200, body }]);
     }
-    for (const maxRetries of [0, 1, 2]) {
-      const error = { status: 500, body: JSON.stringify({ error: { message: 'busy', type: 'internal_server_error' } }) };
-      add(operation, { maxRetries, responses: [error, { status: 200, body: success[operation] }] });
-      add(operation, { maxRetries, responses: [{ status: 400, body: JSON.stringify({ error: { message: 'bad', type: 'invalid_request_error' } }) }, { status: 200, body: success[operation] }] });
-      add(operation, { maxRetries, responses: [{ status: 500, body: 'oops' }, { status: 200, body: success[operation] }] });
-      add(operation, { maxRetries, responses: [{ status: 401, body: JSON.stringify({ error: { message: 'no', type: 'authentication_error' } }) }, { status: 200, body: success[operation] }] });
+    for (const network of ['refused', 'timeout']) {
+      add([{ status: 0 }], { network, maxRetries: 0 });
+      add([{ status: 0 }, good[operation]], { network });
+      add([{ status: 0 }, { status: 0 }], { network, maxRetries: 1 });
     }
-    add(operation, { maxRetries: 2, responses: [{ status: 429, body: JSON.stringify({ error: { message: 'slow', type: 'rate_limit_exceeded' } }) }, { status: 500, body: JSON.stringify({ error: { message: 'busy', type: 'internal_server_error' } }) }, { status: 200, body: success[operation] }] });
+
+    const busy = failure(503, 'internal_server_error', { generationId: 'gen-4' });
+    for (const maxRetries of [undefined, 0, 1, 2, 3]) {
+      add([busy, busy, busy, busy], { maxRetries });
+      add([busy, failure(429, 'rate_limit_exceeded'), good[operation]], { maxRetries });
+      add([busy, failure(400, 'invalid_request_error')], { maxRetries });
+      add([busy, { status: 200, body: '{' }], { maxRetries });
+    }
+    for (const headers of [{ 'retry-after': '3' }, { 'retry-after': '0' }, { 'retry-after': '61' }, { 'retry-after': '-1' },
+      { 'retry-after-ms': '150' }, { 'retry-after-ms': 'soon', 'retry-after': '4' }, { 'retry-after-ms': '70000' },
+      { 'retry-after': 'Thu, 01 Jan 2026 00:00:05 GMT' }, { 'retry-after': 'never' }]) {
+      add([{ ...busy, headers }, busy, good[operation]]);
+    }
+    add([busy, good[operation]], { abort: 'request' });
+
+    for (const baseURL of ['https://example.test/api', 'https://example.test/api/', 'https://example.test/api///',
+      'https://example.test', 'http://127.0.0.1:9/v4/ai']) add([good[operation]], { baseURL });
+    for (const headers of [[], ['X-Test: yes'], ['X-Test: a:b'], ['Authorization: Bearer other'], ['authorization: Bearer other'],
+      ['AI-MODEL-ID: other'], [`ai-${operation === 'embed' ? 'embedding' : 'reranking'}-model-specification-version: 3`],
+      ['content-type: text/plain'], ['ai-gateway-protocol-version: 9'], ['X-A: 1', 'x-a: 2'], ['X-Empty:']]) {
+      add([good[operation]], { headers });
+    }
+    for (const method of ['api-key', 'oidc', 'OIDC', 'other', '']) {
+      add([failure(401, 'authentication_error')], { headers: [`ai-gateway-auth-method: ${method}`] });
+    }
   }
   return cases;
 }

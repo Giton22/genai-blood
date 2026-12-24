@@ -152,8 +152,8 @@ priv fn image_request_provider_options(raw: str) -> Option<std.json.Value> fails
 }
 
 priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
-    gateway_call_settings(e, key, op, input, GatewaySettings {}) catch {
-        GatewayError { status, .. } => fail .Http(status),
+    gateway_call_settings(e, key, op, input, GatewaySettings { max_retries: 0 }) catch {
+        GatewayError { status, cause, .. } => fail (cause ?? Error.Http(status)),
         _ => ?,
     }
 }
@@ -197,17 +197,17 @@ priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Va
         validation = .Some(move schema)
     }
     let suffix = if op == "video-start" { "/start" } else if op == "video-status" { "/status" } else { "" }
-    let url = "${gateway_base_url(settings)}/${family}-model$suffix"
+    let url = "${gateway_base_url(settings)?}/${family}-model$suffix"
     let auth_defaults: Vec<str> = [
         "Content-Type: application/json", "Authorization: Bearer $key",
         "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
     ]
-    let resolved = gateway_merge_headers(auth_defaults, settings.headers)
+    let resolved = gateway_merge_headers(auth_defaults, settings.headers)?
     let auth_method = gateway_auth_method(resolved)
     let model_headers: Vec<str> = [
         "ai-model-id: ${e.model}", "ai-${family}-model-specification-version: 4",
     ]
-    let headers = gateway_merge_headers(resolved, model_headers)
+    let headers = gateway_merge_headers(resolved, model_headers)?
     if op == "video" { headers.push("accept: text/event-stream") }
     let w = std.json.Writer.new()
     w.begin_object()
@@ -284,7 +284,13 @@ priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Va
     if op == "video-start" {
         if Transport.new_idempotency_key(payload) is .Some(token) { headers.push("idempotency-key: aisdk_vid_$token") }
     }
-    let response = gateway_send_request(url, headers, payload, auth_method, settings)?
+    gateway_attempts(Request { url, headers, body: payload, capture_headers: settings.max_retries > 0 }, auth_method,
+        settings.max_retries, op, input, validation)?
+}
+
+priv fn gateway_reply(op: str, response: Response, input: std.json.Value, validation: Option<AnswerSchema>) -> str
+    fails { Error }
+{
     if op == "video" { return video_result(response.body)? }
     let reply = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
     match op {
@@ -300,6 +306,11 @@ priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Va
         "embed" => {
             let .Some(rows) = reply.get_view("embeddings") else { fail .InvalidResponse }
             if !rows.is_array() { fail .InvalidResponse }
+            for i in 0..rows.len() {
+                let row = rows.at(i) ?? .Null
+                if !row.is_array() { fail .InvalidResponse }
+                for j in 0..row.len() { if (row.at(j) ?? .Null).as_f64().is_none() { fail .InvalidResponse } }
+            }
             rows.encode()
         },
         "rerank" => ranking_json(reply, "ranking", "relevanceScore")?,
