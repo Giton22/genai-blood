@@ -8,6 +8,14 @@ export async function testCatalog(compare, compareAsync) {
     'weather', 'time send mail lookup weather', 'weather-v2', '!!!'].flatMap(query =>
     [1,2,5,10].map(limit=>[available,query,limit,false]));
   cases.push([available,'foo',2,true], [[], 'send', 5, false]);
+  const international = [['café','ÉCOLE'],['getÉcole','CAFE\u0301'],['ΣΟΣ','ΟΣ'],['κόσμος','ΑΒΣ:'],
+    ['Α','ΑΣ\u0301Ζ'],['résumé','résumé…naïve'],['天气','查找🌧️天气'],['𝟘𝟙','Ⅷ'],['𐐀Test','𐐀'],
+    ['Αθήνα','Αθήνα—Ελλάδα'],['İ','İzmir'],['userID','CRMUser'],['погода','ПЕТЕРБУРГ'],['رقم','١٢٣']];
+  for(const query of ['école','ÉCOLE','café','cafe','get','getécole','ος','οσ','ΣΟΣ','κόσμος','αβς','ασ','ας','ζ',
+    'résumé naïve','天气','🌧️','查找','ⅷ','𝟘𝟙','𐐨','𐐨test','ΑΘΉΝΑ','ελλάδα','izmir','i','zmir','İzmir',
+    'id','crmuser','погода','Петербург','رقم','١٢٣','café🌼天气','𝟘𝟙…ΣΟΣ']) {
+    cases.push([international,query,5,false]);
+  }
   await compareAsync('search', cases, async ([entries,query,maxResults,custom])=>{
     let definition;
     const model = new MockLanguageModelV4({ doGenerate:async ({tools})=>{
@@ -21,6 +29,17 @@ export async function testCatalog(compare, compareAsync) {
     tools.tool_search = ai.toolSearch({maxResults,search});
     const result = await ai.generateText({model,prompt:'go',tools});
     return [definition.description,definition.inputSchema,result.toolResults[0].output];
+  });
+
+  const limits=[0,1,2,5,-1,1.5,Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER+1,null,true,'3',{},[]];
+  await compareAsync('search',limits.map(limit=>({limit})),async ({limit})=>{
+    try {
+      const search=ai.toolSearch({maxResults:limit});
+      return [search.description,await search.inputSchema.jsonSchema,await search.outputSchema.jsonSchema];
+    } catch (issue) {
+      if(!ai.InvalidArgumentError.isInstance(issue)) throw issue;
+      return {...issue,message:issue.message};
+    }
   });
 
   const schema = { type:'object', properties:{ x:{type:'string', enum:['a','b']}, а:{type:'integer', minimum:-2} } };
