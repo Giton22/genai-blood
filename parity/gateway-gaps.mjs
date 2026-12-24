@@ -1,6 +1,7 @@
 import * as ai from 'ai';
 import * as mocks from 'ai/test';
 import { createGateway } from '@ai-sdk/gateway';
+import { tracingChannel } from 'node:diagnostics_channel';
 
 const requestHeaders = raw => {
   const headers = {};
@@ -368,6 +369,7 @@ export async function testGatewayGaps(compare, compareAsync) {
     await compareAsync('gateway-gap', answerCases(), answerReference);
     await compareAsync('gateway-gap', gatewayCases(), gatewayReference, projectBloodTrace);
     await testGroup2Gaps(compareAsync);
+    await testGroup3Gaps(compareAsync);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = logging;
@@ -709,6 +711,69 @@ function steeringCases() {
     }
   }
   return cases;
+}
+
+async function telemetryReference(input) {
+  const events = [];
+  const observe = input.observe !== false;
+  const diagnostics = tracingChannel(ai.AI_SDK_TELEMETRY_TRACING_CHANNEL);
+  const hooks = {
+    start: context => events.push(['trace', context.type, 'start',
+      context.type === 'step' ? context.event?.stepNumber ?? null : null]),
+    asyncEnd: context => events.push(['trace', context.type, 'finish',
+      context.type === 'step' ? context.event?.stepNumber ?? null : null]),
+  };
+  diagnostics.subscribe(hooks);
+  let failed = false;
+  try {
+    let calls = 0;
+    const model = new mocks.MockLanguageModelV4({
+      doGenerate: async ({ prompt }) => {
+        const hasResult = prompt.some(message => message.role === 'tool');
+        if (input.behavior === 'error' || input.behavior === 'invalid') throw new Error('boom');
+        calls++;
+        if (input.behavior === 'tool' && !hasResult) {
+          return {
+            content: [{ type: 'tool-call', toolCallId: 'a', toolName: 't', input: '{}' }],
+            finishReason: { unified: 'tool-calls' }, warnings: [],
+            usage: { inputTokens: { total: 2 }, outputTokens: { total: 1 } },
+          };
+        }
+        return {
+          content: [{ type: 'text', text: 'done' }],
+          finishReason: { unified: 'stop' }, warnings: [],
+          usage: { inputTokens: { total: 2 }, outputTokens: { total: 1 } },
+        };
+      },
+    });
+    await ai.generateText({
+      model, prompt: 'hi', maxRetries: 0, stopWhen: ai.stepCountIs(input.limit ?? 20),
+      tools: { t: { type: 'function', description: '', inputSchema: ai.jsonSchema({ type: 'object' }),
+        execute: async () => '42' } },
+      ...(observe ? { onStepEnd: step => events.push(['observe', step.stepNumber,
+        step.finishReason, step.usage.inputTokens ?? null, step.usage.outputTokens ?? null,
+        step.toolCalls.length]) } : {}),
+    });
+  } catch {
+    failed = true;
+  } finally {
+    diagnostics.unsubscribe(hooks);
+  }
+  return { events, failed };
+}
+
+function telemetryCases() {
+  return [
+    { kind: 'telemetry', behavior: 'ok', observe: true, limit: 1 },
+    { kind: 'telemetry', behavior: 'ok', observe: false, limit: 1 },
+    { kind: 'telemetry', behavior: 'tool', observe: false, limit: 2 },
+    { kind: 'telemetry', behavior: 'error', observe: true, limit: 1 },
+    { kind: 'telemetry', behavior: 'invalid', observe: true, limit: 1 },
+  ];
+}
+
+async function testGroup3Gaps(compareAsync) {
+  await compareAsync('gateway-gap', telemetryCases(), telemetryReference);
 }
 
 async function testGroup2Gaps(compareAsync) {

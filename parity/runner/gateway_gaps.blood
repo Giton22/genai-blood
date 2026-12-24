@@ -329,6 +329,93 @@ priv fn gateway_gap_steering(input: std.json.Value) needs { std.sys.Stdio, std.t
     }
 }
 
+priv layer GapTelemetryTrace(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move cancel: bool,
+    move log_observe: bool): genai.Middleware {
+    fn trace(_channel: str, event: genai.TraceEvent) {
+        if event.phase == .Start || event.phase == .Finish {
+            let phase = if event.phase == .Start { "start" } else { "finish" }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            w.str("trace")
+            w.str(event.kind)
+            w.str(phase)
+            let step: std.json.Value = if event.step is .Some(n) {
+                .Number(std.json.Number { text: "$n" })
+            } else { .Null }
+            w.value(step)
+            w.end_array()
+            let row = w.finish()
+            std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+        }
+    }
+    fn observe(info: genai.StepInfo) {
+        if !log_observe { return }
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.str("observe")
+        w.value(std.json.Value.Number(std.json.Number { text: "${info.step}" }))
+        w.str(genai.finish_label(info.finish))
+        let input: std.json.Value = if info.input_tokens is .Some(n) {
+            .Number(std.json.Number { text: "$n" })
+        } else { .Null }
+        let output: std.json.Value = if info.output_tokens is .Some(n) {
+            .Number(std.json.Number { text: "$n" })
+        } else { .Null }
+        w.value(input)
+        w.value(output)
+        w.value(std.json.Value.Number(std.json.Number { text: "${info.calls}" }))
+        w.end_array()
+        let row = w.finish()
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+    }
+    fn cancelled() -> bool { cancel }
+}
+
+priv layer GapTelemetryTools: genai.Tools {
+    fn execute(_call: genai.ToolCall) -> str { "42" }
+}
+
+priv layer GapTelemetryTape(move behavior: str, move count: std.sync.Atomic<u64>): genai.Transport {
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let calls = count.load(.Acquire)
+        count.store(calls + 1, .Release)
+        if behavior == "error" { return genai.Response { status: 500, body: "{}" } }
+        if behavior == "tool" && !request.body.contains("tool_call_id") {
+            return genai.Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"tool_calls":[{"id":"a","type":"function","function":{"name":"t","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"# }
+        }
+        if behavior == "invalid" { return genai.Response { status: 200, body: "{" } }
+        genai.Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"# }
+    }
+}
+
+priv fn gateway_gap_telemetry(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let handle = log.share()
+    let cancel = (input.get("cancel") ?? .Null).as_bool() ?? false
+    let log_observe = (input.get("observe") ?? .Null).as_bool() ?? true
+    let max_steps = (input.get("limit") ?? .Null).as_u64() ?? 20
+    let behavior = (input.get("behavior") ?? .Null).as_str() ?? "ok"
+    let count = std.sync.Atomic.new<u64>(0)
+    let model = genai.Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let history: Vec<genai.Message> = [genai.Message { role: .User, text: "hi" }]
+    let config = genai.AgentOptions { max_steps, options: genai.Options { tools: [
+        genai.Tool { name: "t", schema: r#"{"type":"object"}"# }] } }
+    let outcome: Result<genai.AgentRun, genai.Error> = provide {
+        GapTelemetryTrace(handle, cancel, log_observe), GapTelemetryTape(behavior, count), GapTelemetryTools
+    } {
+        try genai.run_agent(model, history, config)
+    }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items =>
+        for i in 0..items.len() { rows.push(items[i].clone()) }
+    }
+    std.sync.Shared.release_mutex(move log)
+    let failed = outcome.is_err()
+    let joined = std.text.join(rows, ",")
+    if failed { print_line("{\"events\":[$joined],\"failed\":true}")? }
+    else { print_line("{\"events\":[$joined],\"failed\":false}")? }
+}
+
 pub fn test_gateway_gap(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, genai.Error } {
     let kind = (input.get("kind") ?? .Null).as_str() ?? ""
     if kind.is_empty() && input.get_view("mode").is_some() { kind = "answers" }
@@ -350,6 +437,10 @@ pub fn test_gateway_gap(input: std.json.Value) needs { std.sys.Stdio, std.tasks.
     }
     if kind == "steering" {
         gateway_gap_steering(input)?
+        return
+    }
+    if kind == "telemetry" {
+        gateway_gap_telemetry(input)?
         return
     }
     fail .InvalidInput("kind")
