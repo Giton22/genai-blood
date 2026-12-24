@@ -1,0 +1,278 @@
+namespace genai
+
+/// V4 model limits. Both limits are optional. A single oversized value
+/// always travels in its own call, even when it exceeds max_input_bytes.
+@derive(Copy)
+pub struct EmbeddingLimits {
+    pub max_values: Option<u64> = .None,
+    pub max_input_bytes: Option<u64> = .None,
+    pub parallel: bool = false,
+}
+
+pub struct EmbeddingOptions {
+    pub dimensions: Option<u64> = .None,
+    pub max_parallel_calls: Option<i64> = .None,
+    pub max_retries: u64 = 2,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    pub runtime_context: std.json.Value = .Null,
+}
+
+pub fn EmbeddingOptions.parse(input: std.json.Value) -> EmbeddingOptions fails { SDKError } {
+    let options = EmbeddingOptions {
+        headers: input.get("headers") ?? .Null,
+        provider_options: input.get("providerOptions") ?? .Null,
+        runtime_context: input.get("runtimeContext") ?? .Null,
+        max_parallel_calls: (input.get("maxParallelCalls") ?? .Null).as_i64(),
+    }
+    if input.get_view("dimensions") is .Some(value) {
+        let n = value.as_f64() ?? 0.0
+        if n <= 0.0 || n > 9007199254740991.0 || n.to_u64().to_f64() != n {
+            fail SDKError.invalid_argument("dimensions", value, "dimensions must be a positive integer")
+        }
+        options.dimensions = .Some(n.to_u64())
+    }
+    options.max_retries = RetryState.prepare(input.get("maxRetries") ?? .Null)?.max_retries
+    options
+}
+
+pub struct EmbeddingCall {
+    pub values: Vec<str>,
+    pub dimensions: Option<u64> = .None,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    pub start_index: u64 = 0,
+    pub attempt: u64 = 0,
+}
+
+pub fn EmbeddingCall.json(call: EmbeddingCall) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("values", .List(call.values.map { x => std.json.Value.Str(x.clone()) }.items))
+    if call.dimensions is .Some(n) { obj.push("dimensions", .Number(std.json.Number { text: "$n" })) }
+    obj.push("headers", call.headers)
+    if !call.provider_options.is_null() { obj.push("providerOptions", call.provider_options) }
+    obj.finish()
+}
+
+pub struct EmbeddingBatch {
+    pub embeddings: Vec<Vec<f64>>,
+    pub tokens: Option<u64> = .None,
+    pub warnings: Vec<std.json.Value> = [],
+    pub provider_metadata: std.json.Value = .Null,
+    pub response: std.json.Value = .Null,
+}
+
+/// The provider owns transport, authentication and any per-range option
+/// transformation. If parallel is true its methods must be concurrency-safe.
+pub shareable service EmbeddingModel {
+    fn limits(_endpoint: Endpoint) -> EmbeddingLimits { EmbeddingLimits {} }
+    fn transform(_endpoint: Endpoint, options: std.json.Value, _values: Vec<str>, _start: u64, _end: u64)
+        -> std.json.Value fails { SDKError } { options.clone() }
+    fn do_embed(endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError }
+    fn observe() -> bool { false }
+    fn event(_name: str, _event: std.json.Value) {}
+    fn cancelled() -> bool { false }
+    fn pause(_ms: u64) {}
+    fn wall_ms() -> i64 { 0 }
+    fn offset_seconds() -> i64 { 0 }
+}
+
+pub struct EmbeddingResult {
+    pub values: Vec<str>,
+    pub embeddings: Vec<Vec<f64>> = [],
+    pub tokens: Option<u64> = .Some(0),
+    pub warnings: Vec<std.json.Value> = [],
+    pub provider_metadata: std.json.Value = .Null,
+    pub responses: Vec<std.json.Value> = [],
+    priv single: bool = false,
+}
+
+priv fn embedding_usage(tokens: Option<u64>) -> std.json.Value {
+    let value: std.json.Value = if tokens is .Some(n) { .Number(std.json.Number { text: "$n" }) } else { .Null }
+    with_field(.Null, "tokens", value)
+}
+
+pub fn EmbeddingResult.json(result: EmbeddingResult) -> std.json.Value {
+    let obj = std.json.object()
+    if result.single {
+        obj.push("value", .Str(result.values[0].clone()))
+        obj.push("embedding", std.json.Value.parse(std.json.encode(result.embeddings[0])) ?? .Null)
+        if !result.responses[0].is_null() { obj.push("response", result.responses[0]) }
+    } else {
+        obj.push("values", .List(result.values.map { x => std.json.Value.Str(x.clone()) }.items))
+        obj.push("embeddings", std.json.Value.parse(std.json.encode(result.embeddings)) ?? .Null)
+        obj.push("responses", .List(result.responses.clone().items))
+    }
+    obj.push("usage", embedding_usage(result.tokens))
+    obj.push("warnings", .List(result.warnings.clone().items))
+    if !result.provider_metadata.is_null() { obj.push("providerMetadata", result.provider_metadata) }
+    obj.finish()
+}
+
+priv fn append_embedding_batch(mut result: EmbeddingResult, move batch: EmbeddingBatch) fails { Error } {
+    if batch.provider_metadata is .Object { keys, values } {
+        if result.provider_metadata.is_null() { result.provider_metadata = std.json.object().finish() }
+        for i in 0..keys.len() {
+            let previous = result.provider_metadata.get(keys[i]) ?? std.json.object().finish()
+            result.provider_metadata = with_field(result.provider_metadata, keys[i], overlay(previous, values[i]))
+        }
+    }
+    if result.tokens.is_some() && batch.tokens.is_some() {
+        result.tokens = .Some(token_sum(result.tokens ?? 0, batch.tokens ?? 0)?)
+    } else { result.tokens = .None }
+    for warning in move batch.warnings { result.warnings.push(move warning) }
+    result.responses.push(move batch.response)
+    for row in move batch.embeddings { result.embeddings.push(move row) }
+}
+
+priv fn sdk_operation_headers(fields: std.json.Value) -> std.json.Value fails { Error } {
+    let headers: Map<str,str> = Map.new()
+    normalized_headers(mut headers, fields)?
+    let obj = std.json.object()
+    for key in headers.keys_view() {
+        if key != "user-agent" { obj.push(key, .Str(trim_header(headers.get(key) ?? ""))) }
+    }
+    let agent = trim_header(headers.get("user-agent") ?? "")
+    obj.push("user-agent", .Str(if agent.is_empty() { "ai/7.1.20" } else { "$agent ai/7.1.20" }))
+    obj.finish()
+}
+
+@derive(Copy)
+priv struct EmbeddingRange { start: u64, end: u64 }
+
+priv fn embedding_ranges(values: Vec<str>, limits: EmbeddingLimits) -> Vec<EmbeddingRange> fails { SDKError } {
+    if limits.max_values == .Some(0) { fail SDKError { name: "Error", message: "maxEmbeddingsPerCall must be greater than 0" } }
+    if limits.max_input_bytes == .Some(0) { fail SDKError { name: "Error", message: "maxInputBytesPerCall must be greater than 0" } }
+    let count = limits.max_values ?? values.len()
+    let ranges: Vec<EmbeddingRange> = []
+    let start: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..values.len() {
+        let size = values[i].len()
+        if i > start && (i - start >= count || (limits.max_input_bytes is .Some(max) && bytes + size > max)) {
+            ranges.push(EmbeddingRange { start, end: i })
+            start = i
+            bytes = 0
+        }
+        bytes += size
+    }
+    if start < values.len() { ranges.push(EmbeddingRange { start, end: values.len() }) }
+    ranges
+}
+
+pub fn embed_checked(endpoint: Endpoint, value: str, options: EmbeddingOptions = EmbeddingOptions {}) -> EmbeddingResult
+    needs { EmbeddingModel, std.sys.Random, std.tasks.Tasks } fails { Error, SDKError }
+{
+    run_embeddings(endpoint, [value.clone()], options, true)?
+}
+
+pub fn embed_many_checked(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOptions = EmbeddingOptions {}) -> EmbeddingResult
+    needs { EmbeddingModel, std.sys.Random, std.tasks.Tasks } fails { Error, SDKError }
+{
+    run_embeddings(endpoint, values, options, false)?
+}
+
+priv fn run_embeddings(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOptions, single: bool) -> EmbeddingResult
+    needs { EmbeddingModel, std.sys.Random, std.tasks.Tasks } fails { Error, SDKError }
+{
+    if options.dimensions == .Some(0) {
+        fail SDKError.invalid_argument("dimensions", .Number(std.json.Number { text: "0" }), "dimensions must be a positive integer")
+    }
+    let config = options.clone()
+    config.headers = sdk_operation_headers(options.headers)?
+    if config.provider_options.is_null() && endpoint.provider_options != "{}" {
+        config.provider_options = std.json.Value.parse(endpoint.provider_options) catch { _ => fail .InvalidInput("provider_options") }
+    }
+    let trace = embedding_start(endpoint, values, config, single)?
+    let result = embedding_work(endpoint, values, config, single, trace) catch {
+        SDKError { name, kind, message, details } => {
+            let error = SDKError { name, kind, message, details }
+            if !trace.is_null() {
+                let info = project_fields(trace, ["callId"])
+                info = with_field(info, "aiVersion", .Str("7.1.20"))
+                let fields = if error.name == "Error" { std.json.object().finish() } else { error.fields() }
+                EmbeddingModel.event("onError", with_field(info, "error", fields))
+            }
+            fail error
+        },
+        _ => ?,
+    }
+    if !trace.is_null() { embedding_end(trace, result) }
+    result
+}
+
+priv fn embedding_work(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOptions, single: bool, trace: std.json.Value)
+    -> EmbeddingResult needs { EmbeddingModel, std.sys.Random, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let limits = if single { EmbeddingLimits {} } else { EmbeddingModel.limits(endpoint) }
+    let split = limits.max_values.is_some() || limits.max_input_bytes.is_some()
+    let ranges = embedding_ranges(values, limits)?
+    let width: u64 = 1
+    if limits.parallel && (split || values.is_empty()) {
+        let n = options.max_parallel_calls ?? std.num.max(1, ranges.len()).to_i64()
+        if n <= 0 { fail SDKError.invalid_argument("chunkSize", .Number(std.json.Number { text: "$n" }), "chunkSize must be greater than 0") }
+        width = n.to_u64()
+    }
+    let result = EmbeddingResult { values: values.clone(), single }
+    let cursor: u64 = 0
+    while cursor < ranges.len() {
+        let end = cursor + std.num.min(width, ranges.len() - cursor)
+        let group = ranges.slice(cursor, end)
+        let outcomes: Vec<Result<EmbeddingBatch, SDKError>> = []
+        if group.len() == 1 {
+            outcomes.push(try embed_range(endpoint, values, options, single, split, trace, group[0]))
+        } else {
+            outcomes = std.tasks.par_map(group.view_of()) { range =>
+                try embed_range(endpoint, values, options, single, split, trace, range)
+            }
+        }
+        for outcome in move outcomes {
+            match move outcome {
+                .Err(issue) => fail issue,
+                .Ok(batch) => append_embedding_batch(mut result, move batch)?,
+            }
+        }
+        cursor = end
+    }
+    result
+}
+
+priv fn embed_range(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOptions, single: bool,
+    split: bool, trace: std.json.Value, range: EmbeddingRange)
+    -> EmbeddingBatch needs { EmbeddingModel, std.sys.Random } fails { SDKError }
+{
+    if EmbeddingModel.cancelled() { fail SDKError.abort() }
+    let provider_options = if split {
+        EmbeddingModel.transform(endpoint, options.provider_options, values, range.start, range.end)?
+    } else { options.provider_options.clone() }
+    let call = EmbeddingCall { values: values.slice(range.start, range.end), start_index: range.start,
+        headers: options.headers.clone(), dimensions: options.dimensions, provider_options: move provider_options }
+    let retry = RetryState.new(options.max_retries)
+    loop {
+        if EmbeddingModel.cancelled() { fail SDKError.abort() }
+        let event = embedding_call_start(trace, call)?
+        let batch = EmbeddingModel.do_embed(endpoint, call) catch {
+            issue => {
+                let delay = retry.failed_at(issue, EmbeddingModel.wall_ms(), EmbeddingModel.offset_seconds())?
+                EmbeddingModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+                call.attempt += 1
+                continue
+            },
+        }
+        if EmbeddingModel.cancelled() { fail SDKError.abort() }
+        if !event.is_null() { embedding_call_end(event, batch) }
+        let count = batch.embeddings.len()
+        if single {
+            if count == 0 {
+                let empty: Vec<std.json.Value> = []
+                fail SDKError.invalid_response_data(.List(empty.items), .Some("No embedding generated."))
+            }
+            if count > 1 { batch.embeddings = [batch.embeddings[0].clone()] }
+        } else if count != call.values.len() {
+            let actual = std.json.Value.parse(std.json.encode(batch.embeddings)) ?? .Null
+            let expected = call.values.len()
+            fail SDKError.invalid_response_data(actual, .Some("Expected $expected embeddings, but received $count."))
+        }
+        return batch
+    }
+}

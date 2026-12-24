@@ -1,0 +1,89 @@
+namespace parity
+
+priv layer EmbedFixture(move input: std.json.Value): genai.EmbeddingModel needs { std.sys.Stdio } {
+    fn observe() -> bool { !fixture_flag(input, "parallel") }
+    fn event(name: str, event: std.json.Value) { completion_event(name, event) }
+    fn limits(_endpoint: genai.Endpoint) -> genai.EmbeddingLimits {
+        genai.EmbeddingLimits {
+            max_values: (input.get("count") ?? .Null).as_u64(),
+            max_input_bytes: (input.get("bytes") ?? .Null).as_u64(),
+            parallel: fixture_flag(input, "parallel"),
+        }
+    }
+    fn pause(ms: u64) {
+        if !fixture_flag(input, "parallel") { completion_event("wait", .Number(std.json.Number { text: "$ms" })) }
+    }
+    fn transform(_endpoint: genai.Endpoint, options: std.json.Value, values: Vec<str>, start: u64, end: u64) -> std.json.Value {
+        if !fixture_flag(input, "transform") { return options.clone() }
+        let obj = std.json.object()
+        obj.push("source", options)
+        obj.push("start", .Number(std.json.Number { text: "$start" }))
+        obj.push("end", .Number(std.json.Number { text: "$end" }))
+        obj.push("length", .Number(std.json.Number { text: "${values.len()}" }))
+        let result = obj.finish()
+        if !fixture_flag(input, "parallel") { completion_event("transform", result) }
+        result
+    }
+    fn do_embed(_endpoint: genai.Endpoint, call: genai.EmbeddingCall) -> genai.EmbeddingBatch fails { genai.SDKError } {
+        if !fixture_flag(input, "parallel") { completion_event("call", call.json()) }
+        if call.attempt < ((input.get("failures") ?? .Null).as_u64() ?? 0) {
+            fail genai.SDKError.api_call("busy", std.json.Value.parse(r#"{"url":"mock","requestBodyValues":{},"statusCode":429,"responseHeaders":{"retry-after-ms":"17"}}"#) ?? .Null)
+        }
+        let rows: Vec<Vec<f64>> = []
+        let bytes: u64 = 0
+        for value in call.values {
+            bytes += value.len()
+            rows.push([value.len().to_f64(), -0.5])
+        }
+        if fixture_flag(input, "missing") { rows.clear() }
+        if fixture_flag(input, "extra") { rows.push([42.0]) }
+        let result = genai.EmbeddingBatch { embeddings: move rows }
+        if !fixture_flag(input, "unknown") { result.tokens = .Some(bytes) }
+        if fixture_flag(input, "rich") {
+            result.response = call.json()
+            let first = call.values[0]
+            let data = std.json.object()
+            data.push("latest", .Str(first.clone()))
+            data.push(first, .Bool(true))
+            let nested = std.json.object()
+            nested.push(first, .Bool(true))
+            data.push("nested", nested.finish())
+            let meta = std.json.object()
+            meta.push("mock", data.finish())
+            result.provider_metadata = meta.finish()
+            let warning = std.json.object()
+            warning.push("type", .Str("other"))
+            warning.push("message", .Str(first.clone()))
+            result.warnings.push(warning.finish())
+        }
+        result
+    }
+}
+
+priv fn fixture_embed(input: std.json.Value) -> genai.EmbeddingResult
+    needs { genai.EmbeddingModel, std.sys.Random, std.tasks.Tasks } fails { genai.Error, genai.SDKError }
+{
+    let model = genai.Endpoint { provider: "mock-provider", model: "mock-model-id" }
+    let options = genai.EmbeddingOptions.parse(input)?
+    if input.get_view("value") is .Some(value) { return genai.embed_checked(model, value.as_str() ?? "", options)? }
+    let values = std.json.decode<Vec<str>>((input.get("values") ?? .Null).encode()) ?? []
+    genai.embed_many_checked(model, values, options)?
+}
+
+priv fn test_embeddings(input: std.json.Value)
+    needs { std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { genai.Error, std.sys.IoError }
+{
+    provide { EmbedFixture(input.clone()) } {
+        std.sys.Stdio.write_out("[\"embed\"")?
+        let result = fixture_embed(input) catch {
+            genai.SDKError { name, kind, message, details } => {
+                let issue = genai.SDKError { name, kind, message, details }
+                completion_event("error", issue.json())
+                return print_line("]")?
+            },
+            _ => ?,
+        }
+        completion_event("result", result.json())
+        print_line("]")?
+    }
+}

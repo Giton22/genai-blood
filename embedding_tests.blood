@@ -1,0 +1,53 @@
+namespace genai
+
+priv layer ParallelEmbeddings: EmbeddingModel {
+    fn limits(_endpoint: Endpoint) -> EmbeddingLimits {
+        EmbeddingLimits { max_values: .Some(2), max_input_bytes: .Some(4), parallel: true }
+    }
+    fn transform(_endpoint: Endpoint, _options: std.json.Value, values: Vec<str>, start: u64, end: u64) -> std.json.Value {
+        assert values.len() == 6 && end <= values.len()
+        .Str("$start-$end")
+    }
+    fn do_embed(_endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        assert call.dimensions == .Some(1)
+        let end = call.start_index + call.values.len()
+        assert call.provider_options.as_str() == .Some("${call.start_index}-$end")
+        if call.attempt == 0 { fail SDKError.api_call("busy", std.json.Value.parse(r#"{"statusCode":503}"#) ?? .Null) }
+        assert call.attempt == 1
+        let rows: Vec<Vec<f64>> = []
+        for value in call.values { rows.push([value.len().to_f64()]) }
+        EmbeddingBatch { embeddings: move rows, response: call.provider_options.clone(), tokens: .Some(call.values.len()) }
+    }
+}
+
+test "parallel embedding ranges count bytes and preserve independent retry state" {
+    provide { std.sys.Host, ParallelEmbeddings, std.tasks.PoolTasks } {
+        let endpoint = Endpoint { provider: "demo", model: "test" }
+        let options = EmbeddingOptions { dimensions: .Some(1), max_parallel_calls: .Some(2) }
+        let result = embed_many_checked(endpoint, ["ab","中","a","12345","","xyz"], options)?
+        assert result.responses.len() == 4 && result.tokens == .Some(6)
+        assert result.responses[0].as_str() == .Some("0-1")
+        assert result.responses[1].as_str() == .Some("1-3")
+        assert result.responses[2].as_str() == .Some("3-4")
+        assert result.responses[3].as_str() == .Some("4-6")
+        assert result.embeddings[1][0] == 3.0 && result.embeddings[4][0] == 0.0
+    }
+}
+
+priv layer CancelEmbeddings: EmbeddingModel {
+    fn cancelled() -> bool { true }
+    fn do_embed(_endpoint: Endpoint, _call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        fail SDKError { name: "Error", message: "unexpected call" }
+    }
+}
+
+test "pre-cancelled embedding operations skip the model" {
+    provide { std.sys.Host, CancelEmbeddings, std.tasks.PoolTasks } {
+        let model = Endpoint { provider: "demo", model: "test" }
+        embed_checked(model, "one") catch {
+            SDKError { name, .. } => { assert name == "AbortError"; return },
+            _ => ?,
+        }
+        fail Error.InvalidResponse
+    }
+}

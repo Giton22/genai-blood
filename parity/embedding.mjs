@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import {embed, embedMany, APICallError} from 'ai';
+import {MockEmbeddingModelV4} from 'ai/test';
+import {EXPERIMENTAL_EMBEDDING_MODEL_PROVIDER_OPTIONS_TRANSFORMER as transformKey} from '@ai-sdk/provider-utils';
+import {diagnostic,withRetryClock} from './retry.mjs';
+
+async function reference(input) {
+  return withRetryClock(0,async timers=>{
+    const trace = ['embed'];
+    const record = (key,event) => {
+      if (!input.parallel) {
+        for (const ms of timers.splice(0)) trace.push(['wait',ms]);
+        trace.push([key,event]);
+      }
+    };
+    let attempts = 0;
+    const model = new MockEmbeddingModelV4({
+      maxEmbeddingsPerCall:input.count??null,maxInputBytesPerCall:input.bytes,supportsParallelCalls:!!input.parallel,
+      doEmbed:async call=>{
+        record('call',call);
+        if (attempts++ < input.failures) throw new APICallError({
+          message:'busy',url:'mock',requestBodyValues:{},statusCode:429,responseHeaders:{'retry-after-ms':'17'},
+        });
+        const embeddings = input.missing ? [] : call.values.map(v=>[Buffer.byteLength(v),-0.5]);
+        if (input.extra) embeddings.push([42]);
+        const tokens = call.values.reduce((n,v)=>n+Buffer.byteLength(v),0);
+        const first = call.values[0];
+        return {embeddings,usage:input.unknown?undefined:{tokens},...(input.rich ? {
+          response:call,providerMetadata:{mock:{latest:first,[first]:true,nested:{[first]:true}}},
+          warnings:[{type:'other',message:first}],
+        } : {})};
+      },
+    });
+    if (input.transform) model[transformKey] = ({providerOptions,values,startIndex,endIndex})=>{
+      const result = {source:providerOptions??null,start:startIndex,end:endIndex,length:values.length};
+      record('transform',result);
+      return result;
+    };
+    const handler = key=>event=>record(key,event);
+    try {
+      const result = await ('value' in input?embed:embedMany)({...input,model,
+        onStart:handler('onStart'),onEnd:handler('onEnd'),
+        telemetry:{integrations:{onEmbedStart:handler('onEmbedStart'),onEmbedEnd:handler('onEmbedEnd'),onError:handler('onError')}}});
+      trace.push(['result',result]);
+    } catch (error) { trace.push(['error',{name:error.name,...diagnostic(error)}]); }
+    return trace;
+  });
+}
+
+function normalize(trace) {
+  const ids = new Map();
+  for (const [,event] of trace.slice(1)) {
+    for (const field of ['callId','embedCallId']) if (event[field]) {
+      const id = event[field];
+      assert.match(id,/^call-[A-Za-z0-9]{24}$/);
+      if (!ids.has(id)) ids.set(id,ids.size);
+      event[field]=ids.get(id);
+    }
+  }
+  return trace;
+}
+
+export async function testEmbeddings(compare) {
+  const cases = [];
+  const options = {dimensions:3,headers:{'X-Mode':'  demo  ','User-Agent':'app'},runtimeContext:{trace:'job'},
+    providerOptions:{mock:{a:42}},rich:true};
+  for (const value of ['','hé','🧊']) for (const settings of [{},options,{unknown:true},{missing:true},{extra:true},{failures:2},{failures:3}])
+    cases.push({value,...settings});
+  for (const values of [[],[''],['a','b','中','🙂','longer than a batch','','z']]) {
+    for (const count of [undefined,1,3,200]) for (const bytes of [undefined,1,4,8]) {
+      for (const settings of [{},{...options,transform:true},{unknown:true,rich:true,transform:true}])
+        cases.push({values,count,bytes,...settings});
+      for (const maxParallelCalls of [undefined,-1,0,1,2,7])
+        cases.push({values,count,bytes,parallel:true,maxParallelCalls,...options,transform:true});
+    }
+  }
+  for (const dimensions of [0,null,-1,1.5,'1',true,1,1000]) {
+    cases.push({value:'x',dimensions},{values:['x'],dimensions});
+  }
+  for (const settings of [{count:0},{bytes:0},{maxRetries:-1},{maxRetries:0.1},{maxParallelCalls:0},
+    {missing:true},{extra:true},{failures:1,maxRetries:0},{failures:2,maxRetries:1},{failures:2}]) {
+    cases.push({values:['x','y'],...settings},{values:['z'],count:2,transform:true,...settings});
+  }
+  const old = globalThis.AI_SDK_LOG_WARNINGS;
+  try {
+    globalThis.AI_SDK_LOG_WARNINGS = false;
+    await compare('embedding',cases,reference,normalize);
+  } finally { globalThis.AI_SDK_LOG_WARNINGS = old; }
+}

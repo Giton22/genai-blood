@@ -48,6 +48,14 @@ If the SDK stream fails before a step starts, `run.start_error` holds the failur
 
 Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps. The [agent comparison](../parity/replay-agent.mjs) covers Chat and compatible adapters.
 
+## Embedding results and batch limits
+
+Use `embed_checked(endpoint, value, options)?` or `embed_many_checked(endpoint, values, options)?` to keep the input, embeddings, token count, warnings, provider metadata and response for each batch. `EmbeddingResult.json()` produces the corresponding SDK shape. An unavailable token count is `.None` and serializes as JSON null. An empty batch uses zero tokens and makes no requests. The existing `embed` and `embed_many` functions continue to return vectors.
+
+Provide an [EmbeddingModel](../embedding.blood), `std.sys.Random` and `std.tasks.Tasks`. Custom providers implement `do_embed` and can declare count and UTF-8 byte limits through `limits`. A single oversized value stays intact. If the provider allows parallel requests, `max_parallel_calls` bounds each group. Calls can finish out of order. The returned rows and warnings follow input order. The provider can transform options for each range once before retries and implement cancellation, pauses and clock access.
+
+To receive lifecycle events, return true from `observe()` and implement `event(name, event)`. The observer may receive input values, headers, raw responses and application context. Only pass trusted handlers. The [test provider](../embedding_tests.blood) shows how to implement a model with independent retries per range.
+
 ## UI streams
 
 For a chat POST, decode the body with `genai.ui_messages(body)?`. It accepts a nonempty array under `messages`, requires IDs and joins text parts in each user or assistant message. It skips reasoning, step markers and custom data, rejects unsupported parts including tool history, and rejects system messages. Supply system instructions on the server. Keep authoritative tool history in the application.
