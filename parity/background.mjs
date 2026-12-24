@@ -117,6 +117,25 @@ function agentCases(){
       {sequence:[[local,work]],steps:1,release:0},
     ]) cases.push({...base,...settings});
   }
+  for(const limit of [1,2]) for(const options of [{value:'ok'},{value:{temperature:12}},{error:true}]) {
+    const work=call('a','work'),another=call('z','work'),wait=call('b','wait'),later=call('d','wait');
+    const poll=call('c','wait',{timeout_seconds:0}),local=call('x','local');
+    const base={async:true,limit,steps:5,release:1,releaseSecond:2,...options};
+    for(const settings of [
+      {sequence:[[work,another],[wait],[later]]},
+      {sequence:[[work,another],[],[]]},
+      {sequence:[[work,another],[wait],[]]},
+      {sequence:[[work,another],[],[later]]},
+      {sequence:[[work,another],[poll],[wait],[later]],release:2,releaseSecond:3},
+      {sequence:[[work],[another],[wait],[later]],release:2,releaseSecond:3},
+      {sequence:[[local,work,another],[wait],[later]],mixed:true,iterable:true},
+      {sequence:[[work,another],[wait],[later]],steps:3},
+    ]) {
+      const item={...base,...settings};
+      cases.push(item);
+      if(limit===2) cases.push({...item,release:item.releaseSecond,releaseSecond:item.release});
+    }
+  }
   return cases;
 }
 
@@ -136,14 +155,16 @@ function streamBody(response) {
 
 async function run(input){
   const events=['background'];
-  let release;
+  let release,releaseSecond;
   const gate=new Promise(resolve=>release=resolve);
+  const second=new Promise(resolve=>releaseSecond=resolve);
   input.responses=[];
   const model='claude-new';
   const provider=createAnthropic({apiKey:'fixture',fetch:async(url,init)=>{
     const step=input.responses.length;
     events.push(['body',JSON.parse(init.body)]);
     if(step===(input.release??1)) release();
+    if(step===input.releaseSecond) releaseSecond();
     const response=message(model,input.sequence[step],'msg-'+step);
     if(input.stream){
       const body=streamBody(response);
@@ -153,7 +174,11 @@ async function run(input){
     input.responses.push(response);
     return Response.json(response);
   }});
-  const tools=declarations(provider,input,async()=>{
+  const tools=declarations(provider,input,async(_args,{toolCallId})=>{
+    if(toolCallId==='z'){
+      await second;
+      return 'second';
+    }
     await gate;
     if(input.error) throw 'worker error';
     return input.value;
