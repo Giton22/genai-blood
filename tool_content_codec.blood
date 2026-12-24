@@ -32,7 +32,7 @@ priv fn response_content(part: std.json.Value) -> Option<std.json.Value> fails {
     .Some(out.finish())
 }
 
-priv fn anthropic_content(part: std.json.Value) -> Option<std.json.Value> fails { Error } {
+priv fn anthropic_content(part: std.json.Value, mut state: ToolEncoding) -> Option<std.json.Value> fails { Error } {
     let kind = json_text(part, "type")
     if kind == "text" { return .Some(project_fields(part, ["type","text"])) }
     if kind == "custom" {
@@ -49,6 +49,7 @@ priv fn anthropic_content(part: std.json.Value) -> Option<std.json.Value> fails 
         "data" => {
             let mime = tool_media(part)?
             if !image && mime != "application/pdf" { return .None }
+            if !image { tool_beta(mut state, "pdfs-2024-09-25") }
             source.push("type", .Str("base64"))
             source.push("media_type", .Str(mime))
             source.push("data", .Str(json_text(data, "data")))
@@ -58,6 +59,7 @@ priv fn anthropic_content(part: std.json.Value) -> Option<std.json.Value> fails 
             source.push("url", .Str(json_text(data, "url")))
         },
         "reference" => {
+            tool_beta(mut state, "files-api-2025-04-14")
             source.push("type", .Str("file"))
             source.push("file_id", .Str(content_reference(data, "anthropic")?))
         },
@@ -144,12 +146,12 @@ priv fn google_content(mut w: std.json.Writer, result: ToolResult, parts: Vec<st
     }
 }
 
-priv fn write_content_result(mut w: std.json.Writer, provider: Provider, result: ToolResult, modern: bool, compatible: str) fails { Error } {
+priv fn write_content_result(mut w: std.json.Writer, provider: Provider, result: ToolResult, mut state: ToolEncoding) fails { Error } {
     let key = match provider {
-        .Gemini => "google", .Anthropic => "anthropic", .Compatible { .. } => compatible.clone(), _ => "openai",
+        .Gemini => "google", .Anthropic => "anthropic", .Compatible { .. } => state.compatible.clone(), _ => "openai",
     }
     let parts = normalized_content(result.value()?, key)?
-    if provider is .Gemini { return google_content(mut w, result, parts, modern)? }
+    if provider is .Gemini { return google_content(mut w, result, parts, state.google_signatures)? }
     w.begin_object()
     if provider is .OpenAI | .Compatible { .. } {
         w.field_str("role", "tool")
@@ -162,10 +164,17 @@ priv fn write_content_result(mut w: std.json.Writer, provider: Provider, result:
         w.key(if claude { "content" } else { "output" })
         w.begin_array()
         for part in parts {
-            let item = if claude { anthropic_content(part)? } else { response_content(part)? }
+            let item = if claude { anthropic_content(part, mut state)? } else { response_content(part)? }
             if item is .Some(block) { w.value(block) }
         }
         w.end_array()
+        if claude {
+            for part in parts {
+                if part.get_view("providerOptions").is_none() { continue }
+                tool_cache(mut state, mut w, content_options(part, "anthropic"))
+                break
+            }
+        }
     }
     w.end_object()
 }

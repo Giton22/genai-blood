@@ -113,6 +113,23 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 
 The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
+### Tool input examples
+
+Use `Tool.input_examples` for SDK example records. Anthropic sends the inputs as `input_examples` and sets the matching beta header. To use examples in a tool description on any model, make a copy with `with_input_examples`.
+
+```blood
+let tool = genai.Tool {
+    name: "lookup", description: "Read the weather",
+    input_examples: .Some([std.json.Value.parse(r#"{"input":{"city":"Rome"}}"#)?]),
+    schema: r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#,
+}
+let described = tool.with_input_examples()
+```
+
+By default the copy keeps the examples only in the description. Pass a prefix and `genai.ExampleFormat { remove: false }` to keep both forms. Its optional formatter receives the entire record and zero-based index. Examples are visible to the model.
+
+For Anthropic tools, use `Tool.provider_options` under the `anthropic` key to set `allowedCallers`, `deferLoading`, `eagerInputStreaming` and `cacheControl`. Native `Tool.defer_loading` separately controls the agent's own search catalog. Anthropic cache breakpoints on results and declarations share a limit of four per request.
+
 ### Tool results and errors
 
 A tool can supply `title`, `metadata` and `dynamic: true` for runtime-defined tools. The agent attaches these fields from the host definition after validation. Use `call.part()?` to read the SDK tool call and `run.steps[i].tool_outputs` for the step's execution results and errors. Denials are recorded separately as approval events.

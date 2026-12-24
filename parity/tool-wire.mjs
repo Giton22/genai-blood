@@ -1,4 +1,4 @@
-import { generateText, jsonSchema, tool } from 'ai';
+import { addToolInputExamplesMiddleware, generateText, jsonSchema, tool, wrapLanguageModel } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
@@ -8,10 +8,27 @@ const ids = { chat:'gpt-4.1-mini', responses:'gpt-4.1-mini', compatible:'demo', 
 const schema = { type:'object', properties:{ city:{ type:'string' } }, required:['city'], additionalProperties:false };
 const args = {city:'Rome'};
 
-async function capture([key,choice,description,text,output,id,strict,signature]) {
+function middleware({custom,prefix,remove}) {
+  const format = custom ? ({input},index)=>'#'+index+' '+JSON.stringify(input) : undefined;
+  return addToolInputExamplesMiddleware({prefix,remove,format});
+}
+const formats = [{},...['','Examples 🌺','Try\n'].flatMap(prefix=>[false,true].flatMap(remove=>
+  [false,true].map(custom=>({prefix,remove,custom}))))];
+
+export async function testExamples(compareAsync,params) {
+  const inputs = [params,{}, {tools:[]}, {tools:[
+    {type:'function',name:'demo',inputExamples:[{input:{a:true}},{input:{nested:['a','b']}}]},
+    {type:'provider',name:'host',inputExamples:[{input:{ignore:42}}]},
+    {type:'function',name:'empty',description:'',inputExamples:[{input:{}}]},
+    {type:'function',name:'none',description:'no examples'}],other:42}];
+  await compareAsync('examples',inputs.flatMap(params=>formats.map(options=>[params,options])),
+    ([params,options])=>middleware(options).transformParams({params}));
+}
+
+async function capture([key,choice,description,text,output,id,strict,signature,extra={},format,repeats=1]) {
   let request;
   const config = { apiKey:'synthetic',fetch:async (_url,init)=>{
-    request = JSON.parse(init.body);
+    request = {body:JSON.parse(init.body),beta:init.headers['anthropic-beta']??null};
     return Response.json({}, {status:400});
   }};
   const openai = createOpenAI(config);
@@ -25,8 +42,11 @@ async function capture([key,choice,description,text,output,id,strict,signature])
   if (output) messages.push({ role:'assistant', content:[...(text ? [{ type:'text', text }] : []),call] },
     { role:'tool', content:[{ type:'tool-result', toolCallId:'c',toolName:'lookup',output }] });
   try {
-    await generateText({ model:providers[key](id), messages, experimental_download:async requests=>requests.map(()=>null), maxRetries:0, maxOutputTokens:1024,
-      tools:{ lookup:tool({ description, strict, inputSchema:jsonSchema(schema) }) },
+    const selected = providers[key](id);
+    const model = format ? wrapLanguageModel({model:selected,middleware:middleware(format)}) : selected;
+    await generateText({ model, messages, experimental_download:async requests=>requests.map(()=>null), maxRetries:0, maxOutputTokens:1024,
+      tools:Object.fromEntries(Array.from({length:repeats},(_,i)=>[i?'lookup'+i:'lookup',
+        tool({description,strict,inputSchema:jsonSchema(schema),...extra})])),
       toolChoice: choice === 'named' ? { type:'tool', toolName:'lookup' } : choice });
   } catch (error) {
     if (!request || error.statusCode !== 400) throw error;
@@ -86,6 +106,29 @@ export async function testToolWire(compareAsync) {
     for (const value of key==='google3' ? groups : [...groups,...legacy]) {
       content.push([key,choice,'Weather','Check',{type:'content',value},id]);
     }
+  }
+  const cache = {type:'ephemeral',ttl:'1h'};
+  const cached = {type:'text',text:'Hi',providerOptions:{anthropic:{cacheControl:cache}}};
+  const examples = [{input:args},{input:{city:'Montréal'}}];
+  const options = [{},{inputExamples:examples},{inputExamples:[]},
+    ...[{cacheControl:cache},{deferLoading:true},{eagerInputStreaming:true},
+      {deferLoading:false,eagerInputStreaming:false},{allowedCallers:['direct','code_execution_20260120']},
+      {allowedCallers:['direct'],cache_control:cache,deferLoading:true,eagerInputStreaming:true}]
+      .map(anthropic=>({inputExamples:examples,providerOptions:{anthropic}}))];
+  for (const id of ['demo','claude-3-5-sonnet-20241022','claude-opus-4-1','claude-sonnet-4-5','claude-sonnet-4-6']) {
+    for (const extra of options) for (const output of [
+      {type:'text',value:'cached',providerOptions:{anthropic:{cache_control:cache}}},
+      {type:'content',value:[label,cached,pdf,image,file('image/png',ref),pdf]},
+      {type:'content',value:[file('application/pdf',ref),pdf,cached]},
+      {type:'content',value:[image,cached]},
+    ]) content.push(['anthropic','auto','Weather','Check',output,id,undefined,undefined,extra]);
+  }
+  for (const [key,id] of Object.entries(ids)) for (const format of formats) for (const description of [undefined,'Weather']) {
+    content.push([key,'auto',description,'',null,id,undefined,undefined,{inputExamples:examples},format]);
+  }
+  for (const repeats of [3,4,5,6]) for (const output of [null,{type:'content',value:[cached]}]) {
+    const extra = {providerOptions:{anthropic:{cacheControl:cache}}};
+    content.push(['anthropic','auto','Weather','Check',output,ids.anthropic,undefined,undefined,extra,null,repeats]);
   }
   const logging = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;

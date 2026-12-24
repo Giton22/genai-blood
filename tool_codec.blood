@@ -1,5 +1,14 @@
 namespace genai
 
+// One encoder per request. Anthropic counts tool results and declarations
+// against the same cache breakpoint limit and deduplicates beta headers.
+priv struct ToolEncoding {
+    priv google_signatures: bool = false,
+    priv compatible: str = "compatible",
+    priv betas: Vec<str> = [],
+    priv cache_count: u64 = 0,
+}
+
 priv fn verify_generation(mut result: Generation, options: Options) fails { Error } {
     if result.calls.is_empty() {
         if !options.sdk_tool_choice && (options.tool_choice is .Required | .Named { .. }) { fail .InvalidOutput }
@@ -37,7 +46,8 @@ priv fn check_contract(options: Options) fails { Error } {
     if (options.tool_choice is .Required) && options.tools.is_empty() { fail .InvalidInput("tools") }
 }
 
-priv fn write_contract(mut w: std.json.Writer, provider: Provider, options: Options) fails { Error } {
+priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, mut state: ToolEncoding) fails { Error } {
+    let provider = model.provider
     let gemini = provider is .Gemini
     let anthropic = provider is .Anthropic
     let responses = provider is .Responses
@@ -80,10 +90,8 @@ priv fn write_contract(mut w: std.json.Writer, provider: Provider, options: Opti
         else if !gemini { w.field_opt("strict", tool.strict) }
         let key = if anthropic { "input_schema" } else if gemini { "parametersJsonSchema" } else { "parameters" }
         ui_json(mut w, key, tool.schema)?
-        if !tool.provider_options.is_null() {
-            if !anthropic { fail .Unsupported("tool provider options") }
-            if anthropic_callers(tool)? is .Some(names) { w.field("allowed_callers", names) }
-        }
+        if anthropic { write_anthropic_tool(mut w, mut state, tool, model.id)? }
+        else if !tool.provider_options.is_null() { fail .Unsupported("tool provider options") }
         if chat_api { w.end_object() }
         w.end_object()
     }
@@ -136,7 +144,7 @@ priv fn openai_tool_arguments(arguments: str) -> str {
     if input.is_object() { arguments.clone() } else { "{}" }
 }
 
-priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message, google_signatures: bool = false, compatible: str = "compatible") fails { Error } {
+priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message, mut state: ToolEncoding) fails { Error } {
     let chat_api = provider is .OpenAI | .Compatible { .. }
     let responses = provider is .Responses
     let gemini = provider is .Gemini
@@ -190,13 +198,13 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message,
             if call.thought_signature is .Some(signature) {
                 w.field_str("thoughtSignature", signature)
                 signed = true
-            } else if google_signatures && !signed {
+            } else if state.google_signatures && !signed {
                 w.field_str("thoughtSignature", "skip_thought_signature_validator")
             }
         }
         w.end_object()
     }
-    for result in msg.results { write_tool_result(mut w, provider, result, google_signatures, compatible)? }
+    for result in msg.results { write_tool_result(mut w, provider, result, mut state)? }
     if !responses && (!chat_api || calling) {
         w.end_array()
         w.end_object()
