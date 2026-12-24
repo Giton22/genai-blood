@@ -91,6 +91,20 @@ let result = client.dispatch(mut session, page.tools, call)?
 
 Pass `page.next` to subsequent discovery calls while a cursor is present. Discovered tools require local approval. Dispatch a completed model call through the same session and approval layer. Low-level `list` and `call` return raw result JSON and bypass local policy. See the [MCP tests](../mcp_tests.blood).
 
+## Native model families
+
+Use the [native backend](../native_backend.blood) with `Curl` or another `Transport`. Each instance accepts one provider and its key. A mismatched endpoint fails before dispatch.
+
+```blood
+provide { std.sys.Host, genai.Curl, genai.Native("openai", key) } {
+    let endpoint = genai.Endpoint { provider: "openai", model: "text-embedding-3-small" }
+    let rows = genai.embed_many(endpoint, ["maple", "oak"], 2)?
+    let similarity = genai.cosine_similarity(rows[0], rows[1])?
+}
+```
+
+Text embeddings work with `openai`, `cohere`, `mistral` and `google`. The backend splits batches above 2,048, 96, 32 and 100 values respectively. Cohere also supports text reranking. Use SDK-style nested JSON such as `{"openai":{"dimensions":512}}` for `provider_options`. Multimodal embeddings, token accounting and parallel dispatch remain outside this subset.
+
 ## Optional SDK worker
 
 Install from the repository root with `npm ci --prefix bridge --ignore-scripts`. Use a trusted worker path and Node on PATH. The worker inherits the environment. Configure credentials for the chosen [adapter](../bridge/providers.mjs). Only allow trusted endpoints and provider settings. Hosted requests may incur charges.

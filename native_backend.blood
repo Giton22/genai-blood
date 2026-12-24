@@ -1,0 +1,227 @@
+namespace genai
+
+/// Scope one credential to a single provider. A mismatched Endpoint never sends a request.
+pub layer Native(move provider: str, move key: str): Backend needs { Transport } {
+    fn invoke(endpoint: Endpoint, operation: str, payload: str) -> str fails { Error } {
+        if provider != endpoint.provider { fail .InvalidInput("provider") }
+        let features = native_features(provider)?
+        if operation == "capabilities" { return std.json.encode(features) }
+        if !features.contains(operation) { fail .Unsupported(operation.clone()) }
+        if key.is_empty() || !is_visible(key) { fail .InvalidInput("api_key") }
+        if !is_visible(endpoint.model) { fail .InvalidInput("model") }
+        let options = provider_settings(endpoint)?
+        let input = std.json.Value.parse(payload) catch { std.json.Bad { .. } => fail .InvalidInput("payload") }
+        if operation == "embed" { return native_embed(endpoint, key, input, options)? }
+        native_rerank(endpoint, key, input, options)?
+    }
+}
+
+priv fn native_features(provider: str) -> Vec<str> fails { Error } {
+    match provider {
+        "openai" | "google" | "mistral" => ["embed"],
+        "cohere" => ["embed", "rerank"],
+        _ => fail .Unsupported(provider.clone()),
+    }
+}
+
+priv fn provider_settings(endpoint: Endpoint) -> std.json.Value fails { Error } {
+    let root = std.json.Value.parse(endpoint.provider_options) catch {
+        std.json.Bad { .. } => fail .InvalidInput("provider_options"),
+    }
+    if !root.is_object() { fail .InvalidInput("provider_options") }
+    if root.get_view(endpoint.provider) is .Some(settings) {
+        if !settings.is_object() { fail .InvalidInput("provider_options") }
+        return settings.to_owned()
+    }
+    std.json.object().finish()
+}
+
+priv fn copy_setting(mut w: std.json.Writer, settings: std.json.Value, source: str, target: str) fails { Error } {
+    if settings.get_view(source) is .Some(value) {
+        if !value.is_null() { ui_json(mut w, target, value.encode())? }
+    }
+}
+
+priv fn post_json(url: str, key: str, google: bool, body: str) -> std.json.Value needs { Transport } fails { Error } {
+    let auth = if google { "x-goog-api-key: $key" } else { "Authorization: Bearer $key" }
+    let reply = send_once(Request { url: url.clone(), headers: ["Content-Type: application/json", auth], body: body.clone() })?
+    std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+}
+
+priv fn native_embed(e: Endpoint, key: str, input: std.json.Value, settings: std.json.Value) -> str
+    needs { Transport } fails { Error }
+{
+    let .Some(raw) = input.get_view("values") else { fail .InvalidInput("values") }
+    let texts = std.json.decode<Vec<str>>(raw.encode()) catch { std.json.Bad { .. } => fail .InvalidInput("values") }
+    if settings.get_view("content").is_some() { fail .Unsupported("multimodal embeddings") }
+    let limit: u64 = match e.provider {
+        "openai" => 2048,
+        "cohere" => 96,
+        "google" => 100,
+        _ => 32,
+    }
+    let vectors: Vec<Vec<f64>> = []
+    let offset: u64 = 0
+    while offset < texts.len() {
+        let end = offset
+        let size: u64 = 0
+        while end < texts.len() && end - offset < limit {
+            let bytes = texts[end].len()
+            if e.provider == "openai" && size + bytes > 300000 && end > offset { break }
+            size += bytes
+            end += 1
+        }
+        let batch = texts.slice(offset, end)
+        let request = embedding_request(e, batch, settings)?
+        let reply = post_json(request.url, key, e.provider == "google", request.body)?
+        let rows = embedding_rows(e.provider, reply, settings, batch.len())?
+        for row in move rows { vectors.push(move row) }
+        offset = end
+    }
+    std.json.encode(vectors)
+}
+
+priv struct JsonPost { url: str, body: str }
+
+priv fn embedding_request(e: Endpoint, batch: Vec<str>, settings: std.json.Value) -> JsonPost fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let url = ""
+    if e.provider == "google" {
+        let model = Model { provider: .Gemini, id: e.model.clone() }
+        let single = batch.len() == 1
+        let action = if single { ":embedContent" } else { ":batchEmbedContents" }
+        url = endpoint(model)?.replace(":generateContent", action)
+        if !single {
+            w.key("requests")
+            w.begin_array()
+        }
+        for text in batch {
+            if !single { w.begin_object() }
+            w.field_str("model", "models/${e.model}")
+            w.key("content")
+            w.begin_object()
+            if !single { w.field_str("role", "user") }
+            w.key("parts")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("text", text)
+            w.end_object()
+            w.end_array()
+            w.end_object()
+            copy_setting(mut w, settings, "taskType", "taskType")?
+            copy_setting(mut w, settings, "outputDimensionality", "outputDimensionality")?
+            if !single { w.end_object() }
+        }
+        if !single { w.end_array() }
+    } else if e.provider == "cohere" {
+        url = "https://api.cohere.com/v2/embed"
+        w.field_str("model", e.model)
+        w.field("texts", batch)
+        w.key("embedding_types")
+        w.begin_array()
+        w.str(setting_or(settings, "embeddingType", "float"))
+        w.end_array()
+        w.field_str("input_type", setting_or(settings, "inputType", "search_query"))
+        copy_setting(mut w, settings, "truncate", "truncate")?
+        copy_setting(mut w, settings, "outputDimension", "output_dimension")?
+    } else {
+        w.field_str("model", e.model)
+        w.field("input", batch)
+        w.field_str("encoding_format", "float")
+        if e.provider == "openai" {
+            url = "https://api.openai.com/v1/embeddings"
+            copy_setting(mut w, settings, "dimensions", "dimensions")?
+            copy_setting(mut w, settings, "user", "user")?
+        } else {
+            url = "https://api.mistral.ai/v1/embeddings"
+            copy_setting(mut w, settings, "metadata", "metadata")?
+            copy_setting(mut w, settings, "outputDimension", "output_dimension")?
+            copy_setting(mut w, settings, "outputDtype", "output_dtype")?
+        }
+    }
+    w.end_object()
+    JsonPost { url, body: w.finish() }
+}
+
+priv fn setting_or(settings: std.json.Value, name: str, fallback: str) -> str {
+    let value = json_text(settings, name)
+    if value.is_empty() { return fallback.clone() }
+    value
+}
+
+priv fn embedding_rows(provider: str, reply: std.json.Value, settings: std.json.Value, count: u64)
+    -> Vec<Vec<f64>> fails { Error }
+{
+    try {
+        let rows: Vec<Vec<f64>> = []
+        if provider == "cohere" {
+            let kind = setting_or(settings, "embeddingType", "float")
+            if !reply.get("meta")?.get("billed_units")?.is_object() { fail .InvalidResponse }
+            rows = std.json.decode(reply.get("embeddings")?.get(kind)?.encode())?
+        } else if provider == "google" && count == 1 {
+            rows.push(std.json.decode<Vec<f64>>(reply.get("embedding")?.get("values")?.encode())?)
+        } else {
+            let field = if provider == "google" { "values" } else { "embedding" }
+            let items = reply.get(if provider == "google" { "embeddings" } else { "data" })?
+            if !items.is_array() || items.len() != count { fail .InvalidResponse }
+            for i in 0..count {
+                rows.push(std.json.decode<Vec<f64>>(items.at(i)?.get(field)?.encode())?)
+            }
+        }
+        if rows.len() != count { fail .InvalidResponse }
+        rows
+    } catch {
+        NotFound | std.json.Bad { .. } => fail .InvalidResponse,
+        _ => ?,
+    }
+}
+
+priv fn native_rerank(e: Endpoint, key: str, input: std.json.Value, settings: std.json.Value) -> str
+    needs { Transport } fails { Error }
+{
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", e.model)
+    copy_setting(mut w, input, "documents", "documents")?
+    copy_setting(mut w, input, "query", "query")?
+    copy_setting(mut w, input, "topN", "top_n")?
+    copy_setting(mut w, settings, "priority", "priority")?
+    copy_setting(mut w, settings, "maxTokensPerDoc", "max_tokens_per_doc")?
+    if settings.get_view("relevantSpans") is .Some(spans) {
+        w.key("relevant_spans")
+        w.begin_object()
+        w.field_str("mode", "enabled")
+        copy_setting(mut w, spans, "threshold", "threshold")?
+        copy_setting(mut w, spans, "maxSpans", "max_spans")?
+        w.end_object()
+    }
+    w.end_object()
+    let reply = post_json("https://api.cohere.com/v2/rerank", key, false, w.finish())?
+    let .Some(results) = reply.get_view("results") else { fail .InvalidResponse }
+    if !results.is_array() { fail .InvalidResponse }
+    let ranks: Vec<Rank> = []
+    for i in 0..results.len() {
+        let .Some(row) = results.at_view(i) else { fail .InvalidResponse }
+        let .Some(idx) = row.get_view("index") else { fail .InvalidResponse }
+        let .Some(score) = row.get_view("relevance_score") else { fail .InvalidResponse }
+        let .Some(n) = idx.as_u64() else { fail .InvalidResponse }
+        let .Some(value) = score.as_f64() else { fail .InvalidResponse }
+        ranks.push(Rank { index: n, score: value })
+    }
+    std.json.encode(ranks)
+}
+
+pub fn cosine_similarity(a: Vec<f64>, b: Vec<f64>) -> f64 fails { Error } {
+    if a.len() != b.len() { fail .InvalidInput("vectors") }
+    let dot = 0.0
+    let x = 0.0
+    let y = 0.0
+    for i in 0..a.len() {
+        x += a[i] * a[i]
+        y += b[i] * b[i]
+        dot += a[i] * b[i]
+    }
+    if x == 0.0 || y == 0.0 { return 0.0 }
+    dot / (std.f64.sqrt(x) * std.f64.sqrt(y))
+}

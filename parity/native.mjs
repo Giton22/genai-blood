@@ -52,3 +52,9 @@ for (const sdk of [ai,ui]) {
   const data = [1,'1',true,false,null,{},[],[1,2],[2,1],{a:[],b:1},{b:1,a:[]},{a:[1]}];
   compare('equal',data.flatMap(a=>data.map(b=>[a,b])),([a,b])=>sdk.isDeepEqualData(a,b));
 }
+
+compare('cosine',[[[],[]],[[0],[2]],[[1,2],[-1,-2]],[[1,0],[0,2]],[[1,1],[1,2]],[[1],[]]],
+  ([a,b])=>{
+    try { return ai.cosineSimilarity(a,b); }
+    catch (e) { assert.ok(ai.InvalidArgumentError.isInstance(e)); return null; }
+  });
