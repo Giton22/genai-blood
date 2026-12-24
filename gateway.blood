@@ -128,6 +128,29 @@ priv fn validate_transcription_response(reply: std.json.Value) fails { Error } {
     gateway_provider_metadata(reply, false, false)?
 }
 
+// The SDK strips the client-only image decoding switch before sending options.
+priv fn image_request_provider_options(raw: str) -> Option<std.json.Value> fails { Error } {
+    let root = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail .InvalidInput("provider_options") }
+    let gateway: std.json.Value = std.json.Value.Null
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "gateway" { gateway = values[i].clone() }
+        }
+    }
+    let removed = false
+    if gateway.is_object() && gateway.get_view("experimental_streamingImageDecoding").is_some() {
+        let rest = without_fields(gateway, ["experimental_streamingImageDecoding"])
+        if rest.len() > 0 {
+            root = with_field(without_fields(root, ["gateway"]), "gateway", rest)
+        } else {
+            root = without_fields(root, ["gateway"])
+        }
+        removed = true
+    }
+    if removed && root.is_object() && root.len() == 0 { return .None }
+    .Some(root)
+}
+
 priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
     let family = match op {
         "embed" => "embedding",
@@ -152,6 +175,7 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
         let schema = AnswerSchema { endpoint: e.clone(), extraction, supported, fields,
             state: input.get("state") ?? .Null, reference_date: (input.get("referenceDate") ?? .Null).as_str() }
         schema.check() catch { _ => fail .InvalidInput("answer schema") }
+        if !extraction { validate_decision_provider_options(e.provider_options)? }
         validation = .Some(move schema)
     }
     let suffix = if op == "video-start" { "/start" } else if op == "video-status" { "/status" } else { "" }
@@ -164,7 +188,18 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
     if op == "video" { headers.push("accept: text/event-stream") }
     let w = std.json.Writer.new()
     w.begin_object()
-    if op != "video-status" { ui_json(mut w, "providerOptions", e.provider_options)? }
+    if op == "image" {
+        if image_request_provider_options(e.provider_options)? is .Some(options) {
+            w.field("providerOptions", options)
+        }
+    } else if op != "video-status" {
+        let keep = true
+        if op == "embed" || op == "rerank" {
+            let root = std.json.Value.parse(e.provider_options) catch { std.json.Bad { .. } => fail .InvalidInput("provider_options") }
+            if root.is_object() && root.len() == 0 { keep = false }
+        }
+        if keep { ui_json(mut w, "providerOptions", e.provider_options)? }
+    }
     match op {
         "embed" => copy_setting(mut w, input, "values", "values")?,
         "rerank" => {

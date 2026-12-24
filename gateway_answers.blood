@@ -141,6 +141,135 @@ priv fn answer_probabilities_valid(value: std.json.Value) -> bool {
     true
 }
 
+priv fn decision_probability(value: std.json.Value) -> bool {
+    let .Some(n) = value.as_f64() else { return false }
+    n >= 0.0 && n <= 1.0
+}
+
+priv fn decision_question_name(value: std.json.Value) -> bool {
+    let .Some(text) = value.as_str() else { return false }
+    let units = json_units(text, text.len())
+    units >= 1 && units <= 256
+}
+
+priv fn decision_direct_condition(value: std.json.Value) -> bool {
+    let .Object { keys, values } = value else { return false }
+    let has_probability = false
+    let has_between = false
+    let mut_ok = true
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "question" {
+            if !decision_question_name(values[i]) { mut_ok = false }
+        } else if key == "confidenceBelow" {
+            has_probability = true
+            if !decision_probability(values[i]) { mut_ok = false }
+        } else if key == "probabilityBetween" {
+            has_between = true
+            if values[i] is .List(items) {
+                if items.len() != 2 || !decision_probability(items.get(0)) || !decision_probability(items.get(1)) {
+                    mut_ok = false
+                } else {
+                    let low = items.get(0).as_f64() ?? 0.0
+                    let high = items.get(1).as_f64() ?? 0.0
+                    if low > high { mut_ok = false }
+                }
+            } else { mut_ok = false }
+        } else {
+            mut_ok = false
+        }
+    }
+    if !mut_ok { return false }
+    (has_probability && !has_between) || (has_between && !has_probability)
+}
+
+priv fn decision_condition_list(value: std.json.Value, depth: u64) -> bool {
+    let .List(items) = value else { return false }
+    let size = items.len()
+    if size < 1 || size > 20 { return false }
+    for i in 0..size {
+        if !decision_condition(items.get(i), depth + 1) { return false }
+    }
+    true
+}
+
+priv fn decision_condition(value: std.json.Value, depth: u64) -> bool {
+    if decision_direct_condition(value) { return true }
+    if depth >= 5 { return false }
+    let .Object { keys, values } = value else { return false }
+    if keys.len() != 1 { return false }
+    let key = keys[0]
+    let child = values[0].clone()
+    if key == "any" || key == "all" { return decision_condition_list(child, depth) }
+    if key != "atLeast" { return false }
+    if !child.is_object() { return false }
+    let .Object { keys: at_keys, values: at_values } = child else { return false }
+    let count: Option<u64> = .None
+    let conditions = std.json.Value.Null
+    let valid = true
+    for i in 0..at_keys.len() {
+        if at_keys[i] == "count" {
+            let n = at_values[i].as_f64() ?? -1.0
+            if n < 1.0 || n != n.floor() { valid = false }
+            else { count = .Some(n.to_u64()) }
+        } else if at_keys[i] == "conditions" {
+            conditions = at_values[i].clone()
+        } else { valid = false }
+    }
+    if !valid || count.is_none() || conditions.is_null() { return false }
+    if !decision_condition_list(conditions, depth) { return false }
+    let .List(items) = conditions else { return false }
+    (count ?? 0) <= items.len()
+}
+
+priv fn decision_conditional_fallback(value: std.json.Value) -> bool {
+    let .Object { keys, values } = value else { return false }
+    if keys.len() != 2 { return false }
+    let has_model = false
+    let has_when = false
+    let valid = true
+    for i in 0..keys.len() {
+        if keys[i] == "model" {
+            has_model = true
+            if values[i].as_str() is .Some(text) {
+                if text.is_empty() { valid = false }
+            } else { valid = false }
+        } else if keys[i] == "when" {
+            has_when = true
+            if !decision_condition(values[i], 1) { valid = false }
+        } else { valid = false }
+    }
+    valid && has_model && has_when
+}
+
+priv fn decision_models_fallback(value: std.json.Value) -> bool {
+    let .List(items) = value else { return false }
+    let conditional_count: u64 = 0
+    let conditional_index: u64 = 0
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        if entry.is_str() { continue }
+        if decision_conditional_fallback(entry) {
+            conditional_count += 1
+            if conditional_count == 1 { conditional_index = i }
+        } else { return false }
+    }
+    if conditional_count > 1 { return false }
+    if conditional_count == 1 && conditional_index != 0 { return false }
+    true
+}
+
+priv fn validate_decision_provider_options(raw: str) fails { Error } {
+    let root = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail .InvalidInput("provider_options") }
+    if !root.is_object() { fail .InvalidInput("provider_options") }
+    let gateway = root.get("gateway") ?? std.json.Value.Null
+    if gateway.is_null() { return }
+    if !gateway.is_object() { fail .InvalidInput("provider_options") }
+    if gateway.get_view("models") is .Some(models) {
+        if !decision_models_fallback(models) { fail .InvalidInput("provider_options") }
+    }
+}
+
 priv fn validate_answer_reply(reply: std.json.Value, extraction: bool) fails { Error } {
     if !reply.is_object() { fail .InvalidResponse }
     let answers = reply.get("answers") ?? .Null

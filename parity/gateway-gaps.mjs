@@ -2,6 +2,7 @@ import * as ai from 'ai';
 import * as mocks from 'ai/test';
 import { createGateway } from '@ai-sdk/gateway';
 import { tracingChannel } from 'node:diagnostics_channel';
+import { createHmac } from 'node:crypto';
 
 const requestHeaders = raw => {
   const headers = {};
@@ -370,6 +371,7 @@ export async function testGatewayGaps(compare, compareAsync) {
     await compareAsync('gateway-gap', gatewayCases(), gatewayReference, projectBloodTrace);
     await testGroup2Gaps(compareAsync);
     await testGroup3Gaps(compareAsync);
+    await testGroup4Gaps(compareAsync);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = logging;
@@ -770,6 +772,265 @@ function telemetryCases() {
     { kind: 'telemetry', behavior: 'error', observe: true, limit: 1 },
     { kind: 'telemetry', behavior: 'invalid', observe: true, limit: 1 },
   ];
+}
+
+async function imageReference(input) {
+  const trace = ['gateway'];
+  const fetch = async (url, init = {}) => {
+    trace.push(['request', canonicalRequest(init.method ?? 'POST', url, init.headers, init.body)]);
+    const response = input.response ?? {};
+    return new Response(response.body ?? '', { status: response.status ?? 200,
+      headers: { 'content-type': 'application/json' } });
+  };
+  const api = createGateway({ apiKey: 'synthetic', fetch });
+  const providerOptions = input.providerOptions === undefined ? undefined : JSON.parse(input.providerOptions);
+  try {
+    const result = await ai.generateImage({
+      model: api.image(input.model), prompt: input.payload.prompt, maxRetries: 0,
+      ...(providerOptions !== undefined && { providerOptions }),
+    });
+    trace.push(['result', { mediaType: result.image.mediaType,
+      data: Buffer.from(result.image.uint8Array).toString('base64') }]);
+  } catch (error) {
+    trace.push(['error', sdkGatewayError(error)]);
+  }
+  return trace;
+}
+
+function group4ImageCases() {
+  const png = 'iVBORw0KGgo=';
+  const cases = [];
+  for (const providerOptions of [
+    undefined,
+    '{}',
+    JSON.stringify({ gateway: { tags: ['x'] } }),
+    JSON.stringify({ gateway: { experimental_streamingImageDecoding: true } }),
+    JSON.stringify({ gateway: { experimental_streamingImageDecoding: false, tags: ['x'] } }),
+    JSON.stringify({ gateway: { experimental_streamingImageDecoding: null } }),
+    JSON.stringify({ openai: { quality: 'high' } }),
+    JSON.stringify({ gateway: { experimental_streamingImageDecoding: true }, openai: { x: 1 } }),
+    JSON.stringify({ gateway: [] }),
+    JSON.stringify({ gateway: null }),
+  ]) {
+    cases.push({
+      kind: 'gateway', operation: 'image', model: 'openai/demo',
+      ...(providerOptions !== undefined && { providerOptions }),
+      payload: { prompt: 'demo' },
+      response: { status: 200, body: JSON.stringify({ images: [png], warnings: [] }) },
+    });
+  }
+  return cases;
+}
+
+async function webhookReference(input) {
+  const headers = { 'x-ai-gateway-signature': input.signature };
+  if (input.length != null) headers['content-length'] = input.length;
+  const request = new Request('https://example.invalid/', { method: 'POST', headers,
+    body: Uint8Array.from(input.body) });
+  if (input.used) await request.arrayBuffer();
+  try {
+    return await ai.verifyGatewayWebhook({ request, secret: input.secret,
+      maxBodyBytes: input.max, maxAgeSeconds: input.age });
+  } catch (error) {
+    if (!ai.GatewayWebhookVerificationError.isInstance(error)) throw error;
+    return { statusCode: error.statusCode, name: error.name, type: error.type,
+      isRetryable: error.isRetryable, message: error.message };
+  }
+}
+
+function group4WebhookCases() {
+  const secret = 'fixture🔏';
+  const payload = JSON.stringify({ type: 'batch.completed', data: { jobId: 'id', status: 'completed' } });
+  const signed = (text = payload, t = '0', extra = {}) => {
+    const body = Buffer.isBuffer(text) ? text : Buffer.from(text);
+    const digest = createHmac('sha256', secret).update(t + '.').update(body).digest('hex');
+    return { body: [...body], secret, signature: 't=' + t + ',v1=' + digest, ...extra };
+  };
+  const good = signed();
+  const digest = good.signature.split('v1=')[1];
+  const cases = [good];
+  const add = options => cases.push({ ...good, ...options });
+  for (const signature of [
+    '\tt=0,v1=' + digest + '\t',
+    ' t=0 , v1=' + digest + ' ',
+    't\u00a0=\u00a00\u00a0,v1\u00a0=\u00a0' + digest,
+    't=0,\u00a0v1=' + digest,
+    '\u00a0t=0,v1=' + digest,
+    't=0,v1=' + digest + '\u00a0',
+    't=0,v1=' + digest + ',',
+    ',t=0,v1=' + digest,
+    't=0,,v1=' + digest,
+    't=0,t=0,v1=' + digest,
+    't=0,t=1,v1=' + digest,
+    't=00,v1=' + digest,
+    'v1=' + digest + ',t=0',
+    'v1=' + digest + ',t=0,v1=' + digest,
+    'v1=' + digest + ',v1=' + digest + ',t=0',
+    't=0,v1=' + digest.toUpperCase(),
+    't=0,v1=' + digest.split('').reverse().join(''),
+    't=0,v1=' + digest + ',v2=bad',
+    't=0,v1=' + digest + ',=x',
+    't=0,v1=' + digest + ',x',
+    '=,t=0,v1=' + digest,
+    't=0=,v1=' + digest,
+    't=0,v1=' + digest + '=',
+    't=0,v1=,v1=' + digest,
+    't=0,v1=' + digest.slice(0, 1) + ',' + digest.slice(1),
+    't=0, v1 = ' + digest,
+    ' t = 0 , v1 = ' + digest + ' ',
+    't=0;v1=' + digest,
+    't=0|v1=' + digest,
+    't=0,v1=' + digest + '\u000b',
+  ]) add({ signature });
+  for (const length of ['0', '1', '8', '9', ' 9 ', '\t9\t', '+9', '-0', '0009', '9.0', '9e0',
+    '9007199254740992', '18446744073709551616', '\u00a09\u00a0', '']) {
+    add({ length });
+  }
+  for (const text of ['', ' ', '\t', '\n', '{}', 'null', 'true', 'false', '0', '-1', '"x"', '[]',
+    '\uFEFF{}', '\uFEFF\uFEFF{}', '\uFEFF', '{"a":1} \n', '{"a":1,"b":[1,2,{"c":"😀"}]}']) {
+    cases.push(signed(text));
+  }
+  for (const t of ['0', '1', '299', '300', '301']) {
+    for (const age of [undefined, 0, 300, 299]) {
+      const extra = {};
+      if (age !== undefined) extra.age = age;
+      add(signed(payload, t, extra));
+    }
+  }
+  for (const max of [undefined, 1, good.body.length - 1, good.body.length, good.body.length + 1]) {
+    const extra = {};
+    if (max !== undefined) extra.max = max;
+    add(extra);
+    add({ ...extra, used: true });
+  }
+  return cases;
+}
+
+function group4DecisionProviderCases() {
+  const question = { q: { type: 'boolean', instructions: 'Ready?' } };
+  const reply = { answers: { q: { type: 'boolean', probability: 1 } }, warnings: [] };
+  const longName = 'q'.repeat(257);
+  const valid256 = 'q'.repeat(256);
+  const options = [
+    {},
+    { gateway: {} },
+    { gateway: { tags: ['x'], user: 'u' } },
+    { gateway: { models: ['a', 'b'] } },
+    { gateway: { models: ['a', { model: 'b', when: { confidenceBelow: 0.5 } }] } },
+    { gateway: { models: [{ model: 'a', when: { probabilityBetween: [0.2, 0.8] } }, 'b'] } },
+    { gateway: { models: [{ model: 'a', when: { any: [{ confidenceBelow: 0.5 }] } }] } },
+    { gateway: { models: [{ model: 'a', when: { all: [{ confidenceBelow: 0.5 }], question: valid256 } }] } },
+    { gateway: { models: [{ model: 'a', when: { atLeast: { count: 1, conditions: [{ confidenceBelow: 0.5 }] } } }] } },
+    { gateway: { models: [{ model: 'a', when: { any: [{ all: [{ any: [
+      { confidenceBelow: 0.5 }] }] }] } }] } },
+    { gateway: { models: [{ model: 'a', when: { any: [{ all: [{ any: [{ all: [{ confidenceBelow: 0.5 }] }] }] }] } }] } },
+    { gateway: 5 }, { gateway: [] }, { gateway: 'x' }, { gateway: true },
+    { gateway: { models: null } }, { gateway: { models: 'x' } }, { gateway: { models: [5] } },
+    { gateway: { models: [{ model: 'x' }] } },
+    { gateway: { models: [{ model: '', when: { confidenceBelow: 0.5 } }] } },
+    { gateway: { models: [{ model: 5, when: { confidenceBelow: 0.5 } }] } },
+    { gateway: { models: [{ model: 'x', when: { confidenceBelow: 2 } }] } },
+    { gateway: { models: [{ model: 'x', when: { confidenceBelow: -0.1 } }] } },
+    { gateway: { models: [{ model: 'x', when: { confidenceBelow: 0.5, extra: 1 } }] } },
+    { gateway: { models: [{ model: 'x', when: {} }] } },
+    { gateway: { models: [{ model: 'x', when: { question: '' , confidenceBelow: 0.5 } }] } },
+    { gateway: { models: [{ model: 'x', when: { question: longName, confidenceBelow: 0.5 } }] } },
+    { gateway: { models: [{ model: 'x', when: { confidenceBelow: 0.5, probabilityBetween: [0, 1] } }] } },
+    { gateway: { models: [{ model: 'x', when: { probabilityBetween: [1, 0] } }] } },
+    { gateway: { models: [{ model: 'x', when: { probabilityBetween: [0] } }] } },
+    { gateway: { models: [{ model: 'x', when: { probabilityBetween: [0, 1, 2] } }] } },
+    { gateway: { models: [{ model: 'x', when: { probabilityBetween: [0, 2] } }] } },
+    { gateway: { models: [{ model: 'x', when: { any: [] } }] } },
+    { gateway: { models: [{ model: 'x', when: { any: 'x' } }] } },
+    { gateway: { models: [{ model: 'x', when: { any: [{ confidenceBelow: 0.5 }], extra: 1 } }] } },
+    { gateway: { models: [{ model: 'x', when: { atLeast: { count: 0, conditions: [{ confidenceBelow: 0.5 }] } } }] } },
+    { gateway: { models: [{ model: 'x', when: { atLeast: { count: 1.5, conditions: [{ confidenceBelow: 0.5 }] } } }] } },
+    { gateway: { models: [{ model: 'x', when: { atLeast: { count: 2, conditions: [{ confidenceBelow: 0.5 }] } } }] } },
+    { gateway: { models: [{ model: 'x', when: { atLeast: { count: 1, conditions: [] } } }] } },
+    { gateway: { models: [{ model: 'x', when: { any: [{ confidenceBelow: 0.5 }, { confidenceBelow: 0.5 }] } }] } },
+    { gateway: { models: [{ model: 'x', when: { any: Array.from({ length: 20 }, () => ({ confidenceBelow: 0.5 })) } }] } },
+    { gateway: { models: [{ model: 'x', when: { any: Array.from({ length: 21 }, () => ({ confidenceBelow: 0.5 })) } }] } },
+    { gateway: { models: ['a', { model: 'x', when: { confidenceBelow: 0.5 } }] } },
+    { gateway: { models: [{ model: 'x', when: { confidenceBelow: 0.5 } }, { model: 'y', when: { confidenceBelow: 0.5 } }] } },
+  ];
+  return options.map(providerOptions => ({
+    kind: 'gateway', operation: 'decision', model: 'openai/demo',
+    providerOptions: JSON.stringify(providerOptions),
+    payload: { state: 'Ready', questions: question },
+    response: { status: 200, body: JSON.stringify(reply) },
+  }));
+}
+
+async function embedReference(input) {
+  const trace = ['gateway'];
+  const fetch = async (url, init = {}) => {
+    trace.push(['request', canonicalRequest(init.method ?? 'POST', url, init.headers, init.body)]);
+    return new Response(input.response.body, { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const api = createGateway({ apiKey: 'synthetic', fetch });
+  const providerOptions = input.providerOptions === undefined ? undefined : JSON.parse(input.providerOptions);
+  try {
+    const result = await ai.embedMany({ model: api.embeddingModel(input.model), values: input.payload.values,
+      maxRetries: 0, ...(providerOptions !== undefined && { providerOptions }) });
+    trace.push(['result', result.embeddings]);
+  } catch (error) {
+    trace.push(['error', sdkGatewayError(error)]);
+  }
+  return trace;
+}
+
+async function rerankReference(input) {
+  const trace = ['gateway'];
+  const fetch = async (url, init = {}) => {
+    trace.push(['request', canonicalRequest(init.method ?? 'POST', url, init.headers, init.body)]);
+    return new Response(input.response.body, { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const api = createGateway({ apiKey: 'synthetic', fetch });
+  const providerOptions = input.providerOptions === undefined ? undefined : JSON.parse(input.providerOptions);
+  try {
+    const result = await ai.rerank({ model: api.rerankingModel(input.model), query: 'q',
+      documents: ['one', 'two'], topN: 1, maxRetries: 0,
+      ...(providerOptions !== undefined && { providerOptions }) });
+    trace.push(['result', result.ranking.map(entry => ({ index: entry.originalIndex, score: entry.score }))]);
+  } catch (error) {
+    trace.push(['error', sdkGatewayError(error)]);
+  }
+  return trace;
+}
+
+function group4EmbedRerankCases() {
+  const embed = [];
+  const rerank = [];
+  for (const providerOptions of [
+    undefined,
+    JSON.stringify({ gateway: { tags: ['x'] } }),
+    JSON.stringify({ openai: { key: 'v' } }),
+  ]) {
+    embed.push({ kind: 'gateway', operation: 'embed', model: 'openai/demo',
+      ...(providerOptions !== undefined && { providerOptions }), payload: { values: ['one'] },
+      response: { status: 200, body: JSON.stringify({ embeddings: [[0.5]], usage: { tokens: 1 }, warnings: [] }) } });
+    rerank.push({ kind: 'gateway', operation: 'rerank', model: 'openai/demo',
+      ...(providerOptions !== undefined && { providerOptions }),
+      payload: { documents: ['one', 'two'], query: 'q', topN: 1 },
+      response: { status: 200, body: JSON.stringify({ ranking: [{ index: 1, relevanceScore: 0.8 }], warnings: [] }) } });
+  }
+  return { embed, rerank };
+}
+
+async function testGroup4Gaps(compareAsync) {
+  await compareAsync('gateway-gap', group4ImageCases(), imageReference, projectBloodTrace);
+  await compareAsync('gateway-gap', group4DecisionProviderCases(), gatewayReference, projectBloodTrace);
+  const { embed, rerank } = group4EmbedRerankCases();
+  await compareAsync('gateway-gap', embed, embedReference, projectBloodTrace);
+  await compareAsync('gateway-gap', rerank, rerankReference, projectBloodTrace);
+  const now = Date.now;
+  try {
+    Date.now = () => 0;
+    await compareAsync('gateway-gap', group4WebhookCases().map(input => ({ kind: 'webhook', ...input })),
+      webhookReference);
+  } finally {
+    Date.now = now;
+  }
 }
 
 async function testGroup3Gaps(compareAsync) {

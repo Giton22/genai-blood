@@ -1,0 +1,91 @@
+namespace genai
+
+priv fn decision_payload() -> str {
+    r#"{"state":"Ada","questions":{"q":{"type":"boolean","instructions":"Valid?"}}}"#
+}
+
+priv layer DecisionReplyTape: Transport {
+    fn post(_request: Request) -> Response {
+        Response { status: 200, body: r#"{"answers":{"q":{"type":"boolean","probability":1}},"warnings":[]}"# }
+    }
+}
+
+test "Gateway decision provider options validate fallback schemas before dispatch" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let payload = decision_payload()
+    provide { Native("gateway","test"), MockTransport(Response { status: 500, body: "" }) } {
+        for options in [
+            r#"{"gateway":{"models":[{"model":"x","when":{"confidenceBelow":2}}]}}"#,
+            r#"{"gateway":{"models":["a",{"model":"x","when":{"confidenceBelow":0.5}}]}}"#,
+            r#"{"gateway":{"models":[{"model":"x","when":{"atLeast":{"count":2,"conditions":[{"confidenceBelow":0.5}]}}}]}}"#,
+            r#"{"gateway":{"models":[{"model":"x","when":{"any":[]}}]}}"#,
+            r#"{"gateway":{"models":[{"model":"","when":{"confidenceBelow":0.5}}]}}"#,
+        ] {
+            endpoint.provider_options = options.clone()
+            assert (try preview(endpoint, .Decision, payload)).err() == .Some(Error.InvalidInput("provider_options"))
+        }
+        endpoint.provider_options = r#"{"gateway":{"models":[{"model":"x","when":{"any":[{"confidenceBelow":0.5}]}},"fallback"]}}"#
+    }
+    provide { Native("gateway","test"), DecisionReplyTape } {
+        assert preview(endpoint, .Decision, payload)?.get_view("answers").is_some()
+    }
+}
+
+priv layer ImageOptionTape: Transport {
+    fn post(request: Request) -> Response {
+        assert !request.body.contains("experimental_streamingImageDecoding")
+        if request.body.contains("\"openai\"") {
+            assert request.body.contains(r#""providerOptions":{"openai":{"x":1}}"#)
+        } else if request.body.contains("\"tags\"") {
+            assert request.body.contains(r#""providerOptions":{"gateway":{"tags":["x"]}}"#)
+        } else {
+            assert !request.body.contains("providerOptions")
+        }
+        Response { status: 200, body: r#"{"images":["iVBORw0KGgo="],"warnings":[]}"# }
+    }
+}
+
+test "Gateway image requests strip the streaming image decoding option" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture",
+        provider_options: r#"{"gateway":{"experimental_streamingImageDecoding":true}}"# }
+    provide { Native("gateway","test"), ImageOptionTape } {
+        assert endpoint.call("image", r#"{"prompt":"demo"}"#)?.contains("\"mediaType\":\"image/png\"")
+        endpoint.provider_options = r#"{"gateway":{"experimental_streamingImageDecoding":false,"tags":["x"]}}"#
+        assert endpoint.call("image", r#"{"prompt":"demo"}"#)?.contains("\"mediaType\":\"image/png\"")
+        endpoint.provider_options = r#"{"gateway":{"experimental_streamingImageDecoding":true},"openai":{"x":1}}"#
+        assert endpoint.call("image", r#"{"prompt":"demo"}"#)?.contains("\"mediaType\":\"image/png\"")
+    }
+}
+
+priv layer RawGatewayOptionTape: Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains(r#""providerOptions":{"gateway":[]}"#)
+        Response { status: 200, body: r#"{"images":["iVBORw0KGgo="],"warnings":[]}"# }
+    }
+}
+
+test "Gateway image keeps non-object gateway provider options for forwarding" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture", provider_options: r#"{"gateway":[]}"# }
+    provide { Native("gateway","test"), RawGatewayOptionTape } {
+        assert endpoint.call("image", r#"{"prompt":"demo"}"#)?.contains("\"mediaType\":\"image/png\"")
+    }
+}
+
+priv layer EmptyOptionTape: Transport {
+    fn post(request: Request) -> Response {
+        assert !request.body.contains("providerOptions")
+        if request.url.contains("embedding-model") {
+            Response { status: 200, body: r#"{"embeddings":[[0.5]],"usage":{"tokens":1},"warnings":[]}"# }
+        } else {
+            Response { status: 200, body: r#"{"ranking":[{"index":1,"relevanceScore":0.8}],"warnings":[]}"# }
+        }
+    }
+}
+
+test "Gateway embed and rerank omit empty provider options" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    provide { Native("gateway","test"), EmptyOptionTape } {
+        assert endpoint.call("embed", r#"{"values":["one"]}"#)?.contains("0.5")
+        assert endpoint.call("rerank", r#"{"documents":["one","two"],"query":"q","topN":1}"#)?.contains("0.8")
+    }
+}
