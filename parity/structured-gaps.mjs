@@ -10,7 +10,10 @@ function zodFromSpec(spec) {
     case 'scalar': {
       if (spec.kind === 'integer') return z.number().int();
       if (spec.kind === 'number') return z.number();
-      return z[spec.kind]();
+      if (spec.kind === 'string') return z.string();
+      if (spec.kind === 'boolean') return z.boolean();
+      if (spec.kind === 'null') return z.null();
+      throw new Error('bad scalar');
     }
     case 'literal': return z.literal(spec.value);
     case 'choices': return z.enum(spec.values);
@@ -380,8 +383,230 @@ async function testObjectGaps(compare, compareAsync) {
   compare('structured', inputs, entry => expected.get(entry), projectStructured);
 }
 
+const complexShape = {
+  type: 'object',
+  fields: [
+    ['name', { type: 'scalar', kind: 'string' }, false],
+    ['age', { type: 'scalar', kind: 'integer' }, true],
+    ['score', { type: 'scalar', kind: 'number' }, true],
+    ['active', { type: 'scalar', kind: 'boolean' }, false],
+    ['nothing', { type: 'scalar', kind: 'null' }, false],
+    ['kind', { type: 'literal', value: 'record' }, false],
+    ['level', { type: 'choices', values: ['low', 'high'] }, false],
+    ['maybe', { type: 'nullable', inner: { type: 'choices', values: ['x', 'y'] } }, false],
+    ['tags', { type: 'array', items: { type: 'scalar', kind: 'string' } }, false],
+    ['matrix', { type: 'array', items: { type: 'array', items: { type: 'scalar', kind: 'integer' } } }, false],
+    ['branch', {
+      type: 'union',
+      choices: [
+        {
+          type: 'object',
+          fields: [['a', { type: 'scalar', kind: 'string' }, false],
+            ['shared', { type: 'scalar', kind: 'boolean' }, true]],
+        },
+        {
+          type: 'object',
+          fields: [['b', { type: 'scalar', kind: 'number' }, false]],
+        },
+        { type: 'scalar', kind: 'string' },
+        { type: 'scalar', kind: 'null' },
+      ],
+    }, false],
+    ['nested', {
+      type: 'object',
+      fields: [
+        ['inner', { type: 'nullable', inner: complexShapeInner() }, true],
+        ['list', { type: 'array', items: {
+          type: 'union',
+          choices: [{ type: 'scalar', kind: 'string' }, { type: 'scalar', kind: 'integer' }],
+        } }, true],
+      ],
+    }, true],
+  ],
+};
+
+function complexShapeInner() {
+  return {
+    type: 'object',
+    fields: [
+      ['deep', {
+        type: 'union',
+        choices: [
+          { type: 'object', fields: [['left', { type: 'scalar', kind: 'string' }, true]] },
+          { type: 'object', fields: [['right', { type: 'array', items: { type: 'choices', values: ['p', 'q'] } }, false]] },
+        ],
+      }, false],
+    ],
+  };
+}
+
+async function testShapeGaps(compareAsync) {
+  const specs = [
+    complexShape,
+    { type: 'object', fields: [] },
+    { type: 'scalar', kind: 'string' },
+    { type: 'scalar', kind: 'number' },
+    { type: 'scalar', kind: 'integer' },
+    { type: 'scalar', kind: 'boolean' },
+    { type: 'scalar', kind: 'null' },
+    { type: 'literal', value: '' },
+    { type: 'literal', value: '🌎' },
+    { type: 'choices', values: ['a', 'b'] },
+    { type: 'choices', values: ['a', 'a'] },
+    { type: 'choices', values: ['🌎', '🌍', '太阳'] },
+    { type: 'array', items: { type: 'scalar', kind: 'string' } },
+    { type: 'array', items: { type: 'array', items: { type: 'scalar', kind: 'integer' } } },
+    { type: 'nullable', inner: { type: 'array', items: { type: 'scalar', kind: 'boolean' } } },
+    { type: 'union', choices: [{ type: 'scalar', kind: 'string' }, { type: 'scalar', kind: 'number' }] },
+    { type: 'nullable', inner: { type: 'union', choices: [
+      { type: 'scalar', kind: 'string' }, { type: 'scalar', kind: 'number' }] } },
+    {
+      type: 'object',
+      fields: [
+        ['opt', { type: 'scalar', kind: 'string' }, true],
+        ['opt_null', { type: 'nullable', inner: { type: 'scalar', kind: 'integer' } }, true],
+        ['strict_null', { type: 'nullable', inner: { type: 'scalar', kind: 'string' } }, false],
+      ],
+    },
+  ];
+  const schemaCases = specs.map(shape => ({ op: 'schema', shape }));
+  await compareAsync('structured', schemaCases, async ({ shape }) => {
+    const validator = zodFromSpec(shape);
+    return { as: await ai.asSchema(validator).jsonSchema, zod: await ai.zodSchema(validator).jsonSchema };
+  });
+
+  const complexTexts = [
+    '',
+    'null',
+    '{}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":[],"matrix":[],"branch":"s"}',
+    '{"name":"n","active":false,"nothing":null,"kind":"record","level":"high","maybe":null,"tags":["a","🌎"],"matrix":[[1,2],[3]],"branch":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":{"a":"x"}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":{"a":"x","shared":true,"extra":1}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":{"shared":true}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":{"b":1}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":{"b":1,"a":"z"}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":{"a":1}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":1}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":true}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":[]}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"x","tags":["a"],"matrix":[],"branch":{}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":null,"tags":[],"matrix":[],"branch":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","maybe":"z","tags":[],"matrix":[],"branch":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"mid","tags":[],"matrix":[],"branch":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"other","level":"low","tags":[],"matrix":[],"branch":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[1],"matrix":[],"branch":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[[1.5]],"branch":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":1}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{"inner":null}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{"inner":{"deep":{"left":"l","x":1}}}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{"inner":{"deep":{"right":["p","q","p"]}}}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{"inner":{"deep":{"right":["p","x"]}}}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{"inner":{"deep":{"right":[]}}}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{"list":[1,"x",2]}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{"list":[true]}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"nested":{"unknown":1}}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"age":9007199254740991}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"age":9007199254740992}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"age":1.0}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"age":1e2}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"score":-1.5}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"score":1e21}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"extra":{"a":[1,2]}}',
+    '{"name":1,"active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null}',
+    '{"name":"n","active":1,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null}',
+    '{"name":"n","active":true,"nothing":0,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"opt":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"opt_null":null}',
+    '{"name":"n","active":true,"nothing":null,"kind":"record","level":"low","tags":[],"matrix":[],"branch":null,"opt":""}',
+  ];
+  const parseCases = [];
+  for (const text of complexTexts) {
+    parseCases.push({ op: 'output', kind: 'object', shape: complexShape, text, context: {} });
+  }
+  for (const spec of specs.slice(1)) {
+    if (spec.type === 'object') {
+      for (const text of ['', 'null', '{}', '[]', '{"x":1}', '{"x":{"y":2}}']) {
+        parseCases.push({ op: 'output', kind: 'object', shape: spec, text, context: {} });
+      }
+      continue;
+    }
+    let values;
+    if (spec.type === 'scalar') {
+      values = spec.kind === 'integer' ? ['0', '1.0', '1e2', '-1', '1.5', '"1"', 'null', '9007199254740992']
+        : spec.kind === 'number' ? ['0', '1.5', '1e2', '-1', '"1"', 'null']
+          : spec.kind === 'string' ? ['""', '"x"', '1', 'null', '[]']
+            : spec.kind === 'boolean' ? ['true', 'false', '0', 'null', '"true"']
+              : ['null', '0', 'false', '"null"'];
+    } else if (spec.type === 'literal') {
+      values = ['"🌎"', '""', '"text"', 'null', '1'];
+    } else if (spec.type === 'choices') {
+      values = spec.values.map(v => JSON.stringify(v)).concat(['"z"', 'null', '1']);
+    } else if (spec.type === 'array') {
+      values = spec.items && spec.items.type === 'array'
+        ? ['[]', '[[1]]', '[[1,2],[3]]', '[[1.5]]', '[1]', 'null', '{}']
+        : ['[]', '["a"]', '["a","b"]', '[1]', 'null', '{}', '["a",1]'];
+    } else if (spec.type === 'nullable') {
+      values = ['null', 'true', 'false', '"x"', '[]', '[true]', '[1]', '{}'];
+    } else {
+      values = ['"x"', '1', '1.5', 'null', 'true', '[]', '{}'];
+    }
+    const wrapper = { type: 'object', fields: [['v', spec, false]] };
+    for (const value of values) {
+      parseCases.push({ op: 'output', kind: 'object', shape: wrapper, text: `{"v":${value}}`, context: {} });
+    }
+  }
+  await compareAsync('structured', parseCases, async entry => {
+    return await resolveOutput(entry);
+  });
+}
+
+async function testPartialGaps(compare) {
+  const inputs = [];
+  for (const text of [
+    't', 'tr', 'tru', 'true', 'truee', 'true1', '$true',
+    'f', 'fa', 'fal', 'fals', 'false', 'falsee', 'false1',
+    'n', 'nu', 'nul', 'null', 'nulll', 'null1',
+    '[t', '[tr', '[tru', '[true', '[false', '[nul', '[null',
+    '{"a":t', '{"a":tr', '{"a":tru', '{"a":true', '{"a":false', '{"a":nul', '{"a":null',
+    '{"a":true', '{"a":false', '{"a":null', '{"a":truex', '{"a":nullx',
+    '-', '--', '-0', '-01', '-0.', '-.5', '0', '00', '01', '+1', '.', '.5', '1.', '1.e',
+    '1e', '1e+', '1e-', '1e0', '1E+2', '1e2x', '1x', '[1x', '[1,,', '[1,,,', '[1,',
+    '{"a":1,"a":2}', '{"a":1,"a":', '{"a":1,"b"', '{"a":}', '{:', '{,', '{a:1}',
+    '', ' ', '  ', '\t', '\n', '\r\n',
+    '\u00a0{}', '\u000b{}', '\u000c{}', '\ufeff{}', '{} \u00a0', '[1\u00a0]',
+    '[\u00091\u000a]', '{\u000d"a"\u0009:\u000a1}', '\ufeff\u00a0[]',
+    '"\\u0000"', '"\\u12', '"\\u123', '"\\u1234', '"\\u1234X', '"\\u123g"',
+    '"\\x"', '"abc\\', '"abc\\u', '"\\uD83D\\uDE00"', '"\\uD83D\\uDE00',
+    '{"\\uD83D\\uDE00":1}', '{"\\ud83d\\ude00":"x"}',
+    '"\\/"', '"\\b\\f\\n\\r\\t"', '"caf\u00e9"', '"🌎"',
+    '{"a":"emoji 🌍","b":{"k":[123,1.5e2,null,true,false,"x"]}}',
+    '{"a":{"b":{"c":1', '[[[[', '[[[[1', '{"a":[1,2,{"b":', '[{"a":1},',
+    '[{"a":1},]', '{"a":1,}', '{"a":1,,"b":2}', '{"a" 1}', '{"a"::1}',
+    '{"__proto__":{"a":1}', '{"__proto__":1}', '{"\\u005f_proto__":1}',
+    '{"constr\\u0075ctor":{"prototype":1}', '{"constructor":null}', '{"constructor":1}',
+    '{"constructor":{}', '{"constructor":{"prototype":null}}', '{"a":{"constructor":{"prototype":1}}}',
+    '[{"__proto__":1}]', '{"a":"\\u0000\\u001f"}', '{"a":"line\nbreak"}',
+    '[]', '[1,2,3', '[1,2,3]', '[[1],[2,[3]]]', '{"a":[]}', '{"a":{}}', 'truefalse',
+    'false true', 'null null', '1 2', '{} {}', '[] []', '"a" "b"',
+  ]) inputs.push(text);
+  for (const depth of [32, 64, 128, 256, 512, 768]) {
+    inputs.push('['.repeat(depth) + '1');
+    inputs.push('{"a":'.repeat(depth) + '1');
+  }
+  const expected = new Map();
+  for (const text of inputs) {
+    const { state, value } = await ai.parsePartialJson(text);
+    expected.set(text, value === undefined ? { state } : { state, value });
+  }
+  compare('partial', inputs, text => expected.get(text));
+}
+
 export async function testStructuredGaps(compare, compareAsync) {
   await testOutputGaps(compareAsync);
   await testStreamObjectGaps(compareAsync);
   await testObjectGaps(compare, compareAsync);
+  await testShapeGaps(compareAsync);
+  await testPartialGaps(compare);
 }
