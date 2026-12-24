@@ -115,6 +115,26 @@ priv fn use_text(ctx: genai.ModelContext, _params: std.json.Value, step: genai.M
 
 The first step is `.Start`. Each `.Invoke` runs the remaining layers again with the same transformed parameters. The hook receives its own JSON state and the inner result on `.Resume`. Use a counter in that state to bound retries. Only language models can switch operations between `text` and `stream`. A cache hit from `intercept` skips the same layer's `around` and `after`. Otherwise `after` runs once on a successful return. These hooks exchange JSON backend values. Live stream events use `Observer`.
 
+### Streaming a wrapped model
+
+`WrappedModel.stream(params)` runs language model hooks and delivers each event through `ModelStreamSink`. Provide three services for a live call.
+
+- `Backend.invoke` receives the converted model parameters and returns a JSON object with the provider's request and response metadata. The host makes the corresponding event reader available through `StreamSource`.
+- `StreamSource` reads one event at a time, before model version upgrades and output transforms. The wrapper cancels an abandoned reader and releases every acquired reader.
+- `ModelStreamSink.start` receives metadata. `publish` receives V4 events with a zero-based output index. Return false to stop delivery. Source and sink errors propagate as `ErrorCause`.
+
+A backend or cache can also return a buffered `stream` array. The wrapper publishes those events without opening a reader. A repeated live call cancels the previous pending reader. Each host binding supports one pending source at a time.
+
+```blood
+model.middleware = [
+    genai.ModelHook { output: .Some(.ExtractJson) },
+    genai.ModelHook { output: .Some(.ExtractReasoning(genai.ReasoningTags {})) },
+]
+let end = model.stream(params)?
+```
+
+Output transforms run from the innermost layer out. This example separates reasoning before extracting JSON. The same hooks work with buffered `model.call` operations. For custom JSON extraction use `.TransformJson`. The `.Custom` generation callback accepts a high-level `Generation` and cannot transform provider events.
+
 For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. The resolved endpoint retains the model specification version. Set `ModelAlias.version` for explicitly registered models and `ProviderEntry.version` for fallback factories.
 
 ### Language model versions

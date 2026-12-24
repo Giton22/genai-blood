@@ -1,0 +1,54 @@
+namespace parity
+
+priv layer TraceModelSink(move input: std.json.Value): genai.ModelStreamSink needs { std.sys.Stdio } {
+    fn start(metadata: std.json.Value) -> bool {
+        completion_event("start", metadata)
+        !fixture_flag(input, "pre")
+    }
+    fn publish(part: std.json.Value, index: u64) -> bool fails { genai.ErrorCause } {
+        completion_event("part", part)
+        if (input.get("throwAt") ?? .Null).as_u64() == .Some(index) { fail .Value(.Str("consumer failed")) }
+        (input.get("breakAfter") ?? .Null).as_u64() != .Some(index + 1)
+    }
+}
+
+priv fn model_with_outputs(input: std.json.Value) -> genai.WrappedModel fails { genai.Error } {
+    let endpoint = genai.Endpoint { provider: "raw", model: "actual", specification_version: registry_field(input, "version") }
+    let model = genai.WrappedModel { endpoint: move endpoint, family: .Some(.Language) }
+    let transforms = input.get("transforms") ?? .Null
+    for i in 0..transforms.len() {
+        let hook = genai.ModelHook {}
+        match (transforms.at(i) ?? .Null).as_str() ?? "" {
+            "reason" => hook.output = .Some(.ExtractReasoning(genai.ReasoningTags {})),
+            "json" => hook.output = .Some(.ExtractJson),
+            "custom" => hook.output = .Some(.TransformJson(bracket)),
+            _ => fail .InvalidInput("transform"),
+        }
+        model.middleware.push(move hook)
+    }
+    model
+}
+
+priv fn test_model_output(input: std.json.Value) -> str fails { genai.Error } {
+    let model = model_with_outputs(input)?
+    let result = input.get("result") ?? .Null
+    provide { VersionBackend(result.clone()) } {
+        model.call(registry_field(input, "op"), input.get("params") ?? .Null)?.encode()
+    }
+}
+
+priv fn test_model_live(input: std.json.Value)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } fails { genai.Error, std.sys.IoError }
+{
+    let model = model_with_outputs(input)?
+    let result = input.get("result") ?? .Null
+    provide { VersionBackend(result.clone()), LiveSource(input.clone()), TraceModelSink(input.clone()) } {
+        std.sys.Stdio.write_out("[\"live\"")?
+        let end = model.stream(input.get("params") ?? .Null) catch {
+            genai.ErrorCause.Value(value) => { completion_event("throw", value); print_line("]")?; return },
+            _ => { completion_event("throw", .Str("unexpected error")); print_line("]")?; return },
+        }
+        completion_event(if end == .Closed { "closed" } else { "cancelled" }, .Null)
+        print_line("]")?
+    }
+}

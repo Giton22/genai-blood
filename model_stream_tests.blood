@@ -1,0 +1,62 @@
+namespace genai
+
+priv layer LiveModelBackend: Backend {
+    fn invoke(_endpoint: Endpoint, operation: str, _payload: str) -> str {
+        assert operation == "stream"
+        r#"{"response":{"id":"raw"}}"#
+    }
+}
+
+priv layer TrackedModelSource: StreamSource needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn acquire() { std.sys.Clock.sleep(std.time.millis(1)) }
+    fn pull(index: u64) -> StreamRead {
+        assert index == 0
+        assert std.sys.Clock.Test.reading() == 1000000
+        .Chunk(with_field(.Null, "type", .Str("raw")))
+    }
+    fn cancel(_reason: ErrorCause) { std.sys.Clock.sleep(std.time.millis(2)) }
+    fn release() { std.sys.Clock.sleep(std.time.millis(4)) }
+}
+
+priv layer StopFirst: ModelStreamSink {
+    fn publish(part: std.json.Value, index: u64) -> bool {
+        assert index == 0 && json_text(part, "type") == "raw"
+        false
+    }
+}
+
+priv fn replace_model_stream(_ctx: ModelContext, _params: std.json.Value, _result: std.json.Value) -> Result<std.json.Value,Error> {
+    .Ok(std.json.Value.parse(r#"{"stream":[{"type":"raw"}]}"#) ?? .Null)
+}
+
+priv fn reject_model_stream(_ctx: ModelContext, _params: std.json.Value, _result: std.json.Value) -> Result<std.json.Value,Error> {
+    .Err(.InvalidInput("metadata"))
+}
+
+priv fn cached_model_stream(_ctx: ModelContext, _params: std.json.Value) -> Result<Option<std.json.Value>,Error> {
+    .Ok(.Some(std.json.Value.parse(r#"{"stream":[{"type":"raw"}]}"#) ?? .Null))
+}
+
+test "model stream cancellation and replacement release exactly once and cache hits bypass the source" {
+    let model = WrappedModel { endpoint: Endpoint { provider: "test", model: "test" } }
+    let params = std.json.object().finish()
+    provide { std.sys.Clock.Test, LiveModelBackend, TrackedModelSource, StopFirst } {
+        std.sys.Clock.Test.reset()
+        assert model.stream(params)? == .Cancelled
+        assert std.sys.Clock.Test.reading() == 7000000
+        std.sys.Clock.Test.reset()
+        model.middleware = [ModelHook { after: .Some(replace_model_stream) }]
+        assert model.stream(params)? == .Cancelled
+        assert std.sys.Clock.Test.reading() == 7000000
+        std.sys.Clock.Test.reset()
+        model.middleware = [ModelHook { intercept: .Some(cached_model_stream) }]
+        assert model.stream(params)? == .Cancelled
+        assert std.sys.Clock.Test.reading() == 0
+        model.middleware = [ModelHook { after: .Some(reject_model_stream) }]
+        let failed = model.stream(params) catch {
+            Error.InvalidInput("metadata") => .Closed,
+            _ => ?,
+        }
+        assert failed == .Closed && std.sys.Clock.Test.reading() == 7000000
+    }
+}

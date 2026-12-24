@@ -23,6 +23,8 @@ pub enum ModelAction {
 }
 
 pub struct ModelHook {
+    /// Apply JSON or reasoning extraction before this layer's response hook.
+    pub output: Option<OutputTransform> = .None,
     pub around: Option<fn(ModelContext, std.json.Value, ModelStep) -> ModelAction> = .None,
     pub provider: Option<str> = .None,
     pub model: Option<str> = .None,
@@ -138,12 +140,15 @@ pub fn WrappedModel.call(model: WrappedModel, operation: str, input: std.json.Va
     needs { Backend } fails { Error }
 {
     let stack = model_stack(model, operation)
-    invoke_model(model, stack, 0, operation, input)?
+    let run = ModelInvocation {}
+    provide { BufferedModelSource } {
+        invoke_model(model, stack, 0, operation, input, mut run)?
+    }
 }
 
 priv fn run_wrapper(model: WrappedModel, stack: Vec<ModelContext>, next: u64,
-    ctx: ModelContext, params: std.json.Value) -> std.json.Value
-    needs { Backend } fails { Error }
+    ctx: ModelContext, params: std.json.Value, mut run: ModelInvocation) -> std.json.Value
+    needs { Backend, StreamSource } fails { Error }
 {
     let .Some(around) = model.middleware[next - 1].around else { fail .InvalidInput("middleware") }
     let step = ModelStep.Start
@@ -157,7 +162,8 @@ priv fn run_wrapper(model: WrappedModel, stack: Vec<ModelContext>, next: u64,
                     if !language || (ctx.operation != "text" && ctx.operation != "stream") ||
                         (operation != "text" && operation != "stream") { fail .InvalidInput("middleware operation") }
                 }
-                let outcome = try invoke_model(model, stack, next, operation, params)
+                discard_model_stream(mut run)
+                let outcome = try invoke_model(model, stack, next, operation, params, mut run)
                 step = .Resume { state: state.clone(), outcome: move outcome }
             },
         }
@@ -165,7 +171,7 @@ priv fn run_wrapper(model: WrappedModel, stack: Vec<ModelContext>, next: u64,
 }
 
 priv fn invoke_model(model: WrappedModel, stack: Vec<ModelContext>, start: u64,
-    operation: str, input: std.json.Value) -> std.json.Value needs { Backend } fails { Error }
+    operation: str, input: std.json.Value, mut run: ModelInvocation) -> std.json.Value needs { Backend, StreamSource } fails { Error }
 {
     let params = input.clone()
     let snapshots: Vec<std.json.Value> = []
@@ -188,7 +194,7 @@ priv fn invoke_model(model: WrappedModel, stack: Vec<ModelContext>, start: u64,
         }
         snapshots.push(params.clone())
         if !hook.around.is_none() {
-            response = .Some(run_wrapper(model, stack, i + 1, ctx, params)?)
+            response = .Some(run_wrapper(model, stack, i + 1, ctx, params, mut run)?)
             break
         }
     }
@@ -199,7 +205,9 @@ priv fn invoke_model(model: WrappedModel, stack: Vec<ModelContext>, start: u64,
         }
         let raw = model.endpoint.call(operation, params.encode())?
         let result = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail .InvalidResponse }
-        if language && model.endpoint.specification_version != "v4" {
+        if run.live && operation == "stream" && result.get_view("stream").is_none() {
+            run.pending = true
+        } else if language && model.endpoint.specification_version != "v4" {
             result = model.endpoint.language_result(operation, result)?
         }
         response = .Some(move result)
@@ -208,6 +216,13 @@ priv fn invoke_model(model: WrappedModel, stack: Vec<ModelContext>, start: u64,
     let j = snapshots.len()
     while j > 0 {
         j -= 1
+        if model.middleware[start + j].output is .Some(output) {
+            if run.pending && value.get_view("stream").is_none() {
+                run.transforms.push(copy_model_transform(output))
+            } else {
+                value = transform_model_output(output, operation, value)?
+            }
+        }
         if model.middleware[start + j].after is .Some(after) {
             let ctx = stack[model.middleware.len() - 1 - start - j].clone()
             ctx.operation = operation.clone()

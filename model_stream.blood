@@ -1,0 +1,135 @@
+namespace genai
+
+/// A live backend returns request and response metadata from invoke("stream")
+/// and supplies the events through StreamSource. A false return stops delivery.
+pub service ModelStreamSink {
+    fn start(_metadata: std.json.Value) -> bool fails { ErrorCause } { true }
+    fn publish(part: std.json.Value, index: u64) -> bool fails { ErrorCause }
+}
+
+@derive(Copy, Eq)
+pub enum ModelStreamEnd { Closed, Cancelled }
+
+priv struct ModelInvocation {
+    priv live: bool = false,
+    priv pending: bool = false,
+    priv transforms: Vec<OutputTransform> = [],
+}
+
+priv layer BufferedModelSource: StreamSource {
+    fn pull(_index: u64) -> StreamRead { .Done }
+}
+
+/// A wrapper may replace an unopened stream or call the backend again.
+priv fn discard_model_stream(mut run: ModelInvocation) needs { StreamSource } {
+    if !run.pending { return }
+    run.pending = false
+    run.transforms = []
+    if (try StreamSource.acquire()).is_ok() {
+        cancel_source(.Absent)
+        StreamSource.release()
+    }
+}
+
+priv fn copy_model_transform(output: OutputTransform) -> OutputTransform {
+    match output {
+        .ExtractJson => .ExtractJson,
+        .TransformJson(transform) => .TransformJson(transform),
+        .ExtractReasoning(tags) => .ExtractReasoning(tags.clone()),
+        .Custom(callback) => .Custom(callback),
+    }
+}
+
+priv fn transform_model_output(output: OutputTransform, operation: str, value: std.json.Value) -> std.json.Value fails { Error } {
+    if output is .Custom(_) { fail .Unsupported("generation transform on model") }
+    if operation == "text" {
+        return match output {
+            .ExtractJson => JsonExtraction {}.generate(value)?,
+            .TransformJson(transform) => JsonExtraction { transform: .Some(transform) }.generate(value)?,
+            .ExtractReasoning(tags) => tags.generate(value) catch { SDKError { .. } => fail .InvalidInput("delimiter"), _ => ? },
+            .Custom(_) => fail .Unsupported("generation transform on model"),
+        }
+    }
+    if operation != "stream" { fail .Unsupported("model output transform") }
+    let .Some(raw) = value.get_view("stream") else { fail .InvalidResponse }
+    let .List(items) = raw else { fail .InvalidResponse }
+    let transforms: Vec<OutputTransform> = []
+    transforms.push(copy_model_transform(output))
+    let pipeline = text_pipeline(transforms)?
+    let events: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        for event in move pipeline_parts(mut pipeline, items.get(i).clone()) { events.push(move event) }
+    }
+    with_field(value, "stream", .List(events.items))
+}
+
+priv fn publish_buffered_stream(result: std.json.Value) -> ModelStreamEnd needs { ModelStreamSink } fails { Error, ErrorCause } {
+    let .Some(raw) = result.get_view("stream") else { fail Error.InvalidResponse }
+    let .List(items) = raw else { fail Error.InvalidResponse }
+    if !ModelStreamSink.start(without_fields(result, ["stream"]))? { return .Cancelled }
+    for i in 0..items.len() {
+        if !ModelStreamSink.publish(items.get(i), i)? { return .Cancelled }
+    }
+    .Closed
+}
+
+priv fn read_model_stream(endpoint: Endpoint, metadata: std.json.Value, mut pipeline: TextPipeline)
+    -> ModelStreamEnd needs { StreamSource, ModelStreamSink } fails { Error, ErrorCause }
+{
+    StreamSource.acquire()?
+    defer StreamSource.release()
+    match (try ModelStreamSink.start(metadata)) {
+        .Err(cause) => { cancel_source(cause); fail cause.clone() },
+        .Ok(false) => { cancel_source(.Absent); return .Cancelled },
+        .Ok(true) => {},
+    }
+    let index: u64 = 0
+    let emitted: u64 = 0
+    loop {
+        match next_stream_chunk(index)? {
+            .Done => return .Closed,
+            .Aborted => { cancel_source(.Absent); return .Cancelled },
+            .Chunk(chunk) => {
+                let part = endpoint.language_part(chunk) catch {
+                    _ => { cancel_source(.Absent); fail Error.InvalidResponse },
+                }
+                for event in move pipeline_parts(mut pipeline, move part) {
+                    match (try ModelStreamSink.publish(event, emitted)) {
+                        .Err(cause) => { cancel_source(cause); fail cause.clone() },
+                        .Ok(false) => { cancel_source(.Absent); return .Cancelled },
+                        .Ok(true) => emitted += 1,
+                    }
+                }
+                index += 1
+            },
+        }
+    }
+}
+
+/// Run request hooks, then read the live source one part at a time. Cached
+/// stream arrays bypass the host reader. Each invocation gets fresh extractors.
+pub fn WrappedModel.stream(model: WrappedModel, input: std.json.Value) -> ModelStreamEnd
+    needs { Backend, StreamSource, ModelStreamSink } fails { Error, ErrorCause }
+{
+    if (model.family ?? ModelFamily.Language) != .Language { fail Error.Unsupported("language stream") }
+    let stack = model_stack(model, "stream")
+    let run = ModelInvocation { live: true }
+    let result = match (try invoke_model(model, stack, 0, "stream", input, mut run)) {
+        .Ok(value) => value.clone(),
+        .Err(err) => { discard_model_stream(mut run); fail err.clone() },
+    }
+    if !run.pending || !result.get_view("stream").is_none() {
+        discard_model_stream(mut run)
+        return publish_buffered_stream(result)?
+    }
+    for transform in run.transforms {
+        if transform is .Custom(_) {
+            discard_model_stream(mut run)
+            fail Error.Unsupported("generation transform on model")
+        }
+    }
+    let pipeline = text_pipeline(run.transforms) catch {
+        _ => { discard_model_stream(mut run); fail Error.InvalidInput("delimiter") },
+    }
+    read_model_stream(model.endpoint, result, mut pipeline)?
+}
