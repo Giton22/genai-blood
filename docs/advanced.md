@@ -6,6 +6,20 @@ Start with the [native text example](../README.md). Code fragments below use its
 
 For a chat POST, decode the body with `genai.ui_messages(body)?`. It accepts a nonempty array under `messages`, requires IDs and joins text parts in each user or assistant message. It skips reasoning, step markers and custom data, rejects unsupported parts including tool history, and rejects system messages. Supply system instructions on the server. Keep authoritative tool history in the application.
 
+For a saved conversation, pass the messages array to [UIMessageSchema](../ui_schema.blood). Use the normalized result with [convert_to_model_messages](../ui_conversion.blood) to build SDK model-message JSON. These functions raise `SDKError`. For example, when no tools are registered, use an explicit empty list to avoid replaying stale tool outputs.
+
+```blood
+let schema = genai.UIMessageSchema { tools: .Some([]) }
+let checked = schema.parse(messages)?
+let converted = genai.convert_to_model_messages(checked, genai.UIConversion {
+    ignore_incomplete: true,
+})?
+```
+
+The converter retains role and step boundaries, approval records, tool results and file references. It assumes validated inputs and already normalized file URLs. The host still controls which system instructions, files, tools and approvals are trusted. Use `UIReader.resume` to restore an assistant snapshot. `push_checked` reports protocol errors with chunk IDs.
+
+Use [StreamResponse](../stream_response.blood) for custom status and headers. Its incremental body exposes `prelude`, `push`, `tick` and `finish`. Schedule `tick` on a monotonic timer for idle comments. Override the default connection header if the server closes the socket.
+
 Use [UIStream](../ui.blood) to build [UI message events](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) and replay them from an event offset.
 
 ```blood

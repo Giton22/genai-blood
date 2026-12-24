@@ -383,3 +383,4 @@ await (await import('./partial.mjs')).testPrefixes(compare);
 await (await import('./resume.mjs')).testResume(compareAsync);
 await (await import('./chunks.mjs')).testChunks(compareAsync);
 await (await import('./ui-parse.mjs')).testMessages(compareAsync);
+await (await import('./convert-ui.mjs')).testConversion(compareAsync);
