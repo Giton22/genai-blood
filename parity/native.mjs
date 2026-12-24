@@ -8,14 +8,14 @@ import * as ui from 'ai/ui';
 
 const cwd = fileURLToPath(new URL('../',import.meta.url));
 const runner = process.platform === 'win32' ? 'parity/trace.exe' : 'parity/trace';
-function compare(operation, cases, reference) {
+function compare(operation, cases, reference, project = value => value) {
   const output = execFileSync(runner,['native',operation],{
     cwd,encoding:'utf8',input:JSON.stringify(cases),timeout:15000,maxBuffer:8*1024*1024,
   });
   const results = output.trim().split(/\r?\n/).map(line => JSON.parse(line));
   assert.equal(results.length,cases.length);
   cases.forEach((value,i) => {
-    assert.deepEqual(results[i],reference(value),operation + ' ' + JSON.stringify(value));
+    assert.deepEqual(project(results[i]),project(reference(value)),operation + ' ' + JSON.stringify(value));
   });
   console.log(operation, cases.length, 'matched');
 }
@@ -204,10 +204,10 @@ assert.equal(final.parts.filter(p=>p.type==='text').map(p=>p.text).join(''),'Nic
 assert.ok(agentSnapshots.some(m=>m.parts.some(p=>p.text==='Nice ')));
 compare('reader',[agentChunks],()=>agentSnapshots);
 
-async function compareAsync(op,inputs,fn) {
+async function compareAsync(op,inputs,fn,project) {
   const values = new Map();
   for (const input of inputs) values.set(input, JSON.parse(JSON.stringify(await fn(input))));
-  compare(op,inputs,i=>values.get(i));
+  compare(op,inputs,i=>values.get(i),project);
 }
 const defaults = {providerOptions:{a:{width:42,compress:false}},headers:{x:'default'},values:['abc']};
 for(const factory of [ai.defaultSettingsMiddleware,ai.defaultEmbeddingSettingsMiddleware]) {
@@ -411,3 +411,4 @@ await providerErrors.testPromptChecks(compareAsync);
 const liveStreams = await import('./live-streams.mjs');
 await liveStreams.testConsumeStream(compareAsync);
 await liveStreams.testLiveUI(compareAsync);
+await (await import('./pipe-live.mjs')).testPipe(compareAsync);

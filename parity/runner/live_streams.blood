@@ -19,18 +19,25 @@ priv fn fixture_flag(input: std.json.Value, key: str) -> bool {
     (input.get(key) ?? .Null).as_bool() ?? false
 }
 
-priv layer LiveSource(move input: std.json.Value): genai.StreamSource needs { std.sys.Stdio } {
+priv layer LiveSource(move input: std.json.Value): genai.StreamSource needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } {
     fn acquire() fails { genai.ErrorCause } {
         if fixture_flag(input, "locked") {
             let code = std.json.object()
             code.push("code", .Str("ERR_INVALID_STATE"))
             fail .Sdk(genai.SDKError { name: "TypeError", message: "Invalid state: ReadableStream is locked", details: code.finish() })
         }
-        completion_event("acquire", .Null)
+        if !fixture_flag(input, "pipe") { completion_event("acquire", .Null) }
     }
     fn aborted() -> bool { fixture_flag(input, "pre") }
+    fn ready(timeout_ms: u64) -> bool {
+        if fixture_flag(input, "heartbeat") && std.sys.Clock.Test.reading() == 0 {
+            std.sys.Clock.sleep(std.time.millis(timeout_ms.to_i64()))
+            return false
+        }
+        true
+    }
     fn pull(index: u64) -> genai.StreamRead fails { genai.ErrorCause } {
-        if !fixture_flag(input, "ui") { completion_event("pull", .Number(std.json.Number { text: "$index" })) }
+        if !fixture_flag(input, "ui") && !fixture_flag(input, "pipe") { completion_event("pull", .Number(std.json.Number { text: "$index" })) }
         if (input.get("abortAt") ?? .Null).as_u64() == .Some(index) { return .Aborted }
         let chunks = input.get("chunks") ?? .Null
         if chunks.at_view(index) is .Some(chunk) { return .Chunk(chunk.to_owned()) }
@@ -41,7 +48,7 @@ priv layer LiveSource(move input: std.json.Value): genai.StreamSource needs { st
         completion_event("cancel", stream_cause(reason))
         if fixture_flag(input, "rejectCancel") { fail .Value(.Str("cancel failed")) }
     }
-    fn release() { completion_event("release", .Null) }
+    fn release() { if !fixture_flag(input, "pipe") { completion_event("release", .Null) } }
 }
 
 priv layer LiveObserver(move input: std.json.Value): genai.StreamObserver needs { std.sys.Stdio } {
@@ -51,7 +58,7 @@ priv layer LiveObserver(move input: std.json.Value): genai.StreamObserver needs 
     }
 }
 
-priv fn test_consume_stream(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn test_consume_stream(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError } {
     provide { LiveSource(input.clone()), LiveObserver(input.clone()) } {
         std.sys.Stdio.write_out("[\"consume\"")?
         let outcome = try genai.consume_live_stream()
@@ -68,7 +75,7 @@ priv layer SnapshotSink(move input: std.json.Value): genai.UIMessageSink needs {
     fn terminate(cause: genai.ErrorCause) { completion_event("terminate", stream_cause(cause)) }
 }
 
-priv fn test_live_ui(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn test_live_ui(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError } {
     provide { LiveSource(input.clone()), LiveObserver(input.clone()), SnapshotSink(input.clone()) } {
         std.sys.Stdio.write_out("[\"ui\"")?
         let outcome = try genai.read_ui_message_stream(input.get("message") ?? .Null, fixture_flag(input, "terminateOnError"))

@@ -1,0 +1,115 @@
+namespace genai
+
+/// Bind to the host's HTTP response. A blocked write is followed by flush
+/// and drain. A premature close must wake both drain and any pending pull.
+pub service ResponseSink {
+    fn head(status: u64, status_text: Option<str>, headers: std.json.Value) fails { ErrorCause }
+    fn disconnected() -> bool { false }
+    fn write(frame: str, index: u64) -> bool fails { ErrorCause }
+    fn flush() fails { ErrorCause } {}
+    fn drain() -> bool fails { ErrorCause }
+    fn end() fails { ErrorCause }
+    /// An independent SSE subscriber can detach by returning false.
+    fn copy_frame(_frame: str) -> bool { false }
+    fn copy_end(_failure: Option<ErrorCause>) {}
+}
+
+@derive(Copy)
+pub struct PipeOptions {
+    pub copy_sse: bool = false,
+    pub explicit_status_text: bool = false,
+}
+
+priv struct ServerPipe {
+    connected: bool,
+    copy: bool,
+    written: u64 = 0,
+    complete: bool = false,
+    write_failure: Option<ErrorCause> = .None,
+}
+
+priv fn send_frame(mut pipe: ServerPipe, frame: str) needs { ResponseSink } {
+    if frame.is_empty() { return }
+    if pipe.copy { pipe.copy = ResponseSink.copy_frame(frame) }
+    if !pipe.connected { return }
+    // A failed HTTP write does not invalidate frames on the tee branch.
+    if (try send_client_frame(mut pipe, frame)) is .Err(cause) {
+        pipe.write_failure = .Some(cause.clone())
+        pipe.connected = false
+    }
+}
+
+priv fn send_client_frame(mut pipe: ServerPipe, frame: str) needs { ResponseSink } fails { ErrorCause } {
+    if ResponseSink.disconnected() { pipe.connected = false; return }
+    let ready = ResponseSink.write(frame, pipe.written)?
+    pipe.written += 1
+    ResponseSink.flush()?
+    if ResponseSink.disconnected() { pipe.connected = false; return }
+    if !ready { pipe.connected = ResponseSink.drain()? }
+}
+
+priv fn serve_frames(mut pipe: ServerPipe, response: StreamResponse)
+    needs { ResponseSink, StreamSource } fails { ErrorCause }
+{
+    let body = StreamBody { protocol: response.protocol, interval: response.keep_alive_ms, last_ms: 0 }
+    send_frame(mut pipe, body.prelude())
+    let index: u64 = 0
+    loop {
+        if pipe.connected && ResponseSink.disconnected() { pipe.connected = false }
+        if !pipe.connected && !pipe.copy { return }
+        if StreamSource.aborted() { pipe.connected = false; return }
+        if response.keep_alive_ms is .Some(ms) {
+            if !StreamSource.ready(ms) {
+                send_frame(mut pipe, ": keep-alive\n\n")
+                continue
+            }
+        }
+        match (try StreamSource.pull(index)) {
+            .Err(cause) => { pipe.complete = true; fail cause.clone() },
+            .Ok(.Aborted) => { pipe.connected = false; return },
+            .Ok(.Done) => {
+                pipe.complete = true
+                if response.protocol == .Data { send_frame(mut pipe, body.finish() ?? "") }
+                return
+            },
+            .Ok(.Chunk(value)) => {
+                let frame = body.push(value, 0) catch {
+                    _ => fail .Exception { name: "TypeError", message: "Invalid response chunk." },
+                }
+                send_frame(mut pipe, frame)
+                index += 1
+            },
+        }
+    }
+}
+
+/// Pipe strings as UTF-8 or UI chunks as SSE. The server owns HTTP status
+/// validation. explicit_status_text distinguishes an empty reason from omission.
+pub fn StreamResponse.pipe_to_response(response: StreamResponse, options: PipeOptions = PipeOptions {})
+    needs { ResponseSink, StreamSource } fails { ErrorCause }
+{
+    if response.keep_alive_ms is .Some(ms) {
+        if ms == 0 || ms > 2147483647 || response.protocol == .Text {
+            fail .Exception { name: "Error", message: "keepAliveMs must be a positive finite timer duration no greater than 2147483647" }
+        }
+    }
+    let headers = prepared_stream_headers(response, true)?
+    let reason: Option<str> = .None
+    if options.explicit_status_text || !response.status_text.is_empty() { reason = .Some(response.status_text.clone()) }
+    ResponseSink.head(response.status, reason, headers)?
+    StreamSource.acquire()?
+    defer StreamSource.release()
+    let pipe = ServerPipe { connected: !ResponseSink.disconnected(), copy: options.copy_sse && response.protocol == .Data }
+    let outcome = try serve_frames(mut pipe, response)
+    if pipe.copy { ResponseSink.copy_end(outcome.clone().err()) }
+    if pipe.write_failure is .Some(cause) {
+        if !ResponseSink.disconnected() { ResponseSink.end()? }
+        fail cause.clone()
+    }
+    if pipe.connected && !ResponseSink.disconnected() {
+        ResponseSink.end()?
+        if outcome is .Err(cause) { fail cause.clone() }
+    } else if !pipe.complete {
+        cancel_source(.Exception { name: "Error", message: "Client disconnected." })
+    }
+}

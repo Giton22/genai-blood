@@ -8,6 +8,8 @@ export async function testResponses(compareAsync) {
   const options=[[200,'',{}],[201,'Created',{'X-Custom':' test ','Cache-Control':'private'}],
     [202,'OK',{'Connection':'close','CONTENT-TYPE':'text/example'}],[204,'',{}],[400,'Bad\nvalue',{}],
     [200,'',{'wrong:name':'x'}],[200,'',{'x':'foo\nbar'}]];
+  options.push([202,'Ok',[['X-Test','a'],['x-test','b']]], [201,'OK',{'X-Value':'\r\n ok \n'}],
+    [200,'OK',{'X':'🌟'}], [200,'OK',[['x']]], [202,'OK',{'x':''}]);
   // A rejected Response constructor never consumes the SDK timer stream.
   // Exercise heartbeat opening only with valid headers and status.
   const cases=options.flatMap((opts,index)=>[

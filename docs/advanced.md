@@ -121,6 +121,14 @@ Use `consume_live_stream()?` to drain a stream. Bind `StreamObserver.on_error` t
 
 Use `read_ui_message_stream(message, terminate_on_error)?` with decoded UI chunks. Both arguments are optional. Provide a `UIMessageSink` whose `publish(snapshot, index)` returns false to cancel. A previous assistant message restores the last step. By default an error chunk goes to the observer and reading continues. With termination enabled, `terminate(cause)` signals the first failure immediately, while the source can still deliver additional errors. The final result is `.Closed`, `.Cancelled` or `.Terminated(cause)`. For applications that already own the read loop, `UIReader.push_checked` accepts one chunk at a time.
 
+### Piping to an HTTP server
+
+Bind a `StreamSource` and a `ResponseSink`, then call `response.pipe_to_response()?`. Use `StreamResponse { protocol: .Text }` for UTF-8 strings. The default protocol accepts decoded UI chunks and writes SSE. The host sets the headers and status in `head`. Repeated Set-Cookie fields arrive as a list. Other repeated headers are joined with a comma and space.
+
+Return false from `write` when the socket is backed up. Blood calls `flush` and waits for `drain` before reading again. Return false from `drain` on disconnect. A premature close should also wake a pending read. Use `StreamSource.ready(timeout_ms)` to support idle heartbeats. Return false on timeout and keep the pending read alive.
+
+To keep a copy of the SSE stream, pass `PipeOptions { copy_sse: true }`. Implement `copy_frame` and `copy_end`. Returning false from `copy_frame` detaches the copy. A client disconnect alone leaves the copy active, so keep the input available while that subscriber is attached. Delivery is synchronous. Queue frames in the host if the copy needs to run independently.
+
 ### Prompt validation and typed failures
 
 Use `standardize_prompt(input)?` before converting a JSON prompt into a provider request. A string becomes a user message. A message list can come from `prompt` or `messages`. The result keeps `instructions` separate and falls back to `system` when instructions are absent. Only pass `true` as the second argument if you trust every system message in that list. Untrusted input cannot grant that permission through an `allowSystemInMessages` field. This check covers empty lists, system messages and roles. Use `validate_model_messages` for part and tool exchange checks.

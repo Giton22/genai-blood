@@ -26,21 +26,75 @@ pub fn StreamResponse.response_headers(response: StreamResponse) -> std.json.Val
     for ch in response.status_text.chars() {
         if (ch < 32 && ch != 9) || ch == 127 || ch > 255 { fail .InvalidInput("statusText") }
     }
-    let names: Map<str,str> = Map.new()
-    if response.protocol == .Text { names.insert("content-type","text/plain; charset=utf-8") }
-    else { normalized_headers(mut names, ui_message_stream_headers())? }
-    normalized_headers(mut names, response.headers)?
-    let result = std.json.object()
-    for name in names.keys_view() {
-        let value = names.get(name) ?? ""
-        for ch in name.chars() {
-            if !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') &&
-               !r#"!#$%&'*+-.^_`|~"#.contains(std.text.from_scalar(ch)) { fail .InvalidInput("header") }
+    prepared_stream_headers(response, false) catch { _ => fail .InvalidInput("header") }
+}
+
+priv fn check_header_bytes(text: str) fails { ErrorCause } {
+    let index: u64 = 0
+    for ch in text.chars() {
+        if ch > 255 {
+            let code: u64 = if ch > 65535 { 55296 + (ch.to_u64() - 65536) / 1024 } else { ch.to_u64() }
+            fail .Exception { name: "TypeError", message: "Cannot convert argument to a ByteString because the character at index $index has a value of $code which is greater than 255." }
         }
-        for ch in value.chars() { if (ch < 32 && ch != 9) || ch == 127 { fail .InvalidInput("header") } }
-        result.push(name, .Str(trim_header(value)))
+        index += 1
     }
-    result.finish()
+}
+
+priv fn header_space(byte: u8) -> bool { byte == 32 || byte == 9 || byte == 10 || byte == 13 }
+
+priv fn append_response_header(mut names: Map<str,str>, mut cookies: Vec<std.json.Value>, key: str, raw: std.json.Value) fails { ErrorCause } {
+    let source = raw.as_str() ?? raw.encode()
+    check_header_bytes(key)?
+    check_header_bytes(source)?
+    let name = std.text.ascii_lower_str(key)
+    let valid = !name.is_empty()
+    for ch in name.chars() {
+        if !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') &&
+           !r#"!#$%&'*+-.^_|~`"#.contains(std.text.from_scalar(ch)) { valid = false; break }
+    }
+    if !valid { fail .Exception { name: "TypeError", message: "Headers.append: \"$key\" is an invalid header name." } }
+    let start: u64 = 0
+    let end = source.len()
+    while start < end && header_space(source.byte(start)) { start += 1 }
+    while start < end && header_space(source.byte(end-1)) { end -= 1 }
+    let value = source[start..end].clone()
+    if value.contains("\0") || value.contains("\r") || value.contains("\n") {
+        fail .Exception { name: "TypeError", message: "Headers.append: \"$value\" is an invalid header value." }
+    }
+    if name == "set-cookie" {
+        cookies.push(.Str(value.clone()))
+    } else if (try names.get(name)).ok() is .Some(first) {
+        value = "$first, $value"
+    }
+    names.insert(move name, move value)
+}
+
+priv fn prepared_stream_headers(response: StreamResponse, server: bool) -> std.json.Value fails { ErrorCause } {
+    let cookies: Vec<std.json.Value> = []
+    let fields = response.headers
+    let custom: Map<str,str> = Map.new()
+    if fields is .List(items) {
+        for i in 0..items.len() {
+            let pair = items.get(i)
+            if !pair.is_array() || pair.len() != 2 {
+                fail .Exception { name: "TypeError", message: "Headers constructor: expected name/value pair to be length 2, found ${pair.len()}." }
+            }
+            let key = pair.at(0) ?? .Null
+            append_response_header(mut custom, mut cookies, key.as_str() ?? key.encode(), pair.at(1) ?? .Null)?
+        }
+    } else if fields is .Object { keys, values } {
+        for i in 0..keys.len() { append_response_header(mut custom, mut cookies, keys[i], values[i])? }
+    } else if !fields.is_null() {
+        fail .Exception { name: "TypeError", message: "Invalid response headers." }
+    }
+    let result = if response.protocol == .Text { with_field(.Null, "content-type", .Str("text/plain; charset=utf-8")) } else { ui_message_stream_headers() }
+    let values = std.json.object()
+    for key in custom.keys_view() {
+        if server && key == "set-cookie" && cookies.len() > 1 {
+            values.push(key, .List(cookies.clone().items))
+        } else { values.push(key, .Str(custom.get(key) ?? "")) }
+    }
+    overlay(result, values.finish())
 }
 
 @derive(Copy)
