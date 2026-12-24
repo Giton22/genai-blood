@@ -169,6 +169,7 @@ priv fn write_claude_messages(mut w: std.json.Writer, model: Model, messages: Ve
     }
     let turns = system_texts(options)
     for message in messages { turns.push(message.clone()) }
+    claude_wire_history(mut turns, state.names)?
     let lost = drop_lost_callers(mut turns)
     let system: std.json.Value = .Null
     let user_block = false
@@ -177,6 +178,10 @@ priv fn write_claude_messages(mut w: std.json.Writer, model: Model, messages: Ve
     w.begin_array()
     while index < turns.len() {
         if !turns[index].system {
+            if joins_next(turns, index) {
+                write_joined_turns(mut w, model, turns, options, drops, mut index, mut user_block, mut state)?
+                continue
+            }
             let message = claude_marked(turns[index], mut state)
             index += 1
             for file in message.attachments { for beta in file.betas { tool_beta(mut state, beta) } }
@@ -230,4 +235,38 @@ priv fn check_inline_choice(options: Options, state: ToolEncoding) fails { Error
             fail .InvalidInput("toolChoice")
         }
     }
+}
+
+// Neighbouring assistant messages are one Claude message.
+priv fn joins_next(turns: Vec<Message>, index: u64) -> bool {
+    index + 1 < turns.len() && turns[index].role == .Assistant && turns[index + 1].role == .Assistant
+}
+
+priv fn write_joined_turns(mut w: std.json.Writer, model: Model, turns: Vec<Message>, options: Options, drops: bool, mut index: u64,
+    mut user_block: bool, mut state: ToolEncoding) fails { Error }
+{
+    let blocks: Vec<std.json.Value> = []
+    if user_block {
+        w.end_array()
+        w.end_object()
+        user_block = false
+    }
+    while index < turns.len() && turns[index].role == .Assistant {
+        let message = claude_marked(turns[index], mut state)
+        index += 1
+        anthropic_history_notes(message, mut state)
+        let turn = std.json.Writer.new()
+        turn.begin_array()
+        if drops && has_reasoning(message) { write_turn(mut turn, model, without_reasoning(message), options, mut user_block, mut state)? }
+        else { write_turn(mut turn, model, message, options, mut user_block, mut state)? }
+        turn.end_array()
+        let content = (written_value(move turn).at(0) ?? .Null).get("content") ?? .Null
+        if content is .Str(text) { if !text.is_empty() { blocks.push(compatible_block("text", "text", .Str(text.clone()))) } }
+        for i in 0..content.len() { if content.is_array() { blocks.push(content.at(i) ?? .Null) } }
+    }
+    if blocks.is_empty() { return }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field("content", std.json.Value.List(blocks.items))
+    w.end_object()
 }

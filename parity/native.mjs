@@ -538,12 +538,16 @@ await (await import('./provider-tools.mjs')).testLoadedCustomTools(compareAsync)
 await (await import('./source-parts.mjs')).testSources(compareAsync);
 await (await import('./anthropic-sources.mjs')).testAnthropicSources(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnthropicTools(compareAsync);
+await (await import('./anthropic-tools.mjs')).testHostedNames(compareAsync);
+await (await import('./anthropic-tools.mjs')).testLateResults(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnswerTool(compareAsync);
 await (await import('./anthropic-tools.mjs')).testOutputLimit(compareAsync);
 await (await import('./anthropic-tools.mjs')).testStrictStreams(compareAsync);
 await (await import('./anthropic-tools.mjs')).testPings(compareAsync);
 await (await import('./search-parts.mjs')).testSearch(compareAsync);
 await (await import('./search-parts.mjs')).testItems(compareAsync);
+await (await import('./search-parts.mjs')).testHostedItems(compareAsync);
+await (await import('./search-parts.mjs')).testLatePrograms(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testResponsesAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testFinishGuards(compareAsync);

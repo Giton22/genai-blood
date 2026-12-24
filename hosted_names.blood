@@ -1,0 +1,147 @@
+namespace genai
+
+/// The names of a request's provider tools, for reading its response. A tool
+/// declared as "finder" appears under that name instead of "web_search".
+pub struct HostedNames {
+    /// Provider names, with the declared name at the same index in own.
+    pub wire: Vec<str> = [],
+    pub own: Vec<str> = [],
+    /// Claude can run code for a web tool when no code tool is declared.
+    pub dynamic_code: bool = false,
+    /// OpenAI runs the shell in its own container.
+    pub hosted_shell: bool = false,
+}
+
+priv fn own_tool_name(names: HostedNames, wire: str) -> str {
+    let own = wire
+    for i in 0..names.wire.len() { if names.wire[i] == wire { own = names.own[i] } }
+    own.clone()
+}
+
+priv fn wire_tool_name(names: HostedNames, own: str) -> str {
+    for i in 0..names.own.len() { if names.own[i] == own { return names.wire[i].clone() } }
+    own.clone()
+}
+
+priv fn add_tool_name(mut names: HostedNames, wire: str, own: str) {
+    // Two tools of one kind both send its wire name, and calls use the later one.
+    names.wire.push(wire.clone())
+    names.own.push(own.clone())
+}
+
+// Only calls that the provider names itself are renamed. Function calls and
+// MCP calls already carry the right name.
+priv fn named_call(names: HostedNames, call: ToolCall) -> ToolCall {
+    let named = call.clone()
+    if names.dynamic_code && call.name == "code_execution" { named.dynamic = true }
+    named.name = own_tool_name(names, call.name)
+    named
+}
+
+priv fn named_result(names: HostedNames, result: ProviderResult) -> ProviderResult {
+    let named = result.clone()
+    named.name = own_tool_name(names, result.name)
+    named
+}
+
+// Later tools win, so a declared tool keeps its name over an inline one.
+priv fn hosted_names(provider: Provider, options: Options, inline: Vec<Tool>) -> HostedNames {
+    let names = HostedNames {}
+    let claude = provider is .Anthropic
+    if !claude && !(provider is .Responses) { return names }
+    let search: Option<str> = .None
+    let web = false
+    let code = false
+    for tool in inline { hosted_tool_name(mut names, mut search, tool, claude) }
+    for tool in options.tools {
+        hosted_tool_name(mut names, mut search, tool, claude)
+        let .Some(hosted) = tool.provider_tool else { continue }
+        let kind = hosted_kind(hosted.id, "anthropic")
+        let known = claude_tool_name(kind)
+        if known == "code_execution" { code = true }
+        if (known == "web_search" || known == "web_fetch") && (kind.ends_with("_20260209") || kind.ends_with("_20260318")) { web = true }
+    }
+    // Every search is reported under the first declared search tool.
+    if search is .Some(name) { add_tool_name(mut names, "web_search", own_tool_name(names, name)) }
+    names.dynamic_code = claude && web && !code && !(options.tool_choice is .None)
+    names
+}
+
+priv fn hosted_tool_name(mut names: HostedNames, mut search: Option<str>, tool: Tool, claude: bool) {
+    let .Some(hosted) = tool.provider_tool else { return }
+    let kind = hosted_kind(hosted.id, if claude { "anthropic" } else { "openai" })
+    if claude {
+        let known = claude_tool_name(kind)
+        if !known.is_empty() { add_tool_name(mut names, known, tool.name) }
+        return
+    }
+    if !response_tool_named(kind) { return }
+    add_tool_name(mut names, kind, tool.name)
+    if search.is_none() && (kind == "web_search" || kind == "web_search_preview") { search = .Some(tool.name.clone()) }
+    if kind == "shell" && !names.hosted_shell {
+        let place = json_text(hosted.args.get("environment") ?? .Null, "type")
+        names.hosted_shell = place == "containerAuto" || place == "containerReference"
+    }
+}
+
+// Claude history carries the declared names. Its request uses Claude's names.
+priv fn claude_wire_history(mut turns: Vec<Message>, names: HostedNames) fails { Error } {
+    if names.wire.is_empty() { return }
+    let mcp: Set<str> = Set.new()
+    for turn in mut turns {
+        for call in mut turn.calls {
+            let remote = json_text(call.provider_metadata.get("anthropic") ?? .Null, "type") == "mcp-tool-use"
+            if call.provider_executed && !remote { call.name = wire_tool_name(names, call.name) }
+        }
+        for result in mut turn.provider_results { result.name = wire_tool_name(names, result.name) }
+        for item in mut turn.response_text {
+            let .Some(entry) = item.provider_item.clone() else { continue }
+            if entry.source.is_null() { continue }
+            let remote = json_text(entry.source, "type") != "tool-call" && mcp.contains(json_text(entry.source, "toolCallId"))
+            let wire = wire_tool_name(names, json_text(entry.source, "toolName"))
+            entry.block = anthropic_server_part(with_field(entry.source, "toolName", .Str(wire.clone())), mut mcp)?
+            entry.note = anthropic_part_note(entry.source, entry.block, remote, wire)
+            item.provider_item = .Some(entry)
+        }
+    }
+}
+
+// Tools whose result can arrive in a later response than their call.
+priv fn answers_late(tools: Vec<Tool>, name: str) -> bool {
+    for tool in tools {
+        if tool.name != name { continue }
+        let .Some(hosted) = tool.provider_tool else { return false }
+        return match hosted.id {
+            "anthropic.advisor_20260301" | "anthropic.code_execution_20250825" | "anthropic.code_execution_20260120" |
+            "anthropic.tool_search_regex_20251119" | "anthropic.tool_search_bm25_20251119" |
+            "openai.programmatic_tool_calling" => true,
+            _ => hosted.id.starts_with("anthropic.web_fetch_") || hosted.id.starts_with("anthropic.web_search_"),
+        }
+    }
+    false
+}
+
+priv fn note_late_calls(mut waiting: Set<str>, tools: Vec<Tool>, calls: Vec<ToolCall>, results: Vec<ProviderResult>) {
+    for call in calls {
+        if call.provider_executed && answers_late(tools, call.name) { let _ = waiting.insert(call.id.clone()) }
+    }
+    for result in results { let _ = waiting.remove(result.id) }
+}
+
+// A result can only lack its call when the tool may answer in a later response.
+priv fn check_result_calls(tools: Vec<Tool>, calls: Vec<ToolCall>, results: Vec<ProviderResult>) fails { Error } {
+    for result in results {
+        if calls.any({ call => call.id == result.id }) || answers_late(tools, result.name) { continue }
+        fail .InvalidResponse
+    }
+}
+
+// The SDK's programmatic tool calling declaration has no input callbacks.
+priv fn hears_inputs(tools: Vec<Tool>, name: str) -> bool {
+    for tool in tools {
+        if tool.name != name { continue }
+        let .Some(hosted) = tool.provider_tool else { return true }
+        return hosted.id != "openai.programmatic_tool_calling"
+    }
+    false
+}

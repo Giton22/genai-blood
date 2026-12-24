@@ -551,6 +551,10 @@ opts.tools = [genai.provider_tool("anthropic.web_search_20260209", "search", lim
 
 The request uses the provider's own tool name, field names and beta headers. Invalid arguments fail with `InvalidInput`. A provider that has no such tool gets a request without it: Claude, Google, OpenAI Chat and compatible servers add a warning to `sdk_warnings`, and OpenAI Responses ignores the tool, as the SDK does. Google accepts function tools next to provider tools from Gemini 3.
 
+Calls and results use the name you chose, `search` above. Later requests send the provider's own name again. Inputs are checked against the tool's input fields and unknown fields are removed.
+
+Claude's search, fetch, code execution, tool search and advisor tools and OpenAI's programmatic tool calling can answer in a later response than their call. `run_agent` and `stream_agent` keep going until that result arrives or `max_steps` is reached. A buffered response with a result that no call explains fails with `InvalidResponse`.
+
 ### OpenAI Responses tool options
 
 With `.Responses`, put settings under the `openai` key of `Tool.provider_options`. The encoder supports `namespace` with a name and description, `deferLoading`, `allowedCallers`, `async`, `outputSchema` and `omitFromRequestTools`. The last setting hides the declaration from the request while keeping the tool registered for validation. Use the active tool list to control execution. These settings affect the wire format. They do not start background jobs or enable a remote code execution service.

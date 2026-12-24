@@ -117,7 +117,7 @@ priv fn responses_metadata(mut result: Generation, root: std.json.Cursor, read_i
     }
 }
 
-priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generation fails { std.json.Bad } {
+priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool, names: HostedNames) -> Generation fails { std.json.Bad } {
     let annotations_enabled = sdk && !xai
     let (has_web_sources, has_file_results) = if annotations_enabled {
         responses_output_suppression(root)?
@@ -170,36 +170,36 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generatio
             read_response_reasoning(mut result, item)?
         } else if annotations_enabled && kind == "web_search_call" {
             let value = responses_cursor_value(item)?
-            result.calls.push(responses_web_call(value))
+            result.calls.push(named_call(names, responses_web_call(value)))
             let after = result.calls.len()
-            result.provider_results.push(responses_web_result(value, after))
+            result.provider_results.push(named_result(names, responses_web_result(value, after)))
             let _ = responses_append_web_sources(value, mut result.sources)
         } else if annotations_enabled && kind == "file_search_call" {
             let value = responses_cursor_value(item)?
-            result.calls.push(responses_file_call(value))
+            result.calls.push(named_call(names, responses_file_call(value)))
             let after = result.calls.len()
-            result.provider_results.push(responses_file_result(value, after))
+            result.provider_results.push(named_result(names, responses_file_result(value, after)))
             responses_file_sources(value, mut retrieved, mut result.sources)
         } else if annotations_enabled && kind == "code_interpreter_call" {
             let value = responses_cursor_value(item)?
-            result.calls.push(responses_code_call(value))
+            result.calls.push(named_call(names, responses_code_call(value)))
             let after = result.calls.len()
-            result.provider_results.push(responses_code_result(value, after))
+            result.provider_results.push(named_result(names, responses_code_result(value, after)))
         } else if annotations_enabled && kind == "image_generation_call" {
             let value = responses_cursor_value(item)?
-            result.calls.push(responses_image_call(value))
+            result.calls.push(named_call(names, responses_image_call(value)))
             let after = result.calls.len()
-            result.provider_results.push(responses_image_result(value, after))
+            result.provider_results.push(named_result(names, responses_image_result(value, after)))
         } else if annotations_enabled && kind == "computer_call" {
             let value = responses_cursor_value(item)?
             let call_id = value.get("call_id") ?? .Null
             if call_id.is_null() {
-                result.calls.push(responses_computer_use_call(value))
+                result.calls.push(named_call(names, responses_computer_use_call(value)))
                 let after = result.calls.len()
-                result.provider_results.push(responses_computer_use_result(value, after))
+                result.provider_results.push(named_result(names, responses_computer_use_result(value, after)))
             } else {
                 result.finish = .ToolCalls
-                result.calls.push(responses_computer_client_call(value))
+                result.calls.push(named_call(names, responses_computer_client_call(value)))
             }
         } else if annotations_enabled && kind == "mcp_call" {
             let value = responses_cursor_value(item)?
@@ -224,11 +224,11 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generatio
         } else if annotations_enabled {
             let value = responses_cursor_value(item)?
             if kind == "compaction" { result.response_text.push(responses_compaction(value, result.calls.len())) }
-            else if responses_item_call(value, false) is .Some((call, counts)) {
-                if call.provider_executed && call.name == "tool_search" { searches.push(call.id.clone()) }
+            else if responses_item_call(value, false, names) is .Some((call, counts)) {
+                if call.provider_executed && json_text(value, "type") == "tool_search_call" { searches.push(call.id.clone()) }
                 if !counts { result.silent_calls += 1 }
                 result.calls.push(call)
-            } else if responses_item_result(value, result.calls.len(), mut searches) is .Some(item) {
+            } else if responses_item_result(value, result.calls.len(), mut searches, names) is .Some(item) {
                 result.provider_results.push(item)
             }
         }
@@ -308,9 +308,10 @@ priv fn responses_has_provider_call(calls: Vec<ToolCall>) -> bool {
 }
 priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderResult, history: ResponseHistory, sent: Set<str>, mut state: ToolEncoding) {
     if history.conversation || sent.contains(result.id) { return }
+    let wire = wire_tool_name(state.names, result.name)
     if !history.stored {
-        if result.name == "programmatic_tool_calling" { if !result.is_error { w.value(responses_program_output(result)) } }
-        else if responses_web_wire_result(result) is .Some(item) { w.value(item) }
+        if wire == "programmatic_tool_calling" { if !result.is_error { w.value(responses_program_output(result)) } }
+        else if responses_web_wire_result(result, wire) is .Some(item) { w.value(item) }
         else {
             state.warnings.push(compatible_block("other", "message",
                 .Str("Results for OpenAI tool ${result.name} are not sent to the API when store is false")))
@@ -325,10 +326,11 @@ priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderRes
 }
 
 // Without storage a code call and its result are one item at the call's position.
-priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, message: Message, history: ResponseHistory, mut sent: Set<str>) fails { Error } {
+priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, message: Message, history: ResponseHistory, mut sent: Set<str>, names: HostedNames) fails { Error } {
     if history.conversation && !json_text(call.provider_metadata.get("openai") ?? .Null, "itemId").is_empty() { return }
     if call.provider_executed {
-        if !history.stored && call.name == "code_interpreter" {
+        let wire = wire_tool_name(names, call.name)
+        if !history.stored && wire == "code_interpreter" {
             if history.conversation { return }
             let .Some(result) = message_provider_result(message, call.id) else { return }
             if responses_code_wire_result(result, call) is .Some(item) {
@@ -337,7 +339,7 @@ priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, messa
             }
             return
         }
-        if responses_hosted_call(call, history.stored) is .Some(item) { w.value(item) }
+        if responses_hosted_call(call, history.stored, wire) is .Some(item) { w.value(item) }
         return
     }
     write_response_function(mut w, call)?
@@ -354,7 +356,7 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, history: 
     let cursor: u64 = 0
     for i in 0..(message.calls.len()+1) {
         while count < i {
-            write_response_stored_call(mut w, message.calls[count], message, history, mut sent)?
+            write_response_stored_call(mut w, message.calls[count], message, history, mut sent, state.names)?
             count += 1
         }
         for result in message.provider_results {
@@ -368,7 +370,7 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, history: 
                 continue
             }
             if item.provider_item is .Some(entry) {
-                if entry.call_id.is_some() { write_response_stored_call(mut w, prompt_call(entry.source), message, history, mut sent)? }
+                if entry.call_id.is_some() { write_response_stored_call(mut w, prompt_call(entry.source), message, history, mut sent, state.names)? }
                 // A denied call has no block and no result to report.
                 else if !entry.block.is_null() { write_response_stored_result(mut w, prompt_provider_result(entry.source), history, sent, mut state) }
                 continue

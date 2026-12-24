@@ -20,14 +20,14 @@ priv layer PartsObserver(move serial: std.sync.Atomic<u64>, move ticks: std.json
     fn on_event(_event: genai.Event) {}
 }
 
-priv layer PartsBufferedTape(move input: std.json.Value): genai.Transport needs { genai.Observer, std.sys.Stdio } {
+priv layer PartsBufferedTape(move input: std.json.Value, move serial: std.sync.Atomic<u64>): genai.Transport needs { genai.Observer, std.sys.Stdio } {
     fn new_response_id(serial: u64) -> str fails { genai.Error } { genai.Observer.new_part_id(serial)? }
     fn new_tool_call_id(serial: u64) -> str fails { genai.Error } { genai.Observer.new_tool_call_id(serial)? }
     fn new_source_id(serial: u64) -> Option<str> fails { genai.Error } { genai.Observer.new_source_id(serial)? }
     fn monotonic_ns() -> u64 { genai.Observer.agent_clock_ns() ?? 0 }
     fn wall_ms() -> i64 { 1700000000123 }
     fn pause(ms: u64) { completion_event("wait",.Number(std.json.Number { text:"$ms" })) }
-    fn post(request: genai.Request) -> genai.Response fails { genai.Error } { agent_reply(input,request)? }
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } { agent_reply(input,request,serial)? }
 }
 
 priv layer PartsTools(move decision_mode: str): genai.Tools {
@@ -80,12 +80,17 @@ priv fn run_parts(input: std.json.Value, config: genai.AgentOptions)
 {
     let history = fixture_prompt_history(input,config)?
     provide { PartsObserver(std.sync.Atomic.new<u64>(0),input.get("ticks") ?? .Null,input.get_view("releaseAfter").is_some()),
-        genai.ToolInputObserver, AgentReplayTape(input.clone()), PartsBufferedTape(input.clone()) } {
+        genai.ToolInputObserver, AgentReplayTape(input.clone(),std.sync.Atomic.new<u64>(0)), PartsBufferedTape(input.clone(),std.sync.Atomic.new<u64>(0)) } {
         let buffered = fixture_flag(input,"buffered")
         let run = if buffered {
             genai.run_agent(fixture_model(input),history,config) catch {
                 genai.Error.InvalidOutput if config.options.output.is_some() => {
                     completion_event("failed",.Str("invalid output"))
+                    return
+                },
+                // The SDK names the missing call in its message.
+                genai.Error.InvalidResponse => {
+                    completion_event("failed",.Str("missing call"))
                     return
                 },
                 _ => ?,
@@ -173,6 +178,7 @@ priv fn test_agent_parts(input: std.json.Value)
     if (input.get("store") ?? .Null).as_bool() is .Some(store) { options.provider_options = .OpenAI(store) }
     if fixture_flag(input,"retry") { options.max_retries = 1; options.stream_retries = .Some(1) }
     options.tools = [move tool]
+    hosted_fixture(mut options,input)
     if input.get_view("output") is .Some(spec) { options.output = .Some(output_fixture(spec) catch { _ => fail .InvalidInput("output") }) }
     let config = genai.AgentOptions { options, recover_invalid_tools:true, max_steps:(input.get("limit") ?? .Null).as_u64() ?? 20 }
     let decision = (input.get("decision") ?? .Null).as_str() ?? ""

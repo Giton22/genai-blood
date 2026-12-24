@@ -65,17 +65,19 @@ priv fn Stream.response_provider_start(mut stream: Stream, call: ToolCall) {
     part.push("id", .Str(call.id.clone()))
     part.push("toolName", .Str(call.name.clone()))
     part.push("providerExecuted", .Bool(true))
-    let dynamic = false
+    let dynamic: Option<bool> = .Some(call.dynamic)
     let title: Option<str> = .None
     let metadata = std.json.Value.Null
     for tool in stream.input_tools {
         if tool.name != call.name { continue }
-        dynamic = tool.dynamic
+        // UI chunks mention only declared tools that are dynamic.
+        dynamic = if stream.agent_start.is_some() { .Some(call.dynamic || tool.dynamic) }
+            else if tool.dynamic { .Some(true) } else { .None }
         title = tool.title.clone()
         metadata = tool.metadata.clone()
         break
     }
-    part.push("dynamic", .Bool(dynamic))
+    if dynamic is .Some(flag) { part.push("dynamic", .Bool(flag)) }
     if title is .Some(value) { part.push("title", .Str(value)) }
     if !metadata.is_null() { part.push("toolMetadata", metadata) }
     emit_provider_part(mut stream, part.finish())
@@ -113,8 +115,8 @@ priv fn Stream.code_added(mut stream: Stream, index: u64, item: std.json.Value) 
         stream.code_calls.push(ResponsesCodeCall { index, id: id.clone(), container_id: container.clone() })
     }
     stream.pending.push(PendingCall { index,
-        call: ToolCall { id: id.clone(), name: "code_interpreter", arguments: "{}", provider_executed: true } })
-    let call = ToolCall { id: id.clone(), name: "code_interpreter", arguments: "{}", provider_executed: true }
+        call: ToolCall { id: id.clone(), name: own_tool_name(stream.names, "code_interpreter"), arguments: "{}", provider_executed: true } })
+    let call = ToolCall { id: id.clone(), name: own_tool_name(stream.names, "code_interpreter"), arguments: "{}", provider_executed: true }
     stream.response_provider_start(call)
     let part = std.json.object()
     part.push("type", .Str("tool-input-delta"))
@@ -144,7 +146,7 @@ priv fn Stream.code_done(mut stream: Stream, index: u64, item: std.json.Value) {
     end.push("id", .Str(id.clone()))
     end.push("delta", .Str("\"}"))
     emit_provider_part(mut stream, end.finish())
-    let call = ToolCall { id, name: "code_interpreter",
+    let call = ToolCall { id, name: own_tool_name(stream.names, "code_interpreter"),
         arguments: responses_code_stream_input(json_text(item, "code"), container),
         provider_executed: true }
     stream.result.calls.push(call)
@@ -155,7 +157,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
     let value = responses_cursor_value(item)?
     let kind = json_text(value, "type")
     if kind == "code_interpreter_call" {
-        let result = responses_code_result(value, stream.result.calls.len())
+        let result = named_result(stream.names, responses_code_result(value, stream.result.calls.len()))
         let call: Option<ToolCall> = .None
         for existing in stream.result.calls {
             if existing.id == result.id { call = .Some(existing.clone()) }
@@ -172,7 +174,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
             stream.code_calls[pos].active = false
         }
     } else if kind == "image_generation_call" {
-        let result = responses_image_result(value, stream.result.calls.len())
+        let result = named_result(stream.names, responses_image_result(value, stream.result.calls.len()))
         let call: Option<ToolCall> = .None
         for existing in stream.result.calls {
             if existing.id == result.id { call = .Some(existing.clone()) }
@@ -188,9 +190,9 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
     } else if kind == "computer_call" {
         let call_id = value.get("call_id") ?? .Null
         if call_id.is_null() {
-            let call = responses_computer_use_call(value)
+            let call = named_call(stream.names, responses_computer_use_call(value))
             stream.result.calls.push(call)
-            let result = responses_computer_use_result(value, stream.result.calls.len())
+            let result = named_result(stream.names, responses_computer_use_result(value, stream.result.calls.len()))
             let part = responses_computer_use_result_part(result)
             stream.emitted = true
             if stream.agent_start.is_some() && !stream.replayable { record_output(mut stream.timing) }
@@ -210,7 +212,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
             delta.push("delta", .Str(input.clone()))
             emit_provider_part(mut stream, delta.finish())
             stream.result.calls.push(ToolCall { id: json_text(value, "call_id"),
-                name: "computer", arguments: input,
+                name: own_tool_name(stream.names, "computer"), arguments: input,
                 provider_metadata: responses_computer_client_call(value).provider_metadata })
             stream.input_closed = true
         }
@@ -233,7 +235,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
             after_calls: stream.result.calls.len(), approval_id: approval_id.clone(), call_id: call_id.clone() })
         stream.approval_call_ids.insert(approval_id, call_id)
     } else if kind == "web_search_call" {
-        let result = responses_web_result(value, stream.result.calls.len())
+        let result = named_result(stream.names, responses_web_result(value, stream.result.calls.len()))
         let call: Option<ToolCall> = .None
         for existing in stream.result.calls {
             if existing.id == result.id { call = .Some(existing.clone()) }
@@ -249,7 +251,7 @@ priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor,
         let found = responses_append_web_sources(value, mut stream.result.sources)
         if found { stream.has_web_search_sources = true }
     } else if kind == "file_search_call" {
-        let result = responses_file_result(value, stream.result.calls.len())
+        let result = named_result(stream.names, responses_file_result(value, stream.result.calls.len()))
         let call: Option<ToolCall> = .None
         for existing in stream.result.calls {
             if existing.id == result.id { call = .Some(existing.clone()) }
@@ -298,7 +300,7 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
             }
             if stream.sdk && item_type == "web_search_call" {
                 let value = responses_cursor_value(item)?
-                let call = responses_web_call(value)
+                let call = named_call(stream.names, responses_web_call(value))
                 let index = root.opt_u64("output_index")? ?? 0
                 stream.pending.push(PendingCall { index, call: call.clone() })
                 stream.result.calls.push(call.clone())
@@ -306,7 +308,7 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.input_closed = true
             } else if stream.sdk && item_type == "file_search_call" {
                 let value = responses_cursor_value(item)?
-                let call = responses_file_call(value)
+                let call = named_call(stream.names, responses_file_call(value))
                 let index = root.opt_u64("output_index")? ?? 0
                 stream.pending.push(PendingCall { index, call: call.clone() })
                 stream.result.calls.push(call)
@@ -318,7 +320,7 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.code_added(index, value)
             } else if stream.sdk && item_type == "image_generation_call" {
                 let value = responses_cursor_value(item)?
-                let call = ToolCall { id: json_text(value, "id"), name: "image_generation",
+                let call = ToolCall { id: json_text(value, "id"), name: own_tool_name(stream.names, "image_generation"),
                     arguments: "{}", provider_executed: true, input_streamed: false }
                 let index = root.opt_u64("output_index")? ?? 0
                 stream.pending.push(PendingCall { index, call: call.clone() })
@@ -331,11 +333,11 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 let tool_call_id = if call_id.is_null() { json_text(value, "id") } else { json_text(value, "call_id") }
                 let index = root.opt_u64("output_index")? ?? 0
                 stream.pending.push(PendingCall { index,
-                    call: ToolCall { id: tool_call_id.clone(), name: "computer", arguments: "" } })
+                    call: ToolCall { id: tool_call_id.clone(), name: own_tool_name(stream.names, "computer"), arguments: "" } })
                 let part = v4_boundary("tool-input-start", tool_call_id)
-                part = with_field(part, "toolName", .Str("computer"))
+                part = with_field(part, "toolName", .Str(own_tool_name(stream.names, "computer")))
                 part = with_field(part, "dynamic", .Bool(false))
-                decorate_input_start(mut part, stream.input_tools, "computer")
+                decorate_input_start(mut part, stream.input_tools, own_tool_name(stream.names, "computer"))
                 emit_provider_part(mut stream, part)
             }
             if item_type == "message" {
@@ -447,7 +449,7 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 let item_id = root.field("item_id")?.as_str()?
                 let b64 = root.field("partial_image_b64")?.as_str()?
                 let result = ProviderResult { after_calls: 0, id: item_id.clone(),
-                    name: "image_generation", is_error: false,
+                    name: own_tool_name(stream.names, "image_generation"), is_error: false,
                     value: responses_image_value(.Str(b64)) }
                 let call: Option<ToolCall> = .None
                 for existing in stream.result.calls {
@@ -599,17 +601,30 @@ priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block
     let after = closed_calls(stream)
     let call = pending_call_by_id(stream, json_text(value, "tool_use_id"))
     let output: Option<ProviderResult> = .None
+    let renamed = false
     match block_type {
-        "web_search_tool_result" => output = .Some(anthropic_web_search_result(value, after)),
+        "web_search_tool_result" => {
+            output = .Some(anthropic_web_search_result(value, after))
+            renamed = true
+        },
         "web_fetch_tool_result" => {
             if anthropic_web_fetch_document(value) is .Some(document) { stream.anthropic_documents.push(document) }
             output = anthropic_web_fetch_result(value, after)
+            renamed = true
         },
-        "code_execution_tool_result" => output = anthropic_code_execution_result(value, after),
-        "bash_code_execution_tool_result" | "text_editor_code_execution_tool_result" =>
-            output = anthropic_code_shell_result(value, after),
-        "tool_search_tool_result" => output = .Some(anthropic_tool_search_result(value, call, after)),
-        "advisor_tool_result" => output = .Some(anthropic_advisor_result(value, after)),
+        "code_execution_tool_result" => {
+            output = anthropic_code_execution_result(value, after)
+            renamed = true
+        },
+        "bash_code_execution_tool_result" | "text_editor_code_execution_tool_result" => {
+            output = anthropic_code_shell_result(value, after)
+            renamed = true
+        },
+        "tool_search_tool_result" => output = .Some(anthropic_tool_search_result(value, call, after, stream.names)),
+        "advisor_tool_result" => {
+            output = .Some(anthropic_advisor_result(value, after))
+            renamed = true
+        },
         "mcp_tool_result" => {
             output = anthropic_mcp_result(value, call, after)
             if output.is_none() { fail .InvalidResponse }
@@ -617,6 +632,7 @@ priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block
         _ => {},
     }
     let .Some(result) = output else { return }
+    if renamed { result = named_result(stream.names, result) }
     emit_provider_part(mut stream, anthropic_provider_stream_part(shown_result(stream, result), call))
     stream.result.provider_results.push(result)
     if block_type != "web_search_tool_result" { return }
@@ -694,11 +710,11 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             let index = root.field("index")?.as_u64()?
             let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
             if anthropic_start_server_call(value) is .Some(start) {
-                let call = start.call.clone()
+                let call = named_call(stream.names, start.call)
                 let initial = call.arguments.clone()
-                stream.pending.push(PendingCall { index, call, first_delta: initial.is_empty(),
+                stream.pending.push(PendingCall { index, call: call.clone(), first_delta: initial.is_empty(),
                     provider_tool_input_type: start.input_type })
-                stream.response_provider_start(start.call)
+                stream.response_provider_start(call)
             }
         }
         if stream.sdk && block_type == "mcp_tool_use" {
@@ -804,7 +820,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     stream.saw_output = true
                     if entry.call.arguments.is_empty() { entry.call.arguments = "{}" }
                     if entry.call.provider_executed && stream.format == .Anthropic {
-                        if entry.call.name == "code_execution" {
+                        if wire_tool_name(stream.names, entry.call.name) == "code_execution" {
                             let decoded: Option<std.json.Value> = try std.json.Value.parse(entry.call.arguments)
                             let parsed = decoded ?? .Null
                             if parsed.is_object() && parsed.get_view("code").is_some() &&

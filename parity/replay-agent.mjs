@@ -1,5 +1,6 @@
+import {hostedTools,hostedReply} from './hosted.mjs';
 import assert from 'node:assert/strict';
-import {ToolLoopAgent, streamText, tool, jsonSchema} from 'ai';
+import {stepCountIs,ToolLoopAgent, streamText, tool, jsonSchema} from 'ai';
 import {z} from 'zod';
 import {betaHeader,fixtureModel,ids} from './provider-http.mjs';
 import {completionGate} from './agent-resume.mjs';
@@ -16,19 +17,22 @@ export async function run(input) {
         body.input?.some?.(i=>i.type==='function_call_output') || body.contents?.some(m=>m.parts.some(p=>p.functionResponse))?'second':'first';
       for (const ms of delays.splice(0)) trace.push(['wait',ms]);
       trace.push(['post',{url,body,...betaHeader(input,init)}]);
-      const row = input[step].attempts[counters[step]++];
+      const row = input.hosted?hostedReply(input,counters):input[step].attempts[counters[step]++];
       assert.ok(row,'extra attempt in '+step);
       return new Response(row.body,row);
     },input.compatible);
     const wait=completionGate(input.releaseAfter);
-    const agent = new ToolLoopAgent({model,output:input.output?outputFixture(input.output):undefined,toolCallConcurrency:wait?2:undefined,streamRetries:input.noReplay?undefined:1,onError(){},
+    const inputs={
+      onInputStart:({toolCallId})=>{if(!wait)trace.push(['input-start',toolCallId])},
+      onInputDelta:({toolCallId,inputTextDelta})=>{if(!wait)trace.push(['input-delta',[toolCallId,inputTextDelta]])},
+      onInputAvailable:({toolCallId,input})=>{if(!wait)trace.push(['input-available',[toolCallId,input]])},
+    };
+    const agent = new ToolLoopAgent({model,output:input.output?outputFixture(input.output):undefined,toolCallConcurrency:wait?2:undefined,streamRetries:input.noReplay?undefined:1,onError(){},stopWhen:stepCountIs(input.limit??20),
       providerOptions:input.providerOptions??(input.store!=null?{openai:{store:input.store}}:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}}),
       tools:{lookup:tool({strict:input.strict,inputSchema:input.wide?jsonSchema({$schema:'http://json-schema.org/draft-07/schema#',
           type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:true}):z.object({city:z.string()}),
         providerOptions:input.eager==null?undefined:{anthropic:{eagerInputStreaming:input.eager}},
-        onInputStart:({toolCallId})=>{if(!wait)trace.push(['input-start',toolCallId])},
-        onInputDelta:({toolCallId,inputTextDelta})=>{if(!wait)trace.push(['input-delta',[toolCallId,inputTextDelta]])},
-        onInputAvailable:({toolCallId,input})=>{if(!wait)trace.push(['input-available',[toolCallId,input]])},
+        ...inputs,
         execute:async ({city},{toolCallId})=>{
         assert.equal(city,'Rome');
         if(wait) {
@@ -38,10 +42,16 @@ export async function run(input) {
         }
         trace.push(['execute',toolCallId]);
         return {weather:'sunny'};
-      }})},
+      }}),...hostedTools(input,inputs)},
     });
     if(input.buffered) {
-      const result=await agent.generate({prompt:input.prompt??'Hi'});
+      let result;
+      try { result=await agent.generate({prompt:input.prompt??'Hi'}); }
+      catch(error) {
+        if(!/^Tool call \S+ not found\.$/.test(error.message))throw error;
+        trace.push(['failed','missing call']);
+        return trace;
+      }
       for(const step of result.steps) {
         recordStep(trace,step,input);
         for(const call of step.toolCalls) trace.push(['call',call]);

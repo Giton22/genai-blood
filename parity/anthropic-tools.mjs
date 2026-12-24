@@ -669,6 +669,64 @@ export async function testAnthropicTools(compare){
   await check(compare,'anthropic',rows,events(frames([{type:'text',text:'ok'}])));
 }
 
+/** Answers and history with declared provider tools, under Claude's names and under others. */
+export async function testHostedNames(compare){
+  const tool=(kind,args={})=>({id:'anthropic.'+kind,args});
+  const sets=[{web_search:tool('web_search_20250305'),web_fetch:tool('web_fetch_20250910'),code_execution:tool('code_execution_20250825'),
+      tool_search_tool_regex:tool('tool_search_regex_20251119'),advisor:tool('advisor_20260301',{model:'claude-opus-4-6'})},
+    {finder:tool('web_search_20260209'),reader:tool('web_fetch_20260209')},
+    {finder:tool('web_search_20250305'),runner:tool('code_execution_20250522'),lister:tool('tool_search_bm25_20251119'),helper:tool('advisor_20260301',{model:'claude-opus-4-6'})}];
+  const second=events(frames([{type:'text',text:'ok'}]));
+  for(const hosted of sets)await check(compare,'anthropic',rows.map(row=>({...row,extra:{...row.extra,hosted,limit:4}})),second);
+}
+
+/** Server results that arrive in a later response than their calls. */
+export async function testLateResults(compare){
+  const tool=(kind,args={})=>({id:'anthropic.'+kind,args});
+  const sets=[{web_search:tool('web_search_20250305'),web_fetch:tool('web_fetch_20250910'),code_execution:tool('code_execution_20250825'),
+      tool_search_tool_bm25:tool('tool_search_bm25_20251119'),advisor:tool('advisor_20260301',{model:'claude-opus-4-6'})},
+    {finder:tool('web_search_20260318'),reader:tool('web_fetch_20260318'),runner:tool('code_execution_20260120'),
+      lister:tool('tool_search_bm25_20251119'),helper:tool('advisor_20260301',{model:'claude-opus-4-6'})},
+    {finder:tool('web_search_20260209'),old:tool('code_execution_20250522')},{one:tool('web_search_20250305'),two:tool('web_search_20260209')}];
+  const text={type:'text',text:'ok'},local=(over={})=>({type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'},...over});
+  const caller={caller:{type:'code_execution_20250825',tool_id:'ce_1'}};
+  const search=searchResult([webResult()]),code=codeResult(codeOut());
+  const fetchCall={type:'server_tool_use',id:'wf_9',name:'web_fetch',input:{url:'https://example.test/page'}};
+  const fetched={type:'web_fetch_tool_result',tool_use_id:'wf_9',content:{type:'web_fetch_tool_result_error',error_code:'unavailable'}};
+  const advise={type:'server_tool_use',id:'ad_9',name:'advisor',input:{}};
+  const advice={type:'advisor_tool_result',tool_use_id:'ad_9',content:{type:'advisor_result',text:'Go'}};
+  const find={type:'server_tool_use',id:'ts_9',name:'tool_search_tool_bm25',input:{query:'weather'}};
+  const found={type:'tool_search_tool_result',tool_use_id:'ts_9',content:{type:'tool_search_tool_search_result',tool_references:[{type:'tool_reference',tool_name:'lookup'}]}};
+  const mcp={type:'mcp_tool_use',id:'mc_9',name:'echo',server_name:'s',input:{}};
+  // [first content, stop reason, later contents]
+  const rows=[[[webCall()],'pause_turn',[search,text]],[[webCall()],'end_turn',[search],[text]],[[webCall()],'max_tokens',[search,text]],
+    [[webCall()],'refusal',[search,text]],[[text,webCall(),text],'pause_turn',[text],[search,text]],[[webCall()],'pause_turn',[text],[text],[text],[text]],
+    [[codeCall(),local(caller)],'tool_use',[code,text]],[[codeCall(),local(caller)],'tool_use',[local({id:'b',...caller})],[code,text]],
+    [[local(),codeCall()],'tool_use',[text]],[[codeCall(),local(caller)],'max_tokens',[code,text]],
+    [[codeCall(),webCall(caller)],'pause_turn',[search],[code,text]],[[codeCall(),webCall(caller)],'pause_turn',[code,text],[search,text]],
+    [[webCall(),fetchCall],'pause_turn',[search],[fetched,text]],[[webCall(),fetchCall],'pause_turn',[fetched,search,text]],
+    [[webCall(),search,fetchCall],'pause_turn',[fetched,text]],[[advise],'pause_turn',[advice,text]],[[find],'pause_turn',[found,text]],
+    [[find,local()],'tool_use',[found,text]],[[bashCall()],'pause_turn',[bashResult(bashOut()),text]],
+    [[webCall({input:{wrong:1}})],'pause_turn',[search,text]],[[webCall()],'pause_turn',[webCall({id:'ws_9'})],[search,text]],
+    [[mcp],'end_turn',[text]],[[mcp,webCall()],'end_turn',[search,text]]];
+  const loose=[[[search,text],'end_turn',[text]],[[code,text],'end_turn',[text]],[[found,text],'end_turn',[text]],[[fetched,text],'end_turn',[text]],
+    [[advice],'end_turn',[text]],[[local(),search],'tool_use',[text]]];
+  const full=[],ui=[],betas=true;
+  for(const hosted of sets)for(const [first,stop,...later] of [...rows,...loose]){
+    const base={provider:'anthropic',id:model,inspectSources:true,inspectContent:true,inspectCitations:true,hosted,limit:4};
+    const buffered={first:{attempts:[body(first,{stop})],betas},second:{attempts:later.map(content=>body(content)),betas}};
+    const stream={first:{attempts:[events(frames(first,{stop}))],betas},second:{attempts:later.map(content=>events(frames(content))),betas}};
+    full.push({...base,buffered:true,include:{responseBody:false},...buffered});
+    ui.push({...base,buffered:true,noReplay:true,...buffered});
+    for(const retry of [false,true]){
+      full.push({...base,retry,include:{rawChunks:retry},...stream});
+      ui.push({...base,noReplay:!retry,sendSources:retry,...stream});
+    }
+  }
+  for(let i=0;i<full.length;i+=30)await compare('agent-parts',full.slice(i,i+30),capture,t=>project(normalize(t)));
+  for(let i=0;i<ui.length;i+=30)await compare('replay-agent',ui.slice(i,i+30),run,t=>projectUI(normalize(t)));
+}
+
 export async function testAnswerTool(compare){
   const schema={type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:false};
   const extra={id:'claude-3-haiku-20240307',output:{kind:'object',schema}};

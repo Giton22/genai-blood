@@ -123,7 +123,7 @@ priv fn responses_search_input(item: std.json.Value, streamed: bool, call_id: st
 
 /// Read a finished call. The second value is false for shell calls, which do
 /// not change the finish reason.
-priv fn responses_item_call(item: std.json.Value, streamed: bool) -> Option<(ToolCall, bool)> {
+priv fn responses_item_call(item: std.json.Value, streamed: bool, names: HostedNames) -> Option<(ToolCall, bool)> {
     let id = json_text(item, "call_id")
     let hosted = json_text(item, "execution") == "server"
     let counts = true
@@ -146,6 +146,7 @@ priv fn responses_item_call(item: std.json.Value, streamed: bool) -> Option<(Too
         },
         "shell_call" => {
             counts = false
+            hosted = names.hosted_shell
             ("shell", responses_shell_input(item))
         },
         "apply_patch_call" => ("apply_patch", responses_patch_input(item)),
@@ -161,13 +162,13 @@ priv fn responses_item_call(item: std.json.Value, streamed: bool) -> Option<(Too
         },
         _ => return .None,
     }
-    .Some((ToolCall { id, name, arguments: input.encode(), provider_executed: hosted,
+    .Some((ToolCall { id, name: own_tool_name(names, name), arguments: input.encode(), provider_executed: hosted,
         input_streamed: false, provider_metadata: metadata }, counts))
 }
 
 /// Read a finished result. Searches without a call ID answer the oldest
 /// hosted search that is still waiting.
-priv fn responses_item_result(item: std.json.Value, after_calls: u64, mut searches: Vec<str>) -> Option<ProviderResult> {
+priv fn responses_item_result(item: std.json.Value, after_calls: u64, mut searches: Vec<str>, names: HostedNames) -> Option<ProviderResult> {
     let id = json_text(item, "call_id")
     let metadata = responses_item_metadata(item)
     let (name, value) = match json_text(item, "type") {
@@ -185,7 +186,7 @@ priv fn responses_item_result(item: std.json.Value, after_calls: u64, mut search
         "video_metadata_call_output" | "video_read_call_output" => ("video_read", responses_video_output(item)),
         _ => return .None,
     }
-    .Some(ProviderResult { after_calls, id, name, provider_metadata: metadata, value })
+    .Some(ProviderResult { after_calls, id, name: own_tool_name(names, name), provider_metadata: metadata, value })
 }
 
 priv fn responses_compaction(item: std.json.Value, after_calls: u64) -> ResponseText {
@@ -203,9 +204,9 @@ priv fn responses_hosted_reference(metadata: std.json.Value) -> Option<std.json.
     .Some(compatible_block("item_reference", "id", id))
 }
 
-priv fn responses_hosted_call(call: ToolCall, stored: bool) -> Option<std.json.Value> {
+priv fn responses_hosted_call(call: ToolCall, stored: bool, wire: str) -> Option<std.json.Value> {
     let reference = responses_hosted_reference(call.provider_metadata)
-    if stored || call.name != "programmatic_tool_calling" { return if stored { reference } else { .None } }
+    if stored || wire != "programmatic_tool_calling" { return if stored { reference } else { .None } }
     let item = with_field(.Null, "type", .Str("program"))
     let saved: std.json.Value = if reference is .Some(value) { value.get("id") ?? .Null } else { .Str(call.id.clone()) }
     item = with_field(with_field(item, "id", saved), "call_id", .Str(call.id.clone()))
@@ -271,7 +272,7 @@ priv fn response_item_added(mut stream: Stream, item: std.json.Value, index: u64
             }
         },
         "apply_patch_call" => {
-            response_item_start(mut stream, index, ToolCall { id: id.clone(), name: "apply_patch", arguments: "" })
+            response_item_start(mut stream, index, ToolCall { id: id.clone(), name: own_tool_name(stream.names, "apply_patch"), arguments: "" })
             let operation = item.get("operation") ?? .Null
             let kind = json_text(operation, "type")
             if kind == "delete_file" {
@@ -286,7 +287,7 @@ priv fn response_item_added(mut stream: Stream, item: std.json.Value, index: u64
         "tool_search_call" => {
             stream.searches.push(index)
             if json_text(item, "execution") != "server" { return false }
-            response_item_start(mut stream, index, ToolCall { id: json_text(item, "id"), name: "tool_search",
+            response_item_start(mut stream, index, ToolCall { id: json_text(item, "id"), name: own_tool_name(stream.names, "tool_search"),
                 arguments: "", provider_executed: true })
         },
         "mcp_call" | "mcp_list_tools" | "mcp_approval_request" | "tool_search_output" | "program" | "program_output" |
@@ -322,7 +323,7 @@ priv fn response_item_done(mut stream: Stream, item: std.json.Value, index: u64)
         queue_part(mut stream, .Custom(responses_compaction(item, stream.result.calls.len())))
         return
     }
-    if responses_item_result(item, stream.result.calls.len(), mut stream.hosted_searches) is .Some(result) {
+    if responses_item_result(item, stream.result.calls.len(), mut stream.hosted_searches, stream.names) is .Some(result) {
         let call = pending_call_by_id(stream, result.id)
         let known = call.is_some()
         stream.emitted = true
@@ -330,7 +331,7 @@ priv fn response_item_done(mut stream: Stream, item: std.json.Value, index: u64)
         stream.result.provider_results.push(result)
         return
     }
-    let .Some((call, counts)) = responses_item_call(item, true) else { return }
+    let .Some((call, counts)) = responses_item_call(item, true, stream.names) else { return }
     match kind {
         "custom_tool_call" => {
             call.input_streamed = true

@@ -1,3 +1,4 @@
+import {hostedTools,hostedReply} from './hosted.mjs';
 import {withFrameClock} from './response-grace.mjs';
 import assert from 'node:assert/strict';
 import {NoObjectGeneratedError,ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
@@ -49,10 +50,11 @@ async function run(input,delays,source){
   const trace=['parts'];
   const wait=completionGate(input.releaseAfter);
   let index=0;
+  const counters={};
   const model=fixtureModel(input.provider,input.id,async(url,init)=>{
     for(const ms of delays.splice(0))trace.push(['wait',ms]);
     trace.push(['post',{url:String(url),body:JSON.parse(init.body),...betaHeader(input,init)}]);
-    const row=[...input.first.attempts,...input.second.attempts][index++];
+    const row=input.hosted?hostedReply(input,counters):[...input.first.attempts,...input.second.attempts][index++];
     assert.ok(row);
     return new Response(row.frames?source(row.frames,trace):row.body,row);
   });
@@ -77,12 +79,13 @@ async function run(input,delays,source){
         if(toolCallId==='failed')throw 'work failed';
         return toolCallId;
       }),
-    })}});
+    }),...hostedTools(input)}});
   if(input.buffered){
     let result;
     try {result=await agent.generate({prompt:input.prompt??'Hi'})}
     catch(error) {
       // An answer that does not parse ends the run after its last request.
+      if(/^Tool call \S+ not found\.$/.test(error.message))return [...trace,['failed','missing call']];
       if(!input.output||!NoObjectGeneratedError.isInstance(error))throw error;
       return [...trace,['failed','invalid output']];
     }

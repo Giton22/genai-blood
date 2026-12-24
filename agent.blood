@@ -259,6 +259,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
     let session = ToolSession.new()
     let text_ids: Set<str> = Set.new()
     let loaded: Set<str> = Set.new()
+    let waiting: Set<str> = Set.new()
     let run = AgentRun { history: history.clone() }
     let context = initial_context(config)
     for i in 0..config.max_steps {
@@ -302,6 +303,9 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         run.output_tokens = totals.output_tokens
         Middleware.observe(info)
         check_cancel()?
+        if options.sdk_defaults && AgentDriver.operation() == "generateText" {
+            check_result_calls(config.options.tools, step.calls, step.provider_results)?
+        }
         let batch = agent_batch(mut session, tools.authorized, step.calls, run.history, config.approvals,
             config.recover_invalid_tools, if options.sdk_tool_choice { .Auto } else { options.tool_choice.clone() },
             AgentDriver.operation() == "streamText", step.following_previews, context, previews.bindings)?
@@ -338,6 +342,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         }
         let completed = StepDelivery {}
         let dispatch = !refused && (!local_calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty())
+        note_late_calls(mut waiting, tools.authorized, calls, step.provider_results)
         step.tool_outputs = responses_provider_parts(step.provider_results, calls)?
         if dispatch {
             bind_execution_contexts(mut batch.execute, tools.authorized, context)?
@@ -388,7 +393,8 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         finish_step_performance(mut step,completed,step_start)
         AgentDriver.finish_tools(completed, step, model)?
         // An interrupted response ends the run even when its calls have answers.
-        let ended = refused && (!answered || (step.interrupted && step.stream_error.is_none()))
+        let waits = local_calls.is_empty() && waiting.len() > 0
+        let ended = refused && ((!answered && !waits) || (step.interrupted && step.stream_error.is_none()))
         run.steps.push(move step)
         if ended { return run }
         if !run.pending.is_empty() {
@@ -396,7 +402,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             return run
         }
         Middleware.steer(info, mut steering)
-        if local_calls.is_empty() && completed.late.is_empty() && !steering_advance(mut steering, info.finish) { return run }
+        if local_calls.is_empty() && waiting.len() == 0 && completed.late.is_empty() && !steering_advance(mut steering, info.finish) { return run }
         if Middleware.stop(info) {
             run.stop = .Tool
             return run

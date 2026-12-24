@@ -330,10 +330,10 @@ function normalize(trace){
   return trace;
 }
 
-async function check(compare,provider,rows,second){
+async function check(compare,provider,rows,second,extra={}){
   const full=[],ui=[];
   const base={provider,id:ids[provider],inspectSources:true,inspectContent:true,
-    inspectCitations:provider==='responses'};
+    inspectCitations:provider==='responses',...extra};
   const okBuffered=response([text('ok')]);
   for(const {buffered:reply,streams} of rows){
     for(const responseBody of [true,false]){
@@ -398,8 +398,6 @@ const videoReadOutput=(fields={})=>item({type:'video_read_call_output',id:'vro_1
 
 function itemRows(){
   const rows=[],add=(...blocks)=>rows.push(row(blocks));
-  // The SDK throws a plain Error for a reply with a result but no call.
-  const orphan=block=>rows.push({...row([block]),buffered:response([text('ok')])});
   add(custom());
   add(custom({async:true}),call('a'));
   add(text('before'),custom({name:'lookup'},[]),text('after'));
@@ -414,7 +412,7 @@ function itemRows(){
   add(localShell({timeout_ms:5,user:'me',working_directory:'/tmp',env:{A:'1'}}),call('a'));
   add(shell());
   add(shell({timeout_ms:null,max_output_length:9}),shellOutput({max_output_length:9}),text('after'));
-  orphan(shellOutput());
+  add(shellOutput());
   add(shell({timeout_ms:7}),call('a'));
   add(search());
   add(search(),searchOutput(),text('after'));
@@ -422,10 +420,10 @@ function itemRows(){
   add(search({call_id:'k1'}),searchOutput({call_id:'k1'}));
   add(search({execution:'client',call_id:'k2',arguments:{query:'q'}}));
   add(search({execution:'client',call_id:null,arguments:null}),call('a'));
-  orphan(searchOutput());
+  add(searchOutput());
   add(program(),programOutput(),text('after'));
   add(program(),call('a'));
-  orphan(programOutput({status:'incomplete'}));
+  add(programOutput({status:'incomplete'}));
   add(compaction());
   add(text('before'),compaction(),text('after'));
   add(compaction(),call('a'));
@@ -447,6 +445,37 @@ function itemRows(){
     rows.push({buffered:response(blocks),streams});
   }
   return rows;
+}
+
+/** The same items with declared provider tools, under OpenAI's names and under others. */
+export async function testHostedItems(compare){
+  const tool=(kind,args={})=>({id:'openai.'+kind,args});
+  const sets=[{web_search:tool('web_search'),file_search:tool('file_search',{vectorStoreIds:['v']}),code_interpreter:tool('code_interpreter'),image_generation:tool('image_generation')},
+    {finder:tool('web_search'),files:tool('file_search',{vectorStoreIds:['v']}),runner:tool('code_interpreter'),painter:tool('image_generation'),remote:tool('mcp',{serverLabel:'s',serverUrl:'https://a.com'})}];
+  const second=events(frames([text('ok')]));
+  for(const hosted of sets)for(const rows of [searchRows(),itemRows()])
+    await check(compare,'responses',rows,second,{hosted,limit:4});
+}
+
+/** Program results can arrive in a later response than their call. */
+export async function testLatePrograms(compare){
+  const tool=(kind,args={})=>({id:'openai.'+kind,args});
+  const sets=[{programmatic_tool_calling:tool('programmatic_tool_calling')},{coder:tool('programmatic_tool_calling'),finder:tool('web_search')},{finder:tool('web_search')}];
+  const other=program({id:'pg_2',call_id:'g2'}),answer=programOutput({id:'po_2',call_id:'g2'}),ok=text('ok');
+  const rows=[[[program()],[programOutput(),ok]],[[program()],[programOutput({status:'incomplete'})],[ok]],[[program(),call('a')],[programOutput(),ok]],
+    [[program(),call('a')],[call('b')],[programOutput(),ok]],[[program(),other],[answer],[programOutput(),ok]],[[program(),programOutput(),other],[answer,ok]],
+    [[program()],[ok],[ok],[ok],[ok]],[[program()],[web(),programOutput(),ok]],[[program()],[other],[programOutput(),answer,ok]],
+    [[programOutput(),ok],[ok]],[[web()],[programOutput(),ok]],[[shell()],[shellOutput(),ok]],[[search()],[searchOutput(),ok]]];
+  const full=[],ui=[];
+  for(const hosted of sets)for(const [first,...later] of rows)for(const store of [undefined,false]){
+    const base={provider:'responses',id:ids.responses,inspectSources:true,inspectContent:true,inspectCitations:true,hosted,limit:4,store};
+    const replies={first:{attempts:[response(first)]},second:{attempts:later.map(blocks=>response(blocks))}};
+    const stream={first:{attempts:[events(frames(first))]},second:{attempts:later.map(blocks=>events(frames(blocks)))}};
+    full.push({...base,buffered:true,include:{responseBody:false},...replies},{...base,include:{rawChunks:false},...stream});
+    ui.push({...base,buffered:true,noReplay:true,...replies},{...base,noReplay:true,sendSources:true,...stream});
+  }
+  for(let i=0;i<full.length;i+=30)await compare('agent-parts',full.slice(i,i+30),capture,t=>project(normalize(t)));
+  for(let i=0;i<ui.length;i+=30)await compare('replay-agent',ui.slice(i,i+30),run,t=>projectUI(normalize(t)));
 }
 
 export async function testItems(compare){

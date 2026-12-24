@@ -1,0 +1,71 @@
+namespace genai
+
+// Answers a search in the reply after the one that asked for it.
+priv layer LateSearch(move posts: std.sync.Atomic<u64>): Transport {
+    fn post(request: Request) -> Response {
+        let step = posts.fetch_add(1, .AcqRel)
+        let head = r#"{"id":"msg","model":"claude-sonnet-4-5","type":"message","role":"assistant","usage":{"input_tokens":3,"output_tokens":1},"content":["#
+        let call = r#"{"type":"server_tool_use","id":"s1","name":"web_search","input":{"query":"blood","extra":1}}"#
+        let found = r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":[{"type":"web_search_result","url":"https://example.test/a","title":"A","encrypted_content":"e","page_age":null}]}"#
+        if step == 0 { return Response { status: 200, body: "$head$call],\"stop_reason\":\"pause_turn\"}" } }
+        // Earlier replies are one assistant message with the provider's name.
+        let body = std.json.Value.parse(request.body) ?? .Null
+        let turns = body.get("messages") ?? .Null
+        assert turns.len() == 2
+        let blocks = (turns.at(1) ?? .Null).get("content") ?? .Null
+        assert blocks.len() == step
+        assert json_text(blocks.at(0) ?? .Null, "name") == "web_search"
+        assert ((blocks.at(0) ?? .Null).get("input") ?? .Null).encode() == r#"{"query":"blood"}"#
+        if step == 1 { return Response { status: 200, body: "$head$found],\"stop_reason\":\"pause_turn\"}" } }
+        assert json_text(blocks.at(1) ?? .Null, "type") == "web_search_tool_result"
+        Response { status: 200, body: "$head{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\"}" }
+    }
+}
+
+priv fn late_run(name: str, id: str) -> AgentRun needs { std.tasks.Tasks } fails { Error } {
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" }
+    let options = Options.sdk()
+    options.tools = [provider_tool(id, name, .Null)]
+    provide { LateSearch(std.sync.Atomic.new<u64>(0)), Lookup, DefaultMiddleware } {
+        run_agent(model, [Message { role: .User, text: "Hi" }], AgentOptions { options, recover_invalid_tools: true, max_steps: 4 })?
+    }
+}
+
+test "a run waits for a late provider result under the host's tool name" {
+    provide { std.tasks.PoolTasks } {
+        let run = late_run("finder", "anthropic.web_search_20250305")?
+        // The search answered in step two, so nothing keeps the run going.
+        assert run.steps.len() == 2
+        assert run.steps[0].calls[0].name == "finder" && run.steps[0].calls[0].arguments == r#"{"query":"blood"}"#
+        assert run.steps[1].provider_results[0].name == "finder"
+        let output = run.steps[1].tool_outputs[0]
+        assert json_text(output, "toolName") == "finder" && output.get_view("input").is_none()
+    }
+}
+
+test "a result without its call fails unless the tool can answer late" {
+    let result = ProviderResult { id: "x", name: "finder" }
+    let late = provider_tool("anthropic.web_search_20250305", "finder", .Null)
+    check_result_calls([late.clone()], [], [result.clone()])?
+    assert (try check_result_calls([], [], [result.clone()])).err() == .Some(Error.InvalidResponse)
+    let prompt = provider_tool("anthropic.code_execution_20250522", "finder", .Null)
+    assert (try check_result_calls([prompt.clone()], [], [result.clone()])).err() == .Some(Error.InvalidResponse)
+    check_result_calls([prompt], [ToolCall { id: "x", name: "finder", arguments: "{}" }], [result])?
+}
+
+test "the last declared tool of a kind gives its name to calls" {
+    let names = HostedNames {}
+    add_tool_name(mut names, "web_search", "first")
+    add_tool_name(mut names, "web_search", "second")
+    assert own_tool_name(names, "web_search") == "second"
+    assert wire_tool_name(names, "first") == "web_search" && wire_tool_name(names, "second") == "web_search"
+    assert own_tool_name(names, "other") == "other" && wire_tool_name(names, "other") == "other"
+}
+
+test "programmatic calls answer late and have no input callbacks" {
+    let tools: Vec<Tool> = [provider_tool("openai.programmatic_tool_calling", "coder", .Null),
+        provider_tool("openai.web_search", "finder", .Null), lookup_tool()]
+    assert answers_late(tools, "coder") && !answers_late(tools, "finder") && !answers_late(tools, "lookup")
+    assert !hears_inputs(tools, "coder") && hears_inputs(tools, "finder") && hears_inputs(tools, "lookup")
+    assert !hears_inputs(tools, "missing")
+}
