@@ -1,0 +1,136 @@
+namespace genai
+
+@derive(Copy, Eq)
+pub enum MediaOperation { Speech, Transcription, Translation }
+
+pub struct MediaStreamError {
+    pub name: str,
+    pub message: str,
+    pub cause: Option<std.json.Value> = .None,
+    pub response: std.json.Value,
+}
+
+/// Consume provider V4 parts one at a time. The transport supplies the initial
+/// model ID, timestamp and optional response headers when opening the stream.
+pub struct MediaStream {
+    priv operation: MediaOperation,
+    priv response: std.json.Value,
+    priv warnings: Option<std.json.Value> = .None,
+    priv cause: Option<std.json.Value> = .None,
+    priv completion: Option<std.json.Value> = .None,
+    priv audio: bool = false,
+    priv closed: bool = false,
+}
+
+pub fn MediaStream.new(operation: MediaOperation, response: std.json.Value) -> MediaStream {
+    let base = project_fields(response, ["timestamp","modelId","headers"])
+    if operation == .Speech { copy_json_field(mut base, response, "body") }
+    MediaStream { operation, response: base }
+}
+
+priv fn MediaStream.failure(s: MediaStream, name: str, message: str) -> MediaStreamError {
+    MediaStreamError { name: name.clone(), message: message.clone(), cause: s.cause.clone(), response: s.response.clone() }
+}
+
+priv fn MediaStream.missing(s: MediaStream) -> MediaStreamError {
+    match s.operation {
+        .Speech => {
+            if s.audio { return s.failure("AI_StreamProviderError", "The speech stream ended before it finished.") }
+            s.failure("AI_NoSpeechGeneratedError", "No speech audio generated.")
+        },
+        .Translation => s.failure("AI_NoTranslationGeneratedError", "No translation generated."),
+        .Transcription => s.failure("AI_NoTranscriptGeneratedError", "No transcript generated."),
+    }
+}
+
+priv fn MediaStream.complete(s: MediaStream, part: std.json.Value) -> std.json.Value fails { MediaStreamError } {
+    let fields = std.json.object()
+    let empty: Vec<std.json.Value> = []
+    fields.push("warnings", s.warnings ?? .List(empty.items))
+    fields.push("providerMetadata", part.get("providerMetadata") ?? std.json.object().finish())
+    if s.operation == .Translation {
+        fields.push("response", s.response)
+    } else {
+        let responses: Vec<std.json.Value> = [s.response.clone()]
+        fields.push("responses", .List(responses.items))
+    }
+    let summary = fields.finish()
+    if s.operation != .Speech { copy_json_field(mut summary, part, "durationInSeconds") }
+    match s.operation {
+        .Transcription => {
+            if json_text(part, "text").is_empty() { fail s.missing() }
+            for key in ["text","segments","language"] { copy_json_field(mut summary, part, key) }
+        },
+        .Translation => {
+            if !s.audio && json_text(part, "outputText").is_empty() { fail s.missing() }
+            if part.get_view("outputText") is .Some(text) { summary = with_field(summary, "translationText", text) }
+            copy_json_field(mut summary, part, "usage")
+            copy_json_field(mut summary, part, "sourceText")
+        },
+        .Speech => {
+            if !s.audio { fail s.missing() }
+            summary = with_field(summary, "usage", part.get("usage") ?? std.json.object().finish())
+        },
+    }
+    summary
+}
+
+priv fn MediaStream.audio_event(mut s: MediaStream, part: std.json.Value) -> Option<std.json.Value> fails { MediaStreamError } {
+    if s.operation == .Translation {
+        s.audio = true
+        return .Some(part.clone())
+    }
+    if s.operation != .Speech { return .None }
+    let audio = part.get("audio") ?? .Null
+    let bytes = if audio is .Str(encoded) {
+        decode_base64(encoded) catch { _ => fail s.failure("AI_InvalidStreamPartError", "Invalid base64 audio.") }
+    } else {
+        std.json.decode<Vec<u8>>(audio.encode()) catch { _ => fail s.failure("AI_InvalidStreamPartError", "Invalid audio bytes.") }
+    }
+    if bytes.is_empty() && part.get_view("providerMetadata").is_none() { return .None }
+    if !bytes.is_empty() { s.audio = true }
+    let data = bytes.map { b => std.json.Value.Number(std.json.Number { text: "$b" }) }
+    let item = project_fields(part, ["type","id","audioFormat","providerMetadata"])
+    .Some(with_field(item, "audio", .List(data.items)))
+}
+
+pub fn MediaStream.push(mut s: MediaStream, part: std.json.Value) -> Option<std.json.Value> fails { MediaStreamError } {
+    if s.closed || s.completion.is_some() { fail s.failure("AI_InvalidStreamPartError", "Stream ended.") }
+    let kind = json_text(part, "type")
+    match kind {
+        "stream-start" => { if s.warnings.is_none() { s.warnings = (try part.get("warnings")).ok() } },
+        "response-metadata" => {
+            for key in ["timestamp","modelId","headers","body"] {
+                if key == "body" && s.operation != .Speech { continue }
+                if part.get_view(key) is .Some(value) {
+                    if !value.is_null() { s.response = with_field(s.response, key, value) }
+                }
+            }
+        },
+        "error" => {
+            s.cause = (try part.get("error")).ok()
+            return .Some(part.clone())
+        },
+        "raw" => return .Some(part.clone()),
+        "audio" => return s.audio_event(part)?,
+        "transcript-delta" | "transcript-partial" | "transcript-final" => {
+            if s.operation == .Transcription { return .Some(part.clone()) }
+        },
+        "output-text-delta" | "output-text-final" | "source-transcript-delta" |
+        "source-transcript-partial" | "source-transcript-final" => {
+            if s.operation == .Translation { return .Some(part.clone()) }
+        },
+        "finish" => {
+            s.closed = true
+            s.completion = .Some(s.complete(part)?)
+        },
+        _ => fail s.failure("AI_InvalidStreamPartError", "Unsupported stream part."),
+    }
+    .None
+}
+
+pub fn MediaStream.finish(mut s: MediaStream) -> std.json.Value fails { MediaStreamError } {
+    s.closed = true
+    let .Some(summary) = s.completion else { fail s.missing() }
+    summary.clone()
+}

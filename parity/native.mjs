@@ -362,3 +362,4 @@ compare('pcm',samples.flatMap(values=>[[1,1],[2,1],[1,2],[44100,24000],[8000,441
     return [encoded,Array.from(ai.experimental_decodeRealtimeAudio(encoded)),
       Array.from(ai.experimental_resampleAudio(input,from,to))];
   });
+await (await import('./media.mjs')).testMedia(compareAsync);

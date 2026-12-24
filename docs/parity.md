@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 70 verified, 118 partial, 23 delegated and 48 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 70 verified, 126 partial, 22 delegated and 41 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -84,6 +84,7 @@ The 259 entries currently include 70 verified, 118 partial, 23 delegated and 48 
 - **Native model schemas** compare acceptance and parsed values (including stripped fields) of all five SDK schemas on 2,908 JSON messages. Scope is serialized JSON. JS object instances such as `URL` and `Uint8Array` and Zod diagnostics are outside this interface. `validate_model_messages` handles sequence rules independently.
 - **Native replay and job queues** compare array conversion, ordered reads and per-item delay requests for both simulation exports, plus four job schedules with isolated failures. Replay is a pull reader. Abort checks run between reads, and the FIFO drains on `wait_for_idle`. JavaScript promise scheduling and concurrent job submission remain open.
 - **Native realtime codecs** compare 42 numeric fixtures for Float32 to base64 PCM16 conversion, decoding and linear interpolation at positive integer rates. These functions convert caller-supplied buffers. No device or hosted session is involved.
+- **Native media stream processing** compares visible events, finish data and errors for 25 scripted V4 speech, translation and transcription streams. `MediaStream.new` takes `MediaOperation` and initial response metadata. Transport setup, bidirectional input, concurrent promise ownership and provider cancellation are still host responsibilities.
 
 ## Version matrix
 
