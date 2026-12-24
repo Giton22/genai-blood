@@ -1,0 +1,57 @@
+namespace parity
+
+priv layer VersionBackend(move result: std.json.Value): genai.Backend {
+    fn invoke(endpoint: genai.Endpoint, _operation: str, payload: str) -> str fails { genai.Error } {
+        assert endpoint.provider == "raw"
+        let request = std.json.object()
+        request.push("body", std.json.Value.parse(payload) catch { std.json.Bad { .. } => fail .InvalidResponse })
+        let out = std.json.object()
+        if result is .Object { keys, values } {
+            for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+        }
+        out.push("request", request.finish())
+        out.finish().encode()
+    }
+}
+
+priv fn version_model(input: std.json.Value) -> genai.WrappedModel fails { genai.Error } {
+    let version = registry_field(input, "version")
+    let mode = registry_field(input, "mode")
+    let endpoint = genai.Endpoint { provider: "raw", model: "actual", specification_version: version.clone() }
+    let hooks: Vec<genai.ModelHook> = [genai.ModelHook { after: .Some(after_hook) }]
+    if mode == "direct" { return genai.WrappedModel { endpoint: move endpoint, middleware: move hooks } }
+    let middleware = genai.ProviderMiddleware { language: move hooks }
+    let provider = genai.ProviderEntry { version: version.clone(), provider: "raw", fallback: [.Language] }
+    if mode == "provider" {
+        let .Some(model) = middleware.select(provider, .Language, "actual") else { fail .InvalidInput("provider") }
+        return model.clone()
+    }
+    let registry = genai.ProviderRegistry.new()
+    registry.middleware = middleware.clone()
+    let id = "work:actual"
+    if mode == "registry" {
+        registry.register("work", move provider)
+    } else {
+        let custom = genai.CustomProvider {}
+        if mode == "alias" {
+            id = "work:short"
+            custom.aliases.push(genai.ModelAlias { family: .Language, version: version.clone(), id: "short", endpoint: move endpoint })
+        } else if mode == "default" {
+            id = "work:short"
+            custom.identifiers.push(genai.ModelIdAlias { family: .Language, id: "short", model: "actual" })
+            custom.default_provider = .Some(move provider)
+        } else { custom.fallback = .Some(move provider) }
+        registry.register_custom("work", move custom)
+    }
+    registry.model(.Language, id) catch { genai.SDKError { .. } => fail .InvalidInput("registry") }
+}
+
+priv fn test_versions(input: std.json.Value) -> str fails { genai.Error } {
+    let model = version_model(input)?
+    let result = input.get("result") ?? .Null
+    let params = input.get("params") ?? .Null
+    let op = registry_field(input, "op")
+    provide { VersionBackend(result.clone()) } {
+        model.call(op, params)?.encode()
+    }
+}

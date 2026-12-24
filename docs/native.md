@@ -115,7 +115,13 @@ priv fn use_text(ctx: genai.ModelContext, _params: std.json.Value, step: genai.M
 
 The first step is `.Start`. Each `.Invoke` runs the remaining layers again with the same transformed parameters. The hook receives its own JSON state and the inner result on `.Resume`. Use a counter in that state to bound retries. Only language models can switch operations between `text` and `stream`. A cache hit from `intercept` skips the same layer's `around` and `after`. Otherwise `after` runs once on a successful return. These hooks exchange JSON backend values. Live stream events use `Observer`.
 
-For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. Version checks on aliases concern model selection. Backend calls use the Blood endpoint protocol.
+For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. The resolved endpoint retains the model specification version. Set `ModelAlias.version` for explicitly registered models and `ProviderEntry.version` for fallback factories.
+
+### Language model versions
+
+`WrappedModel.call` takes V4 model parameters for `text` and `stream`. For V2 and V3 language models it converts files in the prompt and tool results after the last request hook. It upgrades generated files and V2 usage and finish reasons before response hooks run. Buffered stream backends return an object with a `stream` array. Use `Endpoint.language_part` to upgrade each provider event as it arrives.
+
+`Endpoint.call` remains a raw JSON operation. For a custom transport use `Endpoint.language_request` and `Endpoint.language_result` explicitly. The serialized representation uses URL strings and either base64 strings or byte arrays for binary data. Supply URLs in their serialized form. JavaScript URL parsing and V2 compatibility warning callbacks are outside this adapter.
 
 ### File and skill uploads
 

@@ -1,0 +1,134 @@
+namespace genai
+
+/// Adapt a V4 model prompt at the backend boundary, after middleware.
+pub fn Endpoint.language_request(endpoint: Endpoint, params: std.json.Value) -> std.json.Value fails { Error } {
+    let version = endpoint.specification_version
+    if version == "v4" { return params.clone() }
+    if version != "v2" && version != "v3" { fail .Unsupported(version.clone()) }
+    let .Some(prompt) = params.get_view("prompt") else { fail .InvalidInput("prompt") }
+    let .List(messages) = prompt else { fail .InvalidInput("prompt") }
+    let output: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        let message = messages.get(i)
+        if json_text(message, "role") == "system" {
+            output.push(message.clone())
+            continue
+        }
+        let parts = legacy_prompt_parts(message.get("content") ?? .Null, false)?
+        output.push(with_field(message, "content", parts))
+    }
+    with_field(params, "prompt", .List(output.items))
+}
+
+priv fn legacy_prompt_parts(content: std.json.Value, tool_output: bool) -> std.json.Value fails { Error } {
+    let .List(items) = content else { fail .InvalidInput("content") }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let part = items.get(i)
+        let kind = json_text(part, "type")
+        if kind == "file" {
+            parts.push(legacy_prompt_file(part, tool_output)?)
+        } else if kind == "tool-result" && !tool_output {
+            let output = part.get("output") ?? .Null
+            if json_text(output, "type") == "content" {
+                let value = legacy_prompt_parts(output.get("value") ?? .Null, true)?
+                parts.push(with_field(part, "output", with_field(output, "value", value)))
+            } else { parts.push(part.clone()) }
+        } else { parts.push(part.clone()) }
+    }
+    .List(parts.items)
+}
+
+priv fn legacy_prompt_file(part: std.json.Value, tool_output: bool) -> std.json.Value fails { Error } {
+    let data = part.get("data") ?? .Null
+    let kind = json_text(data, "type")
+    if !tool_output {
+        if kind == "url" || kind == "data" { return with_field(part, "data", data.get(kind) ?? .Null) }
+        return part.clone()
+    }
+    if kind == "text" { return part.clone() }
+    let file = project_fields(part, ["providerOptions"])
+    if kind == "data" {
+        file = project_fields(part, ["mediaType","filename","providerOptions"])
+        let value = data.get("data") ?? .Null
+        if value is .List(items) {
+            let bytes: Vec<u8> = []
+            for i in 0..items.len() {
+                let n = items.get(i).as_u64() ?? 256
+                if n > 255 { fail .InvalidInput("file bytes") }
+                bytes.push(n.to_u8())
+            }
+            value = .Str(std.enc.base64_str(bytes, .Standard))
+        }
+        file = with_field(file, "type", .Str("file-data"))
+        return with_field(file, "data", value)
+    }
+    if kind == "url" {
+        file = with_field(file, "type", .Str("file-url"))
+        return with_field(file, "url", data.get("url") ?? .Null)
+    }
+    if kind == "reference" {
+        file = with_field(file, "type", .Str("file-id"))
+        return with_field(file, "fileId", data.get("reference") ?? .Null)
+    }
+    fail .InvalidInput("file data")
+}
+
+priv fn v2_completion(value: std.json.Value) -> std.json.Value fails { Error } {
+    let reason = value.get("finishReason") ?? .Null
+    if reason.as_str() == .Some("unknown") { reason = .Str("other") }
+    let finish = std.json.object()
+    if !value.get_view("finishReason").is_none() { finish.push("unified", reason) }
+    let .Some(usage) = value.get_view("usage") else { fail .InvalidResponse }
+    if usage is .Null { fail .InvalidResponse }
+    let input = std.json.object()
+    let output = std.json.object()
+    if usage.get_view("inputTokens") is .Some(n) { input.push("total", n) }
+    if usage.get_view("cachedInputTokens") is .Some(n) { input.push("cacheRead", n) }
+    if usage.get_view("outputTokens") is .Some(n) { output.push("total", n) }
+    if usage.get_view("reasoningTokens") is .Some(n) { output.push("reasoning", n) }
+    let totals = std.json.object()
+    totals.push("inputTokens", input.finish())
+    totals.push("outputTokens", output.finish())
+    if usage.get_view("totalTokens") is .Some(n) {
+        if !(n is .Null) { totals.push("raw", project_fields(usage, ["totalTokens"])) }
+    }
+    with_field(with_field(value, "usage", totals.finish()), "finishReason", finish.finish())
+}
+
+priv fn v3_file_content(part: std.json.Value) -> std.json.Value {
+    if json_text(part, "type") != "file" { return part.clone() }
+    let data = std.json.object()
+    data.push("type", .Str("data"))
+    if part.get_view("data") is .Some(value) { data.push("data", value) }
+    with_field(part, "data", data.finish())
+}
+
+/// Upgrade a single stream event as it arrives, including V2 finish usage.
+pub fn Endpoint.language_part(endpoint: Endpoint, part: std.json.Value) -> std.json.Value fails { Error } {
+    let version = endpoint.specification_version
+    if version == "v4" { return part.clone() }
+    if version != "v2" && version != "v3" { fail .Unsupported(version.clone()) }
+    if version == "v2" && json_text(part, "type") == "finish" { return v2_completion(part)? }
+    v3_file_content(part)
+}
+
+/// A buffered stream carries the provider events in the stream array.
+pub fn Endpoint.language_result(endpoint: Endpoint, operation: str, result: std.json.Value) -> std.json.Value fails { Error } {
+    let version = endpoint.specification_version
+    if version == "v4" { return result.clone() }
+    if version != "v2" && version != "v3" { fail .Unsupported(version.clone()) }
+    let streaming = operation == "stream"
+    let field = if streaming { "stream" } else { "content" }
+    let .Some(raw) = result.get_view(field) else { fail .InvalidResponse }
+    let .List(parts) = raw else { fail .InvalidResponse }
+    let items: Vec<std.json.Value> = []
+    for i in 0..parts.len() {
+        let part = parts.get(i)
+        if streaming { items.push(endpoint.language_part(part)?) }
+        else { items.push(v3_file_content(part)) }
+    }
+    let converted = with_field(result, field, .List(items.items))
+    if version == "v2" && !streaming { return v2_completion(converted)? }
+    converted
+}
