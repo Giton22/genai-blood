@@ -205,6 +205,70 @@ priv fn structured_object(input: std.json.Value) needs { std.sys.Stdio, std.sys.
     std.sys.Stdio.write_out("]\n")?
 }
 
+priv fn structured_mock_echo(value: std.json.Value) -> Result<std.json.Value, genai.Error> {
+    .Ok(value.clone())
+}
+
+priv fn structured_mock_wrap(value: std.json.Value) -> Result<std.json.Value, genai.Error> {
+    let out = std.json.object()
+    out.push("wrapped", value)
+    .Ok(out.finish())
+}
+
+priv fn structured_mock_urls() -> std.json.Value {
+    std.json.Value.parse(r#"{"image/*":["https"]}"#) ?? .Null
+}
+
+priv fn structured_mock(input: std.json.Value) -> str fails { genai.Error } {
+    let version = text_field(input, "version")
+    let model = genai.MockModel.new(.Language)
+    model.version = if version == "v3" { .V3 } else { .V4 }
+    if input.get_view("provider") is .Some(value) { model.provider = value.as_str() ?? "" }
+    if input.get_view("modelId") is .Some(value) { model.model_id = value.as_str() ?? "" }
+    if input.get_view("supportedUrls") is .Some(value) {
+        model.supported_urls = value.to_owned()
+        model.supported_urls_present = true
+    } else if text_field(input, "supportedUrlsMode") == "function" {
+        model.url_source = .Some(structured_mock_urls)
+    }
+    let method = text_field(input, "method")
+    let reply = input.get("reply") ?? .Null
+    let mode = text_field(reply, "mode")
+    if mode == "fixed" {
+        model.respond(method, .Fixed(reply.get("value") ?? .Null))?
+    } else if mode == "sequence" {
+        let values: Vec<std.json.Value> = []
+        let items = reply.get("values") ?? .Null
+        for i in 0..items.len() { values.push((items.at(i) ?? .Null).clone()) }
+        model.respond(method, .Sequence(values))?
+    } else if mode == "echo" {
+        model.respond(method, .Handler(structured_mock_echo))?
+    } else if mode == "wrap" {
+        model.respond(method, .Handler(structured_mock_wrap))?
+    } else if mode == "fail" {
+        model.respond(method, .Failure(.InvalidOutput))?
+    }
+    let results: Vec<std.json.Value> = []
+    let calls = input.get("calls") ?? .Null
+    for i in 0..calls.len() {
+        let result = model.invoke_checked(method, (calls.at(i) ?? .Null).clone()) catch {
+            genai.SDKError { name, message, .. } => .Some(.Str("$name: $message")),
+            genai.Error.InvalidOutput => .Some(.Str("error")),
+            _ => ?,
+        }
+        results.push(result ?? .Null)
+    }
+    let out = std.json.object()
+    out.push("results", .List(results.items))
+    out.push("calls", .List(model.calls(method).map { value => value.clone() }.items))
+    let other = if method == "doGenerate" { "doStream" } else { "doGenerate" }
+    out.push("otherCalls", .List(model.calls(other).map { value => value.clone() }.items))
+    out.push("metadata", model.metadata())
+    let urls = model.urls()
+    out.push("urls", urls)
+    out.finish().encode()
+}
+
 priv fn test_structured(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError } {
     let op = text_field(input, "op")
     if op == "output" { print_line(structured_output(input)?)?; return }
@@ -219,5 +283,6 @@ priv fn test_structured(input: std.json.Value) needs { std.sys.Stdio, std.sys.Ra
         return
     }
     if op == "object" { structured_object(input)?; return }
+    if op == "mock" { print_line(structured_mock(input)?)?; return }
     fail .InvalidInput("structured op")
 }

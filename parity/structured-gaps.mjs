@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import * as ai from 'ai';
+import { MockLanguageModelV3, MockLanguageModelV4 } from 'ai/test';
 import { z } from 'zod';
 import { outputFixture } from './output.mjs';
 import { outputModel } from './output-wire.mjs';
@@ -675,6 +676,97 @@ async function testSmoothGaps(compareAsync) {
   await compareAsync('smooth-live', cases, paced);
 }
 
+async function testMockGaps(compareAsync) {
+  const cases = [];
+  const paramsList = [
+    'one', null, 0, false, '', [1, { a: 2 }], { q: 'x', n: null, nested: { list: [3] } },
+  ];
+  for (const version of ['v3', 'v4']) {
+    for (const method of ['doGenerate', 'doStream']) {
+      for (const provider of [undefined, '', 'custom.provider', 'provider 🌎']) {
+        for (const modelId of [undefined, '', 'custom-id', 'model 🌍']) {
+          if ((provider === undefined) !== (modelId === undefined)) continue;
+          const base = { op: 'mock', version, method, calls: paramsList };
+          if (provider !== undefined) base.provider = provider;
+          if (modelId !== undefined) base.modelId = modelId;
+          for (const reply of [
+            undefined,
+            { mode: 'fixed', value: null },
+            { mode: 'fixed', value: false },
+            { mode: 'fixed', value: 'single' },
+            { mode: 'fixed', value: [1, 2] },
+            { mode: 'fixed', value: { ok: true, nested: { a: [1] } } },
+            { mode: 'sequence', values: [1, 'two', { three: 3 }, null, false] },
+            { mode: 'sequence', values: ['only', 'second'] },
+            { mode: 'echo' },
+            { mode: 'wrap' },
+            { mode: 'fail' },
+          ]) {
+            cases.push({ ...base, ...(reply ? { reply } : {}) });
+          }
+        }
+      }
+      for (const urlConfig of [
+        undefined,
+        { supportedUrls: {} },
+        { supportedUrls: null },
+        { supportedUrls: { 'image/*': ['https'] } },
+        { supportedUrls: [] },
+        { supportedUrls: 'urls' },
+        { supportedUrls: false },
+        { supportedUrlsMode: 'function' },
+      ]) {
+        for (const reply of [{ mode: 'fixed', value: 'ok' }, { mode: 'wrap' }, { mode: 'fail' }]) {
+          cases.push({ op: 'mock', version, method, calls: ['one', { a: 1 }], ...urlConfig, reply });
+        }
+      }
+    }
+  }
+  await compareAsync('structured', cases, async entry => {
+    const Model = entry.version === 'v3' ? MockLanguageModelV3 : MockLanguageModelV4;
+    const options = {};
+    if ('provider' in entry) options.provider = entry.provider;
+    if ('modelId' in entry) options.modelId = entry.modelId;
+    if ('supportedUrls' in entry) options.supportedUrls = entry.supportedUrls;
+    else if (entry.supportedUrlsMode === 'function') {
+      options.supportedUrls = () => ({ 'image/*': ['https'] });
+    }
+    const method = entry.method;
+    const reply = entry.reply;
+    if (reply?.mode === 'fixed') {
+      options[method] = Array.isArray(reply.value) ? () => reply.value : reply.value;
+    } else if (reply?.mode === 'sequence') options[method] = reply.values;
+    else if (reply?.mode === 'echo') options[method] = value => value;
+    else if (reply?.mode === 'wrap') options[method] = value => ({ wrapped: value });
+    else if (reply?.mode === 'fail') options[method] = () => { throw new Error('test'); };
+    const model = new Model(options);
+    const results = [];
+    for (const param of entry.calls) {
+      try {
+        const value = await model[method](param);
+        results.push(value === undefined ? null : JSON.parse(JSON.stringify(value)));
+      } catch (error) {
+        results.push(reply?.mode === 'fail' ? 'error' : `${error.name}: ${error.message}`);
+      }
+    }
+    const other = method === 'doGenerate' ? 'doStream' : 'doGenerate';
+    const metadata = {
+      provider: await model.provider,
+      modelId: await model.modelId,
+      specificationVersion: await model.specificationVersion,
+      supportedUrls: await model.supportedUrls,
+    };
+    const urls = await model.supportedUrls;
+    return JSON.parse(JSON.stringify({
+      results,
+      calls: model[method + 'Calls'] ?? [],
+      otherCalls: model[other + 'Calls'] ?? [],
+      metadata,
+      urls,
+    }));
+  });
+}
+
 export async function testStructuredGaps(compare, compareAsync) {
   await testOutputGaps(compareAsync);
   await testStreamObjectGaps(compareAsync);
@@ -682,4 +774,5 @@ export async function testStructuredGaps(compare, compareAsync) {
   await testShapeGaps(compareAsync);
   await testPartialGaps(compare);
   await testSmoothGaps(compareAsync);
+  await testMockGaps(compareAsync);
 }
