@@ -22,7 +22,19 @@ The first retry waits two seconds and the next waits four unless a usable retry 
 
 Pass `Options.sdk()` to `stream_text` or `stream_text_low_memory` to share one retry limit across HTTP failures and retryable provider errors before output. With the default limit, an HTTP 429 followed by a retryable Gemini error leaves one final attempt. Once the stream starts delivering text or tool input, automatic retries stop. Inspect `Generation.stream_error` before using the result. The observer receives terminal provider errors via `on_stream_error`. Cancellation and local failures can still raise `genai.Error`.
 
-`StreamCurl` reads response headers and rejected response bodies. A custom `StreamTransport` can call `stream.begin(response)?` before `stream.feed(bytes)?`. Supply the body on non-2xx responses, and implement the same clock and pause methods as for buffered requests. The synchronous observer reports retries via `Event.Retry`. Explicit replay after output via the SDK's `streamRetries` or `onError` retry decision is still unsupported.
+`StreamCurl` reads response headers and rejected response bodies. A custom `StreamTransport` can call `stream.begin(response)?` before `stream.feed(bytes)?`. Supply the body on non-2xx responses, and implement the same clock and pause methods as for buffered requests. The synchronous observer reports retries via `Event.Retry`. SDK error diagnostics may include the raw provider frame, including malformed JSON. Redact them before logging.
+
+### Retrying after partial output
+
+```blood
+let options = genai.Options.sdk()
+options.stream_retries = .Some(1)
+let answer = genai.stream_text(model, history, options)?
+```
+
+By default, `stream_retries` is `.None`. With `.Some(1)`, a stream error can restart the current step once, even after text has reached the observer. Each replay restores the full `max_retries` budget. Earlier steps stay in the conversation. Already delivered text remains visible. Use the returned `Generation` for the recovered text, calls and usage. Tool arguments and subsequent events are buffered so a discarded attempt cannot run a tool.
+
+When `stream_retries` is set, the observer's `fn retry_stream(issue: genai.SDKError) -> bool` receives stream errors before the replay decision. Returning true permits one extra replay after automatic retries are exhausted. Set `.Some(0)` for callback-only replay. `on_stream_error` reports terminal errors. The retry decision is synchronous and separate from the terminal notification. HTTP startup failures use `max_retries` alone.
 
 ## UI streams
 

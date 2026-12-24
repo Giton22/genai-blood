@@ -1,0 +1,56 @@
+namespace genai
+
+priv layer ReplayTape: StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        if request.attempt == 0 {
+            stream.feed("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"x\\\":1\"}}]}\n\n")?
+            stream.feed("data: {\"error\":{\"message\":\"retry\",\"code\":400}}\n\n")?
+        } else {
+            assert request.attempt == 1
+            stream.feed("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"x\\\":2}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+        }
+    }
+    fn pause(ms: u64) { assert ms == 2000 }
+}
+
+priv layer ExtraReplay: Observer {
+    fn retry_stream(issue: SDKError) -> bool {
+        assert issue.kind == .Some(.StreamProvider)
+        true
+    }
+    fn on_stream_error(_issue: SDKError) fails { Error } { fail .ConsumerFailed }
+    fn on_event(event: Event) {
+        if event is .Retry(attempt) { assert attempt == 1 }
+        if event is .Finish(answer) { assert answer.finish == .Stop }
+    }
+}
+
+priv layer RejectReplay: Observer {
+    fn on_event(event: Event) fails { Error } {
+        if event is .Retry(_) { fail .Cancelled }
+        if event is .Finish(_) { fail .ConsumerFailed }
+    }
+}
+
+test "stream replay drops partial JSON and respects low memory collection" {
+    provide { ReplayTape, ExtraReplay } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let options = Options.sdk()
+        options.stream_retries = .Some(0)
+        let low = stream_text_low_memory(model, history(), options)?
+        assert low.text.is_empty()
+        options.output_schema = r#"{"type":"object","properties":{"x":{"type":"number"}},"required":["x"],"additionalProperties":false}"#
+        let structured = stream_text_low_memory(model, history(), options)?
+        assert structured.text == r#"{"x":2}"#
+        assert structured.stream_error.is_none()
+    }
+}
+
+test "a cancelled retry stops before the next request" {
+    provide { ReplayTape, RejectReplay } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let options = Options.sdk()
+        options.stream_retries = .Some(1)
+        assert (try stream_text(model, history(), options)).err() == .Some(Error.Cancelled)
+    }
+}

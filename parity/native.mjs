@@ -416,3 +416,4 @@ await (await import('./smooth-live.mjs')).testPacing(compareAsync);
 await (await import('./retry.mjs')).testRetries(compareAsync);
 await (await import('./provider-http.mjs')).testProviderHTTP(compareAsync);
 await (await import('./retry-stream.mjs')).testStreamRetry(compareAsync);
+await (await import('./retry-stream.mjs')).testStreamReplay(compareAsync);
