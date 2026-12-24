@@ -7,7 +7,9 @@ import { hostedTools } from './hosted.mjs';
 import { outputFixture } from './output.mjs';
 import { fixtureModel, ids } from './provider-http.mjs';
 import { claude, events, google, responses } from './replay-agent.mjs';
-import { diagnostic } from './retry.mjs';
+import { settings, specs } from './objects.mjs';
+import { outputModel } from './output-wire.mjs';
+import { diagnostic, withRetryClock } from './retry.mjs';
 import { stream } from './tool-order.mjs';
 
 const citySchema = { $schema: 'http://json-schema.org/draft-07/schema#', type: 'object', properties: { city: { type: 'string' } },
@@ -195,8 +197,11 @@ const versionFields = {
   language: ['supportedUrls'],
   image: ['maxImagesPerCall', 'supportsFileInputs', 'supportsMaskInputs'],
   embedding: ['maxEmbeddingsPerCall', 'supportsParallelCalls', 'maxInputBytesPerCall'],
+  transcription: [],
 };
-const versionMethods = { language: 'languageModel', image: 'imageModel', embedding: 'embeddingModel' };
+const versionMethods = { language: 'languageModel', image: 'imageModel', embedding: 'embeddingModel',
+  transcription: 'transcriptionModel' };
+const versionOps = { language: 'text', image: 'image', embedding: 'embed', transcription: 'transcribe' };
 
 function versionMetadata(family, model) {
   const values = {};
@@ -207,7 +212,14 @@ function versionMetadata(family, model) {
   return values;
 }
 
-function versionHooks(changes, family) {
+// Each layer records the model it wraps and the parameters it passes on.
+async function traceLayer({ model, params, doStream, doGenerate, doEmbed }, call = doEmbed ?? doGenerate) {
+  let result = await call();
+  if (call === doStream) result = { ...result, stream: await Array.fromAsync(result.stream) };
+  return { layer: model.modelId, provider: model.provider, params, result, ...(call === doStream ? { stream: result.stream } : {}) };
+}
+
+function versionHooks(changes, family, trace) {
   if (changes == null) return [];
   return changes.map(change => ({
     specificationVersion: 'v4',
@@ -225,6 +237,8 @@ function versionHooks(changes, family) {
       snapshot: { provider: model.provider, model: model.modelId,
         capabilities: versionMetadata(family, model) },
     }),
+    ...(trace ? { wrapGenerate: args => traceLayer(args), wrapEmbed: args => traceLayer(args),
+      wrapStream: args => traceLayer(args, args.doStream) } : {}),
   }));
 }
 
@@ -234,13 +248,13 @@ function rawVersionModel(input, family) {
   if (family === 'embedding' && initial.maxInputBytesPerCall !== undefined) {
     raw[bytes] = initial.maxInputBytesPerCall;
   }
-  const method = family === 'language' ? 'doGenerate' : family === 'embedding' ? 'doEmbed' : 'doGenerate';
-  const op = input.op ?? (family === 'image' ? 'image' : family === 'embedding' ? 'embed' : 'text');
-  raw[method] = async params => ({
+  const op = input.op ?? versionOps[family];
+  raw[op === 'stream' ? 'doStream' : family === 'embedding' ? 'doEmbed' : 'doGenerate'] = async params => ({
     ...result,
+    ...(op === 'stream' ? { stream: ReadableStream.from(result.stream) } : {}),
     recorded: {
       endpoint: { provider: 'raw', model: 'actual', specificationVersion: version },
-      operation: family === 'language' ? 'text' : op,
+      operation: op,
       params: JSON.parse(JSON.stringify(params)),
     },
   });
@@ -259,32 +273,32 @@ async function versionCall(input) {
     imageModel: () => raw,
     embeddingModel: () => raw,
     textEmbeddingModel: () => raw,
+    transcriptionModel: () => raw,
   };
-  const languageHook = versionHooks(languageChanges, 'language');
-  const imageHook = versionHooks(imageChanges, 'image');
+  const languageHook = versionHooks(languageChanges, 'language', input.trace);
+  const imageHook = versionHooks(imageChanges, 'image', input.trace);
   let wrapped;
   if (mode === 'direct') {
     const hooks = family === 'image' ? imageHook : family === 'language' ? languageHook
-      : versionHooks(changes, family);
+      : versionHooks(changes, family, input.trace);
     const wrapper = family === 'image' ? ai.wrapImageModel
       : family === 'embedding' ? ai.wrapEmbeddingModel : ai.wrapLanguageModel;
     wrapped = wrapper({ model: raw, middleware: hooks,
       ...(input.explicit ? { providerId: 'fixed', modelId: 'fixed-id' } : {}) });
   } else if (mode === 'provider') {
     wrapped = ai.wrapProvider({ provider, languageModelMiddleware: languageHook,
-      imageModelMiddleware: imageHook })[versionMethods[family]]?.('alias');
+      imageModelMiddleware: imageHook })[versionMethods[family]]('alias');
   } else if (mode === 'registry' || mode === 'experimental') {
     const create = mode === 'registry' ? ai.createProviderRegistry : ai.experimental_createProviderRegistry;
     wrapped = create({ work: provider }, { languageModelMiddleware: languageHook,
       imageModelMiddleware: imageHook })[versionMethods[family]]('work:alias');
   } else if (mode === 'custom') {
-    const key = family === 'image' ? 'imageModels' : family === 'embedding' ? 'embeddingModels' : 'languageModels';
-    wrapped = ai.customProvider({ [key]: { alias: raw } })[versionMethods[family]]('alias');
+    wrapped = ai.customProvider({ [versionMethods[family] + 's']: { alias: raw } })[versionMethods[family]]('alias');
   }
-  if (!wrapped) return null;
-  const op = input.op ?? (family === 'image' ? 'image' : family === 'embedding' ? 'embed' : 'text');
-  const invoke = family === 'image' ? 'doGenerate' : family === 'embedding' ? 'doEmbed' : (op === 'stream' ? 'doStream' : 'doGenerate');
+  const op = input.op ?? versionOps[family];
+  const invoke = family === 'embedding' ? 'doEmbed' : op === 'stream' ? 'doStream' : 'doGenerate';
   const value = await wrapped[invoke](input.params ?? {});
+  if (op === 'stream') value.stream = await Array.fromAsync(value.stream);
   return JSON.parse(JSON.stringify([wrapped.provider, wrapped.modelId,
     versionMetadata(family, wrapped), value]));
 }
@@ -303,9 +317,205 @@ const fileResult = version => ({
   response: { id: 'r', modelId: 'actual', timestamp: '2024-01-01T00:00:00.000Z', headers: {} },
 });
 
+const failure = error => error instanceof Error ? { name: error.name, ...diagnostic(error) } : error;
+
+// The SDK leaves its result promises open when a response stops without a finish part.
+async function settled(promise) {
+  let turns = 0;
+  return Promise.race([promise, (async () => {
+    while (turns++ < 20) await new Promise(resolve => setImmediate(resolve));
+    return Promise.reject(new Error('unsettled'));
+  })()]);
+}
+
+// Replies are taken in order. The provider's own user agent suffix names the JS runtime, so it is cut.
+async function objectCall(input) {
+  const trace = ['object'];
+  const stop = new AbortController();
+  const abort = () => stop.abort(new DOMException('The operation was aborted.', 'AbortError'));
+  if (input.abort === 'before') abort();
+  let sent = 0;
+  const model = outputModel(input, async (_, init) => {
+    const headers = Object.fromEntries(new Headers(init.headers));
+    headers['user-agent'] = headers['user-agent'].replace(/ ?ai-sdk-.*$/, '');
+    if (!headers['user-agent']) delete headers['user-agent'];
+    init.signal?.throwIfAborted();
+    const reply = input.replies[sent++];
+    trace.push(['post', { headers, body: JSON.parse(init.body) }]);
+    if (input.abort === `during-${sent}`) abort();
+    init.signal?.throwIfAborted();
+    const chunks = reply.body.split('\n\n').filter(Boolean).map(frame => new TextEncoder().encode(frame + '\n\n'));
+    const body = !input.stream || reply.status ? reply.body : new ReadableStream({
+      async pull(controller) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (init.signal?.aborted) controller.error(init.signal.reason);
+        else if (chunks.length) controller.enqueue(chunks.shift());
+        else controller.close();
+      },
+    }, { highWaterMark: 0 });
+    return new Response(body, { status: reply.status ?? 200, headers: reply.headers });
+  });
+  const config = {
+    model, ...settings(input, trace), maxRetries: input.maxRetries, headers: input.callHeaders,
+    providerOptions: input.providerOptions, abortSignal: stop.signal,
+    repairText: ({ text, error }) => {
+      trace.push(['repair', [text, JSON.parse(JSON.stringify(error))]]);
+      if (input.repairFails) throw new Error('repair failed');
+      return input.repair ?? null;
+    },
+  };
+  return withRetryClock(1234, async waits => {
+    let elapsed = 0;
+    config._internal = { ...config._internal, now: () => 100 + elapsed };
+    const push = waits.push.bind(waits);
+    waits.push = ms => {
+      trace.push(['wait', ms]);
+      elapsed += ms;
+      if (input.abort === 'waiting') abort();
+      return push(ms);
+    };
+    try {
+      if (!input.stream) {
+        trace.push(['result', await ai.generateObject(config)]);
+        return trace;
+      }
+      const result = ai.streamObject({ ...config, onError: ({ error }) => {
+        // A DOMException serializes to {}, which hides its name.
+        trace.push(['onError', { error: error instanceof DOMException ? { name: error.name } : error }]);
+      } });
+      for await (const part of result.fullStream) {
+        if (part.type === 'object') {
+          trace.push(['object', part.object]);
+          if (input.abort === 'object') abort();
+        }
+        if (part.type === 'text-delta') trace.push(['text-delta', part.textDelta]);
+        if (part.type === 'finish') trace.push(['finish', part.finishReason]);
+        if (part.type === 'error') trace.push(['stream-error', failure(part.error)]);
+      }
+      const row = {};
+      for (const key of ['object', 'finishReason', 'request', 'response', 'usage', 'warnings', 'providerMetadata']) row[key] = await settled(result[key]);
+      trace.push(['result', row]);
+      if (input.unsettled) throw new Error('settled');
+    } catch (error) {
+      // Such a call has no result to compare: the SDK's promises stay open.
+      if (input.unsettled && error.message === 'unsettled') return trace;
+      trace.push(['result', { failed: failure(error) }]);
+    }
+    return trace;
+  });
+}
+
+// The parts reader and the callbacks run independently, so only the order within each is fixed.
+const objectParts = ['object', 'text-delta', 'finish', 'stream-error'];
+const splitObjectTrace = trace => [trace.filter(([name]) => objectParts.includes(name)), trace.filter(([name]) => !objectParts.includes(name))];
+
+const objectModels = [['chat', 'gpt-4.1-mini'], ['responses', 'gpt-4.1-mini'], ['anthropic', 'claude-sonnet-4-5'],
+  ['compatible', 'demo'], ['google', 'gemini-2.5-flash']];
+
+function objectRows(key, chunks) {
+  if (key === 'anthropic') return claude(chunks);
+  if (key === 'google') return google(chunks.map(text => ({ text })), 'STOP', undefined, true);
+  if (key === 'responses') return [{ type: 'response.created', response: { id: 'r', created_at: 123, model: 'real' } }, ...responses(chunks)];
+  return chunks.map((content, i) => ({ id: 'c', created: 123, model: 'real',
+    choices: [{ index: 0, delta: { content }, finish_reason: i === chunks.length - 1 ? 'stop' : null }],
+    ...(i === chunks.length - 1 ? { usage: { prompt_tokens: 2, completion_tokens: 3 } } : {}) }));
+}
+
+function objectBody(key, text) {
+  if (key === 'anthropic') return { id: 'm', model: 'real', type: 'message', role: 'assistant', content: [{ type: 'text', text }],
+    stop_reason: 'end_turn', usage: { input_tokens: 2, output_tokens: 3 } };
+  if (key === 'google') return { candidates: [{ index: 0, finishReason: 'STOP', content: { role: 'model', parts: [{ text }] } }],
+    usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 3, totalTokenCount: 5 } };
+  if (key === 'responses') return { id: 'resp', model: 'real', status: 'completed', created_at: 123,
+    usage: { input_tokens: 2, output_tokens: 3, total_tokens: 5 },
+    output: [{ id: 'm', type: 'message', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] }] };
+  return { id: 'c', created: 123, model: 'real', choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 2, completion_tokens: 3 } };
+}
+
+function objectCallCases() {
+  const cases = [];
+  const answer = (key, stream, text, extra = {}) => ({ headers: { 'content-type': stream ? 'text/event-stream' : 'application/json', 'x-test': 'ok' },
+    body: stream ? events(objectRows(key, [text.slice(0, 3), text.slice(3)])).body : JSON.stringify(objectBody(key, text)), ...extra });
+  const rejected = (status, headers = {}) => ({ status, headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ error: { message: 'unavailable', type: 'test', code: 'test', param: null } }) });
+  const spec = { kind: 'object', schema: { type: 'object', properties: { x: { type: 'number' } } } };
+  const good = '{"x":1}';
+  for (const [key, id] of objectModels) for (const stream of [false, true]) {
+    const add = (replies, extra = {}) => cases.push({ op: 'object-call', ...spec, key, id, stream, replies, ...extra });
+    const ok = answer(key, stream, good);
+    for (const callHeaders of [undefined, {}, { 'x-a': '1' }, { 'X-A': '  padded\t' }, { Authorization: 'Bearer own' }, { authorization: 'Bearer lower' },
+      { 'User-Agent': 'mine/1' }, { 'user-agent': '' }, { 'x-a': '1', 'X-A': '2' }, { 'Content-Type': 'text/x' }, { 'content-type': 'text/y' },
+      { 'x-a': null, 'x-b': '' }, { Authorization: null }, { authorization: null }, { 'x-api-key': 'own' }, { 'x-api-key': null }, { 'x-goog-api-key': 'own' }]) add([ok], { callHeaders });
+    if (key === 'anthropic') {
+      for (const anthropicBeta of [undefined, ['opt'], ['opt', 'user-a']]) {
+        for (const name of ['anthropic-beta', 'Anthropic-Beta']) for (const value of ['user-a', ' User-A , user-b,,user-a', '']) {
+          add([ok], { callHeaders: { [name]: value }, ...(anthropicBeta ? { providerOptions: { anthropic: { anthropicBeta } } } : {}) });
+        }
+      }
+    }
+    for (const replies of [[rejected(429), ok], [rejected(503), rejected(500), ok], [rejected(429), rejected(429), rejected(429)],
+      [rejected(400)], [rejected(401)], [rejected(429, { 'retry-after': '7' }), ok], [rejected(429, { 'retry-after-ms': '30' }), rejected(400)]]) {
+      for (const maxRetries of [undefined, 0, 1, 3]) {
+        const count = Math.min(replies.length, (maxRetries ?? 2) + 1);
+        add([...replies, ...(replies.at(-1).status === 429 ? [ok] : [])].slice(0, Math.max(count, 1) + 1), { maxRetries, callHeaders: { 'x-a': '1' } });
+      }
+    }
+    for (const text of ['{"x":', 'null', '{"x":2', 'words']) for (const extra of [{}, { repair: good }, { repair: '{' }, { repair: '' }, { repairFails: true }]) {
+      add([answer(key, stream, text)], extra);
+      add([answer(key, stream, text)], { ...extra, kind: 'array', schema: { type: 'number' } });
+    }
+    for (const abort of ['before', 'during-1', 'waiting', 'during-2']) add([rejected(429), ok], { abort });
+    if (stream) for (const kind of ['object', 'array', 'json']) {
+      const text = kind === 'array' ? '{"elements":[1,22,333]}' : '{"x":123,"y":[1,2]}';
+      const shape = kind === 'array' ? { kind, schema: { type: 'number' } } : kind === 'json' ? { kind, schema: undefined } : {};
+      const rows = objectRows(key, [...text]);
+      add([{ ...ok, body: events(rows).body }], { ...shape, abort: 'object' });
+      for (const keep of [0, 1, Math.floor(rows.length / 2), rows.length - 1]) {
+        for (const tail of ['', 'data: [DONE]\n\n', 'data: {"broken\n\n']) {
+          // These APIs never send [DONE], and Blood reads it as a broken frame there.
+          if (tail.includes('DONE') && ['responses', 'anthropic', 'google'].includes(key)) continue;
+          const open = key === 'anthropic' && keep < 2 && !tail;
+          add([{ ...ok, body: (keep ? events(rows.slice(0, keep)).body : '') + tail }], { ...shape, ...(open ? { unsettled: true } : {}) });
+        }
+      }
+    }
+  }
+  return cases;
+}
+
+// Measure waits with Node's own timers: it replaces a delay it cannot hold with 1 ms.
+async function smoothWaits({ chunks, delayInMs }) {
+  const trace = ['pace'];
+  const start = globalThis.setTimeout;
+  let now = 0;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const timer = start(() => {}, ms);
+    const wait = timer._idleTimeout;
+    clearTimeout(timer);
+    // Let the reader take what was written before the wait.
+    setImmediate(() => { now += wait; fn(...args); });
+    return timer;
+  };
+  try {
+    const transform = ai.smoothStream({ delayInMs })({ tools: {} });
+    for await (const part of ReadableStream.from(chunks).pipeThrough(transform)) trace.push(['write', [now, part]]);
+  } finally { globalThis.setTimeout = start; }
+  trace.push(['time', now]);
+  return trace;
+}
+
 export async function testModelGaps(compare, compareAsync) {
   const calls = modelCallCases();
   for (let i = 0; i < calls.length; i += 80) await compareAsync('model-gaps', calls.slice(i, i + 80).map(row => ({ kind: 'model-call', ...row })), modelCall, stableCallIds);
+
+  const objects = objectCallCases();
+  for (let i = 0; i < objects.length; i += 80) await compareAsync('model-gaps', objects.slice(i, i + 80), objectCall, splitObjectTrace);
+
+  const words = [{ type: 'text-start', id: 'a' }, { type: 'text-delta', id: 'a', text: 'one two ' },
+    { type: 'reasoning-delta', id: 'b', text: 'three four' }, { type: 'text-end', id: 'a' }];
+  await compareAsync('smooth-live', [undefined, null, 1, 2147483646, 2147483647, 2147483648, 4294967296, 4294967297, Number.MAX_SAFE_INTEGER]
+    .map(delayInMs => ({ mode: 'word', chunks: words, delayInMs })), smoothWaits);
 
   const versionCases = [];
   const initialByFamily = {
@@ -365,6 +575,48 @@ export async function testModelGaps(compare, compareAsync) {
       }
     }
   }
+  const capabilities = {
+    language: [{ supportedUrls: { 'video/*': [] } }, { supportedUrls: null }, { supportedUrls: {} }],
+    image: [{ maxImagesPerCall: 0, supportsFileInputs: false, supportsMaskInputs: true },
+      { maxImagesPerCall: null, supportsFileInputs: null, supportsMaskInputs: null }],
+    embedding: [{ maxEmbeddingsPerCall: 0, supportsParallelCalls: false, maxInputBytesPerCall: 42 },
+      { maxEmbeddingsPerCall: null, supportsParallelCalls: null, maxInputBytesPerCall: null }],
+  };
+  const filePrompt = [
+    { role: 'system', content: 'policy' },
+    { role: 'user', content: [{ type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AAE=' } }] },
+  ];
+  for (const version of versions) {
+    for (const family of ['language', 'image', 'embedding']) {
+      for (const op of family === 'language' ? ['text', 'stream'] : [versionOps[family]]) {
+        const result = op === 'stream' ? { stream: [{ type: 'stream-start', warnings: [] },
+          { type: 'file', mediaType: 'image/png', data: version === 'v4' ? { type: 'data', data: 'AAE=' } : 'AAE=' },
+          { type: 'finish', finishReason: fileResult(version).finishReason, usage: fileResult(version).usage }] }
+          : resultByFamily[family](version);
+        const base = { kind: 'version-call', family, version, op, result,
+          params: family === 'language' ? { prompt: filePrompt } : paramByFamily[family] };
+        const [first, second] = capabilities[family];
+        for (const changes of [...capabilities[family].map(row => [row]), [first, second], [second, first],
+          [{ providerOverride: 'outer' }, { modelOverride: 'middle' }, {}]]) {
+          for (const initial of [initialByFamily[family], {}]) for (const mode of ['direct', 'provider', 'registry']) {
+            versionCases.push({ ...base, mode, initial, changes, trace: true });
+            if (mode === 'direct') versionCases.push({ ...base, mode, initial, changes, trace: true, explicit: true });
+          }
+        }
+      }
+    }
+    for (const timestampGranularities of [undefined, null, [], ['word'], ['word', 'segment']]) {
+      for (const warnings of [[], [{ type: 'other', message: 'kept' }]]) {
+        for (const mode of ['provider', 'registry', 'experimental', 'custom']) {
+          versionCases.push({ kind: 'version-call', family: 'transcription', version, mode, initial: {}, changes: [{}],
+            params: { audio: 'AAE=', mediaType: 'audio/wav', ...(timestampGranularities === undefined ? {} : { timestampGranularities }),
+              providerOptions: { raw: { a: 1 } } },
+            result: { text: 'hi', segments: [], language: 'en', warnings, response: { modelId: 'actual' } } });
+        }
+      }
+    }
+  }
+
   const oldWarnings = globalThis.AI_SDK_LOG_WARNINGS;
   try {
     globalThis.AI_SDK_LOG_WARNINGS = false;

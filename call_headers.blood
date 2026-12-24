@@ -1,0 +1,69 @@
+namespace genai
+
+priv fn header_betas(value: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in value.lower().split(",") {
+        let name = part.trim().clone()
+        if !name.is_empty() && !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+/// Betas from a caller's header precede those from provider options, as in the SDK.
+priv fn merged_betas(own: str, extra: str, options: Options) -> str {
+    let chosen = (options.provider_settings.get("anthropic") ?? .Null).get("anthropicBeta") ?? .Null
+    let all = header_betas(own)
+    let own_count = all.len()
+    while own_count > 0 {
+        let name = all[own_count - 1]
+        let from_options = false
+        for i in 0..chosen.len() {
+            if (chosen.at(i) ?? .Null).as_str() == .Some(name.clone()) { from_options = true }
+        }
+        if !from_options { break }
+        own_count -= 1
+    }
+    let names: Vec<str> = []
+    for i in 0..own_count { names.push(all[i].clone()) }
+    for name in header_betas(extra) { if !names.contains(name) { names.push(name.clone()) } }
+    for i in own_count..all.len() { if !names.contains(all[i]) { names.push(all[i].clone()) } }
+    std.text.join(names,",")
+}
+
+/// Add per-call headers to a prepared request. A later name replaces an earlier
+/// one in any case. Null removes a header only in the spelling the SDK uses.
+priv fn call_headers(mut request: Request, model: Model, options: Options, fields: std.json.Value) fails { Error } {
+    if fields.is_null() { return }
+    let .Object { keys, values } = fields else { fail .InvalidInput("headers") }
+    let removed: Set<str> = Set.new()
+    let extra: Map<str,str> = Map.new()
+    for i in 0..keys.len() {
+        if values[i].is_null() { let _ = removed.insert(keys[i].clone()) }
+        chat_header(mut extra,keys[i],values[i])?
+    }
+    let betas = fields.get("anthropic-beta") ?? .Null
+    if model.provider is .Anthropic && betas.as_str() is .Some(text) {
+        let names = header_betas(text)
+        if !names.is_empty() { extra.insert("anthropic-beta",std.text.join(names,",")) }
+    }
+    let lines: Vec<str> = []
+    for line in request.headers {
+        let .Some(at) = (try line.find(":")).ok() else { fail .InvalidInput("header") }
+        let name = line[0..at].lower()
+        if name == "anthropic-beta" && model.provider is .Anthropic {
+            // Only the lowercase spelling is merged with the betas of the request.
+            extra.insert(name,merged_betas(trim_header(line[at + 1..line.len()]),betas.as_str() ?? "",options))
+            continue
+        }
+        let spelling = if name == "content-type" { "Content-Type" } else { name.clone() }
+        if !removed.contains(spelling) && extra.get_view(name).is_none() { lines.push(line.clone()) }
+    }
+    let names: Vec<str> = []
+    for name in extra.keys_view() { names.push(name.clone()) }
+    names.sort()
+    for name in names {
+        if name == "user-agent" && trim_header(extra.get(name) ?? "").is_empty() { continue }
+        lines.push("$name: ${trim_header(extra.get(name) ?? "")}")
+    }
+    request.headers = lines
+}

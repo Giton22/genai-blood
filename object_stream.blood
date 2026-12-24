@@ -115,6 +115,93 @@ pub fn SDKError.object_stream_fields(issue: SDKError) -> std.json.Value {
     issue.fields()
 }
 
+@derive(Copy, Eq)
+priv enum ObjectMark {
+    /// A successful response arrived, so an abort interrupts it.
+    Opened,
+    /// Claude's response broke before its message started. The call never opened.
+    Refused,
+    /// Claude's response stopped before any output.
+    Silent,
+    /// An error was reported in the stream.
+    Failed,
+}
+
+priv service ObjectCall {
+    fn started_ms() -> Option<u64>
+    fn marked(mark: ObjectMark) -> bool
+    fn mark(mark: ObjectMark, on: bool)
+}
+
+priv layer ObjectCallState(started: Option<u64>, move marks: std.sync.Atomic<u64>): ObjectCall {
+    fn started_ms() -> Option<u64> { started }
+    fn marked(mark: ObjectMark) -> bool { marks.load(.Acquire) / object_bit(mark) % 2 == 1 }
+    fn mark(mark: ObjectMark, on: bool) {
+        let held = marks.load(.Acquire)
+        let bit = object_bit(mark)
+        if held / bit % 2 == 1 { held -= bit }
+        marks.store(if on { held + bit } else { held },.Release)
+    }
+}
+
+priv fn object_bit(mark: ObjectMark) -> u64 {
+    match mark { .Opened => 1, .Refused => 2, .Silent => 4, .Failed => 8 }
+}
+
+// The first chunk is timed from the first attempt, so waits between attempts count.
+// Claude sends no finish after an error or an empty response, and drops held text.
+priv layer ObjectView(claude: bool): Observer needs { Observer, ObjectCall } {
+    fn object_clock_ms() -> Option<u64> { ObjectCall.started_ms() }
+    fn on_event(event: Event) fails { Error } {
+        let ended = claude && (ObjectCall.marked(.Failed) || ObjectCall.marked(.Silent))
+        if ended && (event is .Finish(_) || event is .Delta(_)) { return }
+        Observer.on_event(event)?
+    }
+    fn on_element(element: std.json.Value) fails { Error } { Observer.on_element(element)? }
+    fn on_element_error(issue: SDKError) fails { Error } { Observer.on_element_error(issue)? }
+    fn model_parts() -> bool { Observer.model_parts() }
+    fn new_part_id(serial: u64) -> str fails { Error } { Observer.new_part_id(serial)? }
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { Observer.new_tool_call_id(serial)? }
+    fn new_source_id(serial: u64) -> Option<str> fails { Error } { Observer.new_source_id(serial)? }
+    fn on_model_start() fails { Error } { Observer.on_model_start()? }
+    fn on_model_part(part: std.json.Value) fails { Error } { Observer.on_model_part(part)? }
+    fn on_model_finish(generation: Generation, started_step: bool) fails { Error } { Observer.on_model_finish(generation,started_step)? }
+    fn on_text_start() fails { Error } { Observer.on_text_start()? }
+    fn on_text_end() fails { Error } { Observer.on_text_end()? }
+    fn on_reasoning(part: std.json.Value) fails { Error } { Observer.on_reasoning(part)? }
+    fn on_source(source: std.json.Value) fails { Error } { Observer.on_source(source)? }
+    fn retry_stream(error: SDKError) -> bool { Observer.retry_stream(error) }
+    fn on_stream_error(error: SDKError) fails { Error } {
+        ObjectCall.mark(.Failed,true)
+        Observer.on_stream_error(error)?
+    }
+    fn cancelled() -> bool { Observer.cancelled() }
+}
+
+priv layer ObjectSender(claude: bool): StreamTransport needs { StreamTransport, Observer, ObjectCall } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let outcome = try StreamTransport.send(request,mut stream)
+        if stream.received > 0 || (stream.rejected.is_none() && !stream.result.response_headers.is_null()) { ObjectCall.mark(.Opened,true) }
+        if claude {
+            let failed = stream.invalid_frame || stream.result.stream_error.is_some()
+            ObjectCall.mark(.Failed,failed)
+            ObjectCall.mark(.Refused,failed && !stream.message_started)
+            ObjectCall.mark(.Silent,outcome.is_ok() && !failed && !stream.done &&
+                ((!stream.message_started && !stream.emitted) || !stream.saw_output))
+        }
+        // A frame that cannot be read is still the first chunk, and so is the finish of an empty response.
+        let chunk = stream.invalid_frame || outcome.clone().err() == .Some(Error.StreamFailed) || (outcome.is_ok() && !claude)
+        if chunk && stream.result.ms_to_first_chunk.is_none() && ObjectCall.started_ms() is .Some(before) {
+            if Observer.object_clock_ms() is .Some(after) && after >= before { stream.result.ms_to_first_chunk = .Some(after - before) }
+        }
+        if outcome is .Err(issue) { fail issue.clone() }
+    }
+    fn pause(ms: u64) { StreamTransport.pause(ms) }
+    fn wall_ms() -> i64 { StreamTransport.wall_ms() }
+    fn monotonic_ns() -> u64 { StreamTransport.monotonic_ns() }
+    fn offset_seconds() -> i64 { StreamTransport.offset_seconds() }
+}
+
 /// The stream remains readable when only final validation fails. Inspect
 /// ObjectResult.object() for the final object or typed validation error.
 pub fn stream_object(model: Model, prompt: str, spec: Output, options: Options = Options.sdk())
@@ -143,24 +230,48 @@ pub fn stream_object_prompt(model: Model, input: std.json.Value, spec: Output,
     let step = move start.event
     let messages = move start.messages
     let req = prepare_stream(model,messages,config)?
+    call_headers(mut req,model,config,config.headers)?
     let metadata = generation_request(req,model.provider)
     let ids: Set<str> = Set.new()
     let previews = InputPreviews {}
-    let generation = prepared_stream(model,messages,config,true,mut ids,mut previews,[],move req,true)?
-    generation_metadata(mut generation,model.provider,config)
-    let result = object_result(model,move generation,metadata,StreamTransport.wall_ms(),true)?
-    if result.generation.stream_error is .Some(issue) {
-        result.generation.output_error = .Some(issue.clone())
-        object_notice("onError",with_field(.Null,"error",issue.object_stream_fields()))
-        if object_open_failed(result.generation) { return result }
-    } else {
-        let context = object_context(result,true)
-        match move (try spec.parse_object(result.generation.text,context)) {
-            .Ok(value) => { result.generation.output = .Some(move value) },
-            .Err(issue) => { result.generation.output_error = .Some(move issue) },
+    let claude = model.provider is .Anthropic
+    provide { ObjectCallState(Observer.object_clock_ms(),std.sync.Atomic.new<u64>(0)), ObjectSender(claude), ObjectView(claude) } {
+        let generation = prepared_stream(model,messages,config,true,mut ids,mut previews,[],move req,true) catch {
+            Error.Cancelled => {
+                let issue = SDKError.abort()
+                object_notice("onError",with_field(.Null,"error",issue.fields()))
+                // An interrupted response ends the stream without an error part.
+                if !ObjectCall.marked(.Opened) { Observer.on_stream_error(issue)? }
+                fail Error.Cancelled
+            },
+            _ => ?,
         }
+        let silent = ObjectCall.marked(.Silent) && generation.stream_error.is_none()
+        // Claude reports usage and metadata only when its message stops.
+        let partial = claude && (generation.interrupted || generation.stream_error.is_some())
+        if !partial { generation_metadata(mut generation,model.provider,config) }
+        let result = object_result(model,move generation,metadata,StreamTransport.wall_ms(),true)?
+        if silent {
+            result.generation.interrupted = false
+            result.generation.finish = .Other
+        }
+        if result.generation.stream_error is .Some(issue) {
+            result.generation.output_error = .Some(issue.clone())
+            object_notice("onError",with_field(.Null,"error",issue.object_stream_fields()))
+            if object_open_failed(result.generation) || ObjectCall.marked(.Refused) { return result }
+        } else if !silent {
+            let context = object_context(result,true)
+            match move (try spec.parse_object(result.generation.text,context)) {
+                .Ok(value) => { result.generation.output = .Some(move value) },
+                .Err(issue) => { result.generation.output_error = .Some(move issue) },
+            }
+        }
+        object_step_end(step,result)
+        object_finish(step,result)
+        if silent {
+            let message = "No output generated. The model stream ended without a finish chunk."
+            result.generation.output_error = .Some(SDKError.no_output_generated(.Some(message)))
+        }
+        result
     }
-    object_step_end(step,result)
-    object_finish(step,result)
-    result
 }

@@ -1,0 +1,78 @@
+namespace genai
+
+priv fn merged_headers(move provider: Provider, fields: str, options: Options = Options.sdk()) -> Vec<str> fails { Error } {
+    let model = Model { provider: move provider, id: "demo", api_key: "key" }
+    let request = prepare(model,[Message { role: .User, text: "hi" }],options)?
+    call_headers(mut request,model,options,std.json.Value.parse(fields) catch { _ => fail Error.InvalidInput("fixture") })?
+    request.headers
+}
+
+test "per-call headers replace provider headers in any case" {
+    let own = merged_headers(.OpenAI,r#"{"authorization":"Bearer mine","X-Trace":" 1 ","x-trace":"2","user-agent":""}"#)?
+    assert own == ["Content-Type: application/json","authorization: Bearer mine","x-trace: 2"]
+    assert merged_headers(.OpenAI,"null")? == ["Content-Type: application/json","Authorization: Bearer key"]
+    assert merged_headers(.OpenAI,r#"{"Authorization":null}"#)? == ["Content-Type: application/json","Authorization: Bearer key"]
+    assert merged_headers(.OpenAI,r#"{"authorization":null}"#)? == ["Content-Type: application/json"]
+}
+
+test "per-call headers refuse line breaks and other values" {
+    assert (try merged_headers(.OpenAI,"{\"x-a\":\"1\\r\\nx-b: 2\"}")).err() == .Some(Error.InvalidInput("header"))
+    assert (try merged_headers(.OpenAI,r#"{"x-a":1}"#)).err() == .Some(Error.InvalidInput("header"))
+    assert (try merged_headers(.OpenAI,r#""x-a: 1""#)).err() == .Some(Error.InvalidInput("headers"))
+}
+
+test "a caller's Anthropic betas join those of the request" {
+    let options = Options.sdk()
+    options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"anthropicBeta":["opt"]}}"#)?
+    assert merged_headers(.Anthropic,r#"{"anthropic-beta":"User-A,opt"}"#,options)?.contains("anthropic-beta: user-a,opt")
+    assert merged_headers(.Anthropic,r#"{"anthropic-beta":" User-A , b,b"}"#)?.contains("anthropic-beta: user-a,b")
+}
+
+priv layer ObjectNotes(move notes: std.sync.Atomic<u64>): ObjectHooks {
+    // Count errors in the ones, ended steps in the tens.
+    fn event(name: str, data: std.json.Value) {
+        if name == "onError" {
+            assert json_text(data.get("error") ?? .Null,"name") == "AbortError"
+            let _ = notes.fetch_add(1,.AcqRel)
+        }
+        if name == "onStepEnd" || name == "onFinish" { let _ = notes.fetch_add(10,.AcqRel) }
+        if name == "check" { assert (data.as_u64() ?? 99) == notes.load(.Acquire) }
+    }
+}
+
+priv layer AbortObserver: Observer {
+    fn on_event(event: Event) { assert !(event is .Finish(_)) }
+    fn on_stream_error(issue: SDKError) { assert issue.name == "AbortError" }
+}
+
+priv layer QuietClaude: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.begin(Response { status: 200, body: "" })?
+        stream.feed("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"demo\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n")?
+    }
+}
+
+priv layer HaltedStream: StreamTransport {
+    fn send(_request: Request, mut _stream: Stream) fails { Error } { fail .Cancelled }
+}
+
+test "an aborted object stream reports one error and no finish" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "key" }
+    provide { std.sys.Host, ObjectNotes(std.sync.Atomic.new<u64>(0)), AbortObserver, HaltedStream } {
+        let _ = stream_object(model,"hi",Output.json()) catch {
+            Error.Cancelled => return ObjectHooks.event("check",.Number(std.json.Number { text: "1" }))?,
+            _ => ?,
+        }
+        fail Error.InvalidOutput
+    }
+}
+
+test "a Claude object stream without output ends without a finish" {
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "key" }
+    provide { std.sys.Host, ObjectNotes(std.sync.Atomic.new<u64>(0)), AbortObserver, QuietClaude } {
+        let result = stream_object(model,"hi",Output.json())?
+        assert result.generation.finish_reason_label() == "other" && result.generation.provider_metadata.is_null()
+        assert (try result.object()) is .Err(SDKError { kind: .Some(.NoOutputGenerated), .. })
+        ObjectHooks.event("check",.Number(std.json.Number { text: "20" }))?
+    }
+}

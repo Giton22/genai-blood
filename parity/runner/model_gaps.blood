@@ -114,7 +114,17 @@ priv fn gap_snapshot(ctx: genai.ModelContext, params: std.json.Value) -> Result<
     .Ok(out.finish())
 }
 
-priv fn gap_layers(changes: std.json.Value) -> Vec<genai.ModelHook> {
+priv fn gap_trace(ctx: genai.ModelContext, params: std.json.Value, value: std.json.Value) -> Result<std.json.Value,genai.Error> {
+    let out = std.json.object()
+    out.push("layer", .Str(ctx.model.clone()))
+    out.push("provider", .Str(ctx.provider.clone()))
+    out.push("params", params)
+    out.push("result", value)
+    if ctx.operation == "stream" { out.push("stream", value.get("stream") ?? .Null) }
+    .Ok(out.finish())
+}
+
+priv fn gap_layers(changes: std.json.Value, trace: bool) -> Vec<genai.ModelHook> {
     let layers: Vec<genai.ModelHook> = []
     for i in 0..changes.len() {
         let change = changes.at(i) ?? .Null
@@ -134,6 +144,7 @@ priv fn gap_layers(changes: std.json.Value) -> Vec<genai.ModelHook> {
         }
         let hook = genai.ModelHook { capabilities: change, describe, transform: .Some(gap_snapshot),
             provider: provider_text, model: model_text }
+        if trace { hook.after = .Some(gap_trace) }
         layers.push(move hook)
     }
     layers
@@ -142,9 +153,9 @@ priv fn gap_layers(changes: std.json.Value) -> Vec<genai.ModelHook> {
 priv fn gap_changes(input: std.json.Value, key: str, fallback: std.json.Value) -> Vec<genai.ModelHook> {
     if input.get_view(key) is .Some(value) {
         if value.is_null() { return [] }
-        return gap_layers(value)
+        return gap_layers(value, gap_flag(input, "trace"))
     }
-    gap_layers(fallback)
+    gap_layers(fallback, gap_flag(input, "trace"))
 }
 
 priv fn gap_version_call(input: std.json.Value) needs { std.sys.Stdio }
@@ -154,17 +165,19 @@ priv fn gap_version_call(input: std.json.Value) needs { std.sys.Stdio }
     let family: genai.ModelFamily = match gap_text(input, "family") {
         "image" => .Image,
         "embedding" => .Embedding,
+        "transcription" => .Transcription,
         _ => .Language,
     }
     let op = if input.get_view("op") is .Some(value) { value.as_str() ?? "" } else {
-        if family == .Image { "image" } else if family == .Embedding { "embed" } else { "text" }
+        if family == .Image { "image" } else if family == .Embedding { "embed" }
+            else if family == .Transcription { "transcribe" } else { "text" }
     }
     let changes = input.get("changes") ?? .Null
     let language_layers = gap_changes(input, "languageChanges", changes)
     let image_layers = gap_changes(input, "imageChanges", changes)
     let direct_layers = if family == .Image { image_layers.clone() }
         else if family == .Language { language_layers.clone() }
-        else { gap_layers(changes) }
+        else { gap_layers(changes, gap_flag(input, "trace")) }
     let endpoint = genai.Endpoint { provider: "raw", model: "actual", specification_version: version.clone() }
     let entry = genai.ProviderEntry { version: version.clone(), provider: "primary", fallback: [family],
         aliases: [genai.ModelAlias { family, version: version.clone(), id: "alias", endpoint: endpoint.clone() }] }
@@ -219,11 +232,142 @@ priv fn gap_version_call(input: std.json.Value) needs { std.sys.Stdio }
     }
 }
 
+// Replies are taken in order. A post is traced with its headers, and each wait
+// between attempts with its length.
+priv service GapScript {
+    fn next(request: genai.Request) -> genai.Response fails { genai.Error }
+    fn stopped() -> bool
+    fn stop()
+    fn paused(ms: u64)
+    fn elapsed() -> u64
+}
+
+priv layer GapReplies(move input: std.json.Value, move sent: std.sync.Atomic<u64>, move halted: std.sync.Atomic<u64>,
+    move waited: std.sync.Atomic<u64>): GapScript needs { std.sys.Stdio } {
+    fn next(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let index = sent.fetch_add(1,.AcqRel)
+        let headers = std.json.object()
+        for entry in request.headers {
+            let line = entry.clone()
+            let .Some(at) = (try line.find(":")).ok() else { fail .InvalidInput("header") }
+            let name = line[0..at].lower()
+            let value = line[at + 1..line.len()].trim().clone()
+            headers.push(name,.Str(value))
+        }
+        let event = std.json.object()
+        event.push("headers",headers.finish())
+        event.push("body",std.json.Value.parse(request.body) catch { _ => fail .InvalidOutput })
+        completion_event("post",event.finish())
+        if gap_text(input,"abort") == "during-${index + 1}" { halted.store(1,.Release) }
+        let reply = (input.get("replies") ?? .Null).at(index) ?? .Null
+        genai.Response { status: (reply.get("status") ?? .Null).as_u64() ?? 200, headers: reply.get("headers") ?? .Null, body: gap_text(reply,"body") }
+    }
+    fn stopped() -> bool { halted.load(.Acquire) > 0 }
+    fn stop() { halted.store(1,.Release) }
+    fn elapsed() -> u64 { waited.load(.Acquire) }
+    fn paused(ms: u64) {
+        let _ = waited.fetch_add(ms,.AcqRel)
+        completion_event("wait",.Number(std.json.Number { text: "$ms" }))
+        if gap_text(input,"abort") == "waiting" { halted.store(1,.Release) }
+    }
+}
+
+priv layer GapObjectTape: genai.Transport needs { GapScript } {
+    fn wall_ms() -> i64 { 1234 }
+    fn cancelled() -> bool { GapScript.stopped() }
+    fn pause(ms: u64) { GapScript.paused(ms) }
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let response = GapScript.next(request)?
+        if GapScript.stopped() { fail .Cancelled }
+        response
+    }
+}
+
+priv layer GapObjectFrames: genai.StreamTransport needs { genai.Observer, GapScript } {
+    fn wall_ms() -> i64 { 1234 }
+    fn pause(ms: u64) { GapScript.paused(ms) }
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let response = GapScript.next(request)?
+        if GapScript.stopped() { fail .Cancelled }
+        stream.begin(response)?
+        for frame in response.body.split("\n\n") {
+            if GapScript.stopped() { fail .Cancelled }
+            if !frame.is_empty() { stream.feed("$frame\n\n")? }
+        }
+    }
+}
+
+priv layer GapObjectObserver(move input: std.json.Value): genai.Observer needs { std.sys.Stdio, GapScript } {
+    fn object_clock_ms() -> Option<u64> { .Some(100 + GapScript.elapsed()) }
+    fn cancelled() -> bool { GapScript.stopped() }
+    fn on_event(event: genai.Event) fails { genai.Error } {
+        match event {
+            .Delta(text) => completion_event("text-delta",.Str(text.clone())),
+            .Partial(value) => {
+                completion_event("object",std.json.Value.parse(value) catch { _ => fail .InvalidOutput })
+                if gap_text(input,"abort") == "object" { GapScript.stop() }
+            },
+            .Finish(answer) => completion_event("finish",.Str(answer.finish_reason_label())),
+            .Arguments { .. } => fail .InvalidOutput,
+            _ => (),
+        }
+    }
+    fn on_stream_error(issue: genai.SDKError) { completion_event("stream-error",gap_issue(issue)) }
+}
+
+priv layer GapObjectHooks(move input: std.json.Value): genai.ObjectHooks needs { std.sys.Stdio } {
+    fn generate_id() -> Option<str> { .Some("aiobj-test") }
+    fn repair_text(text: str, cause: genai.SDKError) -> Option<str> fails { genai.SDKError } {
+        let row: Vec<std.json.Value> = [.Str(text.clone()),cause.fields()]
+        completion_event("repair",.List(row.items))
+        if fixture_flag(input,"repairFails") { fail genai.SDKError { name: "Error", message: "repair failed" } }
+        (input.get("repair") ?? .Null).as_str()
+    }
+    fn event(name: str, data: std.json.Value) { completion_event(name,data) }
+}
+
+priv fn gap_issue(issue: genai.SDKError) -> std.json.Value {
+    if issue.kind == .Some(.StreamProvider) { issue.object_stream_fields() } else { issue.json() }
+}
+
+priv fn gap_object(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError } {
+    let options = object_settings(input)
+    options.max_retries = (input.get("maxRetries") ?? .Null).as_u64() ?? 2
+    options.headers = input.get("callHeaders") ?? .Null
+    options.provider_settings = input.get("providerOptions") ?? .Null
+    let halted: u64 = if gap_text(input,"abort") == "before" { 1 } else { 0 }
+    std.sys.Stdio.write_out("[\"object\"")?
+    provide { GapObjectHooks(input.clone()), GapReplies(input.clone(),std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(halted),std.sync.Atomic.new<u64>(0)),
+        GapObjectObserver(input.clone()), GapObjectTape, GapObjectFrames } {
+        let outcome = try {
+            let model = output_model(input)
+            model.api_key = "fixture"
+            let spec = output_fixture(input)?
+            let result = if fixture_flag(input,"stream") { genai.stream_object(model,"hello",spec,options)? }
+                else { genai.generate_object(model,"hello",spec,options)? }
+            result.json()?
+        } catch {
+            genai.Error.Cancelled => with_name(genai.SDKError.abort()),
+            genai.SDKError { name, message, details, kind } => with_name(genai.SDKError { name, message, details, kind }),
+            _ => ?,
+        }
+        if !fixture_flag(input,"unsettled") { completion_event("result",outcome) }
+    }
+    print_line("]")?
+}
+
+priv fn with_name(issue: genai.SDKError) -> std.json.Value {
+    let out = std.json.object()
+    out.push("failed",gap_issue(issue))
+    out.finish()
+}
+
 pub fn test_model_gaps(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError }
 {
     let kind = gap_text(input, "kind")
     if kind == "model-call" { gap_model_call(input)?; return }
     if kind == "version-call" { gap_version_call(input)?; return }
+    if gap_text(input,"op") == "object-call" { gap_object(input)?; return }
     if kind == "mock-gap" { test_structured(input)?; return }
     fail .InvalidInput("kind")
 }
