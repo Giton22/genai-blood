@@ -176,7 +176,8 @@ pub struct Stream {
     priv hosted_searches: Vec<str> = [],
     priv fragments: Vec<Fragment> = [],
     priv previews: InputPreviews = InputPreviews {},
-    priv steering: Vec<SteeringMessage> = [],
+    // Parts for the steering messages in this request.
+    priv steering: Vec<std.json.Value> = [],
     priv received: u64 = 0,
 }
 
@@ -282,7 +283,13 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
         }
         stream.started_step = started_step
-        if parts && !started_step { stream.steering = steering.clone() }
+        if parts && attempt == 0 {
+            for item in steering {
+                let part = steering_part(item)
+                if previews.agent_parts { part = with_field(part, "stepNumber", .Number(std.json.Number { text: "${previews.step}" })) }
+                stream.steering.push(move part)
+            }
+        }
         if stream.parts {
             stream.used_ids = move ids
             ids = Set.new()
@@ -325,6 +332,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         }
         if failure is .Some(issue) {
             let terminal = issue.clone()
+            stream.emit_steering()?
             if terminal.kind == .Some(.StreamProvider) || stream.invalid_frame || missing_finish {
                 stream.begin_step()?
             }
@@ -1196,10 +1204,7 @@ priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { 
         let part = v4_boundary("tool-input-start", fragment.id)
         if !fragment.metadata.is_null() { part = with_field(part, "providerMetadata", fragment.metadata) }
         if fragment.text { part = with_field(part, "inputEncoding", .Str("text")) }
-        if stream.agent_start.is_some() { decorate_input_start(mut part,stream.input_tools,fragment.name) }
-        else if stream.previews.agent && !has_tool(stream.input_tools,fragment.name) {
-            part = with_field(part, "dynamic", .Bool(false))
-        }
+        start_input_part(mut part,stream,fragment.name)
         stream.emit_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
     }
     if !fragment.delta.is_empty() || fragment.explicit_delta {
@@ -1218,10 +1223,15 @@ priv fn local_part_id(serial: u64) -> str {
     "$prefix$digits"
 }
 
+// Delivered steering messages follow the request that contains them.
+priv fn Stream.emit_steering(mut stream: Stream) needs { Observer } fails { Error } {
+    for part in std.mem.take(mut stream.steering) { Observer.on_model_part(part)? }
+}
+
 priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error } {
+    stream.emit_steering()?
     if !stream.started_step {
         if stream.parts {
-            for item in stream.steering { Observer.on_model_part(steering_part(item))? }
             if stream.agent_start is .Some(part) { Observer.on_model_part(part)? }
             else { Observer.on_model_part(with_field(.Null, "type", .Str("start-step")))? }
         }

@@ -1,7 +1,7 @@
 import {hostedTools,hostedReply} from './hosted.mjs';
 import {withFrameClock} from './response-grace.mjs';
 import assert from 'node:assert/strict';
-import {NoObjectGeneratedError,ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
+import {experimental_createSteering,NoObjectGeneratedError,NoOutputGeneratedError,ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
 import {z} from 'zod';
 import {betaHeader,fixtureModel,ids} from './provider-http.mjs';
 import {stream} from './tool-order.mjs';
@@ -11,6 +11,17 @@ import {outputFixture} from './output.mjs';
 import {completionGate,resumeSettings} from './agent-resume.mjs';
 
 const wallMs=1700000000123;
+
+// Why the run ended, and what became of its steering messages.
+async function endSummary(trace,input,result,outcomes){
+  if(input.held||input.steering){
+    let reason='none';
+    try {reason=await result.stoppedBy}
+    catch(error){if(!NoOutputGeneratedError.isInstance(error))throw error}
+    trace.push(['stopped',reason]);
+  }
+  if(input.steering)trace.push(['steering',await Promise.all(outcomes)]);
+}
 
 export async function capture(input){
   const OriginalDate=globalThis.Date;
@@ -81,18 +92,21 @@ async function run(input,delays,source){
       ...(input.dynamic?{title:'City',metadata:{origin:'host'}}:{}),
       inputSchema:input.invalid?jsonSchema(input.schema,{validate:()=>({success:false,error:new Error('number expected')})}):z.object({city:z.string()}),
       toModelOutput:effects?.toModelOutput,strict:input.strict,
-      execute:effects?.execute??(async (_,{toolCallId})=>{
+      execute:input.held?.includes('lookup')?undefined:effects?.execute??(async (_,{toolCallId})=>{
         if(wait)await wait(toolCallId);
         if(toolCallId==='failed')throw 'work failed';
         return toolCallId;
       }),
     }),...hostedTools(input)}});
+  const steering=input.steering&&experimental_createSteering(),call={prompt:input.prompt??'Hi',experimental_steering:steering};
+  const outcomes=input.steering?.map(({id,text,queued})=>queued?steering.queue(text,{id}):steering.steer(text,{id}));
   if(input.buffered){
     let result;
-    try {result=await agent.generate({prompt:input.prompt??'Hi'})}
+    try {result=await agent.generate(call)}
     catch(error) {
       // An answer that does not parse ends the run after its last request.
       if(/^Tool call \S+ not found\.$/.test(error.message))return [...trace,['failed','missing call']];
+      if(input.outputs&&/^AI_(TypeValidation|UnsupportedFunctionality)Error$/.test(error.name))return [...trace,['failed','tool output']];
       if(!input.output||!NoObjectGeneratedError.isInstance(error))throw error;
       return [...trace,['failed','invalid output']];
     }
@@ -106,9 +120,10 @@ async function run(input,delays,source){
     if(input.store!=null)for(const step of result.steps)trace.push(['warnings',step.warnings??[]]);
     for(const step of result.steps)trace.push(['messages',step.response.messages]);
     for(const step of result.steps)trace.push(['timing',step.performance]);
+    await endSummary(trace,input,result,outcomes);
     return trace;
   }
-  const result=await agent.stream({prompt:input.prompt??'Hi'});
+  const result=await agent.stream(call);
   for await(const part of result.fullStream)trace.push(['part',part.file?{...part,file:fileData(part.file)}:part]);
   if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
     if(input.inspectSources)for(const step of await result.steps)trace.push(['sources',step.sources]);
@@ -119,6 +134,7 @@ async function run(input,delays,source){
     for(const step of await result.steps)trace.push(['messages',step.response.messages]);
     if(input.include)for(const step of await result.steps)trace.push(['request',step.request]);
   }
+  await endSummary(trace,input,result,outcomes);
   if(input.ticks){
     for(const step of await result.steps)trace.push(['timing',step.performance]);
   }
@@ -148,7 +164,7 @@ export function project([,...trace]){
         }
       }
     }
-    if(kind==='failed'||kind==='sources'||kind==='files'||kind==='citations'||kind==='warnings'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
+    if(kind==='stopped'||kind==='steering'||kind==='failed'||kind==='sources'||kind==='files'||kind==='citations'||kind==='warnings'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&/^(text|reasoning)-/.test(event.type)){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);
@@ -208,6 +224,33 @@ export async function testAgentParts(compare){
     }
   }
   await compare('agent-parts',cases,capture,project);
+}
+
+/** Calls to tools without execute end the run unanswered. */
+export async function testHeldTools(compare){
+  const cases=[],city='{"city":"Rome"}';
+  const messages=[undefined,[{id:'s',text:'Also Oslo'}],[{id:'q',text:'Later',queued:true}],[{id:'s',text:'Also Oslo'},{id:'q',text:'Later',queued:true}]];
+  for(const [provider,id] of Object.entries(ids))for(const reply of [stream,buffered])for(const steering of messages){
+    const add=(calls,extra={})=>{
+      const answers=[{attempts:[reply(provider,calls.map(call=>typeof call==='string'?{id:call,args:[city]}:call))]},{attempts:[reply(provider,['ok']),reply(provider,['more'])]}];
+      cases.push({provider,id,hosted:{},held:['lookup'],steering,buffered:reply===buffered,...extra,first:answers[0],second:answers[1]});
+    };
+    for(const decision of [undefined,'approved','denied','user-approval'])for(const dynamic of [false,true]){
+      add(['a'],{decision,dynamic});
+      add(['a','b'],{decision,dynamic});
+    }
+    add(['a'],{limit:1});
+    // Steering messages also appear before the error of a request that fails.
+    const refused={status:401,headers:{'content-type':'application/json'},body:'{"error":{"message":"no"}}'},busy={...refused,status:503};
+    if(reply===stream)for(const [attempts,retry] of [[[refused],false],[[busy],false],[[busy,stream(provider,['ok'])],true]])
+      cases.push({provider,id,hosted:{},held:[],steering,retry,first:{attempts:attempts.slice(0,1)},second:{attempts:[...attempts.slice(1),stream(provider,['ok']),stream(provider,['more'])]}});
+    for(const held of [[],['lookup']]){
+      add([{id:'b',args:['{"city":3}']}],{held});
+      add([{id:'b',args:['{"city":3}']},'a'],{held});
+      add(['a'],{held,limit:1,decision:'user-approval'});
+    }
+  }
+  for(let i=0;i<cases.length;i+=40)await compare('agent-parts',cases.slice(i,i+40),capture,project);
 }
 
 // Random tool IDs must be unique and consistent through the next request.

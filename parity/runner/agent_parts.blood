@@ -30,7 +30,7 @@ priv layer PartsBufferedTape(move input: std.json.Value, move serial: std.sync.A
     fn post(request: genai.Request) -> genai.Response fails { genai.Error } { agent_reply(input,request,serial)? }
 }
 
-priv layer PartsTools(move decision_mode: str): genai.Tools {
+priv layer PartsTools(move decision_mode: str, move outputs: std.json.Value): genai.Tools {
     fn decision(_call: genai.ToolCall, _history: Vec<genai.Message>) -> genai.ApprovalDecision {
         let status: genai.ApprovalStatus = match decision_mode {
             "approved" => .Approved,
@@ -45,6 +45,7 @@ priv layer PartsTools(move decision_mode: str): genai.Tools {
     }
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
         if call.id == "failed" { fail .InvalidOutput }
+        if outputs.get_view(call.name) is .Some(output) { return output.encode() }
         std.json.encode(call.id)
     }
     fn execution_error(_call: genai.ToolCall, issue: genai.Error) -> Option<std.json.Value> {
@@ -86,6 +87,10 @@ priv fn run_parts(input: std.json.Value, config: genai.AgentOptions)
             genai.run_agent(fixture_model(input),history,config) catch {
                 genai.Error.InvalidOutput if config.options.output.is_some() => {
                     completion_event("failed",.Str("invalid output"))
+                    return
+                },
+                genai.Error.InvalidInput("provider tool output") | genai.Error.Unsupported("mismatched video tool result") => {
+                    completion_event("failed",.Str("tool output"))
                     return
                 },
                 // The SDK names the missing call in its message.
@@ -160,6 +165,13 @@ priv fn run_parts(input: std.json.Value, config: genai.AgentOptions)
         if buffered || input.get_view("ticks").is_some() {
             for step in run.steps { completion_event("timing",step.performance) }
         }
+        let steering = input.get_view("steering").is_some()
+        if steering || input.get_view("held").is_some() { completion_event("stopped",.Str(run.stopped_by() ?? "none")) }
+        if steering {
+            let outcomes: Vec<std.json.Value> = []
+            for outcome in run.deliveries { outcomes.push(std.json.Value.parse(outcome.json()) ?? .Null) }
+            completion_event("steering",.List(outcomes.items))
+        }
         if input.get_view("effect").is_some() || fixture_flag(input,"invalid") {
             for step in run.steps { completion_event("step",.List(step.tool_outputs.clone().items)) }
         }
@@ -177,6 +189,7 @@ priv fn test_agent_parts(input: std.json.Value)
         tool.title = .Some("City")
         tool.metadata = std.json.Value.parse(r#"{"origin":"host"}"#) ?? .Null
     }
+    tool.no_execute = input.get_view("held") is .Some(held) && held.len() > 0
     if input.get_view("schema") is .Some(schema) { tool.schema = schema.encode() }
     let options = genai.Options.sdk()
     let include = input.get("include") ?? .Null
@@ -193,6 +206,12 @@ priv fn test_agent_parts(input: std.json.Value)
     hosted_fixture(mut options,input)
     if input.get_view("output") is .Some(spec) { options.output = .Some(output_fixture(spec) catch { _ => fail .InvalidInput("output") }) }
     let config = genai.AgentOptions { options, recover_invalid_tools:true, max_steps:(input.get("limit") ?? .Null).as_u64() ?? 20 }
+    let messages = input.get("steering") ?? .Null
+    for i in 0..messages.len() {
+        let message = messages.at(i) ?? .Null
+        config.steering.push(genai.SteeringMessage { id: (message.get("id") ?? .Null).as_str() ?? "",
+            text: (message.get("text") ?? .Null).as_str() ?? "", queued: fixture_flag(message,"queued") })
+    }
     let decision = (input.get("decision") ?? .Null).as_str() ?? ""
     if !decision.is_empty() { config.approvals = .Some(genai.AgentApprovals {}) }
     std.sys.Stdio.write_out("[\"parts\"")?
@@ -202,11 +221,11 @@ priv fn test_agent_parts(input: std.json.Value)
         provide { Gate(std.sync.Channel.new<bool>(0),std.sync.Channel.new<bool>(0)), OrderedApprovalTools,
             OrderedApprovalPolicy(std.sync.Atomic.new<u64>(remaining)) } { run_parts(input,config)? }
     } else if (input.get("edit") ?? .Null).as_str() is .Some(edit) {
-        provide { PartsTools(decision.clone()), HistoryEdit(edit.clone()) } { run_parts(input,config)? }
+        provide { PartsTools(decision.clone(),input.get("outputs") ?? .Null), HistoryEdit(edit.clone()) } { run_parts(input,config)? }
     } else if input.get_view("effect").is_some() {
         provide { ResumePolicy(false), genai.DefaultMiddleware } { run_parts(input,config)? }
     } else {
-        provide { PartsTools(decision.clone()), genai.DefaultMiddleware } { run_parts(input,config)? }
+        provide { PartsTools(decision.clone(),input.get("outputs") ?? .Null), genai.DefaultMiddleware } { run_parts(input,config)? }
     }
     print_line("]")?
 }

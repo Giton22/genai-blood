@@ -555,6 +555,22 @@ Calls and results use the name you chose, `search` above. Later requests send th
 
 Claude's search, fetch, code execution, tool search and advisor tools and OpenAI's programmatic tool calling can answer in a later response than their call. `run_agent` and `stream_agent` keep going until that result arrives or `max_steps` is reached. A buffered response with a result that no call explains fails with `InvalidResponse`.
 
+### Tools that your host runs for OpenAI
+
+OpenAI defines the shape of some tools but your host runs them: `openai.shell`, `openai.local_shell`, `openai.apply_patch`, `openai.computer`, `openai.custom`, and `openai.tool_search` and `openai.video_read` with client execution. Declare them with `provider_tool` and handle them in `Tools.execute` like your own tools. `call.arguments` holds the SDK's input fields, such as `{"action":{"commands":["ls"],"timeoutMs":5}}` for the shell. Return the SDK's output shape as JSON:
+
+```json
+{"output":[{"stdout":"a.txt","stderr":"","outcome":{"type":"exit","exitCode":0}}]}
+```
+
+The next request sends the call and its result in OpenAI's own item types. An output with the wrong shape fails with `InvalidInput("provider tool output")` before the request. These tools can run commands on your machine, so set `approvals` or run them in a sandbox.
+
+### Tools without execution
+
+Set `no_execute = true` on a tool that your host or its user answers later. A call to it ends the run with `run.stop == .Tool` and `run.unanswered == true`, after the other calls of that step have run. The call stays in the history without a result. Add the result to the messages and start a new run to continue.
+
+`run.stopped_by()` says why a run ended, with the SDK's names: `model`, `stop-condition`, `tool-without-execute` or `approval`.
+
 ### Files and code from Gemini
 
 `step.files()` returns the files that a model generated, such as the images of a Gemini image model. Each has a `media_type`, and `data.base64()` returns its content. Files that belong to the model's reasoning are in `step.sdk_reasoning()`.

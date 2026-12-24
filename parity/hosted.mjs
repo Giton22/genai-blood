@@ -12,7 +12,7 @@ export function hostedReply(input,counters){
   return index===0?input.first.attempts[0]:input.second.attempts[Math.min(index,input.second.attempts.length)-1];
 }
 
-/** The SDK's own provider tools for input.hosted, as {name:{id,args}}. */
+/** The SDK's own provider tools for input.hosted, as {name:{id,args}}. Those in input.outputs run and return that value. */
 export function hostedTools(input,options={}){
-  return Object.fromEntries(Object.entries(input.hosted??{}).map(([name,{id,args}])=>[name,factories.get(id)({...args,...options})]));
+  return Object.fromEntries(Object.entries(input.hosted??{}).map(([name,{id,args}])=>[name,factories.get(id)({...args,...options,...(input.outputs&&Object.hasOwn(input.outputs,name)&&{execute:async()=>structuredClone(input.outputs[name])})})]));
 }

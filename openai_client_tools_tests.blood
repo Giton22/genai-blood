@@ -1,0 +1,69 @@
+namespace genai
+
+// Asks for a shell command, then reads its result from the next request.
+priv layer ShellReplies: Transport {
+    fn post(request: Request) -> Response {
+        let body = std.json.Value.parse(request.body) ?? .Null
+        let input = body.get("input") ?? .Null
+        let head = r#"{"id":"resp","created_at":1700000000,"model":"gpt-5","object":"response","status":"completed","usage":{"input_tokens":3,"output_tokens":2},"output":["#
+        if input.len() == 1 {
+            let call = r#"{"type":"shell_call","id":"sh_1","call_id":"s1","status":"completed","action":{"commands":["ls"],"timeout_ms":5}}"#
+            return Response { status: 200, body: "$head$call]}" }
+        }
+        // The stored call is named by its item ID and the result uses OpenAI's fields.
+        assert (input.at(1) ?? .Null).encode() == r#"{"type":"item_reference","id":"sh_1"}"#
+        let result = input.at(2) ?? .Null
+        assert json_text(result, "type") == "shell_call_output" && json_text(result, "call_id") == "s1"
+        assert ((result.get("output") ?? .Null).at(0) ?? .Null).encode() == r#"{"stdout":"a.txt","stderr":"","outcome":{"type":"exit","exit_code":0}}"#
+        Response { status: 200, body: "$head{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"m\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\",\"annotations\":[]}]}]}" }
+    }
+}
+
+priv layer HostShell(move output: str): Tools {
+    fn execute(call: ToolCall) -> str {
+        assert call.name == "terminal"
+        assert call.arguments == r#"{"action":{"commands":["ls"],"timeoutMs":5}}"#
+        output.clone()
+    }
+}
+
+priv fn shell_run(output: str, held: bool = false) -> AgentRun needs { std.tasks.Tasks } fails { Error } {
+    let model = Model { provider: .Responses, id: "gpt-5", api_key: "test" }
+    let options = Options.sdk()
+    let tool = provider_tool("openai.shell", "terminal", .Null)
+    tool.no_execute = held
+    options.tools = [move tool]
+    provide { ShellReplies, HostShell(output.clone()), DefaultMiddleware } {
+        run_agent(model, [Message { role: .User, text: "Hi" }], AgentOptions { options, recover_invalid_tools: true, max_steps: 4 })?
+    }
+}
+
+test "an agent runs the shell for OpenAI and returns its output" {
+    provide { std.tasks.PoolTasks } {
+        let run = shell_run(r#"{"output":[{"stdout":"a.txt","stderr":"","outcome":{"type":"exit","exitCode":0}}]}"#)?
+        assert run.steps.len() == 2 && run.steps[1].text == "done"
+        assert run.stopped_by() == .Some("model")
+    }
+}
+
+test "a shell output with the wrong shape is rejected before the request" {
+    provide { std.tasks.PoolTasks } {
+        assert (try shell_run(r#"{"output":"a.txt"}"#)).err() == .Some(Error.InvalidInput("provider tool output"))
+    }
+}
+
+test "a run ends at a call that the host answers later" {
+    provide { std.tasks.PoolTasks } {
+        let run = shell_run("unused", true)?
+        assert run.steps.len() == 1 && run.stop == .Tool && run.unanswered
+        assert run.stopped_by() == .Some("tool-without-execute")
+        assert run.steps[0].tool_outputs.is_empty()
+    }
+}
+
+test "client tools with the wrong input or result kind are refused" {
+    let video = ToolCall { id: "v", name: "video_read", arguments: r#""{""# }
+    assert (try client_input("video_read", video)).err() == .Some(Error.InvalidInput("provider tool JSON"))
+    video.arguments = r#"{"type":"read"}"#
+    assert (try client_input("video_read", video)).err() == .Some(Error.InvalidInput("provider tool input"))
+}

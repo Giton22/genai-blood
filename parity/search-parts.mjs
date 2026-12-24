@@ -457,6 +457,48 @@ export async function testHostedItems(compare){
     await check(compare,'responses',rows,second,{hosted,limit:4});
 }
 
+/** Tools that OpenAI defines and the host runs, with their results in the next request. */
+export async function testClientTools(compare){
+  const tool=(kind,args={})=>({id:'openai.'+kind,args}),read=(fields)=>videoRead({execution:'client',file_id:undefined,video_id:'vid',...fields});
+  const meta=videoMeta({execution:'client',file_id:null,video_id:'vid'}),size={durationSeconds:2,width:3,height:4,sourceFps:5,hasAudio:true};
+  const screen={type:'computer_screenshot',imageUrl:'https://a.com/x.png'},check=[{id:'c',code:'k',message:'m'}];
+  // [tool, blocks, outputs]
+  const kinds=[[tool('local_shell'),[localShell(),localShell({timeout_ms:5,user:'u',working_directory:'/w',env:{A:'b'}})],[{output:'x'},{output:1}]],
+    [tool('shell'),[shell(),shell({timeout_ms:5,max_output_length:9})],[{output:[]},{output:[{stdout:'a',stderr:'b',outcome:{type:'exit',exitCode:1}},{stdout:'',stderr:'',outcome:{type:'timeout'}}],maxOutputLength:5},'x']],
+    [tool('apply_patch'),[patch(create,{done:create.diff}),patch({type:'delete_file',path:'gone'})],[{status:'completed'},{status:'failed',output:'no'}]],
+    [tool('computer'),[{kind:'computer'},{kind:'computer',fields:{pending_safety_checks:check}}],[{output:screen},{output:screen,acknowledgedSafetyChecks:check},{output:{type:'other'}}]],
+    [tool('custom',{format:{type:'text'}}),[custom(),custom({async:true}),custom({},[''])],['done',{a:[1]},null]],
+    [tool('tool_search',{execution:'client'}),[search({execution:'client',call_id:'k2',arguments:{query:'q'}})],[{tools:[{type:'function',name:'found',parameters:{type:'object'}}]},{tools:[]},{tools:1}]],
+    [tool('video_read'),[read(),meta],[{type:'read',output:'x'},{type:'read',status:'completed',output:{frames:[{timestampSeconds:1,imageUrl:'u'}],audio:{startSeconds:0}}},{type:'metadata',output:size}],'gpt-6.3-astra']];
+  const full=[],ui=[],ok=[text('ok')];
+  const rejects=(id,block,output)=>output?.output===1||output?.tools===1||output?.output?.type==='other'||(id==='openai.shell'&&output==='x')||
+    (id==='openai.video_read'&&(block.fields.type==='video_metadata_call')!==(output.type==='metadata'));
+  for(const [declared,blocks,outputs,id=ids.responses] of kinds)for(const name of [declared.id.slice(7),'mine','grammar'])for(const store of [undefined,false]){
+    const add=(first,second,answers,rejected)=>{
+      const base={provider:'responses',id,inspectSources:true,inspectContent:true,inspectCitations:true,hosted:{[name]:declared},outputs:answers,limit:4,store};
+      const turns=[first,...second],buffered={first:{attempts:[response(first)]},second:{attempts:second.map(b=>response(b))}};
+      const streamed={first:{attempts:[events(frames(turns[0]))]},second:{attempts:second.map(b=>events(frames(b)))}};
+      full.push({...base,buffered:true,include:{responseBody:false},...buffered});
+      ui.push({...base,buffered:true,noReplay:true,...buffered});
+      // Blood returns this error from a stream, where the SDK sends it as a part.
+      if(rejected)return;
+      full.push({...base,include:{rawChunks:false},...streamed});
+      ui.push({...base,noReplay:true,sendSources:true,...streamed});
+    };
+    for(const block of blocks){
+      for(const output of outputs)add([block],[ok],{[name]:output},rejects(declared.id,block,output));
+      const fitting=outputs.find(output=>!rejects(declared.id,block,output));
+      add([text('before'),block,call('a')],[ok],{[name]:fitting});
+      add([call('a'),block],[[call('b')],ok],{[name]:fitting});
+      // Without execution the run ends with the call unanswered.
+      add([block],[ok],{});
+      add([block,call('a')],[ok],undefined);
+    }
+  }
+  for(let i=0;i<full.length;i+=30)await compare('agent-parts',full.slice(i,i+30),capture,t=>project(normalize(t)));
+  for(let i=0;i<ui.length;i+=30)await compare('replay-agent',ui.slice(i,i+30),run,t=>projectUI(normalize(t)));
+}
+
 /** Program results can arrive in a later response than their call. */
 export async function testLatePrograms(compare){
   const tool=(kind,args={})=>({id:'openai.'+kind,args});

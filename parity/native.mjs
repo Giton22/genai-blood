@@ -549,6 +549,8 @@ await (await import('./anthropic-tools.mjs')).testPings(compareAsync);
 await (await import('./search-parts.mjs')).testSearch(compareAsync);
 await (await import('./search-parts.mjs')).testItems(compareAsync);
 await (await import('./search-parts.mjs')).testHostedItems(compareAsync);
+await (await import('./search-parts.mjs')).testClientTools(compareAsync);
+await (await import('./agent-parts.mjs')).testHeldTools(compareAsync);
 await (await import('./search-parts.mjs')).testLatePrograms(compareAsync);
 await (await import('./search-parts.mjs')).testItemOrder(compareAsync);
 await (await import('./google-parts.mjs')).testGoogleParts(compareAsync);

@@ -64,7 +64,7 @@ const sdkGatewayError = error => {
   if (error?.name === 'AI_InvalidResponseDataError' || error?.name === 'AI_DecisionRefusalError' ||
       error?.name === 'AI_ExtractionRefusalError') return { kind: 'InvalidOutput' };
   if (['AI_APICallError', 'GatewayResponseError', 'AI_TypeValidationError', 'AI_JSONParseError',
-    'AI_RetryError', 'TypeError', 'RangeError'].includes(error?.name)) return { kind: 'InvalidResponse' };
+    'AI_RetryError'].includes(error?.name)) return { kind: 'InvalidResponse' };
   if (error?.name === 'DownloadError') return { kind: 'InvalidInput' };
   return { kind: error?.name ?? 'Error' };
 };
@@ -141,6 +141,9 @@ function answerCases() {
       cases.push(decisionBase({ q: { type: 'score', criteria } }, answer, ['score']));
     }
   }
+
+  for (const criteria of [{}, { a: 'A' }, { length: 3 }]) for (const score of [-1, 0, 2, 5])
+    cases.push(decisionBase({ q: { type: 'score', criteria } }, { q: { type: 'score', score } }, ['score']));
 
   // Extraction date, time, duration and list edge cases.
   const listCases = [
@@ -769,6 +772,8 @@ function telemetryCases() {
     { kind: 'telemetry', behavior: 'ok', observe: true, limit: 1 },
     { kind: 'telemetry', behavior: 'ok', observe: false, limit: 1 },
     { kind: 'telemetry', behavior: 'tool', observe: false, limit: 2 },
+    { kind: 'telemetry', behavior: 'tool', observe: true, limit: 2 },
+    { kind: 'telemetry', behavior: 'tool', observe: true, limit: 1 },
     { kind: 'telemetry', behavior: 'error', observe: true, limit: 1 },
     { kind: 'telemetry', behavior: 'invalid', observe: true, limit: 1 },
   ];

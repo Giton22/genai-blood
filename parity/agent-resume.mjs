@@ -31,7 +31,7 @@ export function completionGate(remaining) {
   };
 }
 
-export function resumeSettings({veto,dynamic,metadata,effect,releaseAfter}) {
+export function resumeSettings({veto,dynamic,metadata,effect,releaseAfter,held}) {
   const wait=completionGate(releaseAfter);
   const factory=dynamic?dynamicTool:tool;
   return {
@@ -40,7 +40,7 @@ export function resumeSettings({veto,dynamic,metadata,effect,releaseAfter}) {
       inputSchema:jsonSchema({type:'object'},{validate:value=>
         value && typeof value==='object' && !Array.isArray(value)
           ? {success:true,value} : {success:false,error:new Error('object expected')}}),
-      execute:effect?.startsWith('yield')?async function* (){
+      execute:held?undefined:effect?.startsWith('yield')?async function* (){
         if(effect==='yield-empty')return;
         yield 'starting';
         if(effect==='yield-failed')throw 'work failed';

@@ -48,6 +48,7 @@ export async function run(input) {
       let result;
       try { result=await agent.generate({prompt:input.prompt??'Hi'}); }
       catch(error) {
+        if(input.outputs&&/^AI_(TypeValidation|UnsupportedFunctionality)Error$/.test(error.name)){trace.push(['failed','tool output']);return trace;}
         if(!/^Tool call \S+ not found\.$/.test(error.message))throw error;
         trace.push(['failed','missing call']);
         return trace;
