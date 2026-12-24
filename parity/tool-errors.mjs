@@ -1,7 +1,7 @@
 import * as ai from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 
-const types = ['NoSuchToolError','JSONParseError','InvalidToolInputError','ToolCallRepairError','ToolChoiceViolationError'];
+const types = ['NoSuchToolError','JSONParseError','InvalidToolInputError','ToolCallRepairError','ToolChoiceViolationError','TypeValidationError'];
 function serialize(error) {
   const plain = JSON.parse(JSON.stringify({...error,message:error.message}));
   const checks = types.flatMap(key=>[ai[key].isInstance(error),ai[key].isInstance(plain)]);
@@ -13,6 +13,12 @@ function construct(input) {
   const cause = input.custom ? Object.assign(new Error(),input.custom) :
     exception ? (exception.name==='RangeError' ? new RangeError(exception.message) : new Error(exception.message)) :
     nested!==undefined ? new ai.JSONParseError({text:'bad',cause:nested}) : input.cause;
+  if (input.previous) {
+    const {value,context,previous,same} = input;
+    const original = new ai.TypeValidationError({value:same ? value : structuredClone(previous.value),cause,context:previous.context});
+    return serialize(ai.TypeValidationError.wrap({value,context,cause:original}));
+  }
+  if (input.wrap) return serialize(ai.TypeValidationError.wrap({...input,cause}));
   const originalError = nested!==undefined ? new ai.InvalidToolInputError({toolName,toolInput:text,cause}) :
     new ai.NoSuchToolError({toolName,availableTools:['work']});
   return serialize(new ai[type]({...input,cause,originalError,toolInput:text,provider:'host',modelId:'model',message}));
@@ -51,6 +57,22 @@ export async function testToolErrors(compare,compareAsync) {
     }
   }
   compare('tool-error',cases,construct);
+
+  const validation = [];
+  const contexts = [undefined,{}, {field:''},{field:'input'}, {entityName:'work'}, {entityId:'id'},
+    {field:'input',entityName:'work',entityId:'id'}, {field:'input',entityName:'work',entityId:'id',extra:true}];
+  for (const value of [null,false,42,'你好',[],{bad:true}]) for (const context of contexts) {
+    const test = {type:'TypeValidationError',value,context};
+    for (const cause of [{},{cause:'invalid'},{cause:null},{cause:{kind:'invalid'}},{nested:'bad'},
+      {exception:{name:'RangeError',message:'out of bounds'}}]) {
+      for (const wrap of [true,false]) validation.push({...test,...cause,wrap});
+    }
+    for (const previousContext of contexts) {
+      for (const same of [true,false]) validation.push({...test,cause:'bad',same,previous:{value,context:previousContext}});
+      validation.push({...test,cause:'bad',previous:{value:'different',context:previousContext}});
+    }
+  }
+  compare('tool-error',validation,construct);
 
   const actual = [];
   for (const toolChoice of choices) for (const finishReason of ['stop','length','error','content-filter','tool-calls','interrupted','other']) {
