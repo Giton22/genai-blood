@@ -3,6 +3,8 @@ namespace genai
 priv struct BackgroundJob {
     call: ToolCall,
     bindings: Vec<BoundCaller>,
+    search: Option<SearchTask> = .None,
+    stream: bool = false,
 }
 
 priv struct BackgroundAnswer {
@@ -13,47 +15,61 @@ priv struct BackgroundAnswer {
 priv struct BackgroundState {
     pending: Map<str,ToolCall> = Map.new(),
     ready: Vec<BackgroundAnswer> = [],
+    foreground: u64 = 0,
 }
 
 priv service BackgroundQueue {
     fn enabled() -> bool { false }
     fn submit(_job: BackgroundJob) fails { Error } { fail .Unsupported("background tool") }
-    fn take(_timeout_ns: u64) -> Option<BackgroundAnswer> fails { Error } { .None }
+    fn take(_timeout_ns: u64) -> Option<ToolDelivery> { .None }
+    fn acknowledge() {}
 }
 
 priv layer InlineQueue: BackgroundQueue {}
 
-priv layer LiveQueue(jobs: view std.sync.Channel<BackgroundJob>,
-    replies: view std.sync.Channel<Result<BackgroundAnswer,Error>>): BackgroundQueue {
+priv layer LiveQueue(jobs: view std.sync.Channel<BackgroundJob>, replies: view std.sync.Channel<ToolDelivery>,
+    progress: view std.sync.Channel<bool>): BackgroundQueue {
     fn enabled() -> bool { true }
     fn submit(job: BackgroundJob) fails { Error } {
         if jobs.send(job.clone()).is_err() { fail .Cancelled }
     }
-    fn take(timeout_ns: u64) -> Option<BackgroundAnswer> fails { Error } {
-        let reply: Option<Result<BackgroundAnswer,Error>> = if timeout_ns == 0 {
-            replies.try_recv().ok()
-        } else {
-            replies.recv_timeout(timeout_ns).ok()
-        }
-        let .Some(outcome) = reply else { return .None }
-        match outcome {
-            .Ok(value) => .Some(value.clone()),
-            .Err(error) => fail error.clone(),
-        }
+    fn take(timeout_ns: u64) -> Option<ToolDelivery> {
+        if timeout_ns == 0 { return replies.try_recv().ok() }
+        replies.recv_timeout(timeout_ns).ok()
+    }
+    fn acknowledge() { let _ = progress.send(true) }
+}
+
+// Background completions must not block other jobs while the model is running.
+// Foreground streams, however, must wait for the consumer between updates.
+priv layer StepProgress(replies: view std.sync.Channel<ToolDelivery>, progress: view std.sync.Channel<bool>): ToolProgress {
+    fn emit(part: std.json.Value) fails { Error } {
+        if replies.send(.Preliminary(part.clone())).is_err() { fail .Cancelled }
+        let _ = progress.recv() catch { std.sync.ChannelClosed { .. } => fail .Cancelled }
     }
 }
 
-priv fn background_worker(jobs: std.sync.Channel<BackgroundJob>, replies: std.sync.Channel<Result<BackgroundAnswer,Error>>,
-    stopped: std.sync.Atomic<bool>) needs { Tools }
+priv fn background_worker(jobs: std.sync.Channel<BackgroundJob>, replies: std.sync.Channel<ToolDelivery>,
+    progress: std.sync.Channel<bool>, stopped: std.sync.Atomic<bool>) needs { Tools }
 {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
         if stopped.load(.Acquire) { return }
-        let answer: Result<BackgroundAnswer,Error> = match (try buffered_tool(job.call, job.bindings)) {
-            .Ok(value) => .Ok(BackgroundAnswer { call: job.call.clone(), result: value.clone() }),
-            .Err(err) => .Err(err.clone()),
+        let result = if job.search is .Some(task) {
+            try execute_search(task)
+        } else if job.stream {
+            provide { StepProgress(replies, progress) } { try invoke_bound(job.call, job.bindings) }
+        } else {
+            try buffered_tool(job.call, job.bindings)
         }
-        if replies.send(move answer).is_err() { return }
+        match move result {
+            .Ok(output) => { if replies.send(.Final(move output)).is_err() { return } },
+            .Err(error) => {
+                stopped.store(true, .Release)
+                let _ = replies.send(.Failed(move error))
+                return
+            },
+        }
     }
 }
 
@@ -66,7 +82,9 @@ priv fn schedule_steps(model: Model, history: Vec<Message>, config: AgentOptions
     }
     let jobs = std.sync.Channel.new<BackgroundJob>(0)
     defer std.sync.Channel.release(move jobs)
-    let replies = std.sync.Channel.new<Result<BackgroundAnswer,Error>>(0)
+    let progress = std.sync.Channel.new<bool>(0)
+    defer std.sync.Channel.release(move progress)
+    let replies = std.sync.Channel.new<ToolDelivery>(0)
     defer std.sync.Channel.release(move replies)
     let stopped = std.sync.Atomic.new<bool>(false)
     let slots: Vec<u64> = []
@@ -75,11 +93,13 @@ priv fn schedule_steps(model: Model, history: Vec<Message>, config: AgentOptions
     for i in 0..std.num.min(count, width) { slots.push(i) }
     scope {
         let workers = fork {
-            std.tasks.par_for(slots.view_of()) { _index => background_worker(jobs, replies, stopped) }
+            std.tasks.par_for(slots.view_of()) { _index => background_worker(jobs, replies, progress, stopped) }
         }
-        let outcome = provide { LiveQueue(jobs, replies) } { try agent_steps(model, history, config, mut steering, mut state) }
+        let outcome = provide { LiveQueue(jobs, replies, progress) } { try agent_steps(model, history, config, mut steering, mut state) }
         stopped.store(true, .Release)
         std.sync.Channel.close(jobs)
+        std.sync.Channel.close(progress)
+        for _ in 0..state.foreground { trace_event("executeTool", .Finish, .None) }
         for id in state.pending.keys_view() {
             if (try state.pending.get(id)) is .Ok(call) {
                 Tools.cancel_background(call)

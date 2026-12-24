@@ -11,7 +11,10 @@ const message=(model,content=final,id='msg-1')=>({type:'message',role:'assistant
 function declarations(provider,input,execute) {
   const work=tool({inputSchema:jsonSchema({type:'object'}),execute,
     providerOptions:input.async?{anthropic:{async:true}}:undefined});
-  return input.omit?{work}:{work,wait:provider.tools.wait_20261101({maxWaitSeconds:input.maxWaitSeconds})};
+  const tools=input.omit?{work}:{work,wait:provider.tools.wait_20261101({maxWaitSeconds:input.maxWaitSeconds})};
+  if(input.mixed) tools.local=tool({inputSchema:jsonSchema({type:'object'}),
+    execute:input.iterable?async function*(){yield 'starting';yield 'quick'}:async()=>'quick'});
+  return tools;
 }
 
 async function wire(input) {
@@ -51,7 +54,32 @@ export async function testBackground(compare) {
         cases.push({output,status,async,omit});
   await compare('wait-wire',cases,wire);
   await compare('background',agentCases(),run);
-  await compare('background',agentCases().map(item=>({...item,stream:true})),run,project);
+  const streams=agentCases().map(item=>({...item,stream:true}));
+  const concurrent=item=>item.mixed&&item.limit>1;
+  await compare('background',streams.filter(x=>!concurrent(x)),run,project);
+  await compare('background',streams.filter(concurrent),run,concurrentTrace);
+}
+
+// Check the local completion order before comparing independent calls across
+// runtimes. Only adjacent foreground outputs can race within a single step.
+function concurrentTrace(trace){
+  const {stream}=project(trace);
+  const late=new Set(stream.flatMap(([kind,event])=>kind==='ui'?event.lateToolCallIds??[]:[]));
+  const isOutput=([kind,event])=>kind==='ui'&&event.type.startsWith('tool-output-');
+  const ids=rows=>rows.map(([,event])=>event.toolCallId);
+  assert.deepEqual(ids(stream.filter(([kind])=>kind==='output')),
+    ids(stream.filter(row=>isOutput(row)&&!row[1].preliminary)));
+  const group=row=>row&&!late.has(row[1]?.toolCallId)&&(isOutput(row)||row[0]==='output')?row[0]:null;
+  for(let i=0;i<stream.length;){
+    const type=group(stream[i]);
+    if(!type){i++;continue}
+    let end=i+1;
+    while(group(stream[end])===type) end++;
+    const rows=stream.slice(i,end).sort((a,b)=>a[1].toolCallId.localeCompare(b[1].toolCallId));
+    stream.splice(i,end-i,...rows);
+    i=end;
+  }
+  return stream;
 }
 
 const call=(id,name,input={})=>({id,name,input,type:'tool_use'});
@@ -73,6 +101,20 @@ function agentCases(){
       {sequence:[[work]],async:false,release:0},
       {sequence:[[wait]]},
       {sequence:[[work,wait],[call('d','wait')]]},
+    ]) cases.push({...base,...settings});
+  }
+  for(const limit of [1,2]) for(const iterable of [false,true]) for(const options of [{value:'ok'},{error:true}]) {
+    const work=call('a','work'),wait=call('b','wait'),local=call('x','local');
+    const base={async:true,limit,mixed:true,iterable,...options};
+    for(const settings of [
+      {sequence:[[local,work],[wait]]},
+      {sequence:[[wait,local,work],[call('d','wait')]]},
+      {sequence:[[local,wait,work],[call('d','wait')]]},
+      {sequence:[[work,local],[wait]],release:limit===1?0:1},
+      {sequence:[[work],[local],[wait]],release:limit===1?1:2,steps:limit===1?2:4},
+      {sequence:[[local],[work],[wait]],release:2},
+      {sequence:[[work],[wait,local]],steps:2},
+      {sequence:[[local,work]],steps:1,release:0},
     ]) cases.push({...base,...settings});
   }
   return cases;

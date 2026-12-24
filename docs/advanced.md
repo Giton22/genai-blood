@@ -340,6 +340,8 @@ let run = genai.run_agent(model, messages, config)?
 
 With a compatible Anthropic model, a direct call can continue during the next model request. The history contains a running acknowledgement. A later step receives the final output in `tool_outputs`. In `stream_agent_ui`, `finish-step` carries `runningToolResults` and `lateToolCallIds` when applicable. Background tools suppress preliminary updates. Calls from code execution and calls on the last allowed step execute inline.
 
+Background and foreground calls share a queue. The concurrency limit applies across steps, and a synthetic wait needs no worker slot. Choose a limit that allows independent work to proceed. For example, with a single slot, a foreground tool queued behind a running job will wait for that job to finish. Streamed step outputs follow completion order. Model history follows call order.
+
 A wait timeout limits how long the agent waits for news. It leaves the worker running. Set `timeout_seconds` to zero to poll. If a tool can block indefinitely, implement `Tools.cancel_background` so early exit can release it. The agent joins its workers before returning. See the [cancellation test](../anthropic_wait_tests.blood). The comparison suite uses an injected transport. Timing under load, changes to the wait declaration mid-run and interleaving several pending calls with approvals remain unverified.
 
 ### Streaming tool results

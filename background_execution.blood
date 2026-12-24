@@ -3,6 +3,7 @@ namespace genai
 priv struct StepDelivery {
     current: Vec<ToolResult> = [],
     late: Vec<BackgroundAnswer> = [],
+    finished: Vec<str> = [],
 }
 
 priv fn drains_before_step(config: AgentOptions, index: u64) -> bool {
@@ -17,15 +18,52 @@ priv fn drains_before_step(config: AgentOptions, index: u64) -> bool {
     false
 }
 
-priv fn read_background(mut state: BackgroundState, timeout: u64) -> bool
+priv fn receive_output(timeout: u64) -> Option<ToolResult>
     needs { BackgroundQueue, Middleware, AgentDriver } fails { Error }
 {
     check_cancel()?
-    let .Some(reply) = BackgroundQueue.take(timeout)? else { return false }
-    if state.pending.remove(reply.call.id).is_none() { fail .InvalidInput("background result") }
+    let .Some(reply) = BackgroundQueue.take(timeout) else { return .None }
+    match move reply {
+        .Final(output) => .Some(move output),
+        .Failed(error) => fail error,
+        .Preliminary(part) => {
+            AgentDriver.progress(part)?
+            BackgroundQueue.acknowledge()
+            .None
+        },
+        _ => fail .InvalidInput("tool delivery"),
+    }
+}
+
+priv fn collect_background(mut state: BackgroundState, output: ToolResult) -> bool needs { Middleware } {
+    let .Some(call) = state.pending.remove(output.id) else { return false }
     trace_event("executeTool", .Finish, .None)
-    state.ready.push(reply.clone())
+    state.ready.push(BackgroundAnswer { call: call.clone(), result: output.clone() })
     true
+}
+
+priv fn read_background(mut state: BackgroundState, timeout: u64) -> bool
+    needs { BackgroundQueue, Middleware, AgentDriver } fails { Error }
+{
+    let .Some(output) = receive_output(timeout)? else { return false }
+    if !collect_background(mut state, output) { fail .InvalidInput("background result") }
+    true
+}
+
+priv fn finish_foreground(mut state: BackgroundState, mut completed: Map<str,ToolResult>, mut finished: Vec<str>, redact: bool)
+    needs { BackgroundQueue, Middleware, AgentDriver } fails { Error }
+{
+    loop {
+        let .Some(output) = receive_output(25000000)? else { continue }
+        // Results that arrived after this step began belong to the next step.
+        if collect_background(mut state, output) { continue }
+        state.foreground -= 1
+        trace_event("executeTool", .Finish, .None)
+        AgentDriver.result(output, redact)?
+        finished.push(output.id.clone())
+        completed.insert(output.id.clone(), output.clone())
+        return
+    }
 }
 
 priv fn wait_background(mut state: BackgroundState, timeout: Option<u64>) -> u64
@@ -96,42 +134,69 @@ priv fn step_execution(mut state: BackgroundState, calls: Vec<ToolCall>, step: G
         while state.pending.len() > 0 && read_background(mut state, 0)? {}
         delivery.late = std.mem.take(mut state.ready)
     }
-    let pending: Vec<ToolCall> = []
-    let notices: Vec<ToolResult> = []
+    let completed: Map<str,ToolResult> = Map.new()
     for call in calls {
         if !pausing && may_run_async(call, tools.authorized) {
-            check_cancel()?
-            trace_event("executeTool", .Start, .None)
-            BackgroundQueue.submit(BackgroundJob { call: call.clone(), bindings: tools.bindings.clone() })?
-            state.pending.insert(call.id.clone(), call.clone())
             let notice = wait_output(call, "${call.name} (${call.id}) is still running.")
             notice.anthropic_status = .Some(.Running)
-            notices.push(move notice)
-        } else if call.name != "wait" || wait.is_none() {
-            pending.push(call.clone())
+            completed.insert(call.id.clone(), move notice)
         }
     }
     let message = if !delivery.late.is_empty() { "A result arrived." }
-        else if state.pending.len() == 0 { "No call is running." }
+        else if state.pending.len() == 0 && completed.len() == 0 { "No call is running." }
         else { "No news. The wait ended after ${elapsed / 1000000000} seconds." }
-    let synthetic: Vec<ToolResult> = []
+    // The per-step dispatcher returns immediately after submitting background
+    // jobs. A shared FIFO worker pool holds their execution slots across steps.
+    let limit = config.tool_call_concurrency ?? if config.parallel { calls.len() } else { 1 }
     for call in calls {
+        check_cancel()?
+        while state.foreground >= limit { finish_foreground(mut state, mut completed, mut delivery.finished, config.redact_tool_errors)? }
         if wait.is_some() && call.name == "wait" {
             let answer = wait_output(call, message)
             AgentDriver.result(answer, config.redact_tool_errors)?
-            synthetic.push(move answer)
-        } else {
-            for item in notices { if item.id == call.id { synthetic.push(item.clone()) } }
+            delivery.finished.push(call.id.clone())
+            completed.insert(call.id.clone(), move answer)
+            continue
         }
+        let background = completed.contains(call.id)
+        if !BackgroundQueue.enabled() {
+            let output = execute_batch([call.clone()], tools, config, descriptions)?
+            delivery.finished.push(call.id.clone())
+            completed.insert(call.id.clone(), output[0].clone())
+            continue
+        }
+        let search: Option<SearchTask> = if is_search(config, call.name) {
+            .Some(prepare_search(call, tools.eligible, config, descriptions)?)
+        } else { .None }
+        BackgroundQueue.submit(BackgroundJob { call: call.clone(), bindings: tools.bindings.clone(),
+            stream: !background && AgentDriver.operation() == "streamText", search })?
+        trace_event("executeTool", .Start, .None)
+        if background { state.pending.insert(call.id.clone(), call.clone()) }
+        else { state.foreground += 1 }
     }
-    let foreground = config.clone()
-    if !pending.is_empty() && config.tool_call_concurrency is .Some(limit) {
-        while state.pending.len() >= limit { let _ = wait_background(mut state, .None)? }
-        foreground.tool_call_concurrency = .Some(limit - state.pending.len())
+    while state.foreground > 0 { finish_foreground(mut state, mut completed, mut delivery.finished, config.redact_tool_errors)? }
+    for call in calls {
+        let .Some(result) = completed.remove(call.id) else { fail .InvalidInput("missing tool result") }
+        delivery.current.push(result.clone())
     }
-    let executed = execute_batch(pending, tools, foreground, descriptions)?
-    delivery.current = ordered_results(calls, executed, synthetic)
     delivery
+}
+
+// The streamed step records final outputs in delivery order. Keep synthetic
+// input errors first and leave the model's call-ordered history untouched.
+priv fn order_step_outputs(mut parts: Vec<std.json.Value>, finished: Vec<str>) {
+    if finished.len() < 2 { return }
+    let indices: Map<str,u64> = Map.new()
+    for i in 0..finished.len() { indices.insert(finished[i].clone(), i) }
+    let ordered: Vec<std.json.Value> = []
+    for _ in finished { ordered.push(.Null) }
+    let early: Vec<std.json.Value> = []
+    for part in std.mem.take(mut parts) {
+        if (try indices.get(json_text(part, "toolCallId"))) is .Ok(index) { ordered[index] = part.clone() }
+        else { early.push(part.clone()) }
+    }
+    parts = move early
+    for part in move ordered { if !part.is_null() { parts.push(move part) } }
 }
 
 priv fn append_agent_results(mut history: Vec<Message>, move results: Vec<ToolResult>) {
