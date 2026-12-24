@@ -23,22 +23,62 @@ pub struct ChatRequest {
 }
 
 priv fn overlay(target: std.json.Value, changes: std.json.Value) -> std.json.Value {
-    let output = std.json.object().finish()
-    output = spread_fields(output, target)
-    spread_fields(output, changes)
+    let output = target.clone()
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() { output = with_field(output, keys[i], values[i]) }
+    }
+    output
 }
 
-// Object spread also copies array indices and ignores null or scalar sources.
-priv fn spread_fields(output: std.json.Value, source: std.json.Value) -> std.json.Value {
-    let result = output.clone()
-    if source is .Object { keys, values } {
-        for i in 0..keys.len() { result = with_field(result, keys[i], values[i]) }
-    } else if source is .List(items) {
-        for i in 0..items.len() {
-            result = with_field(result, std.text.show(i), items.get(i))
-        }
+/// A JavaScript object literal for request bodies. A repeated key keeps its
+/// first position, and array indices come first in ascending order.
+priv struct BodyFields {
+    indexes: Map<u64,std.json.Value> = Map.new(),
+    keys: Vec<str> = [],
+    values: Map<str,std.json.Value> = Map.new(),
+}
+
+priv fn body_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(key)
+    let .Some(index) = parsed else { return .None }
+    if index >= 4294967295 || std.text.show(index) != key { return .None }
+    .Some(index)
+}
+
+priv fn BodyFields.set(mut fields: BodyFields, key: str, value: std.json.Value) {
+    if body_index(key) is .Some(index) {
+        fields.indexes.insert(index, value.clone())
+        return
     }
-    result
+    if !fields.values.contains(key) { fields.keys.push(key.clone()) }
+    fields.values.insert(key.clone(), value.clone())
+}
+
+// Spreading an array copies its indices. Null and scalar sources add nothing.
+priv fn BodyFields.spread(mut fields: BodyFields, source: std.json.Value) {
+    if source is .Object { keys, values } {
+        for i in 0..keys.len() { fields.set(keys[i], values[i]) }
+    } else if source is .List(items) {
+        for i in 0..items.len() { fields.set(std.text.show(i), items.get(i)) }
+    }
+}
+
+priv fn BodyFields.json(fields: BodyFields) -> std.json.Value {
+    let output = std.json.object()
+    let indexes: Vec<u64> = []
+    for index in fields.indexes.keys_view() { indexes.push(index) }
+    indexes.sort()
+    for index in indexes { output.push(std.text.show(index), fields.indexes.get(index) ?? .Null) }
+    for key in fields.keys { output.push(key, fields.values.get(key) ?? .Null) }
+    output.finish()
+}
+
+priv fn spread_body(base: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    let fields = BodyFields {}
+    fields.spread(base)
+    fields.spread(changes)
+    fields.json()
 }
 
 priv fn chat_header(mut headers: Map<str,str>, key: str, raw: std.json.Value) fails { Error } {
@@ -95,16 +135,20 @@ priv fn chat_headers(base: std.json.Value, changes: std.json.Value, post: bool) 
 }
 
 priv fn chat_body(base: std.json.Value, chat: ChatRequest) -> std.json.Value {
-    let body = with_field(base, "id", .Str(chat.id.clone()))
-    body = with_field(body, "trigger", .Str(chat.trigger.clone()))
-    body = with_field(body, "messages", .List(chat.messages.items.clone()))
-    if chat.message_id is .Some(id) { body = with_field(body, "messageId", .Str(id.clone())) }
-    else { body = without_fields(body, ["messageId"]) }
-    body
+    let fields = BodyFields {}
+    fields.spread(base)
+    fields.set("id", .Str(chat.id.clone()))
+    fields.set("messages", .List(chat.messages.items.clone()))
+    fields.set("trigger", .Str(chat.trigger.clone()))
+    if chat.message_id is .Some(id) {
+        fields.set("messageId", .Str(id.clone()))
+        return fields.json()
+    }
+    without_fields(fields.json(), ["messageId"])
 }
 
 pub fn HttpChatTransport.prepare(client: HttpChatTransport, chat: ChatRequest) -> Request fails { Error } {
-    let body = chat_body(overlay(client.body, chat.body), chat)
+    let body = chat_body(spread_body(client.body, chat.body), chat)
     Request { url: client.api.clone(), headers: chat_headers(client.headers, chat.headers, true)?, body: body.encode() }
 }
 
@@ -253,7 +297,7 @@ pub fn HttpChatTransport.reconnect(client: HttpChatTransport, chat: ChatRequest)
 }
 
 pub fn HttpChatTransport.completion_request(client: HttpChatTransport, prompt: str) -> Request fails { Error } {
-    let body = overlay(with_field(.Null, "prompt", .Str(prompt.clone())), client.body)
+    let body = spread_body(with_field(.Null, "prompt", .Str(prompt.clone())), client.body)
     Request { url: client.api.clone(), headers: chat_headers(client.headers, .Null, true)?, body: body.encode() }
 }
 

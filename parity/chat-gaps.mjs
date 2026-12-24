@@ -17,6 +17,7 @@ async function fetchExpected(sdk,input) {
     order.push('fetch');
     trace={url:url.startsWith('{')?JSON.parse(url):url,method:options.method,credentials:options.credentials,
       body:options.body?JSON.parse(options.body):undefined,
+      ...(input.raw&&options.body?{raw:options.body}:{}),
       headers:[...new Headers(options.headers)].map(([k,v])=>k+': '+v)};
     const empty=!present||[204,205,304].includes(status);
     return new Response(empty?null:status>=300?errorBody:'',{status});
@@ -57,9 +58,14 @@ function fetchCases() {
       cases.push({...base,text,reconnect,prepared});
     // Array bodies spread their indices like object spread.
     for(const baseBody of [null,{},[1,2],{a:1}]) for(const body of [null,{[1]:2},[3,4],{b:2}]) {
-      if(typeof baseBody==='string'||typeof body==='string') continue;
       cases.push({...base,baseBody,body,text,reconnect});
     }
+    // The body text keeps object property order, with array indices first.
+    for(const baseBody of [{old:true,id:'stale',10:'j',2:'b'},[1,2],{a:1,b:2}])
+      for(const body of [{b:3,1:'x'},[3],{messageId:'x',trigger:'y'},null])
+        cases.push({...base,baseBody,body,text,reconnect,raw:true});
+    for(const headers of [protoRecord(),{'__PROTO__':'hidden',X:'1'},[['__proto__','pair'],['X','1']]])
+      cases.push({...base,text,reconnect,prepared:{api:'/custom',headers}});
     // Header record and pair-list merges, including __proto__ dropped by normalization.
     for(const baseHeaders of [{},[],null,protoRecord(),{'__PROTO__':'hidden','X-Present':'yes'},
       [['X',' a '],['x','b'],['Y',null]],{A:null,B:'b'}])
@@ -72,7 +78,7 @@ function fetchCases() {
       cases.push({...base,credentials,text,reconnect});
     for(const status of [206,299,300,399,599])
       cases.push({...base,status,errorBody:status===300?'':status===399?'gone':'',text,reconnect});
-    cases.push({...base,text,reconnect,prepared:'echo',metadata:null,messageId:'m'});
+    cases.push({...base,text,reconnect,prepared:'echo',metadata:null,messageId:'m',raw:true});
     cases.push({...base,text,reconnect,prepared:{api:'/custom',headers:[['X-Z','1'],['x-z','2']],body:{}}});
   }
   return cases;
@@ -374,7 +380,7 @@ function stateCases() {
   return cases;
 }
 
-async function resumeExpected(sdk,{messages=[],prefix,replay,chunks}) {
+async function resumeExpected(sdk,{messages=[],prefix,replay,chunks,answer}) {
   const trace=[];
   let observing=false;
   const state={status:'ready',messages:structuredClone(messages),snapshot:x=>structuredClone(x),
@@ -389,6 +395,7 @@ async function resumeExpected(sdk,{messages=[],prefix,replay,chunks}) {
     reconnectToStream:async()=>chunks===null?null:ReadableStream.from(chunks)};
   const chat=new sdk.AbstractChat({id:'chat',state,transport,generateId:()=>'fallback'});
   if(prefix) await chat.sendMessage(uiUser);
+  if(answer) await ('approved' in answer?chat.addToolApprovalResponse(answer):chat.addToolOutput(answer));
   observing=true;
   await chat.resumeStream();
   trace.push(state.status,structuredClone(state.messages));
@@ -431,6 +438,16 @@ function resumeCases() {
       if(chunks===null || chunks.length===0 || chunks[0]?.type==='error') {} // still valid
       cases.push({user:uiUser,prefix,chunks,replay});
     }
+  }
+  // An answer replaces the history message, so later step boundaries wait for a write.
+  const call=[start('a'),{type:'start-step'},{type:'tool-input-available',toolCallId:'c',toolName:'run',input:{}}];
+  const request=[...call,{type:'tool-approval-request',toolCallId:'c',approvalId:'p'}];
+  for(const replay of [true,false]) for(const chunks of [[{type:'start-step'}],[{type:'finish-step'},{type:'start-step'}],
+    [{type:'start-step'},...body],[start('a'),{type:'start-step'}]]) {
+    cases.push({user:uiUser,prefix:call,chunks,replay});
+    for(const answer of [{tool:'run',toolCallId:'c',output:1},{tool:'run',toolCallId:'other',output:1}])
+      cases.push({user:uiUser,prefix:call,chunks,replay,answer});
+    cases.push({user:uiUser,prefix:request,chunks,replay,answer:{id:'p',approved:true}});
   }
   // Missing replay defaults to false in both the transport property and runner.
   cases.push({messages:[],chunks:[start('a'),...body]});
@@ -579,6 +596,13 @@ function queueCases() {
     add([first,waiting,second,close,stop,third],auto);
     add([first,waiting,second,close,answer({tool:'run',toolCallId:'c',state:'output-error',errorText:'bad'})],auto);
     add([first,waiting,second,close,answer({tool:'run',toolCallId:'c',state:'output-error',errorText:'bad'}),third],auto);
+    for(const next of [chunks({type:'start-step'}),chunks({type:'finish-step'},{type:'start-step'}),
+      chunks({type:'start-step'},{type:'text-start',id:'n'},{type:'start-step'})]) {
+      add([first,waiting,next,output,close],auto);
+      add([first,waiting,output,next,close],auto);
+      add([first,pending,answer({id:'approval',approved:true}),next,close],auto);
+      add([first,waiting,answer({tool:'run',toolCallId:'other',output:1}),next,close],auto);
+    }
     add([first,chunks(start('r'),{type:'start-step'},{...input,providerExecuted:true}),second,close],auto);
     add([first,chunks(start('r'),{type:'start-step'},{...input,providerExecuted:true}),second,close,third],auto);
   }
