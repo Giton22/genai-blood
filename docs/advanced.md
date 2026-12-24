@@ -44,7 +44,7 @@ let output = reply.output
 
 Provide the same transport as for ordinary chat. On a final text turn, `Generation.output` contains the validated JSON value. A tool-only turn can defer the final output. Use `genai.validate_json(schema, text)?` for standalone validation. Use `.Partial(json)` and `partial_json(prefix)` only for display. A preview may contain just the complete top-level members of an unfinished object or array.
 
-The [validator](../schema.blood) requires a single JSON `type` at each schema node. It supports `properties`, `required`, boolean `additionalProperties`, `items`, item and string length bounds, `minimum`, `maximum`, `enum`, `title` and `description`. Unsupported keywords and nesting deeper than 32 levels fail validation. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
+The [validator](../schema.blood) accepts typed schemas and `anyOf` branches. It supports `const`, `$schema`, `properties`, `required`, boolean `additionalProperties`, `items`, item and string length bounds, `minimum`, `maximum`, `enum`, `title` and `description`. Unsupported keywords and nesting deeper than 32 levels fail validation. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
 
 ## Tools and agents
 
@@ -109,6 +109,8 @@ Pass `page.next` to subsequent discovery calls while a cursor is present. Discov
 
 ## Native model families
 
+See the [native guide](native.md) for the provider matrix, uploads, agent controls and host interfaces.
+
 Use the [native backend](../native_backend.blood) with `Curl` or another `Transport`. Each instance accepts one provider and its key. A mismatched endpoint fails before dispatch.
 
 ```blood
@@ -136,7 +138,7 @@ provide { std.sys.Host, genai.SDK("bridge/worker.mjs") } {
 }
 ```
 
-The [backend](../backend.blood) launches one worker per invocation and exchanges JSON over stdin and stdout. Each embedding batch is a separate invocation. The Blood input payload limit is 32 MiB and the process deadline is 180 seconds. To run without Node, supply your own `genai.Backend.invoke(endpoint, operation, payload)` returning JSON. See [offline examples](../families_tests.blood).
+The [backend](../backend.blood) launches one worker per invocation and exchanges JSON over stdin and stdout. Each embedding batch is a separate invocation. The Blood input payload limit is 32 MiB and the process deadline is 180 seconds. For operations outside the native provider matrix, you can implement your own `genai.Backend.invoke(endpoint, operation, payload)` returning JSON. See [offline examples](../families_tests.blood).
 
 - Use `endpoint.capabilities()?` to probe local factories. Check the [factory matrix](../bridge/catalog.json) and select a suitable model for each operation. Set `Endpoint.provider_options` to serialized SDK provider options.
 - For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.

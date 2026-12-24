@@ -20,7 +20,7 @@ pub fn main() fails { genai.Error, std.sys.IoError } {
 }
 ```
 
-Native Blood also supports structured output, tools, agent loops, MCP tool sessions and UI streams. Native adapters also handle Gateway, Groq, xAI, Cohere and Mistral text, embeddings, Cohere reranking and single-image generation. An optional Node worker supports additional media, uploads and preview APIs. See the [usage guide](docs/advanced.md) and [tested coverage](docs/parity.md).
+Native Blood also supports structured output, tools, agent loops, MCP tool sessions and UI streams. Native adapters also handle Gateway, Groq, xAI, Cohere and Mistral text, embeddings, Cohere reranking and single-image generation. [Native operations](docs/native.md) include file and skill uploads, batches and selected Gateway previews. An optional Node worker covers additional provider paths. See the [usage guide](docs/advanced.md) and [tested coverage](docs/parity.md).
 
 ## Try the example
 
@@ -136,7 +136,7 @@ Aliases are local to the registry. Resolution borrows the stored model. For a ne
 
 Implement `genai.Transport.post` in a Blood layer and provide it in place of `genai.Curl` to use your own HTTP client. See the fake layer in [lib_tests.blood](lib_tests.blood). You can also call `genai.prepare(model, messages, options)` and `genai.parse(model.provider, response)` separately.
 
-The curl layer sends headers and JSON through stdin, disables curl configuration files and URL globbing, and does not follow redirects. Each attempt defaults to a 10-second connect timeout and a 120-second total timeout, with a 16 MiB response limit. Streaming also defaults to 60 seconds for the first body bytes and 30 seconds between chunks. Set `Options.timeouts` in milliseconds.
+For JSON requests, the curl layer sends headers and JSON through stdin, disables curl configuration files and URL globbing, and does not follow redirects. Binary uploads require curl 8.3+ and pass headers in the child environment. Each attempt defaults to a 10-second connect timeout and a 120-second total timeout, with a 16 MiB response limit. Streaming also defaults to 60 seconds for the first body bytes and 30 seconds between chunks. Set `Options.timeouts` in milliseconds.
 
 Requests are sent once by default. `max_retries` accepts 0–10. Curl retries transient connection errors, timeouts and HTTP 408, 409, 429 and 5xx with exponential delays from 250 ms to 8 seconds. Streaming never retries after a visible delta. A retry can incur additional provider charges.
 

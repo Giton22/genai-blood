@@ -1,0 +1,61 @@
+# Choosing a Blood API
+
+Use `Model` with `chat`, `stream_text` or `run_agent` when you need message history, streaming or tool execution. Use `Endpoint` with the [Native backend](../native_backend.blood) for additional provider and model families. The two paths have different option sets. A single Native instance holds a key for one provider. Requests for another provider fail before dispatch.
+
+## Direct provider operations
+
+| Provider ID | Operations available through Native |
+| --- | --- |
+| `openai` | Responses text, embeddings, inline images, files, skills, list/status/cancel batches |
+| `anthropic` | Text, files and skills, including version lookup |
+| `google` | Gemini text, embeddings and inline images |
+| `xai` | Text, inline images and files |
+| `mistral` | Text and embeddings |
+| `cohere` | Text, embeddings and reranking |
+| `groq` | Text |
+| `gateway` | Text, embeddings, reranking, images, speech, transcription, decision, evaluation, extraction, video generation/start/status and text batch start/status/cancel/results |
+
+Call `endpoint.capabilities()?` to inspect the backend's operation names. Availability depends on the selected model and provider. See the [provider fixtures](../bridge/tests/native.mjs) for exact payloads, response projections and tested options. Tests use synthetic inputs with injected responses. No hosted account, model availability or quota was tested.
+
+### Model selection
+
+```blood
+let registry = genai.ProviderRegistry.new()
+registry.register("work", genai.ProviderEntry {
+    provider: "openai", fallback: [.Language, .Embedding],
+})
+let endpoint = registry.resolve(.Embedding, "work:text-embedding-3-small")?
+provide { std.sys.Host, genai.Curl, genai.Native("openai", key) } {
+    let vector = genai.embed(endpoint, "maple")?
+}
+```
+
+The enclosing function handles `genai.SDKError` for registry resolution and `genai.Error` for requests. Configure explicit [aliases](../provider_registry.blood) to limit permitted models. [Model middleware](../model_middleware.blood) can apply defaults, intercept calls or transform results.
+
+### File and skill uploads
+
+```blood
+provide { std.sys.Host, genai.Curl, genai.Native("openai", key) } {
+    let files = genai.Endpoint { provider: "openai", model: "files" }
+    let file = genai.Media { media_type: "text/plain", bytes: [104, 105] }
+    let metadata = genai.upload_file(files, "note.txt", file)?
+}
+```
+
+This example sends data to a remote provider. The model field is unused for these resource endpoints. File options include OpenAI `purpose` and `expiresAfter`, or xAI `teamId` and `expiresAfter`. For skills, pass a title and a list of relative `SkillFile { path, bytes }` values to `upload_skill`. OpenAI ignores the title and returns a warning.
+
+[Uploads](../upload.blood) buffer data in memory. A custom transport implements `post_bytes` and, for Anthropic version lookup, `get`. The built-in binary transport uses curl 8.3+ variable expansion. It passes headers and the URL in the child environment and the data through stdin. That child receives a minimal environment, so inherited proxy and CA settings may differ from regular JSON requests. Use a host transport for custom network policy.
+
+## Tools and agent steps
+
+- Set `Tool.defer_loading` and `AgentOptions.search = .Some(genai.ToolSearch {})` to discover tools for later steps. The [search tests](../tool_search_tests.blood) cover eligibility and resumption.
+- [Caller routes](../tool_caller.blood) associate a target with direct access, a local caller, or provider-specific options. An explicit empty list hides a target. Local execution uses `Tools.execute_bound`. Validate and authorize nested calls using only the supplied targets. See the [agent example](../tool_caller_tests.blood).
+- For signed approval requests, [verify the call and input](../approval.blood) before applying the host's approval policy. Keep a single tool session to reject replayed IDs. The signing helper cannot decide whether a user approved an action.
+- Implement `Middleware.trace` to receive lifecycle events on `AI_SDK_TELEMETRY_TRACING_CHANNEL`. The [agent trace](../parity/agent.mjs) compares the event order with Node diagnostics. No prompts, keys or arguments are included.
+- For a custom request loop, [RetryState.failed](../retry.blood) returns a delay or raises a diagnostic with the attempt history. The caller handles waiting and cancellation. Treat attached error data as sensitive. The default `chat` and `stream_text` retry policies remain unchanged.
+
+## Client and streaming boundaries
+
+[ChatState](../chat_state.blood) manages edits, regeneration, stop and error state. Pass explicit message IDs. [HttpChatTransport](../chat_transport.blood) buffers HTTP responses. For incremental delivery, feed byte chunks into `ChatDecoder` and finish it at EOF. Direct chat streams through an agent and a UI sink. Browser rendering and framework hooks stay in the host.
+
+[RealtimeSession](../realtime.blood) maps OpenAI realtime events and manages connection state. Supply a `RealtimeSocket` implementation for network I/O. Use [the worker](advanced.md#optional-sdk-worker) for additional operations outside the table. The library never automatically switches a failing native call to the worker.
