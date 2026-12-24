@@ -188,6 +188,47 @@ function projectChatSession(rows) {
   return rows.map(row=>({status:row.status,messages:row.messages,hasError:Boolean(row.hasError)}));
 }
 
+class FakeWebSocket {
+  static last;
+  constructor(url,protocols){
+    this.url=url; this.protocols=protocols; this.readyState=0; this.sent=[];
+    FakeWebSocket.last=this;
+    queueMicrotask(()=>{ this.readyState=1; this.onopen?.({}); });
+  }
+  send(data){ this.sent.push(JSON.parse(data)); }
+  close(){ this.readyState=3; }
+}
+
+async function sdkWsSession(input) {
+  const transport = new ai.WebSocketChatTransport({url:'ws://127.0.0.1:1/socket',webSocket:FakeWebSocket});
+  const stream = await transport.sendMessages({chatId:'chat',trigger:'submit-message',messages:[
+    {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}]});
+  const socket = FakeWebSocket.last;
+  const requestId = socket.sent[0].requestId;
+  const replaceId = value => JSON.parse(JSON.stringify(value,(key,item)=>key==='requestId'&&item==='r'?requestId:item));
+  const snapshots = [];
+  let failed = false;
+  const consumer = (async()=>{
+    try {
+      for await (const message of ai.readUIMessageStream({stream,terminateOnError:true})) snapshots.push(message);
+    } catch { failed = true; }
+  })();
+  for (const frame of input.frames) {
+    socket.onmessage?.({data:JSON.stringify(replaceId(frame))});
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  await Promise.race([consumer,new Promise(resolve=>setTimeout(resolve,100))]);
+  return {failed,snapshots};
+}
+
+function projectWsSession(value) {
+  if (value.events) {
+    return {failed:value.ok===false,
+      snapshots:value.events.filter(event=>event.snapshot!=null).map(event=>event.snapshot)};
+  }
+  return {failed:value.failed,snapshots:value.snapshots};
+}
+
 export async function testUIGaps(compare, compareAsync) {
   // Group 1: toUIMessageStream / createUIMessageStream edges.
   const start = {type:'start'}, step = {type:'start-step'}, done = {type:'finish-step'};
@@ -343,4 +384,91 @@ export async function testUIGaps(compare, compareAsync) {
   session([{kind:'send',message:user},{kind:'stop'}],[user,assistant]);
   await compareAsync('ui-gaps',sessionCases,sdkChatSession,projectChatSession);
 
+  // Group 3: WebSocket client receiving and request validation.
+  const chunkFrames = [
+    {type:'start',requestId:'r'},
+    {type:'chunk',requestId:'r',sequence:0,chunk:{type:'start',messageId:'m'}},
+    {type:'chunk',requestId:'r',sequence:1,chunk:{type:'start-step'}},
+    {type:'chunk',requestId:'r',sequence:2,chunk:{type:'text-start',id:'t'}},
+    {type:'chunk',requestId:'r',sequence:3,chunk:{type:'text-delta',id:'t',delta:'hi'}},
+    {type:'chunk',requestId:'r',sequence:4,chunk:{type:'text-end',id:'t'}},
+    {type:'chunk',requestId:'r',sequence:5,chunk:{type:'finish-step'}},
+    {type:'chunk',requestId:'r',sequence:6,chunk:{type:'finish',finishReason:'stop'}},
+    {type:'end',requestId:'r'},
+  ];
+  const wsSessionCases = [
+    {what:'ws-session',requestId:'r',frames:chunkFrames.slice(1)},
+    {what:'ws-session',requestId:'r',frames:[
+      chunkFrames[1],chunkFrames[2],chunkFrames[3],{type:'start',requestId:'r'},
+      chunkFrames[4],chunkFrames[5],chunkFrames[6],chunkFrames[7],chunkFrames[8]]},
+    {what:'ws-session',requestId:'r',frames:[
+      ...chunkFrames,
+      {type:'chunk',requestId:'r',sequence:7,chunk:{type:'text-delta',id:'t',delta:'late'}},
+      {type:'start',requestId:'r'},{type:'end',requestId:'r'},
+      {type:'error',requestId:'r',errorText:'late'},
+      {type:'no-active',requestId:'r'},{type:'future',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:8,chunk:{type:'text-delta',id:'t',delta:'more'}}]},
+    {what:'ws-session',requestId:'r',frames:[
+      {type:'start',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:0,chunk:{type:'start',messageId:'m'}},
+      {type:'chunk',requestId:'r',sequence:1,chunk:{type:'text-start',id:'t'}},
+      {type:'no-active',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:2,chunk:{type:'text-delta',id:'t',delta:'late'}}]},
+    {what:'ws-session',requestId:'r',frames:[
+      {type:'start',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:0,chunk:{type:'start',messageId:5}},
+      {type:'end',requestId:'r'}]},
+    {what:'ws-session',requestId:'r',frames:[
+      {type:'start',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:-1,chunk:{type:'start'}}]},
+    {what:'ws-session',requestId:'r',frames:[
+      {type:'start',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:1.5,chunk:{type:'start'}}]},
+    {what:'ws-session',requestId:'r',frames:[
+      {type:'start',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:0,chunk:{type:'start',messageId:'m'}},
+      {type:'chunk',requestId:'r',sequence:1,chunk:{type:'text-start',id:'t'}},
+      {type:'chunk',requestId:'r',sequence:1,chunk:{type:'text-start',id:'t'}},
+      {type:'chunk',requestId:'r',sequence:2,chunk:{type:'text-delta',id:'t',delta:'x'}},
+      {type:'end',requestId:'r'}]},
+    {what:'ws-session',requestId:'r',frames:[
+      {type:'start',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:0,chunk:{type:'start',messageId:'m'}},
+      {type:'chunk',requestId:'r',sequence:2,chunk:{type:'text-start',id:'t'}},
+      {type:'end',requestId:'r'}]},
+    {what:'ws-session',requestId:'r',frames:[
+      {type:'start',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:0,chunk:{type:'start',messageId:'m'}},
+      {type:'future',requestId:'r'},
+      {type:'end',requestId:'r'}]},
+    {what:'ws-session',requestId:'r',frames:[
+      {type:'start',requestId:'r'},
+      {type:'chunk',requestId:'r',sequence:0,chunk:{type:'start',messageId:'m'}},
+      {type:'error',requestId:'r'},
+      {type:'end',requestId:'r'}]},
+  ];
+  await compareAsync('ui-gaps',wsSessionCases,sdkWsSession,projectWsSession);
+
+  const wsValid = [];
+  const baseFrame = {type:'send',requestId:'r',id:'chat',trigger:'submit-message',headers:{},body:{},messages:[
+    {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}]};
+  for (const extra of [{metadata:null},{metadata:['x']},{messageId:null},{messageId:''},
+    {headers:{x:'1',y:'2'}},{headers:{x:1}},{headers:{x:null}},{body:{a:[1,{b:2}]}},{body:[]},
+    {messages:[]},{messages:[{id:'u',role:'assistant',parts:[]}]},
+    {messages:[{id:'u',role:'user',parts:[]}]},
+    {messages:[{id:'u',role:'user',parts:[{type:'text',text:'Hi',extra:1}]}]}]) {
+    wsValid.push({...baseFrame,...extra});
+  }
+  for (const value of [null,undefined,0,false,'send',[],{},{type:'send'},
+    {type:'abort',requestId:'r'},{type:'abort',requestId:null,extra:1},
+    {type:'resume',requestId:'r',id:'chat',headers:{},body:{}},
+    {type:'resume',requestId:'r',id:'chat',headers:{},body:{},lastSequence:0},
+    {type:'resume',requestId:'r',id:'chat',headers:{},body:{},lastSequence:-1},
+    {type:'resume',requestId:'r',id:'chat',headers:{},body:{},lastSequence:1.5},
+    {type:'resume',requestId:'r',id:'chat',headers:{},body:{},lastSequence:null},
+    {type:'resume',requestId:'r',id:'chat',headers:{},body:{},lastSequence:9007199254740992},
+    {type:'resume',requestId:'r',id:'chat',headers:{x:2},body:{},lastSequence:7},
+    {type:'think',requestId:'r'},{type:null,requestId:'r'}]) wsValid.push(value);
+  await compareAsync('ui-gaps',wsValid.map(value=>({what:'ws-validate',value})),
+    async input=>(await ai.safeValidateWebSocketChatTransportRequest({value:input.value})).success);
 }
