@@ -1,10 +1,10 @@
 namespace parity
 
-priv layer AgentTape: genai.Transport needs { std.sys.Env } {
+priv layer AgentTape: genai.Transport needs { std.sys.Env, std.sys.Stdio } {
     fn post(req: genai.Request) -> genai.Response {
         let args = std.os.args()
+        assert (try print_line(req.body)).is_ok()
         if req.body.contains("tool_call_id") {
-            assert req.body.contains("sunny")
             return genai.Response { status: 200, body: args[3].clone() }
         }
         genai.Response { status: 200, body: args[2].clone() }
@@ -16,6 +16,28 @@ priv layer Weather(move allowed: bool): genai.Tools {
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
         assert allowed
         assert call.name == "lookup"
+        r#"{"weather":"sunny"}"#
+    }
+}
+
+priv layer ApprovalPolicy(move mode: str): genai.Tools {
+    fn decision(call: genai.ToolCall, history: Vec<genai.Message>) -> genai.ApprovalDecision {
+        assert history[0].text == "hello"
+        let status: genai.ApprovalStatus = match mode {
+            "approve" => .Approved,
+            "deny" | "reason" => .Denied,
+            "ask" => .UserApproval,
+            "skip" => .NotApplicable,
+            "mixed" | "pending" => if call.id == "b" { .Denied } else if call.id == "c" && mode == "pending" { .UserApproval } else { .Approved },
+            _ => .Default,
+        }
+        let decision = genai.ApprovalDecision { status }
+        if mode == "reason" || mode == "ask" || mode == "mixed" || mode == "pending" { decision.reason = .Some("policy") }
+        decision
+    }
+    fn execute(call: genai.ToolCall) -> str {
+        assert mode == "approve" || mode == "skip" ||
+            (mode == "mixed" && call.id != "b") || (mode == "pending" && call.id == "a")
         r#"{"weather":"sunny"}"#
     }
 }
@@ -33,12 +55,13 @@ priv fn agent_trace() needs { genai.Transport, genai.Tools, genai.Middleware, st
     fails { genai.Error, std.sys.IoError }
 {
     let model = genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" }
-    let tool = genai.Tool { name: "lookup", approval: true, schema: r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"# }
-    let config = genai.AgentOptions { options: genai.Options { tools: [tool] } }
+    let tool = genai.Tool { name: "lookup", approval: true, schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"# }
+    let config = genai.AgentOptions { approvals: .Some(genai.AgentApprovals {}), options: genai.Options { tools: [tool] } }
     let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "hello" }]
     let run = genai.run_agent(model, messages, config)?
     let w = std.json.Writer.new()
     w.begin_object()
+    w.field_u64("pending", run.pending.len())
     w.field_u64("input", run.input_tokens)
     w.field_u64("output", run.output_tokens)
     w.key("steps")
@@ -67,5 +90,14 @@ priv layer StreamTape: genai.StreamTransport needs { genai.Observer } {
             stream.feed("data: $frame\n\n")?
         }
         stream.feed("data: [DONE]\n\n")?
+    }
+}
+
+priv layer ApprovalTape(move body: str): genai.StreamTransport needs { genai.Observer } {
+    fn send(req: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let reply = if req.body.contains("tool_call_id") {
+            r#"{"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}"#
+        } else { body.clone() }
+        stream.feed("data: $reply\n\ndata: [DONE]\n\n")?
     }
 }

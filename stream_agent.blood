@@ -25,15 +25,20 @@ pub layer AgentUI: Observer needs { UISink } {
     }
     fn cancelled() -> bool { UISink.cancelled() }
 
+    fn on_text_start() fails { Error } { UISink.write("data: {\"type\":\"text-start\",\"id\":\"t0\"}\n\n")? }
+    fn on_text_end() fails { Error } { UISink.write("data: {\"type\":\"text-end\",\"id\":\"t0\"}\n\n")? }
+
     fn on_event(event: Event) fails { Error } {
         match event {
-            .Start => UISink.write("data: {\"type\":\"text-start\",\"id\":\"t0\"}\n\n")?,
             .Delta(text) => UISink.write(event_frame(.Text(text.clone()))?)?,
             .Partial(json) => UISink.write(event_frame(.Data { name: "partial", json: json.clone() })?)?,
-            .Finish { .. } => UISink.write("data: {\"type\":\"text-end\",\"id\":\"t0\"}\n\n")?,
             _ => (),
         }
     }
+}
+
+priv fn write_agent_chunk(chunk: std.json.Value) needs { UISink } fails { Error } {
+    UISink.write("data: ${chunk.encode()}\n\n")?
 }
 
 priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink } {
@@ -43,17 +48,27 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink } {
         stream_text(model, history, options)?
     }
 
-    fn inputs(calls: Vec<ToolCall>) fails { Error } {
+    fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>) fails { Error } {
         for call in calls {
             UISink.write(event_frame(.ToolInput {
                 name: call.name.clone(), id: call.id.clone(), json: call.arguments.clone(),
             })?)?
+            for event in events {
+                if event.request.call_id != call.id { continue }
+                write_agent_chunk(event.request_chunk())?
+                if event.response_chunk() is .Some(chunk) { write_agent_chunk(chunk)? }
+                if event.decision.status == .Denied {
+                    let denied = with_field(.Null, "type", .Str("tool-output-denied"))
+                    write_agent_chunk(with_field(denied, "toolCallId", .Str(call.id.clone())))?
+                }
+            }
         }
         if calls.is_empty() { UISink.write("data: {\"type\":\"finish-step\"}\n\n")? }
     }
 
     fn outputs(results: Vec<ToolResult>) fails { Error } {
         for result in results {
+            if result.kind == .Denied { continue }
             UISink.write(event_frame(.ToolOutput { id: result.id.clone(), json: result.json.clone() })?)?
         }
         UISink.write("data: {\"type\":\"finish-step\"}\n\n")?

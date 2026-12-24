@@ -1,6 +1,7 @@
 namespace genai
 
 pub struct AgentOptions {
+    pub approvals: Option<AgentApprovals> = .None,
     pub callers: Option<ToolRoutes> = .None,
     pub steering: Vec<SteeringMessage> = [],
     pub search: Option<ToolSearch> = .None,
@@ -12,6 +13,7 @@ pub struct AgentOptions {
 }
 
 pub struct AgentRun {
+    pub pending: Vec<ToolApproval> = [],
     pub deliveries: Vec<SteeringOutcome> = [],
     pub history: Vec<Message>,
     pub usage: TokenUsage = TokenUsage {},
@@ -93,7 +95,7 @@ pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> A
 priv service AgentDriver {
     fn operation() -> str { "generateText" }
     fn generate(model: Model, history: Vec<Message>, options: Options) -> Generation fails { Error }
-    fn inputs(_calls: Vec<ToolCall>) fails { Error } {}
+    fn inputs(_calls: Vec<ToolCall>, _events: Vec<ApprovalEvent>) fails { Error } {}
     fn outputs(_results: Vec<ToolResult>) fails { Error } {}
     fn cancelled() -> bool { false }
 }
@@ -173,15 +175,23 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         run.output_tokens = totals.output_tokens
         Middleware.observe(info)
         check_cancel()?
-        let calls = session.authorize(authorized, step.calls)?
+        let batch = agent_batch(mut session, authorized, step.calls, run.history, config.approvals)?
+        let calls = batch.calls
+        step.approvals = batch.approvals.clone()
+        run.pending = batch.pending.clone()
         step.calls = calls.clone()
         run.history.push(Message { role: .Assistant, text: step.text.clone(), calls: calls.clone() })
         run.steps.push(move step)
-        AgentDriver.inputs(calls)?
+        AgentDriver.inputs(calls, batch.approvals)?
         if !calls.is_empty() {
-            let results = execute_batch(calls, config.parallel, eligible, config.search, bindings)?
+            let executed = execute_batch(batch.execute, config.parallel, eligible, config.search, bindings)?
+            let results = ordered_results(calls, executed, batch.denied)
             AgentDriver.outputs(results)?
-            run.history.push(Message { role: .User, results })
+            if !results.is_empty() { run.history.push(Message { role: .User, results }) }
+        }
+        if !run.pending.is_empty() {
+            run.stop = .Tool
+            return run
         }
         Middleware.steer(info, mut steering)
         if calls.is_empty() && !steering_advance(mut steering, info.finish) { return run }

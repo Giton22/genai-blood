@@ -109,7 +109,25 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 }
 ```
 
-The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. Denied approval fails with `.Denied(id)`, which differs from the SDK's continuation behavior.
+The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
+
+### Agent approval policy
+
+Set `AgentOptions.approvals` to `.Some(genai.AgentApprovals { prefix: "turn-42-" })` for SDK-style approval events. In this mode implement `decision` on your `genai.Tools` layer. The policy runs on validated calls after repair and takes the place of the boolean `approve` hook inside the agent. Give each persisted turn a unique prefix. The default prefix is intended for a single run.
+
+```blood
+fn decision(call: genai.ToolCall, _history: Vec<genai.Message>) -> genai.ApprovalDecision {
+    if call.name == "lookup" { return genai.ApprovalDecision { status: .Approved } }
+    return genai.ApprovalDecision { status: .UserApproval, reason: .Some("Confirm this action") }
+}
+```
+
+- `.Default` asks the user for tools with `approval: true` and otherwise proceeds. `.NotApplicable` explicitly permits execution without creating an approval event.
+- `.Approved` executes the tool. `.Denied` sends the denial to the model without running the tool. An optional reason is visible to the model and UI.
+- `.UserApproval` returns `run.stop == .Tool` with `run.pending` populated. Other approved calls in the batch can already have executed. Keep the run on the server and avoid replaying completed actions.
+- `run.steps[i].approvals` records decisions. `stream_agent_ui` emits corresponding requests, responses and denied outputs. An optional `AgentApprovals.secret` signs approved and pending requests. Treat signatures as evidence of which input was requested. The host still needs to authenticate the user's decision.
+
+### Agent controls
 
 Replace `DefaultMiddleware` to prepare each step, observe usage and finish reasons, request cancellation between operations or stop after a tool batch. The host chooses how to export telemetry. Cancellation cannot undo side effects or interrupt an already running synchronous tool.
 

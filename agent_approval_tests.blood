@@ -1,0 +1,47 @@
+namespace genai
+
+priv layer DecisionTools: Tools {
+    fn decision(call: ToolCall, _history: Vec<Message>) -> ApprovalDecision {
+        if call.id == "a" { return ApprovalDecision { status: .Denied, reason: .Some("no") } }
+        if call.id == "b" { return ApprovalDecision { status: .Approved } }
+        ApprovalDecision {}
+    }
+    fn execute(call: ToolCall) -> str {
+        assert call.id == "b"
+        r#"{"weather":"sunny"}"#
+    }
+}
+
+test "agent decisions reserve the whole batch and never sign an automatic denial" {
+    let calls: Vec<ToolCall> = []
+    for id in ["a","b","c"] { calls.push(ToolCall { id: id.clone(), name: "lookup", arguments: r#"{"city":"Rome"}"# }) }
+    let policy = AgentApprovals { prefix: "run1-", secret: .Some([1,2,3]) }
+    let session = ToolSession.new()
+    provide { DecisionTools } {
+        let batch = agent_batch(mut session, [lookup_tool()], calls, history(), .Some(policy.clone()))?
+        assert batch.approvals.len() == 3 && batch.approvals[0].request.signature.is_none()
+        assert batch.execute.len() == 1 && batch.execute[0].id == "b"
+        assert batch.denied.len() == 1 && batch.denied[0].kind == .Denied
+        assert batch.pending.len() == 1 && batch.pending[0].id == "run1-c"
+        assert batch.approvals[2].response_chunk().is_none()
+        let key: Vec<u8> = [1,2,3]
+        assert batch.pending[0].verify(key.view_of(), calls)?.id == "c"
+        for call in calls {
+            assert (try agent_batch(mut session, [lookup_tool()], [call.clone()], history(), .Some(policy.clone()))).is_err()
+        }
+    }
+}
+
+test "agent denial is opt-in and mixed results follow the original tool call order" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let cfg = AgentOptions { options: Options { tools: [lookup_tool()] }, parallel: true }
+    provide { TwoSteps, DecisionTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        assert (try run_agent(model, history(), cfg)).err() == .Some(Error.Denied("a"))
+        cfg.approvals = .Some(AgentApprovals {})
+        let run = run_agent(model, history(), cfg)?
+        assert run.stop == .Complete && run.steps.len() == 2 && run.pending.is_empty()
+        let results = run.history[run.history.len()-2].results
+        assert results.len() == 2 && results[0].id == "a" && results[1].id == "b"
+        assert results[0].kind == .Denied && results[0].json == r#""no""#
+    }
+}

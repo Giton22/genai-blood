@@ -1,0 +1,114 @@
+namespace genai
+
+/// Opt into SDK-style approvals. Supply a unique prefix per conversation
+/// when persisting decisions. The optional key stays on the host.
+pub struct AgentApprovals {
+    pub prefix: str = "approval-",
+    pub secret: Option<Vec<u8>> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum ApprovalStatus { Default, NotApplicable, Approved, Denied, UserApproval }
+
+pub struct ApprovalDecision {
+    pub status: ApprovalStatus = .Default,
+    pub reason: Option<str> = .None,
+}
+
+pub struct ApprovalEvent {
+    pub request: ToolApproval,
+    pub decision: ApprovalDecision,
+}
+
+pub fn ApprovalEvent.request_chunk(event: ApprovalEvent) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", .Str("tool-approval-request"))
+    out.push("toolCallId", .Str(event.request.call_id.clone()))
+    out.push("approvalId", .Str(event.request.id.clone()))
+    if event.decision.status == .UserApproval {
+        if event.decision.reason is .Some(reason) { out.push("reason", .Str(reason.clone())) }
+    } else { out.push("isAutomatic", .Bool(true)) }
+    if event.request.signature is .Some(signature) { out.push("signature", .Str(signature.clone())) }
+    out.finish()
+}
+
+pub fn ApprovalEvent.response_chunk(event: ApprovalEvent) -> Option<std.json.Value> {
+    if event.decision.status == .UserApproval { return .None }
+    let out = std.json.object()
+    out.push("type", .Str("tool-approval-response"))
+    out.push("approvalId", .Str(event.request.id.clone()))
+    out.push("approved", .Bool(event.decision.status == .Approved))
+    if event.decision.reason is .Some(reason) { out.push("reason", .Str(reason.clone())) }
+    .Some(out.finish())
+}
+
+priv struct AgentBatch {
+    priv calls: Vec<ToolCall> = [],
+    priv execute: Vec<ToolCall> = [],
+    priv approvals: Vec<ApprovalEvent> = [],
+    priv denied: Vec<ToolResult> = [],
+    priv pending: Vec<ToolApproval> = [],
+}
+
+priv fn denied_result(call: ToolCall, reason: Option<str>) -> ToolResult {
+    let json = if reason is .Some(message) { std.json.encode(message) } else { "null" }
+    ToolResult { id: call.id.clone(), name: call.name.clone(), kind: .Denied, json }
+}
+
+priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>,
+    options: Option<AgentApprovals>) -> AgentBatch needs { Tools } fails { Error }
+{
+    let .Some(policy) = options else {
+        let authorized = session.authorize(tools, calls)?
+        return AgentBatch { calls: authorized.clone(), execute: move authorized }
+    }
+    let batch = AgentBatch {}
+    let ids: Set<str> = Set.new()
+    for call in calls {
+        if call.id.is_empty() || session.consumed.contains(call.id) || !ids.insert(call.id.clone()) {
+            fail .InvalidInput("tool call id")
+        }
+        let checked = checked_call(tools, call, false)?
+        batch.calls.push(checked.clone())
+        let decision = Tools.decision(checked, history)
+        if decision.status == .Default {
+            decision.status = .NotApplicable
+            for tool in tools {
+                if tool.name == checked.name && tool.approval { decision.status = .UserApproval }
+            }
+        }
+        if decision.status == .NotApplicable {
+            batch.execute.push(move checked)
+            continue
+        }
+        let id = "${policy.prefix}${checked.id}"
+        let request = ToolApproval { id, call_id: checked.id.clone() }
+        if decision.status != .Denied {
+            if policy.secret is .Some(key) {
+                request = sign_tool_approval(key.view_of(), request.id, checked)?
+            }
+        }
+        if decision.status == .UserApproval { batch.pending.push(request.clone()) }
+        else if decision.status == .Denied { batch.denied.push(denied_result(checked, decision.reason)) }
+        else { batch.execute.push(move checked) }
+        batch.approvals.push(ApprovalEvent { request, decision })
+    }
+    for call in calls { let _ = session.consumed.insert(call.id.clone()) }
+    batch
+}
+
+priv fn ordered_results(calls: Vec<ToolCall>, executed: Vec<ToolResult>, denied: Vec<ToolResult>) -> Vec<ToolResult> {
+    let results: Vec<ToolResult> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    for call in calls {
+        if i < executed.len() && executed[i].id == call.id {
+            results.push(executed[i].clone())
+            i += 1
+        } else if j < denied.len() && denied[j].id == call.id {
+            results.push(denied[j].clone())
+            j += 1
+        }
+    }
+    results
+}
