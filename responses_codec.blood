@@ -30,6 +30,7 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
         let settings = tool.provider_options.get("openai") ?? .Null
         if (settings.get("outputSchema") ?? .Null).is_object() { state.output_schemas.push(tool.name.clone()) }
     }
+    state.client = client_tools(options.tools)
     let first: Option<str> = .None
     if state.openai is .Some(call) { first = call.effort_update.clone() }
     w.key("input")
@@ -256,11 +257,11 @@ priv fn response_function_call(item: std.json.Cursor, fallback: Option<bool>) ->
 
 // A stored message may be referenced by its original ID, but client tool
 // results always need a complete function call paired by call_id.
-priv fn write_response_function(mut w: std.json.Writer, call: ToolCall) fails { Error } {
+priv fn write_response_function(mut w: std.json.Writer, call: ToolCall, name: str) fails { Error } {
     w.begin_object()
     w.field_str("type", "function_call")
     w.field_str("call_id", call.id)
-    w.field_str("name", call.name)
+    w.field_str("name", name)
     let settings = call.provider_metadata.get("openai") ?? .Null
     if settings.is_object() {
         let input = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidInput("arguments") }
@@ -306,9 +307,22 @@ priv fn responses_has_provider_call(calls: Vec<ToolCall>) -> bool {
     for call in calls { if call.provider_executed { return true } }
     false
 }
-priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderResult, history: ResponseHistory, sent: Set<str>, mut state: ToolEncoding) {
+priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderResult, history: ResponseHistory, sent: Set<str>, mut state: ToolEncoding) fails { Error } {
     if history.conversation || sent.contains(result.id) { return }
     let wire = wire_tool_name(state.names, result.name)
+    let searches = state.client.search == .Some(result.name.clone())
+    let watches = state.client.video == .Some(result.name.clone())
+    let id = ((result.provider_metadata.get("openai") ?? .Null).get("itemId") ?? .Null).as_str() ?? result.id
+    if watches && history.chained && history.stored { return }
+    if (searches || watches) && !history.stored {
+        if result.is_error { return }
+        return w.value(if searches { search_output_item(result.id, .Some(id), result.value)? }
+            else { video_output_item(result.id, .Some(id), result.value, .None)? })
+    }
+    if wire == "shell" && state.client.kinds.contains(wire) {
+        if !result.is_error { w.value(shell_output_item(result.id, result.value)?) }
+        return
+    }
     if !history.stored {
         if wire == "programmatic_tool_calling" { if !result.is_error { w.value(responses_program_output(result)) } }
         else if responses_web_wire_result(result, wire) is .Some(item) { w.value(item) }
@@ -320,18 +334,35 @@ priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderRes
     }
     w.begin_object()
     w.field_str("type", "item_reference")
-    let settings = result.provider_metadata.get("openai") ?? .Null
-    w.field_str("id", (settings.get("itemId") ?? .Null).as_str() ?? result.id)
+    w.field_str("id", id)
     w.end_object()
 }
 
-// Without storage a code call and its result are one item at the call's position.
-priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, message: Message, history: ResponseHistory, mut sent: Set<str>, names: HostedNames) fails { Error } {
-    if history.conversation && !json_text(call.provider_metadata.get("openai") ?? .Null, "itemId").is_empty() { return }
+// Follows the SDK's order of checks for calls in an assistant message.
+priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, message: Message, history: ResponseHistory, mut sent: Set<str>, mut state: ToolEncoding) fails { Error } {
+    let id: Option<str> = ((call.provider_metadata.get("openai") ?? .Null).get("itemId") ?? .Null).as_str()
+    if history.conversation && id.is_some() { return }
+    let wire = wire_tool_name(state.names, call.name)
+    let reference: Option<std.json.Value> = .None
+    if history.stored && id is .Some(known) { reference = .Some(compatible_block("item_reference", "id", .Str(known.clone()))) }
+    if state.client.search == .Some(call.name.clone()) {
+        w.value(if reference is .Some(item) { item } else { search_call_item(call, id)? })
+        return
+    }
+    if state.client.video == .Some(call.name.clone()) {
+        let input = client_input("video_read", call)?
+        state.client.reads.insert(call.id.clone(), json_text(input, "type"))
+        if history.chained && reference.is_some() { return }
+        w.value(if reference is .Some(item) { item } else { video_call_item(input, call, id) })
+        return
+    }
+    if wire == "programmatic_tool_calling" {
+        w.value(if reference is .Some(item) { item } else { responses_program_call(call, id) })
+        return
+    }
     if call.provider_executed {
-        let wire = wire_tool_name(names, call.name)
-        if !history.stored && wire == "code_interpreter" {
-            if history.conversation { return }
+        // Without storage a code call and its result are one item at the call's position.
+        if wire == "code_interpreter" && !history.stored && !history.conversation {
             let .Some(result) = message_provider_result(message, call.id) else { return }
             if responses_code_wire_result(result, call) is .Some(item) {
                 w.value(item)
@@ -339,10 +370,16 @@ priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, messa
             }
             return
         }
-        if responses_hosted_call(call, history.stored, wire) is .Some(item) { w.value(item) }
+        if reference is .Some(item) { w.value(item) }
+        // OpenAI's own shell calls are rebuilt together with their output.
+        if history.stored || wire != "shell" || !state.client.kinds.contains(wire) { return }
+    }
+    if stored_client_call(state.client, wire) && reference is .Some(item) {
+        if !history.chained { w.value(item) }
         return
     }
-    write_response_function(mut w, call)?
+    if client_call_item(state.client, call, wire, id)? is .Some(item) { return w.value(item) }
+    write_response_function(mut w, call, wire)?
 }
 
 priv fn write_response_items(mut w: std.json.Writer, message: Message, history: ResponseHistory, reasoning_model: bool, mut state: ToolEncoding) -> bool fails { Error } {
@@ -353,8 +390,8 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, history: 
     let used: Set<str> = Set.new()
     let sent: Set<str> = Set.new()
     for slot in content_order(message.calls.len(), message.provider_results, message.response_text) {
-        if slot is .Call(i) { write_response_stored_call(mut w, message.calls[i], message, history, mut sent, state.names)? }
-        if slot is .Result(i) { write_response_stored_result(mut w, message.provider_results[i], history, sent, mut state) }
+        if slot is .Call(i) { write_response_stored_call(mut w, message.calls[i], message, history, mut sent, mut state)? }
+        if slot is .Result(i) { write_response_stored_result(mut w, message.provider_results[i], history, sent, mut state)? }
         if slot is .Item(i) {
             let item = message.response_text[i]
             if item.custom_kind.is_some() {
@@ -362,9 +399,9 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, history: 
                 continue
             }
             if item.provider_item is .Some(entry) {
-                if entry.call_id.is_some() { write_response_stored_call(mut w, prompt_call(entry.source), message, history, mut sent, state.names)? }
+                if entry.call_id.is_some() { write_response_stored_call(mut w, prompt_call(entry.source), message, history, mut sent, mut state)? }
                 // A denied call has no block and no result to report.
-                else if !entry.block.is_null() { write_response_stored_result(mut w, prompt_provider_result(entry.source), history, sent, mut state) }
+                else if !entry.block.is_null() { write_response_stored_result(mut w, prompt_provider_result(entry.source), history, sent, mut state)? }
                 continue
             }
             if item.reasoning_provider.is_some() {

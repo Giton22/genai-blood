@@ -217,3 +217,78 @@ export async function testLoadedCustomTools(compare){
       rows.push({provider:'responses',id,tools,trusted:true,providerOptions:{openai},messages:[{role:'user',content:'Hi'},{role:'system',content:'',providerOptions:{openai:{additionalTools:list}}},{role:'user',content:'Again'}]});
   await compareRequests(compare,rows);
 }
+
+const result=(type,value)=>({type,value});
+const wrongOutputs=[result('json',{}),result('json',null),result('text','plain'),result('error-text','bad'),result('error-json',{code:1}),{type:'execution-denied'},{type:'execution-denied',reason:'No'},
+  {type:'execution-denied',providerOptions:{openai:{approvalId:'p'}}},result('content',[{type:'text',text:'one'},{type:'file',mediaType:'image/png',data:{type:'data',data:'iVBORw0KGgo='}}])];
+const points=[{type:'click',button:'left',x:1,y:2},{type:'click',button:'right',x:1,y:2,keys:['a']},{type:'double_click',x:1,y:2},{type:'drag',path:[{x:1,y:2},{x:3,y:4}],keys:[]},{type:'keypress',keys:['a']},
+  {type:'move',x:1,y:2,other:1},{type:'screenshot'},{type:'scroll',x:1,y:2,scrollX:3,scrollY:4,keys:['b']},{type:'type',text:'t'},{type:'wait'}];
+const check=[{id:'c'},{id:'c',code:'k',message:'m',other:1}];
+const videoRead={type:'read',execution:'client',status:'completed',fileId:'f',startSeconds:0,endSeconds:2.5,modalities:['frames','audio']};
+const size={durationSeconds:2,width:3,height:4,sourceFps:5,hasAudio:true,other:1};
+// [inputs, outputs]
+const clientCalls={
+  local_shell:[[{action:{type:'exec',command:['ls']}},{action:{type:'exec',command:['ls','-l'],timeoutMs:5,user:'u',workingDirectory:'/w',env:{A:'b'},other:1},extra:1},{action:{command:['ls']}},{}],[result('json',{output:'x'}),result('json',{output:'x',other:1}),result('json',{output:1})]],
+  shell:[[{action:{commands:['ls']}},{action:{commands:['ls'],timeoutMs:5,maxOutputLength:9}},{action:{}},{}],[result('json',{output:[]}),result('json',{output:[{stdout:'a',stderr:'b',outcome:{type:'exit',exitCode:1}},{stdout:'',stderr:'',outcome:{type:'timeout'}}],maxOutputLength:5}),result('json',{output:[{stdout:'a'}]})]],
+  apply_patch:[[{callId:'k',operation:{type:'create_file',path:'a',diff:'+b'}},{callId:'k',operation:{type:'delete_file',path:'a',diff:'x'}},{callId:'k',operation:{type:'update_file',path:'a'}},{}],[result('json',{status:'completed'}),result('json',{status:'failed',output:'no'}),result('json',{status:'other'})]],
+  computer:[[{actions:points,pendingSafetyChecks:check,status:'completed'},{actions:[],pendingSafetyChecks:[],status:'incomplete'},{actions:[{type:'fly'}],pendingSafetyChecks:[],status:'completed'},{}],
+    [result('json',{output:{type:'computer_screenshot',imageUrl:'https://a.com/x.png'}}),result('json',{output:{type:'computer_screenshot',fileId:'f',detail:'original'},acknowledgedSafetyChecks:check}),result('json',{output:{type:'other'}}),result('json',{output:{type:'computer_screenshot'}})]],
+  custom:[['text',{a:1},'',null],[result('json','x'),result('json',{a:[1]})]],
+  tool_search:[[{arguments:{goal:'x'},call_id:'k'},{arguments:{goal:'x'}},{arguments:null,call_id:null},{call_id:1},{}],[result('json',{tools:[]}),result('json',{tools:[{type:'function',name:'a',parameters:{}}]}),result('json',{tools:1})]],
+  video_read:[[videoRead,{...videoRead,fileId:undefined,videoId:'v',frames:{fps:1,crop:{x:1,y:2,width:3,height:4,other:1},size:{width:5,height:6}},compression:.5},{type:'metadata',execution:'client',fileId:'f'},{type:'metadata',execution:'server',videoId:'v'},{type:'read'},{}],
+    [result('json',{type:'read',output:'x'}),result('json',{type:'read'}),result('json',{type:'read',status:'completed',output:{frames:[{timestampSeconds:1,imageUrl:'u'},{timestampSeconds:2}],audio:{startSeconds:0,audioUrl:'a'}}}),
+      result('json',{type:'read',output:{audio:{startSeconds:0}}}),result('json',{type:'metadata',output:size}),result('json',{type:'metadata',output:'x'})]],
+};
+
+/** Calls and results of tools that the host runs for OpenAI, as a Responses history sends them. */
+export async function testOpenAIClientHistory(compare){
+  const rows=[];
+  const settings=[undefined,{store:false},{previousResponseId:'r'},{previousResponseId:'r',store:false},{conversation:'c'}];
+  for(const [kind,[inputs,outputs]] of Object.entries(clientCalls))for(const name of [kind,'mine']){
+    const id=kind==='video_read'?'gpt-6.3-astra':'gpt-5';
+    const add=(input,output,openai,itemId,tools,extra)=>{
+      const options={...(itemId&&{itemId}),...extra};
+      rows.push({provider:'responses',id,tools,providerOptions:{openai},messages:[{role:'user',content:'Hi'},
+        {role:'assistant',content:[{type:'tool-call',toolCallId:'a',toolName:name,input,...(Object.keys(options).length&&{providerOptions:{openai:options}})}]},
+        {role:'tool',content:[{type:'tool-result',toolCallId:'a',toolName:name,output}]}]});
+    };
+    const tools=only('openai.'+kind,kind==='tool_search'?{execution:'client'}:{},name);
+    for(const openai of settings)for(const itemId of [undefined,'item_1']){
+      for(const input of inputs)add(input,outputs[0],openai,itemId,tools);
+      for(const output of [...outputs,...wrongOutputs])add(inputs[0],output,openai,itemId,tools);
+      add(inputs[0],outputs[0],openai,itemId);
+      for(const extra of [{async:true},{caller:{type:'program',callerId:'g'}},{namespace:'n'}])add(inputs[0],outputs[0],openai,itemId,tools,extra);
+    }
+  }
+  // Calls that OpenAI ran, with their results in the same message.
+  const program=[[{code:'1',fingerprint:'f'}],[result('json',{result:'x',status:'completed'}),result('text','x')]];
+  for(const [kind,[inputs,outputs]] of Object.entries({...clientCalls,programmatic_tool_calling:program}))for(const name of [kind,'mine'])for(const openai of settings)for(const itemId of [undefined,'item_1']){
+    const id=kind==='video_read'?'gpt-6.3-astra':'gpt-5',options=itemId&&{providerOptions:{openai:{itemId}}};
+    const add=(input,output,tools)=>rows.push({provider:'responses',id,tools,providerOptions:{openai},messages:[{role:'user',content:'Hi'},{role:'assistant',content:[
+      {type:'tool-call',toolCallId:'a',toolName:name,input,providerExecuted:true,...options},{type:'text',text:'b'},{type:'tool-result',toolCallId:'a',toolName:name,output,...(options&&{providerOptions:{openai:{itemId:'out_1'}}})}]},
+      {role:'user',content:'More'}]});
+    const tools=only('openai.'+kind,kind==='shell'?{environment:{type:'containerAuto'}}:{},name);
+    for(const input of inputs)add(input,outputs[0],tools);
+    for(const output of [...outputs,result('text','x'),result('error-json',{a:1}),{type:'execution-denied'}])add(inputs[0],output,tools);
+    add(inputs[0],outputs[0]);
+  }
+  const say=(providerOptions)=>({type:'text',text:'one',...(providerOptions&&{providerOptions})}),mark={openai:{promptCacheBreakpoint:{mode:'explicit'}}};
+  const file=(data,mediaType='image/png',extra={})=>({type:'file',mediaType,data,...extra}),bytes={type:'data',data:'iVBORw0KGgo='};
+  const contents=[[],[say(mark)],[file(bytes,'image/png',{providerOptions:{openai:{imageDetail:'low',...mark.openai}}})],[file(bytes,'application/pdf',{filename:'a.pdf'})],[file(bytes,'application/pdf')],
+    [file({type:'reference',reference:{openai:'file_1'}})],[file({type:'text',text:'x'},'text/plain'),say()],[{type:'custom',providerOptions:{openai:{a:1}}},say()]];
+  const video={type:'read',execution:'client',startSeconds:0,endSeconds:1,modalities:[]};
+  for(const openai of settings){
+    const add=(kind,input,output,extra={},id='gpt-5')=>rows.push({provider:'responses',id,tools:only('openai.'+kind,kind==='tool_search'?{execution:'client'}:{}),providerOptions:{openai},messages:[{role:'user',content:'Hi'},
+      {role:'assistant',content:[{type:'text',text:'first'},{type:'tool-call',toolCallId:'a',toolName:'hosted',input}]},{role:'tool',content:[{type:'tool-result',toolCallId:'a',toolName:'hosted',output,...extra}]}]});
+    for(const id of ['gpt-5','gpt-6-astra']){
+      for(const value of contents)add('custom','x',result('content',value),{},id);
+      for(const output of [result('text','t'),result('json',{a:1}),result('error-text','e'),{type:'execution-denied',reason:'No'}])add('custom','x',output,{providerOptions:mark},id);
+    }
+    add('tool_search',JSON.stringify({arguments:{a:1},call_id:'k'}),result('json',{tools:[]}));
+    add('tool_search','{',result('json',{tools:[]}));
+    add('video_read',JSON.stringify(video),result('json',{type:'read'}),{},'gpt-6.3-astra');
+    for(const output of [result('json',{type:'metadata',output:size}),result('json',{type:'metadata',output:{...size,sourceFps:undefined}}),result('text','x'),result('error-text','x')])
+      add('video_read',{type:'metadata',execution:'client',fileId:'f'},output,{},'gpt-6.3-astra');
+  }
+  await compareRequests(compare,rows);
+}

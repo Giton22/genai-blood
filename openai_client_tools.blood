@@ -1,0 +1,263 @@
+namespace genai
+
+// Tools that OpenAI defines and the host runs: shells, patches, the computer,
+// custom tools, tool searches and video reads. Their calls and results have
+// item types of their own in a Responses history.
+priv struct ClientTools {
+    // Wire names of the declared tools with their own item types.
+    kinds: Vec<str> = [],
+    custom: Vec<str> = [],
+    search: Option<str> = .None,
+    video: Option<str> = .None,
+    // Whether each video call asks for metadata or reads the video.
+    reads: Map<str, str>,
+}
+
+priv fn client_tools(tools: Vec<Tool>) -> ClientTools {
+    let found = ClientTools { reads: Map.new() }
+    for tool in tools {
+        let .Some(hosted) = tool.provider_tool else { continue }
+        match hosted.id {
+            "openai.local_shell" | "openai.shell" | "openai.apply_patch" | "openai.computer" =>
+                found.kinds.push(hosted_kind(hosted.id, "openai")),
+            "openai.custom" => found.custom.push(tool.name.clone()),
+            "openai.tool_search" => if found.search.is_none() { found.search = .Some(tool.name.clone()) },
+            "openai.video_read" => if found.video.is_none() { found.video = .Some(tool.name.clone()) },
+            _ => {},
+        }
+    }
+    found
+}
+
+// The result schemas of the pinned AI SDK.
+priv fn client_output_schema(kind: str) -> str {
+    match kind {
+        "local_shell" => r#"{"type":"object","properties":{"output":{"type":"string"}},"required":["output"]}"#,
+        "shell" =>
+            r#"{"type":"object","properties":{"maxOutputLength":{"type":"number"},"output":{"type":"array","items":{"type":"object",
+            "properties":{"stdout":{"type":"string"},"stderr":{"type":"string"},"outcome":{"anyOf":[
+            {"type":"object","properties":{"type":{"type":"string","const":"timeout"}},"required":["type"]},
+            {"type":"object","properties":{"type":{"type":"string","const":"exit"},"exitCode":{"type":"number"}},"required":["type","exitCode"]}]}},
+            "required":["stdout","stderr","outcome"]}}},"required":["output"]}"#,
+        "apply_patch" =>
+            r#"{"type":"object","properties":{"status":{"type":"string","enum":["completed","failed"]},"output":{"type":"string"}},"required":["status"]}"#,
+        "computer" => {
+            let screen = r#""type":{"type":"string","const":"computer_screenshot"},"imageUrl":{"type":"string"},"fileId":{"type":"string"},
+                "detail":{"type":"string","enum":["auto","low","high","original"]}"#
+            "{\"type\":\"object\",\"properties\":{\"output\":{\"anyOf\":[
+                {\"type\":\"object\",\"properties\":{$screen},\"required\":[\"type\",\"imageUrl\"]},
+                {\"type\":\"object\",\"properties\":{$screen},\"required\":[\"type\",\"fileId\"]}]},
+                \"acknowledgedSafetyChecks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},
+                \"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"id\"]}}},\"required\":[\"output\"]}"
+        },
+        "tool_search" =>
+            r#"{"type":"object","properties":{"tools":{"type":"array","items":{"type":"object"}}},"required":["tools"]}"#,
+        "video_read" => {
+            let size = r#""type":"object","properties":{"durationSeconds":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"},
+                "sourceFps":{"type":"number"},"hasAudio":{"type":"boolean"}},"required":["durationSeconds","width","height","hasAudio""#
+            "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\",\"const\":\"metadata\"},\"execution\":{\"type\":\"string\",\"const\":\"client\"},
+                \"output\":{$size,\"sourceFps\"]}},\"required\":[\"type\",\"output\"]},
+                {\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\",\"const\":\"metadata\"},\"execution\":{\"type\":\"string\",\"const\":\"server\"},
+                \"output\":{\"anyOf\":[{\"type\":\"string\"},{$size]}]}},\"required\":[\"type\",\"execution\",\"output\"]},
+                {\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\",\"const\":\"read\"},\"execution\":{\"type\":\"string\",\"enum\":[\"server\",\"client\"]},
+                \"status\":{\"type\":\"string\",\"const\":\"completed\"},\"output\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"object\",\"properties\":{
+                \"frames\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"timestampSeconds\":{\"type\":\"number\"},
+                \"imageUrl\":{\"type\":\"string\"}},\"required\":[\"timestampSeconds\"]}},
+                \"audio\":{\"type\":\"object\",\"properties\":{\"startSeconds\":{\"type\":\"number\"},\"audioUrl\":{\"type\":\"string\"}},
+                \"required\":[\"startSeconds\"]}}}]}},\"required\":[\"type\"]}]}"
+        },
+        _ => "{}",
+    }
+}
+
+priv fn client_value(schema: str, value: std.json.Value, issue: str) -> std.json.Value fails { Error } {
+    let rules = std.json.Value.parse(schema) catch { std.json.Bad { .. } => fail .InvalidInput("option schema") }
+    if !matches_schema(rules, value) { fail .InvalidInput(issue.clone()) }
+    known_input(value, rules)
+}
+
+priv fn client_input(kind: str, call: ToolCall) -> std.json.Value fails { Error } {
+    let value = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidInput("arguments") }
+    // Searches and video reads can also hold their input as text.
+    if (kind == "tool_search" || kind == "video_read") && value.as_str() is .Some(text) {
+        value = std.json.Value.parse(text) catch { _ => fail .InvalidInput("provider tool JSON") }
+    }
+    client_value(hosted_input_schema("openai.$kind"), value, "provider tool input")?
+}
+
+priv fn client_item(kind: str, call_id: str, item_id: Option<str>) -> std.json.Value {
+    let item = with_field(with_field(.Null, "type", .Str(kind.clone())), "call_id", .Str(call_id.clone()))
+    if item_id is .Some(id) { with_field(item, "id", .Str(id.clone())) } else { item }
+}
+
+// Whether OpenAI stores the call as an item that a later request can name.
+priv fn stored_client_call(tools: ClientTools, wire: str) -> bool { tools.kinds.contains(wire) || tools.custom.contains(wire) }
+
+// The history item of a call to a declared client tool, or none for a function.
+priv fn client_call_item(tools: ClientTools, call: ToolCall, wire: str, item_id: Option<str>) -> Option<std.json.Value> fails { Error } {
+    if !stored_client_call(tools, wire) { return .None }
+    if !tools.kinds.contains(wire) {
+        let input = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidInput("arguments") }
+        let item = with_field(client_item("custom_tool_call", call.id, .None), "name", .Str(wire.clone()))
+        item = with_field(item, "input", .Str(input.as_str() ?? input.encode()))
+        let flag = (call.provider_metadata.get("openai") ?? .Null).get("async") ?? .Null
+        if !flag.is_null() { item = with_field(item, "async", flag) }
+        return .Some(if item_id is .Some(id) { with_field(item, "id", .Str(id.clone())) } else { item })
+    }
+    let input = client_input(wire, call)?
+    let action = input.get("action") ?? .Null
+    let item = client_item("${wire}_call", call.id, item_id)
+    .Some(match wire {
+        "local_shell" => with_field(item, "action", renamed_fields(action, [("type", "type"), ("command", "command"),
+            ("timeoutMs", "timeout_ms"), ("user", "user"), ("workingDirectory", "working_directory"), ("env", "env")])),
+        "shell" => with_field(with_field(item, "status", .Str("completed")), "action", renamed_fields(action,
+            [("commands", "commands"), ("timeoutMs", "timeout_ms"), ("maxOutputLength", "max_output_length")])),
+        "apply_patch" => {
+            item = with_field(with_field(item, "call_id", input.get("callId") ?? .Null), "status", .Str("completed"))
+            with_field(item, "operation", input.get("operation") ?? .Null)
+        },
+        _ => {
+            let actions: Vec<std.json.Value> = []
+            let given = input.get("actions") ?? .Null
+            for i in 0..given.len() {
+                let step = given.at(i) ?? .Null
+                actions.push(if json_text(step, "type") == "scroll" {
+                    renamed_fields(step, [("type", "type"), ("x", "x"), ("y", "y"), ("scrollX", "scroll_x"), ("scrollY", "scroll_y"), ("keys", "keys")])
+                } else { step })
+            }
+            item = with_field(with_field(item, "status", input.get("status") ?? .Null), "actions", .List(actions.items))
+            with_field(item, "pending_safety_checks", input.get("pendingSafetyChecks") ?? .Null)
+        },
+    })
+}
+
+priv fn search_call_item(call: ToolCall, item_id: Option<str>) -> std.json.Value fails { Error } {
+    let input = client_input("tool_search", call)?
+    let id = input.get("call_id") ?? .Null
+    let item = with_field(.Null, "type", .Str("tool_search_call"))
+    item = with_field(item, "id", .Str(item_id.clone() ?? call.id.clone()))
+    item = with_field(item, "execution", .Str(if id.is_null() { "server" } else { "client" }))
+    item = with_field(with_field(item, "call_id", id), "status", .Str("completed"))
+    copy_json_field(mut item, input, "arguments")
+    item
+}
+
+priv fn video_call_item(input: std.json.Value, call: ToolCall, item_id: Option<str>) -> std.json.Value {
+    let reads = json_text(input, "type") == "read"
+    let item = client_item(if reads { "video_read_call" } else { "video_metadata_call" }, call.id, .Some(item_id.clone() ?? call.id.clone()))
+    copy_json_field(mut item, input, "execution")
+    let names: Vec<(str, str)> = [("fileId", "file_id"), ("videoId", "video_id")]
+    if reads {
+        item = with_field(item, "status", .Str("completed"))
+        names = [("fileId", "file_id"), ("videoId", "video_id"), ("startSeconds", "start_seconds"), ("endSeconds", "end_seconds"),
+            ("modalities", "modalities"), ("frames", "frames"), ("compression", "compression")]
+    }
+    overlay(item, renamed_fields(input, names))
+}
+
+priv fn shell_output_item(id: str, value: std.json.Value) -> std.json.Value fails { Error } {
+    let output = client_value(client_output_schema("shell"), value, "provider tool output")?
+    let rows: Vec<std.json.Value> = []
+    let given = output.get("output") ?? .Null
+    for i in 0..given.len() {
+        let row = given.at(i) ?? .Null
+        rows.push(with_field(row, "outcome", renamed_fields(row.get("outcome") ?? .Null, [("type", "type"), ("exitCode", "exit_code")])))
+    }
+    let item = overlay(client_item("shell_call_output", id, .None), renamed_fields(output, [("maxOutputLength", "max_output_length")]))
+    with_field(item, "output", .List(rows.items))
+}
+
+priv fn search_output_item(id: str, item_id: Option<str>, value: std.json.Value) -> std.json.Value fails { Error } {
+    let output = client_value(client_output_schema("tool_search"), value, "provider tool output")?
+    let hosted = item_id.is_some()
+    let item = with_field(.Null, "type", .Str("tool_search_output"))
+    if item_id is .Some(known) { item = with_field(item, "id", .Str(known.clone())) }
+    item = with_field(item, "execution", .Str(if hosted { "server" } else { "client" }))
+    item = with_field(item, "call_id", if hosted { .Null } else { .Str(id.clone()) })
+    with_field(with_field(item, "status", .Str("completed")), "tools", output.get("tools") ?? .Null)
+}
+
+priv fn video_output_item(id: str, item_id: Option<str>, value: std.json.Value, kind: Option<str>) -> std.json.Value fails { Error } {
+    let execution: std.json.Value = .Str(if item_id.is_some() { "server" } else { "client" })
+    let given = if value.is_object() { with_field(value, "execution", execution) } else { value.clone() }
+    let answer = client_value(client_output_schema("video_read"), given, "provider tool output")?
+    let answered = json_text(answer, "type")
+    if kind is .Some(asked) && asked != answered { fail .Unsupported("mismatched video tool result") }
+    let item = with_field(client_item("video_${answered}_call_output", id, item_id), "execution", execution)
+    let output = answer.get("output") ?? .Null
+    if answered == "metadata" {
+        return with_field(item, "output", if output.is_str() { output } else { renamed_fields(output, [("durationSeconds", "duration_seconds"),
+            ("width", "width"), ("height", "height"), ("hasAudio", "has_audio"), ("sourceFps", "source_fps")]) })
+    }
+    item = with_field(item, "status", .Str("completed"))
+    if output.is_str() { return with_field(item, "output", output) }
+    let detail = std.json.object()
+    let frames = output.get("frames") ?? .Null
+    if !frames.is_null() {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..frames.len() {
+            let frame = frames.at(i) ?? .Null
+            if frame.get_view("imageUrl").is_none() { continue }
+            rows.push(renamed_fields(frame, [("timestampSeconds", "timestamp_seconds"), ("imageUrl", "image_url")]))
+        }
+        detail.push("frames", .List(rows.items))
+    }
+    let audio = output.get("audio") ?? .Null
+    if audio.get_view("audioUrl").is_some() {
+        detail.push("audio", renamed_fields(audio, [("startSeconds", "start_seconds"), ("audioUrl", "audio_url")]))
+    }
+    with_field(item, "output", detail.finish())
+}
+
+// The history item of a client tool's result, or none for a function's.
+priv fn client_result_item(result: ToolResult, mut state: ToolEncoding) -> Option<std.json.Value> fails { Error } {
+    let value = result.value()?
+    let is_json = result.kind == .Json
+    if is_json && state.client.search == .Some(result.name.clone()) { return .Some(search_output_item(result.id, .None, value)?) }
+    if state.client.video == .Some(result.name.clone()) {
+        let kind = state.client.reads.lookup(result.id)
+        if !is_json {
+            let text = if result.kind == .Text { value } else { std.json.Value.Str("The requested video segment is unavailable.") }
+            value = with_field(with_field(.Null, "type", .Str(kind.clone() ?? "read")), "output", text)
+        }
+        return .Some(video_output_item(result.id, .None, value, kind)?)
+    }
+    let wire = wire_tool_name(state.names, result.name)
+    if is_json && state.client.kinds.contains(wire) && (wire != "apply_patch" || result.name == wire) {
+        if wire == "shell" { return .Some(shell_output_item(result.id, value)?) }
+        let output = client_value(client_output_schema(wire), value, "provider tool output")?
+        let item = client_item("${wire}_call_output", result.id, .None)
+        if wire != "computer" { return .Some(overlay(item, output)) }
+        item = with_field(item, "output", renamed_fields(output.get("output") ?? .Null,
+            [("type", "type"), ("imageUrl", "image_url"), ("fileId", "file_id"), ("detail", "detail")]))
+        mapped_field(mut item, output, "acknowledgedSafetyChecks", "acknowledged_safety_checks")
+        return .Some(item)
+    }
+    if !state.client.custom.contains(wire) { return .None }
+    let item = client_item("custom_tool_call_output", result.id, .None)
+    if result.kind == .Content { return .Some(with_field(item, "output", custom_tool_content(value, mut state)?)) }
+    let text = match result.kind {
+        .Text => value.as_str() ?? "",
+        .ErrorText | .ErrorJson => with_field(.Null, "error", value).encode(),
+        .Denied => value.as_str() ?? "Tool call execution denied.",
+        _ => value.encode(),
+    }
+    .Some(with_field(item, "output", marked_content("input_text", text, result_breakpoint(result, state))))
+}
+
+priv fn custom_tool_content(value: std.json.Value, mut state: ToolEncoding) -> std.json.Value fails { Error } {
+    let blocks: Vec<std.json.Value> = []
+    for part in normalized_content(value, "openai")? {
+        let kind = json_text(part, "type")
+        let source = json_text(part.get("data") ?? .Null, "type")
+        if kind == "text" || (kind == "file" && (source == "data" || source == "url")) {
+            if response_content(part)? is .Some(block) {
+                blocks.push(overlay(block, part_extra(.Responses, part.get("providerOptions") ?? .Null, !state.drops_breakpoints)))
+                continue
+            }
+        }
+        let detail = if kind == "file" { " with data type: $source" } else { "" }
+        state.warnings.push(openai_message_warning("unsupported custom tool content part type: $kind$detail"))
+    }
+    .List(blocks.items)
+}
