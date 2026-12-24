@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import * as ai from 'ai';
 import { z } from 'zod';
+import { outputFixture } from './output.mjs';
+import { outputModel } from './output-wire.mjs';
+import { settings } from './objects.mjs';
 
 function zodFromSpec(spec) {
   switch (spec.type) {
@@ -206,6 +209,179 @@ async function testOutputGaps(compareAsync) {
     ...arrayShapeCases, ...metadataCases, ...contextCases].map(entry => ({ op: 'output', ...entry })), resolveOutput);
 }
 
+const sse = rows => rows.map(row => 'data: ' + JSON.stringify(row) + '\n\n').join('');
+function chatFrames(chunks) {
+  return sse(chunks.map((content, i) => ({
+    id: 'c', created: 123, model: 'real',
+    choices: [{ index: 0, delta: { content }, finish_reason: i === chunks.length - 1 ? 'stop' : null }],
+    ...(i === chunks.length - 1 ? { usage: { prompt_tokens: 2, completion_tokens: 3 } } : {}),
+  }))) + 'data: [DONE]\n\n';
+}
+
+async function captureStreamObject(input) {
+  const trace = ['object-stream'];
+  const response = () => new Response(input.frames, {
+    status: input.status ?? 200,
+    headers: { 'content-type': input.status ? 'application/json' : 'text/event-stream', 'x-test': 'ok' },
+  });
+  const model = outputModel(input, async (_, init) => {
+    trace.push(['post', JSON.parse(init.body)]);
+    return response();
+  });
+  const result = ai.streamObject({
+    model, ...settings(input, trace),
+    onError: ({ error }) => trace.push(['onError', { error }]),
+  });
+  try {
+    for await (const part of result.fullStream) {
+      if (part.type === 'object') trace.push(['object', part.object]);
+      if (part.type === 'text-delta') trace.push(['text-delta', part.textDelta]);
+      if (part.type === 'finish') trace.push(['finish', part.finishReason]);
+      if (part.type === 'error') trace.push(['stream-error', part.error]);
+    }
+    if (input.kind === 'array') {
+      const copy = outputModel(input, async () => response());
+      const elements = ai.streamObject({ model: copy, ...settings(input, []), onError: () => {} });
+      for await (const item of elements.elementStream) trace.push(['element', item]);
+    }
+    const row = {};
+    for (const key of ['object', 'finishReason', 'request', 'response', 'usage', 'warnings', 'providerMetadata']) {
+      row[key] = await result[key];
+    }
+    trace.push(['result', row]);
+  } catch (e) { trace.push(['failed', { ...e, message: e.message }]); }
+  return trace;
+}
+
+const projectObjectStream = trace => {
+  const parts = ['object', 'text-delta', 'finish', 'stream-error'];
+  return {
+    parts: trace.filter(([name]) => parts.includes(name)),
+    elements: trace.filter(([name]) => name === 'element'),
+    callbacks: trace.slice(1).filter(([name]) => name !== 'element' && !parts.includes(name)),
+  };
+};
+
+async function testStreamObjectGaps(compareAsync) {
+  const frames = chunks => chatFrames(chunks);
+  const texts = [
+    '{"ele ments":["a","b"]}',
+    '{"ele\tments":["a","b"]}',
+    '{"elements":["a","b"]}',
+    '{"elements" : ["a","b"]}',
+    '{"elements"\t:\t["a","b"]}',
+    '  {  "elements"  :  [ "a", "b" ] }  ',
+    '{"elements":["a"],"x":1}',
+    '{"elements":["a","b"]}  ',
+    '{"elements":["a","b"]} x',
+    '{"elements":["a","b"]',
+    '{"elements":["a","b"]]}',
+    '{"elements":["a",,"b"]}',
+    '{"elements":["a",]}',
+    '{"elements":["a"]["b"]}',
+    '{"elements":["a"] "b":1}',
+    JSON.stringify({ elements: ['a', 'b'] }, null, 2),
+    ' '.repeat(300) + '{"elements":["a","b"]}',
+    '{"elements":' + ' '.repeat(300) + '["a","b"]}',
+  ];
+  const streamCases = [];
+  for (const text of texts) {
+    for (const chunks of [[text], [text.slice(0, 5), text.slice(5)], text.split('')]) {
+      streamCases.push({ kind: 'array', key: 'chat', id: 'gpt-4.1-mini', frames: frames(chunks) });
+    }
+  }
+  await compareAsync('stream-object', streamCases, captureStreamObject, projectObjectStream);
+}
+
+async function captureStructuredObject(input) {
+  const streamed = !!input.stream;
+  const trace = [streamed ? 'object-stream' : 'object'];
+  const model = outputModel(input, async (_, init) => {
+    trace.push(['post', JSON.parse(init.body)]);
+    if (streamed) {
+      return new Response(input.frames, {
+        status: input.status ?? 200,
+        headers: { 'content-type': 'text/event-stream', 'x-test': 'ok' },
+      });
+    }
+    return Response.json(input.reply, { headers: { 'x-test': 'ok' } });
+  });
+  const config = settings(input, trace);
+  if ('providerOptions' in input) config.providerOptions = input.providerOptions;
+  try {
+    if (streamed) {
+      const result = ai.streamObject({ model, ...config, onError: ({ error }) => trace.push(['onError', { error }]) });
+      for await (const part of result.fullStream) {
+        if (part.type === 'object') trace.push(['object', part.object]);
+        if (part.type === 'text-delta') trace.push(['text-delta', part.textDelta]);
+        if (part.type === 'finish') trace.push(['finish', part.finishReason]);
+        if (part.type === 'error') trace.push(['stream-error', part.error]);
+      }
+      if (input.kind === 'array') {
+        const copy = outputModel(input, async () => new Response(input.frames, { headers: { 'content-type': 'text/event-stream' } }));
+        const elements = ai.streamObject({ model: copy, ...settings(input, []), onError: () => {} });
+        for await (const item of elements.elementStream) trace.push(['element', item]);
+      }
+      const row = {};
+      for (const key of ['object', 'finishReason', 'request', 'response', 'usage', 'warnings', 'providerMetadata']) {
+        row[key] = await result[key];
+      }
+      trace.push(['result', row]);
+    } else {
+      const result = await ai.generateObject({ model, ...config });
+      trace.push(['result', result]);
+      const response = result.toJsonResponse({ status: 201, headers: input.headers });
+      if (response.status !== 201) throw new Error('Wrong status');
+      trace.push(['headers', Object.fromEntries(response.headers)], ['body', await response.text()]);
+    }
+  } catch (e) { trace.push(['failed', { ...e, message: e.message }]); }
+  return trace;
+}
+
+async function testObjectGaps(compare, compareAsync) {
+  const reply = { choices: [{ index: 0, message: { role: 'assistant', content: '{"result":"ok"}' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 2, completion_tokens: 3 }, id: 'r', model: 'm', created: 123 };
+  const frames = chatFrames(['{"result":"ok"}']);
+  const cases = [];
+  for (const stream of [false, true]) {
+    for (const providerOptions of [undefined, {}, { other: { a: 1 } }, { openai: { store: true, user: 'u' } }, null]) {
+      for (const sampling of [false, true]) {
+        const entry = { kind: 'choice', options: ['ok'], key: 'chat', id: 'gpt-4.1-mini', sampling,
+          ...(stream ? { stream: true, frames } : { reply }) };
+        if (providerOptions !== undefined) entry.providerOptions = providerOptions;
+        cases.push(entry);
+      }
+    }
+    for (const kind of ['choice', 'json']) {
+      for (const meta of [{ name: 'n' }, { description: 'd' }, { name: 'n', description: 'd' },
+        { name: '' }, { description: '' }]) {
+        cases.push({ kind, ...(kind === 'choice' ? { options: ['ok'] } : {}), ...meta,
+          key: 'chat', id: 'gpt-4.1-mini', ...(stream ? { stream: true, frames } : { reply }) });
+      }
+    }
+    for (const kind of ['object', 'array']) {
+      for (const meta of [{}, { name: 'n', description: 'd' }, { name: null, description: null },
+        { name: null }, { description: null }, { name: null, description: 'd' },
+        { name: 'n', description: null }, { name: '', description: '' }]) {
+        const entry = { kind, schema: { type: 'object' }, ...meta, key: 'chat', id: 'gpt-4.1-mini',
+          ...(stream ? { stream: true, frames: chatFrames([kind === 'object' ? '{"a":1}' : '{"elements":[{"a":1}]}']) }
+            : { reply: { choices: [{ index: 0, message: { role: 'assistant',
+              content: kind === 'object' ? '{"a":1}' : '{"elements":[{"a":1}]}' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 2, completion_tokens: 3 } } }) };
+        cases.push(entry);
+      }
+    }
+  }
+  const inputs = cases.map(entry => ({ op: 'object', ...entry }));
+  const expected = new Map();
+  for (const entry of inputs) expected.set(entry, JSON.parse(JSON.stringify(await captureStructuredObject(entry))));
+  const projectStructured = trace => Array.isArray(trace) && trace[0] === 'object-stream'
+    ? projectObjectStream(trace) : trace;
+  compare('structured', inputs, entry => expected.get(entry), projectStructured);
+}
+
 export async function testStructuredGaps(compare, compareAsync) {
   await testOutputGaps(compareAsync);
+  await testStreamObjectGaps(compareAsync);
+  await testObjectGaps(compare, compareAsync);
 }

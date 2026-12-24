@@ -102,3 +102,96 @@ test "stream_object respects cancellation between elements in the same frame" {
         fail Error.InvalidOutput
     }
 }
+
+priv layer ChoiceObjectReply: Transport {
+    fn post(_request: Request) -> Response {
+        Response { status: 200,
+            body: r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"{\"result\":\"ok\"}"},"finish_reason":"stop"}]}"# }
+    }
+}
+
+priv layer ObjectEventHooks(move expected: Option<std.json.Value>, move omit_metadata: bool): ObjectHooks {
+    fn event(name: str, data: std.json.Value) {
+        let start = name == "onStart" || name == "onStepStart"
+        let end = name == "onStepEnd" || name == "onFinish"
+        if start || end {
+            if expected is .Some(value) {
+                let .Some(field) = data.get_view("providerOptions") else {
+                    assert !start
+                    return
+                }
+                assert start && field.encode() == value.encode()
+            } else {
+                assert data.get_view("providerOptions").is_none()
+            }
+        }
+        if omit_metadata && start {
+            assert data.get_view("schemaName").is_none()
+            assert data.get_view("schemaDescription").is_none()
+        }
+    }
+}
+
+priv fn choice_spec(name: Option<str>) -> Output {
+    let spec = Output.choice(["ok"])
+    spec.name = name.clone()
+    spec.description = name.clone()
+    spec
+}
+
+test "object events include provider options only where the SDK does" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let settings = Options.sdk()
+    settings.max_retries = 0
+    let provider = std.json.Value.parse(r#"{"openai":{"store":true}}"#)?
+    let tagged = Options.sdk()
+    tagged.max_retries = 0
+    tagged.provider_settings = provider.clone()
+    tagged.provider_settings_present = true
+    provide { std.sys.Host, ChoiceObjectReply, ObjectEventHooks(.Some(provider.clone()), true) } {
+        let result = generate_object(model,"hello",choice_spec(.Some("ignored")),tagged)?
+        assert result.object()? == .Str("ok")
+    }
+    let explicit_null = Options.sdk()
+    explicit_null.max_retries = 0
+    explicit_null.provider_settings_present = true
+    provide { std.sys.Host, ChoiceObjectReply, ObjectEventHooks(.Some(.Null), true) } {
+        let result = generate_object(model,"hello",choice_spec(.None),explicit_null)?
+        assert result.object()? == .Str("ok")
+    }
+    provide { std.sys.Host, ChoiceObjectReply, ObjectEventHooks(.None, true) } {
+        let result = generate_object(model,"hello",choice_spec(.Some("ignored")),settings)?
+        assert result.object()? == .Str("ok")
+    }
+}
+
+priv layer NullDescriptionReply: Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains(r#""description":null"#)
+        Response { status: 200,
+            body: r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"{\"a\":1}"},"finish_reason":"stop"}]}"# }
+    }
+}
+
+priv layer NullMetadataEvents: ObjectHooks {
+    fn event(name: str, data: std.json.Value) {
+        if name != "onStart" { return }
+        let .Some(name_value) = data.get_view("schemaName") else { assert false; return }
+        assert name_value.is_null()
+        let .Some(description) = data.get_view("schemaDescription") else { assert false; return }
+        assert description.is_null()
+    }
+}
+
+test "object generation preserves explicit null schema metadata" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let spec = Output.object_schema(std.json.Value.parse(r#"{"type":"object"}"#)?)
+    spec.name_null = true
+    spec.description_null = true
+    let settings = Options.sdk()
+    settings.max_retries = 0
+    provide { std.sys.Host, NullDescriptionReply, NullMetadataEvents } {
+        let result = generate_object(model,"hello",spec,settings)?
+        assert ((result.object()? .get("a") ?? .Null).as_u64()) == .Some(1)
+    }
+}

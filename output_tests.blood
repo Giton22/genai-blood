@@ -101,8 +101,7 @@ test "a structured retry resets the array cursor and parsing state before a new 
     }
 }
 
-test "checked output errors retain the model response and usage" {
-    let model = Model { provider: .OpenAI, id: "gpt-test", api_key: "test-key" }
+test "checked output errors retain the model response and usage" {    let model = Model { provider: .OpenAI, id: "gpt-test", api_key: "test-key" }
     let opts = Options.sdk()
     opts.output = .Some(Output.choice(["ok"]))
     let reply = Generation { text: "{}", finish: .Stop, response_id: .Some("response"), input_tokens: .Some(2) }
@@ -113,4 +112,36 @@ test "checked output errors retain the model response and usage" {
     assert json_text(issue.details.get("response") ?? .Null,"id") == "response"
     assert json_text(issue.details.get("response") ?? .Null,"modelId") == "gpt-test"
     assert ((issue.details.get("usage") ?? .Null).get("inputTokens") ?? .Null).as_u64() == .Some(2)
+}
+
+priv layer PrefixArrayTape(move content: str): StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        let quoted = std.json.encode(content)
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":${quoted}},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv layer PrefixArrayEvents: Observer needs { OutputAudit } {
+    fn on_event(event: Event) {
+        if event is .Partial(_) { OutputAudit.delivered() }
+    }
+    fn on_element(_value: std.json.Value) { OutputAudit.delivered() }
+}
+
+test "array output only fast-parses an exact elements envelope prefix" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let opts = Options.sdk()
+    opts.output = .Some(Output.array(Shape.scalar("string")))
+    provide { std.sys.Host, OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),
+        PrefixArrayEvents, PrefixArrayTape(r#"{"ele ments":["a","b"]}"#) } {
+        let run = stream_text(model,history(),opts)?
+        assert run.output_error.is_some()
+        assert OutputAudit.count() == 0
+    }
+    provide { std.sys.Host, OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),
+        PrefixArrayEvents, PrefixArrayTape("  { \"elements\" : [ \"a\", \"b\" ] }  ") } {
+        let run = stream_text(model,history(),opts)?
+        assert run.checked_output()?.encode() == r#"["a","b"]"#
+        assert OutputAudit.count() > 0
+    }
 }

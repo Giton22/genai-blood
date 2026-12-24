@@ -79,8 +79,14 @@ priv fn structured_output_spec(input: std.json.Value) -> genai.Output fails { ge
         _ => if !schema.is_null() { genai.Output.array_schema(schema) }
             else { genai.Output.array(shape_from_spec(shape)?) },
     }
-    spec.name = (input.get("name") ?? .Null).as_str()
-    spec.description = (input.get("description") ?? .Null).as_str()
+    if input.get_view("name") is .Some(value) {
+        if value.is_null() { spec.name_null = true }
+        else { spec.name = value.as_str() }
+    }
+    if input.get_view("description") is .Some(value) {
+        if value.is_null() { spec.description_null = true }
+        else { spec.description = value.as_str() }
+    }
     if kind == "array" {
         spec.checked_bounds(input.get("minItems") ?? .Null, input.get("maxItems") ?? .Null)?
     }
@@ -130,9 +136,79 @@ priv fn structured_shape(input: std.json.Value) -> str fails { genai.Error } {
     out.finish().encode()
 }
 
-priv fn test_structured(input: std.json.Value) -> str fails { genai.Error } {
+priv fn structured_object_options(input: std.json.Value) -> genai.Options {
+    let options = object_settings(input)
+    options.provider_settings = input.get("providerOptions") ?? .Null
+    if input.get_view("providerOptions") is .Some(_) { options.provider_settings_present = true }
+    options
+}
+
+priv fn structured_object_buffered(input: std.json.Value)
+    needs { std.sys.Stdio, std.sys.Random, genai.ObjectHooks, genai.Transport } fails { genai.Error, genai.SDKError }
+{
+    let model = output_model(input)
+    model.api_key = "DO_NOT_LOG"
+    let spec = structured_output_spec(input)?
+    let options = structured_object_options(input)
+    let result = if input.get_view("source") is .Some(source) {
+        genai.generate_object_prompt(model,source,spec,options,fixture_flag(input,"trusted"))?
+    } else {
+        genai.generate_object(model,"hello",spec,options)?
+    }
+    completion_event("result",result.json()?)
+    let response = result.json_response(201,input.get("headers") ?? .Null)?
+    completion_event("headers",response.headers)
+    completion_event("body",.Str(response.body))
+    assert response.status == 201
+}
+
+priv fn structured_object_streamed(input: std.json.Value)
+    needs { std.sys.Stdio, std.sys.Random, genai.ObjectHooks, genai.StreamTransport, genai.Observer }
+    fails { genai.Error, genai.SDKError }
+{
+    let model = output_model(input)
+    let spec = structured_output_spec(input)?
+    let options = structured_object_options(input)
+    let result = if input.get_view("source") is .Some(source) {
+        genai.stream_object_prompt(model,source,spec,options,fixture_flag(input,"trusted"))?
+    } else {
+        genai.stream_object(model,"hello",spec,options)?
+    }
+    completion_event("result",result.json()?)
+}
+
+priv fn structured_object(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError } {
+    if fixture_flag(input, "stream") {
+        std.sys.Stdio.write_out("[\"object-stream\"")?
+        provide { ObjectEvents(input.clone()), ObjectObserver, ObjectFrames(input.clone()) } {
+            structured_object_streamed(input) catch {
+                genai.SDKError { name, message, details, kind } => {
+                    let issue = genai.SDKError { name, message, details, kind }
+                    completion_event("failed",if kind == .Some(.StreamProvider) { issue.object_stream_fields() } else { issue.json() })
+                },
+                _ => ?,
+            }
+        }
+        std.sys.Stdio.write_out("]\n")?
+        return
+    }
+    std.sys.Stdio.write_out("[\"object\"")?
+    provide { ObjectEvents(input.clone()), ObjectTape(input.clone()) } {
+        structured_object_buffered(input) catch {
+            genai.SDKError { name, message, details, kind } => {
+                let issue = genai.SDKError { name, message, details, kind }
+                completion_event("failed",issue.json())
+            },
+            _ => ?,
+        }
+    }
+    std.sys.Stdio.write_out("]\n")?
+}
+
+priv fn test_structured(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError } {
     let op = text_field(input, "op")
-    if op == "output" { return structured_output(input)? }
-    if op == "shape" { return structured_shape(input)? }
+    if op == "output" { print_line(structured_output(input)?)?; return }
+    if op == "shape" { print_line(structured_shape(input)?)?; return }
+    if op == "object" { structured_object(input)?; return }
     fail .InvalidInput("structured op")
 }
