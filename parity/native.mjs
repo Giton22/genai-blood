@@ -405,4 +405,6 @@ await (await import('./agent-resume.mjs')).testResumeUI(cwd,runner);
 await (await import('./tool-execution.mjs')).testExecution(compareAsync,cwd,runner);
 await (await import('./tool-errors.mjs')).testToolErrors(compare,compareAsync);
 (await import('./response-errors.mjs')).testResponseErrors(compare);
-(await import('./provider-errors.mjs')).testProviderErrors(compare);
+const providerErrors = await import('./provider-errors.mjs');
+providerErrors.testProviderErrors(compare);
+await providerErrors.testPromptChecks(compareAsync);

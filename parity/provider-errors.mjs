@@ -1,7 +1,9 @@
 import * as ai from 'ai';
+import { MockLanguageModelV4 } from 'ai/test';
 
 const types = ['AISDKError', 'LoadAPIKeyError', 'LoadSettingError', 'NoSuchModelError', 'NoSuchProviderError',
-  'UnsupportedModelVersionError', 'TooManyEmbeddingValuesForCallError', 'InvalidArgumentError'];
+  'UnsupportedModelVersionError', 'TooManyEmbeddingValuesForCallError', 'InvalidArgumentError',
+  'InvalidDataContentError', 'InvalidPromptError', 'InvalidMessageRoleError', 'InvalidStreamPartError', 'InvalidResponseDataError', 'DownloadError'];
 
 function construct(input) {
   const cause = input.exception ? new Error(input.exception.message) :
@@ -48,4 +50,52 @@ export function testProviderErrors(compare) {
     }
   }
   compare('provider-error', cases, construct);
+  const failures = [];
+  for (const message of [undefined, '', 'overridden']) {
+    for (const data of ['', 'a"\nb🌺', null, false, 1, [], ['x', false, null], {z:1,a:2}, {type:'finish', finishReason:'stop'}]) {
+      failures.push({class:'InvalidResponseDataError', message, data});
+      if (message !== undefined) failures.push({class:'InvalidStreamPartError', message, chunk:data});
+      for (const cause of causes) {
+        failures.push({class:'InvalidDataContentError', message, content:data, ...cause});
+        if (message !== undefined) failures.push({class:'InvalidPromptError', message, prompt:data, ...cause});
+      }
+    }
+    for (const role of ['system', 'developer', '', "a'b"]) failures.push({class:'InvalidMessageRoleError', message, role});
+    for (const status of [{}, {statusCode:0}, {statusText:''}, {statusCode:404,statusText:'Not Found'}]) {
+      for (const cause of [...causes, {cause:['error',null,[1,2],{code:0}]}]) {
+        failures.push({class:'DownloadError', url:'https://example.invalid/', message, ...status, ...cause});
+      }
+    }
+  }
+  compare('provider-error', failures, construct);
+}
+
+export async function testPromptChecks(compareAsync) {
+  const cases = [];
+  const user = {role:'user', content:'Hello'};
+  const system = {role:'system', content:'Instructions'};
+  const other = {role:'developer', content:'test'};
+  const tool = {role:'tool', content:[]};
+  for (const allowSystemInMessages of [false,true]) {
+    for (const instructions of [undefined, 'Use examples', system]) {
+      for (const messages of [[],[user],[system],[other],[system,user],[user,system],[other,system],
+        [user,other],[tool,user],[user,{role:'assistant',content:'Done'}]]) {
+        cases.push({messages, instructions, allowSystemInMessages});
+        cases.push({prompt:messages, instructions, allowSystemInMessages});
+      }
+      cases.push({prompt:'', instructions, allowSystemInMessages});
+    }
+  }
+  await compareAsync('prompt-check',cases, async input => {
+    const dispatched = new Error('stop at model boundary');
+    const model = new MockLanguageModelV4({doGenerate:async () => { throw dispatched; }});
+    try {
+      await ai.generateText({...input, model, maxRetries:0});
+      throw Error('expected validation or dispatch');
+    } catch (error) {
+      if (error === dispatched) return true;
+      if (!ai.InvalidPromptError.isInstance(error) && !ai.InvalidMessageRoleError.isInstance(error)) throw error;
+      return {...error, message:error.message};
+    }
+  });
 }

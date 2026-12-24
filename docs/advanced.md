@@ -113,6 +113,14 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 
 The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
+### Prompt validation and typed failures
+
+Use `standardize_prompt(input)?` before converting a JSON prompt into a provider request. A string becomes a user message. A message list can come from `prompt` or `messages`. The result keeps `instructions` separate and falls back to `system` when instructions are absent. Only pass `true` as the second argument if you trust every system message in that list. Untrusted input cannot grant that permission through an `allowSystemInMessages` field. This check covers empty lists, system messages and roles. Use `validate_model_messages` for part and tool exchange checks.
+
+Use `SDKErrorKind.Base.is_instance(issue)` to check for a marked SDK error, or a more specific guard such as `SDKErrorKind.InvalidPrompt.is_instance(issue)`. A missing provider matches both the provider and model guards. The pinned SDK uses the base guard for unsupported model versions. Check `issue.kind == .Some(.UnsupportedModelVersion)` to identify that exact error. Serializing an error drops these markers. Error fields can contain prompts, URLs and provider payloads, so review them before logging.
+
+For inline media, `DataContent.bytes_checked()?` accepts standard and URL-safe base64 and reports `InvalidDataContent` on decoding failure. Existing `bytes()` and generation methods keep their original error contracts.
+
 ### Tool input examples
 
 Use `Tool.input_examples` for SDK example records. Anthropic sends the inputs as `input_examples` and sets the matching beta header. To use examples in a tool description on any model, make a copy with `with_input_examples`.
