@@ -35,7 +35,8 @@ export async function request(input){
   const config={model,...(input.messages?{messages:input.messages}:{prompt:'Hi'}),allowSystemInMessages:input.trusted,maxRetries:0,...input.settings,instructions:input.instructions,
     providerOptions:input.providerOptions,output:input.output?outputFixture(input.output):undefined,toolChoice:input.toolChoice,
     tools:input.tools?Object.fromEntries(Object.entries(input.tools===true?{lookup:undefined}:input.tools).map(([name,providerOptions])=>
-      [name,tool({inputSchema:z.object({city:z.string()}),strict:input.strict,providerOptions})])):undefined};
+      [name,providerOptions?.id?{type:'provider',isProviderExecuted:true,...providerOptions,inputSchema:z.object({})}:
+        tool({inputSchema:z.object({city:z.string()}),strict:input.strict,providerOptions})])):undefined};
   let failure;
   try {
     if(!input.stream)await generateText(config);
@@ -50,10 +51,12 @@ export async function compareRequests(compare,inputs){
   for(let i=0;i<items.length;i+=100)await compare('provider-options',items.slice(i,i+100),request);
 }
 
+const answer={kind:'object',schema:{type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:false}};
 export async function testProviderOptions(compare){
   const rows=[];
   for(const provider of Object.keys(ids)){
     rows.push({provider},{provider,tools:true},{provider,providerOptions:{}},{provider,providerOptions:{other:{a:1}}},
+      ...['required','none',{type:'tool',toolName:'gone'},{type:'tool',toolName:'web_search'}].flatMap(toolChoice=>[{},{tools:true},{output:answer},{tools:true,output:answer}].map(extra=>({provider,toolChoice,...extra}))),
       {provider,settings:{reasoning:'provider-default'}},{provider,instructions:'Be brief',settings:{maxOutputTokens:50}});
   }
   await compareRequests(compare,rows);

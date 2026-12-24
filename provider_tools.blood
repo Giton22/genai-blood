@@ -1,0 +1,391 @@
+namespace genai
+
+/// A tool that a model provider defines, such as a hosted web search. IDs and
+/// arguments follow the AI SDK, for example "anthropic.web_search_20250305"
+/// with {"maxUses":3}.
+pub struct ProviderTool {
+    pub id: str,
+    pub args: std.json.Value = .Null,
+}
+
+/// Declares a provider tool under the name that calls and results use here.
+pub fn provider_tool(id: str, name: str, args: std.json.Value = .Null) -> Tool {
+    let given = if args.is_null() { std.json.object().finish() } else { args.clone() }
+    let tool = Tool { name: name.clone(), schema: r#"{"type":"object"}"# }
+    if id == "anthropic.wait_20261101" {
+        tool.schema = wait_schema()
+        tool.anthropic_wait = .Some(AnthropicWait { max_wait_seconds: (given.get("maxWaitSeconds") ?? .Null).as_u64() })
+    }
+    tool.provider_tool = .Some(ProviderTool { id: id.clone(), args: given })
+    tool
+}
+
+// The arguments of the first tool with this ID.
+priv fn hosted_args(tools: Vec<Tool>, id: str) -> Option<std.json.Value> {
+    for tool in tools {
+        if tool.provider_tool is .Some(hosted) && hosted.id == id { return .Some(hosted.args.clone()) }
+    }
+    .None
+}
+
+// The kind of a tool that belongs to one provider, or an empty string.
+priv fn hosted_kind(id: str, provider: str) -> str {
+    if id.starts_with("$provider.") { id[provider.len() + 1..id.len()].clone() } else { "" }
+}
+
+// The name that the provider uses for a tool. Later tools win.
+priv fn hosted_name(tools: Vec<Tool>, name: str, provider: str) -> str {
+    let found = name.clone()
+    for tool in tools {
+        let .Some(hosted) = tool.provider_tool else { continue }
+        if tool.name != name { continue }
+        let kind = hosted_kind(hosted.id, provider)
+        let known = if provider == "anthropic" { claude_tool_name(kind) } else if response_tool_named(kind) { kind.clone() } else { "" }
+        if !known.is_empty() { found = move known }
+    }
+    found
+}
+
+// Tools that system messages add by value. They are named like declared tools.
+priv fn claude_inline_tools(messages: Vec<Message>) -> Vec<Tool> {
+    let found: Vec<Tool> = []
+    for message in messages {
+        if !message.system { continue }
+        let changes = (turn_level(message, 0).get("anthropic") ?? .Null).get("toolChanges") ?? .Null
+        for i in 0..changes.len() {
+            let tool = (changes.at(i) ?? .Null).get("tool") ?? .Null
+            if tool.is_null() || claude_needs_reference(tool) { continue }
+            let name = json_text(tool, "name")
+            found.push(if json_text(tool, "type") == "provider" { provider_tool(json_text(tool, "id"), name, tool.get("args") ?? .Null) }
+                else { Tool { name, schema: "{}" } })
+        }
+    }
+    found
+}
+
+// Computer use and wait can only be added by reference.
+priv fn claude_needs_reference(tool: std.json.Value) -> bool {
+    let id = json_text(tool, "id")
+    json_text(tool, "type") == "provider" && (id.starts_with("anthropic.computer_") || id == "anthropic.wait_20261101")
+}
+
+priv fn checked_tool_args(hosted: ProviderTool, shape: str) -> std.json.Value fails { Error } {
+    if shape.is_empty() { return std.json.object().finish() }
+    let rules = std.json.Value.parse(shape) catch { std.json.Bad { .. } => fail .InvalidInput("option schema") }
+    let .Some(kept) = shaped(hosted.args, rules) else { fail .InvalidInput("provider tool args") }
+    kept
+}
+
+// Renames maxUses to max_uses at every level, except inside the raw fields.
+priv fn snake_fields(value: std.json.Value, raw: Vec<str>) -> std.json.Value {
+    match value {
+        .List(items) => {
+            let sent: Vec<std.json.Value> = []
+            for i in 0..items.len() { sent.push(snake_fields(items[i], raw)) }
+            .List(sent.items)
+        },
+        .Object { keys, values } => {
+            let sent = std.json.object()
+            for i in 0..keys.len() {
+                sent.push(snake_name(keys[i]), if raw.contains(keys[i]) { values[i].clone() } else { snake_fields(values[i], raw) })
+            }
+            sent.finish()
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn snake_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' { out.push("_") }
+        out.push_char(c)
+    }
+    std.text.ascii_lower_str(out)
+}
+
+priv fn unsupported_hosted(mut state: ToolEncoding, id: str, details: str = "") {
+    state.warnings.push(sdk_warning("unsupported", "provider-defined tool $id", details))
+}
+
+priv fn claude_tool_name(kind: str) -> str {
+    match kind {
+        "wait_20261101" => "wait",
+        "code_execution_20250522" | "code_execution_20250825" | "code_execution_20260120" => "code_execution",
+        "computer_20241022" | "computer_20250124" | "computer_20251124" | "computer_toolset_20260801" => "computer",
+        "text_editor_20241022" | "text_editor_20250124" => "str_replace_editor",
+        "text_editor_20250429" | "text_editor_20250728" => "str_replace_based_edit_tool",
+        "bash_20241022" | "bash_20250124" => "bash",
+        "memory_20250818" => "memory",
+        "web_search_20250305" | "web_search_20260209" | "web_search_20260318" => "web_search",
+        "web_fetch_20250910" | "web_fetch_20260209" | "web_fetch_20260318" => "web_fetch",
+        "tool_search_regex_20251119" => "tool_search_tool_regex",
+        "tool_search_bm25_20251119" => "tool_search_tool_bm25",
+        "advisor_20260301" => "advisor",
+        _ => "",
+    }
+}
+
+priv fn claude_tool_beta(kind: str) -> str {
+    match kind {
+        "code_execution_20250522" => "code-execution-2025-05-22",
+        "code_execution_20250825" => "code-execution-2025-08-25",
+        "computer_20241022" | "text_editor_20241022" | "bash_20241022" => "computer-use-2024-10-22",
+        "computer_20250124" | "text_editor_20250124" | "text_editor_20250429" | "bash_20250124" => "computer-use-2025-01-24",
+        "computer_20251124" => "computer-use-2025-11-24",
+        "memory_20250818" => "context-management-2025-06-27",
+        "web_fetch_20250910" => "web-fetch-2025-09-10",
+        "web_fetch_20260209" | "web_search_20260209" => "code-execution-web-tools-2026-02-09",
+        "advisor_20260301" => "advisor-tool-2026-03-01",
+        _ => "",
+    }
+}
+
+priv fn hosted_place_shape() -> str {
+    r#"{"obj":{"type":{"in":["approximate"]},"city?":"str","region?":"str","country?":"str","timezone?":"str"}}"#
+}
+
+// Kinds without a shape have no checked arguments.
+priv fn claude_tool_shape(kind: str) -> str {
+    let web = r#""maxUses?":"num","allowedDomains?":{"list":"str"},"blockedDomains?":{"list":"str"},"allowedCallers?":{"list":{"in":["direct","code_execution_20250825","code_execution_20260120"]}}"#
+    let latest = if kind.ends_with("_20260318") { r#","useCache?":"bool","responseInclusion?":{"in":["full","excluded"]}"# } else { "" }
+    if kind.starts_with("web_fetch_") {
+        let rest = r#","citations?":{"obj":{"enabled":"bool"}},"maxContentTokens?":"num""#
+        return "{\"obj\":{$web$rest$latest}}"
+    }
+    if kind.starts_with("web_search_") {
+        latest = latest.replace(r#""useCache?":"bool","#, "")
+        return "{\"obj\":{$web,\"userLocation?\":${hosted_place_shape()}$latest}}"
+    }
+    match kind {
+        "wait_20261101" => r#"{"obj":{"maxWaitSeconds?":{"whole":[1,86400]}}}"#,
+        "text_editor_20250728" => r#"{"obj":{"maxCharacters?":"num"}}"#,
+        "advisor_20260301" => r#"{"obj":{"model":"str","maxUses?":"num","maxTokens?":{"min":1024},
+            "caching?":{"obj":{"type":{"in":["ephemeral"]},"ttl":{"in":["5m","1h"]}}}}}"#,
+        "computer_toolset_20260801" => {
+            let members: Vec<str> = ["screenshot", "zoom", "left_click", "right_click", "middle_click", "double_click", "triple_click",
+                "left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "cursor_position", "scroll", "type", "key", "hold_key", "wait"]
+            let member = r#"{"obj":{"enabled?":"bool","deferLoading?":"bool"}}"#
+            let fields = members.map { name => "\"$name?\":$member" }
+            r#"{"obj":{"configs?":{"strict":{FIELDS}}}}"#.replace("FIELDS", std.text.join(fields, ","))
+        },
+        _ => "",
+    }
+}
+
+// A Claude provider tool, or null when Claude has no such tool.
+priv fn claude_hosted_tool(hosted: ProviderTool, mut state: ToolEncoding) -> std.json.Value fails { Error } {
+    let kind = hosted_kind(hosted.id, "anthropic")
+    let name = claude_tool_name(kind)
+    if name.is_empty() { unsupported_hosted(mut state, hosted.id); return .Null }
+    let beta = claude_tool_beta(kind)
+    if !beta.is_empty() { tool_beta(mut state, beta) }
+    let args = snake_fields(checked_tool_args(hosted, claude_tool_shape(kind))?, [])
+    let out = with_field(.Null, "type", .Str(kind.replace("tool_search_", "tool_search_tool_")))
+    if kind != "computer_toolset_20260801" { out = with_field(out, "name", .Str(name)) }
+    if kind.starts_with("computer_2") {
+        let fields: Vec<str> = ["displayWidthPx", "displayHeightPx", "displayNumber"]
+        if kind == "computer_20251124" { fields.push("enableZoom") }
+        args = snake_fields(project_fields(hosted.args, fields), fields)
+    }
+    overlay(out, args)
+}
+
+// The tool kinds that Responses calls by their kind. Custom tools keep their own name.
+priv fn response_tool_named(kind: str) -> bool {
+    match kind {
+        "code_interpreter" | "computer" | "file_search" | "image_generation" | "local_shell" | "shell" | "web_search" | "web_search_preview" |
+        "mcp" | "apply_patch" | "tool_search" | "programmatic_tool_calling" | "video_read" => true,
+        _ => false,
+    }
+}
+
+priv fn response_tool_shape(kind: str) -> str {
+    let network = r#"{"or":[{"obj":{"type":{"in":["disabled"]}}},{"obj":{"type":{"in":["allowlist"]},"allowedDomains":{"list":"str"},
+        "domainSecrets?":{"list":{"obj":{"domain":"str","name":"str","value":"str"}}}}}]}"#
+    let container = r#""fileIds?":{"list":"str"},"memoryLimit?":{"in":["1g","4g","16g","64g"]},"networkPolicy?":NETWORK"#.replace("NETWORK", network)
+    match kind {
+        "file_search" => r#"{"obj":{"vectorStoreIds":{"list":"str"},"maxNumResults?":"num",
+            "ranking?":{"obj":{"ranker?":"str","scoreThreshold?":"num"}},"filters?":"filter"}}"#,
+        "shell" => r#"{"obj":{"environment?":{"or":[
+            {"obj":{"type":{"in":["containerAuto"]},CONTAINER,"skills?":{"list":{"or":[
+                {"obj":{"type":{"in":["skillReference"]},"providerReference":{"map":"str"},"version?":"str"}},
+                {"obj":{"type":{"in":["inline"]},"name":"str","description":"str",
+                    "source":{"obj":{"type":{"in":["base64"]},"mediaType":{"in":["application/zip"]},"data":"str"}}}}]}}}},
+            {"obj":{"type":{"in":["containerReference"]},"containerId":"str"}},
+            {"obj":{"type?":{"in":["local"]},"skills?":{"list":{"obj":{"name":"str","description":"str","path":"str"}}}}}]}}}"#.replace("CONTAINER", container),
+        "web_search_preview" => r#"{"obj":{"searchContextSize?":{"in":["low","medium","high"]},"userLocation?":PLACE}}"#.replace("PLACE", hosted_place_shape()),
+        "web_search" => r#"{"obj":{"externalWebAccess?":"bool","filters?":{"obj":{"allowedDomains?":{"list":"str"},"blockedDomains?":{"list":"str"}}},
+            "imageSettings?":{"obj":{"caption?":"bool","maxResults?":{"min":1}}},"searchContentTypes?":{"some":{"in":["text","image"]}},
+            "searchContextSize?":{"in":["low","medium","high"]},"userLocation?":PLACE}}"#.replace("PLACE", hosted_place_shape()),
+        "code_interpreter" => r#"{"obj":{"container?":{"or":["str",{"obj":{CONTAINER}}]}}}"#.replace("CONTAINER", container),
+        "image_generation" => r#"{"strict":{"action?":{"in":["generate","edit","auto"]},"background?":{"in":["auto","opaque","transparent"]},
+            "inputFidelity?":{"in":["low","high"]},"inputImageMask?":{"obj":{"fileId?":"str","imageUrl?":"str"}},"model?":"str",
+            "moderation?":{"in":["auto","low"]},"outputCompression?":{"whole":[0,100]},"outputFormat?":{"in":["png","jpeg","webp"]},
+            "partialImages?":{"whole":[0,3]},"quality?":{"in":["auto","low","medium","high","xhigh","max"]},"size?":{"or":[{"in":["auto"]},"size"]}}}"#,
+        "mcp" => r#"{"obj":{"serverLabel":"str","allowedTools?":{"or":[{"list":"str"},{"obj":{"readOnly?":"bool","toolNames?":{"list":"str"}}}]},
+            "authorization?":"str","connectorId?":"str","headers?":{"map":"str"},
+            "requireApproval?":{"or":[{"in":["always","never"]},{"obj":{"never?":{"obj":{"toolNames?":{"list":"str"}}}}}]},
+            "serverDescription?":"str","serverUrl?":"str","tunnelId?":"str"}}"#,
+        "custom" => r#"{"obj":{"description?":"str","async?":"bool","format?":{"or":[
+            {"obj":{"type":{"in":["grammar"]},"syntax":{"in":["regex","lark"]},"definition":"str"}},{"obj":{"type":{"in":["text"]}}}]}}}"#,
+        "tool_search" => r#"{"obj":{"execution?":{"in":["server","client"]},"description?":"str","parameters?":"record"}}"#,
+        "video_read" => r#"{"obj":{"execution?":{"in":["server","client"]}}}"#,
+        _ => "",
+    }
+}
+
+// A Responses provider tool, or null for a tool of another provider.
+priv fn response_hosted_tool(name: str, hosted: ProviderTool, model: str, mut state: ToolEncoding) -> std.json.Value fails { Error } {
+    let kind = hosted_kind(hosted.id, "openai")
+    if kind != "custom" && !response_tool_named(kind) { return .Null }
+    if kind == "video_read" {
+        if !openai_model(model).media { fail .Unsupported("openai.video_read tool") }
+        if state.reads_video { fail .Unsupported("multiple openai.video_read tools") }
+        state.reads_video = true
+    }
+    let args = checked_tool_args(hosted, response_tool_shape(kind))?
+    let out = with_field(.Null, "type", .Str(kind.clone()))
+    let raw: Vec<str> = if kind == "web_search" { [] } else { ["filters", "headers", "parameters"] }
+    let fields = snake_fields(args, raw)
+    match kind {
+        "file_search" => {
+            if args.get_view("ranking").is_some() {
+                fields = with_field(without_fields(fields, ["ranking"]), "ranking_options", fields.get("ranking") ?? .Null)
+            }
+        },
+        "shell" => {
+            if args.get_view("environment") is .Some(environment) {
+                fields = with_field(fields, "environment", shell_environment(environment)?)
+            }
+        },
+        "code_interpreter" => {
+            let container = fields.get("container") ?? std.json.object().finish()
+            if container.is_object() { container = with_field(container, "type", .Str("auto")) }
+            fields = with_field(fields, "container", container)
+        },
+        "mcp" => {
+            let tunnel = args.get_view("tunnelId").is_some()
+            let direct = args.get_view("serverUrl").is_some() || args.get_view("connectorId").is_some()
+            if tunnel == direct { fail .InvalidInput("provider tool args") }
+            let approval = fields.get("require_approval") ?? .Null
+            if !approval.is_str() && approval.get_view("never").is_none() { approval = .Str("never") }
+            fields = with_field(fields, "require_approval", approval)
+        },
+        "custom" => {
+            out = with_field(out, "name", .Str(name.clone()))
+            if json_flag(args, "async") && !openai_model(model).async_tools {
+                fields = without_fields(fields, ["async"])
+                note_unsupported_async(mut state, name)
+            }
+        },
+        "video_read" => if fields.len() == 0 { fields = with_field(fields, "execution", .Str("server")) },
+        _ => (),
+    }
+    overlay(out, fields)
+}
+
+priv fn note_unsupported_async(mut state: ToolEncoding, name: str) {
+    tool_warning(mut state, "unsupported", "async tool calling for \"$name\"",
+        "Async tool calling is only supported by GPT-6 and later models.")
+}
+
+priv fn shell_environment(environment: std.json.Value) -> std.json.Value fails { Error } {
+    let kind = json_text(environment, "type")
+    if kind != "containerAuto" {
+        return with_field(snake_fields(environment, ["skills"]), "type", .Str(if kind == "containerReference" { "container_reference" } else { "local" }))
+    }
+    let out = with_field(snake_fields(environment, ["skills"]), "type", .Str("container_auto"))
+    let skills = environment.get("skills") ?? .Null
+    if !skills.is_array() { return out }
+    let sent: Vec<std.json.Value> = []
+    for i in 0..skills.len() {
+        let skill = skills.at(i) ?? .Null
+        if json_text(skill, "type") == "inline" { sent.push(snake_fields(skill, [])); continue }
+        let id = (skill.get("providerReference") ?? .Null).get("openai") ?? .Null
+        if id.is_null() { fail .InvalidInput("provider reference") }
+        let entry = compatible_block("skill_reference", "skill_id", id)
+        sent.push(with_field(entry, "version", skill.get("version") ?? .Str("latest")))
+    }
+    with_field(out, "skills", .List(sent.items))
+}
+
+// A metadata filter of the OpenAI file search tool. Groups can be nested.
+priv fn search_filter(value: std.json.Value) -> Option<std.json.Value> {
+    let kind = json_text(value, "type")
+    if kind != "and" && kind != "or" {
+        let rules = std.json.Value.parse(r#"{"obj":{"key":"str","type":{"in":["eq","ne","gt","gte","lt","lte","in","nin"]},
+            "value":{"or":["str","num","bool",{"list":"str"}]}}}"#) ?? .Null
+        return shaped(value, rules)
+    }
+    let .List(items) = value.get("filters") ?? .Null else { return .None }
+    let kept: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let .Some(item) = search_filter(items[i]) else { return .None }
+        kept.push(item)
+    }
+    .Some(compatible_block(kind, "filters", .List(kept.items)))
+}
+
+// The provider tools of a Google request and whether functions go with them.
+priv struct GoogleTools {
+    hosted: Vec<std.json.Value> = [],
+    functions: bool = false,
+    mixed: bool = false,
+}
+
+priv fn google_tools(model: str, options: Options, mut state: ToolEncoding) -> GoogleTools {
+    let out = GoogleTools { functions: state.output_tool.is_some() || options.tools.any({ tool => tool.provider_tool.is_none() }) }
+    // Provider tools would still run without function calling.
+    if options.tool_choice is .None { return out }
+    let rules = google_model(model)
+    let given = false
+    for tool in options.tools {
+        let .Some(hosted) = tool.provider_tool else { continue }
+        if !given && out.functions && !rules.mixed_tools {
+            state.warnings.push(sdk_warning("unsupported", "combination of function and provider-defined tools", ""))
+        }
+        given = true
+        let kind = hosted_kind(hosted.id, "google")
+        let details = google_tool_limit(kind)
+        if details.is_empty() || !(if kind == "file_search" { rules.file_search } else { rules.provider_tools }) {
+            unsupported_hosted(mut state, hosted.id, details)
+            continue
+        }
+        let empty = std.json.object().finish()
+        out.hosted.push(match kind {
+            "google_search" => with_field(.Null, "googleSearch", hosted.args),
+            "enterprise_web_search" => with_field(.Null, "enterpriseWebSearch", empty),
+            "url_context" => with_field(.Null, "urlContext", empty),
+            "code_execution" => with_field(.Null, "codeExecution", empty),
+            "file_search" => with_field(.Null, "fileSearch", hosted.args),
+            "google_maps" => with_field(.Null, "googleMaps", empty),
+            _ => {
+                let corpus = empty.clone()
+                if hosted.args.get_view("ragCorpus") is .Some(name) { corpus = with_field(corpus, "rag_corpus", name) }
+                let store = with_field(.Null, "rag_resources", corpus)
+                if hosted.args.get_view("topK") is .Some(count) { store = with_field(store, "similarity_top_k", count) }
+                with_field(.Null, "retrieval", with_field(.Null, "vertex_rag_store", store))
+            },
+        })
+    }
+    if given {
+        out.mixed = out.functions && rules.mixed_tools && !out.hosted.is_empty()
+        out.functions = out.mixed
+    }
+    out
+}
+
+// What the SDK reports when a model lacks one of these tools.
+priv fn google_tool_limit(kind: str) -> str {
+    match kind {
+        "google_search" => "Google Search requires Gemini 2.0 or newer.",
+        "enterprise_web_search" => "Enterprise Web Search requires Gemini 2.0 or newer.",
+        "url_context" => "The URL context tool is not supported with other Gemini models than Gemini 2.",
+        "code_execution" => "The code execution tool is not supported with other Gemini models than Gemini 2.",
+        "file_search" => "The file search tool is only supported with Gemini 2.5 models and Gemini 3 models.",
+        "vertex_rag_store" => "The RAG store tool is not supported with other Gemini models than Gemini 2.",
+        "google_maps" => "The Google Maps grounding tool is not supported with Gemini models other than Gemini 2 or newer.",
+        _ => "",
+    }
+}

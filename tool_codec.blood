@@ -34,6 +34,11 @@ priv struct ToolEncoding {
     priv dropped_tools: Vec<str> = [],
     // Set when stored history has reasoning that cannot be sent.
     priv skips_reasoning: bool = false,
+    priv reads_video: bool = false,
+    // Tools that a Claude history adds by value, and those that were sent.
+    priv inline_tools: Vec<Tool> = [],
+    priv inline_sent: Vec<InlineTool> = [],
+    priv google_tools: GoogleTools = GoogleTools {},
 }
 
 priv fn verify_generation(mut result: Generation, options: Options) fails { Error } {
@@ -70,6 +75,8 @@ priv fn check_contract(options: Options) fails { Error } {
         let .Some(kind) = schema.get_view("type") else { fail .InvalidInput("tool schema") }
         if kind.as_str() != .Some("object") { fail .InvalidInput("tool schema") }
     }
+    // The SDK sends a choice that no declared tool can meet.
+    if options.sdk_defaults { return }
     if options.tool_choice is .Named(name) {
         if !names.contains(name) { fail .InvalidTool(name.clone()) }
     }
@@ -84,17 +91,36 @@ priv fn write_tool_list(mut w: std.json.Writer, model: Model, options: Options, 
     w.key("tools")
     w.begin_array()
     if gemini {
+        for hosted in state.google_tools.hosted { w.value(hosted) }
+        if !state.google_tools.functions { w.end_array(); return }
         w.begin_object()
         w.key("functionDeclarations")
         w.begin_array()
     }
     for tool in options.tools {
+        if gemini && tool.provider_tool.is_some() { continue }
         if anthropic && state.output_tool.is_some() {
             if options.tool_choice is .None { continue }
             if options.tool_choice is .Named(name) && tool.name != name && tool.anthropic_wait.is_none() { continue }
         }
-        if state.claude is .Some(call) {
-            if !call.forced_tools && options.tool_choice is .Named(name) && tool.name != name && tool.anthropic_wait.is_none() { continue }
+        if state.claude is .Some(call) && !call.forced_tools && state.output_tool.is_none() && options.tool_choice is .Named(name) &&
+            !claude_keeps(tool, name) {
+            // The tool is left out, but its warnings and betas still count.
+            let unsent = Options.sdk()
+            unsent.tools = [tool.clone()]
+            let scratch = std.json.Writer.new()
+            scratch.begin_object()
+            write_tool_list(mut scratch, model, unsent, mut state)?
+            continue
+        }
+        if tool.provider_tool is .Some(hosted) {
+            if anthropic {
+                let definition = claude_hosted_tool(hosted, mut state)?
+                if tool.anthropic_wait.is_some() { check_wait_model(model.id)? }
+                if !definition.is_null() { w.value(definition) }
+            } else if model.provider is .Compatible { .. } { unsupported_hosted(mut state, hosted.id) }
+            else { state.warnings.push(sdk_warning("unsupported", "tool type: provider", "")) }
+            continue
         }
         w.begin_object()
         if tool.anthropic_wait is .Some(wait) {
@@ -116,7 +142,7 @@ priv fn write_tool_list(mut w: std.json.Writer, model: Model, options: Options, 
         if claude { write_claude_schema(mut w, tool, mut state)? }
         else { ui_json(mut w, key, tool.schema)? }
         if anthropic { write_anthropic_tool(mut w, mut state, tool, model.id)? }
-        else if !tool.provider_options.is_null() && state.openai.is_none() { fail .Unsupported("tool provider options") }
+        else if !tool.provider_options.is_null() && state.openai.is_none() && state.google.is_none() { fail .Unsupported("tool provider options") }
         if chat_api { w.end_object() }
         w.end_object()
     }
@@ -168,8 +194,16 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
         w.end_object()
         w.end_object()
     }
-    if gemini { write_google_tool_config(mut w, options, state) }
-    if options.tools.is_empty() && state.output_tool.is_none() { return }
+    if gemini {
+        let tools = google_tools(model.id, options, mut state)
+        state.google_tools = move tools
+        write_google_tool_config(mut w, options, state)
+        if !state.google_tools.functions && state.google_tools.hosted.is_empty() { return }
+    }
+    if options.tools.is_empty() && state.output_tool.is_none() {
+        if claude && !state.inline_tools.is_empty() { write_claude_tool_choice(mut w, options, mut state) }
+        return
+    }
     if responses { return write_response_tools(mut w, options, model.id, mut state)? }
     if state.claude is .Some(call) && call.continues {
         // The create request holds the tools. They are still checked here.
@@ -178,7 +212,10 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
         write_tool_list(mut unsent, model, options, mut state)?
     } else { write_tool_list(mut w, model, options, mut state)? }
     if gemini { return }
-    if claude { write_claude_tool_choice(mut w, options, mut state) }
+    if claude {
+        write_claude_tool_choice(mut w, options, mut state)
+        check_inline_choice(options, state)?
+    }
     else if anthropic && state.output_tool.is_some() {
         w.key("tool_choice")
         w.begin_object()
@@ -319,4 +356,12 @@ priv fn compatible_tool_call(call: ToolCall, state: ToolEncoding) -> std.json.Va
     let signature = (metadata.get("thoughtSignature") ?? .Null).as_str() ?? call.thought_signature.clone() ?? ""
     if signature.is_empty() { return entry }
     with_field(entry, "extra_content", with_field(.Null, "google", with_field(.Null, "thought_signature", .Str(signature))))
+}
+
+// Whether a tool stays when Claude cannot be forced to call the named one.
+priv fn claude_keeps(tool: Tool, name: str) -> bool {
+    if tool.anthropic_wait.is_some() { return true }
+    let .Some(hosted) = tool.provider_tool else { return tool.name == name }
+    let kind = hosted_kind(hosted.id, "anthropic")
+    kind != "computer_toolset_20260801" && claude_tool_name(kind) == name
 }

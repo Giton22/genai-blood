@@ -540,6 +540,17 @@ By default the copy keeps the examples only in the description. Pass a prefix an
 
 For Anthropic tools, use `Tool.provider_options` under the `anthropic` key to set `allowedCallers`, `deferLoading`, `eagerInputStreaming` and `cacheControl`. Native `Tool.defer_loading` separately controls the agent's own search catalog. Anthropic cache breakpoints on results and declarations share a limit of four per request.
 
+### Provider tools
+
+Use `provider_tool(id, name, args)` for a tool that the model provider defines, such as web search or code execution. IDs and arguments are those of the AI SDK:
+
+```blood
+let limits = std.json.Value.parse(r#"{"maxUses":3}"#)?
+opts.tools = [genai.provider_tool("anthropic.web_search_20260209", "search", limits)]
+```
+
+The request uses the provider's own tool name, field names and beta headers. Invalid arguments fail with `InvalidInput`. A provider that has no such tool gets a request without it: Claude, Google, OpenAI Chat and compatible servers add a warning to `sdk_warnings`, and OpenAI Responses ignores the tool, as the SDK does. Google accepts function tools next to provider tools from Gemini 3.
+
 ### OpenAI Responses tool options
 
 With `.Responses`, put settings under the `openai` key of `Tool.provider_options`. The encoder supports `namespace` with a name and description, `deferLoading`, `allowedCallers`, `async`, `outputSchema` and `omitFromRequestTools`. The last setting hides the declaration from the request while keeping the tool registered for validation. Use the active tool list to control execution. These settings affect the wire format. They do not start background jobs or enable a remote code execution service.

@@ -1,0 +1,84 @@
+namespace genai
+
+priv fn tool_request(move provider: Provider, id: str, tools: Vec<Tool>, choice: ToolChoice = .Auto) -> Request fails { Error } {
+    let options = Options.sdk()
+    options.tools = tools.clone()
+    options.tool_choice = choice.clone()
+    prepare(Model { provider: move provider, id: id.clone(), api_key: "test" }, [Message { role: .User, text: "Hi" }], options)?
+}
+
+priv fn hosted_failure(move provider: Provider, id: str, tool: Tool) -> str fails { Error } {
+    let _ = tool_request(move provider, id, [tool.clone()]) catch {
+        Error.InvalidInput(reason) => return reason.clone(),
+        Error.Unsupported(reason) => return reason.clone(),
+        _ => ?,
+    }
+    ""
+}
+
+priv fn hosted(id: str, args: str) -> Tool { provider_tool(id, "hosted", std.json.Value.parse(args) ?? .Null) }
+
+test "Claude provider tools use Claude's names, fields and betas" {
+    let search = hosted("anthropic.web_search_20260209", r#"{"maxUses":3,"allowedDomains":["a.com"],"other":1}"#)
+    let request = tool_request(.Anthropic, "claude-opus-5", [search, provider_tool("anthropic.unknown", "other")])?
+    assert request.body.contains(r#""tools":[{"type":"web_search_20260209","name":"web_search","max_uses":3,"allowed_domains":["a.com"]}]"#)
+    assert request.headers.contains("anthropic-beta: code-execution-web-tools-2026-02-09")
+    assert request.sdk_warnings.len() == 1 && json_text(request.sdk_warnings[0], "feature") == "provider-defined tool anthropic.unknown"
+    assert hosted_failure(.Anthropic, "claude-opus-5", hosted("anthropic.web_search_20260209", r#"{"maxUses":"3"}"#))? == "provider tool args"
+}
+
+test "Responses provider tools set the choice and the included details" {
+    let tools: Vec<Tool> = [hosted("openai.web_search", r#"{"searchContentTypes":["image"],"filters":{"allowedDomains":["a.com"]}}"#)]
+    let request = tool_request(.Responses, "gpt-5", tools, .Named("hosted"))?
+    assert request.body.contains(r#"{"type":"web_search","filters":{"allowed_domains":["a.com"]},"search_content_types":["image"]}"#)
+    assert request.body.contains(r#""tool_choice":{"type":"web_search"}"#)
+    assert request.body.contains(r#""include":["web_search_call.action.sources","web_search_call.results"]"#)
+    let custom = tool_request(.Responses, "gpt-5", [hosted("openai.custom", r#"{"async":true}"#)], .Named("hosted"))?
+    assert custom.body.contains(r#""tools":[{"type":"custom","name":"hosted"}]"#) && custom.body.contains(r#""tool_choice":{"type":"custom","name":"hosted"}"#)
+    assert custom.sdk_warnings.len() == 1
+}
+
+test "Raw arguments keep their keys" {
+    let mcp = tool_request(.Responses, "gpt-5", [hosted("openai.mcp", r#"{"serverLabel":"s","serverUrl":"https://a.com","headers":{"X-Camel":"a"}}"#)])?
+    assert mcp.body.contains(r#""headers":{"X-Camel":"a"}"#) && mcp.body.contains(r#""require_approval":"never""#)
+    assert hosted_failure(.Responses, "gpt-5", hosted("openai.mcp", r#"{"serverLabel":"s"}"#))? == "provider tool args"
+    let files = r#"{"vectorStoreIds":["v"],"filters":{"type":"and","filters":[{"key":"someKey","type":"eq","value":1}]}}"#
+    let search = tool_request(.Responses, "gpt-5", [hosted("openai.file_search", files)])?
+    assert search.body.contains(r#"{"type":"and","filters":[{"key":"someKey","type":"eq","value":1}]}"#)
+    assert hosted_failure(.Responses, "gpt-5", hosted("openai.video_read", "{}"))? == "openai.video_read tool"
+}
+
+test "Google sends functions with provider tools only from Gemini 3" {
+    let tools: Vec<Tool> = [hosted("google.google_search", "{}"), Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+    let older = tool_request(.Gemini, "gemini-2.5-flash", tools)?
+    assert older.body.contains(r#""tools":[{"googleSearch":{}}]"#) && !older.body.contains("lookup") && older.sdk_warnings.len() == 1
+    let newer = tool_request(.Gemini, "gemini-3-pro-preview", tools)?
+    assert newer.body.contains(r#"[{"googleSearch":{}},{"functionDeclarations":[{"name":"lookup""#)
+    assert newer.body.contains(r#""toolConfig":{"functionCallingConfig":{"mode":"VALIDATED"},"includeServerSideToolInvocations":true}"#)
+    let none = tool_request(.Gemini, "gemini-3-pro-preview", tools, .None)?
+    assert !none.body.contains("googleSearch")
+}
+
+test "Chat adapters report provider tools" {
+    let request = tool_request(.OpenAI, "gpt-5", [hosted("openai.web_search", "{}")])?
+    assert request.body.contains(r#""tools":[]"#) && json_text(request.sdk_warnings[0], "feature") == "tool type: provider"
+    let definitions = (ToolDescriptions {}).realtime_tools([hosted("openai.web_search", "{}")])?
+    assert definitions.is_empty()
+    let wait = tool_request(.OpenAI, "gpt-5", [hosted("anthropic.wait_20261101", "{}")])?
+    assert wait.sdk_warnings.len() == 1
+}
+
+test "A tool that Claude cannot be forced to call must be the only one left" {
+    let prompt = r#"{"messages":[{"role":"user","content":"Hi"},{"role":"system","content":"","providerOptions":{"anthropic":{"toolChanges":[
+        {"type":"tool_addition","tool":{"type":"provider","id":"anthropic.code_execution_20250825","name":"late","args":{}}}]}}}]}"#
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" }
+    let options = Options.sdk()
+    options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+    options.tool_choice = .Named("lookup")
+    let ready = prepare_prompt(model, std.json.Value.parse(prompt)?, options, true)?
+    let forced = prepare(model, ready.messages, ready.options)?
+    assert forced.body.contains(r#""tool":{"type":"tool_definition","definition":{"type":"code_execution_20250825","name":"code_execution"}}"#)
+    ready.options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"thinking":{"type":"enabled","budgetTokens":2000}}}"#)?
+    let refused: Option<Request> = try prepare(model, ready.messages, ready.options)
+    assert refused.is_none()
+}

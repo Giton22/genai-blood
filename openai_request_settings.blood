@@ -257,7 +257,11 @@ priv fn openai_responses_call(model: Model, messages: Vec<Message>, options: Opt
         ("promptCacheRetention", "prompt_cache_retention"), ("safetyIdentifier", "safety_identifier"), ("truncation", "truncation")] {
         if settings.get_view(name) is .Some(value) { body = with_field(body, field, value) }
     }
+    let reader = hosted_args(options.tools, "openai.video_read")
+    let client_video = reader is .Some(args) && json_text(args, "execution") == "client"
+    if client_video && !(settings.get("previousResponseId") ?? .Null).is_null() { fail .Unsupported("client video reads with previousResponseId") }
     let store = openai_store(options)
+    if store.is_none() && client_video && (settings.get("conversation") ?? .Null).is_null() { store = .Some(false) }
     if store is .Some(flag) { body = with_field(body, "store", .Bool(flag)) }
     if settings.get_view("promptCacheOptions") is .Some(cache) {
         let sent = project_fields(cache, ["mode", "ttl", "prewarm"])
@@ -303,6 +307,7 @@ priv fn openai_responses_call(model: Model, messages: Vec<Message>, options: Opt
         body = with_field(body, "top_logprobs", logprobs)
         if !include.contains("message.output_text.logprobs") { include.push("message.output_text.logprobs") }
     }
+    for name in hosted_includes(options.tools, settings) { if !include.contains(name) { include.push(name.clone()) } }
     if store == .Some(false) && reasons && !include.contains("reasoning.encrypted_content") { include.push("reasoning.encrypted_content") }
     let sends_include = !include.is_empty() || listed.is_array()
     if reasons {
@@ -338,33 +343,16 @@ priv fn openai_responses_call(model: Model, messages: Vec<Message>, options: Opt
         effort_update, compacts: (settings.get("compactionTrigger") ?? .Null).as_bool() == .Some(true) }
 }
 
-// A tool choice limited to some of the declared tools.
-priv fn response_allowed_tools(options: Options, allowed: std.json.Value, mut state: ToolEncoding) -> std.json.Value fails { Error } {
-    let entries: Vec<std.json.Value> = []
-    let names = allowed.get("toolNames") ?? .Null
-    let dropped: Vec<str> = []
-    for i in 0..names.len() {
-        let name = (names.at(i) ?? .Null).as_str() ?? ""
-        let problem = "the tool is not part of the tools for this request and is sent as a function tool"
-        let sent = true
-        for tool in options.tools {
-            if tool.name != name { continue }
-            let settings = tool.provider_options.get("openai") ?? .Null
-            sent = false
-            if json_flag(settings, "omitFromRequestTools") { problem = "tools omitted from the request tools array cannot be allow-listed" }
-            else if settings.get_view("namespace").is_some() { problem = "tools inside an OpenAI tool namespace are not visible to tool_choice.allowed_tools" }
-            else if json_flag(settings, "deferLoading") { problem = "deferred tools are not visible to tool_choice.allowed_tools" }
-            else { problem = ""; sent = true }
-        }
-        if !problem.is_empty() {
-            state.warnings.push(sdk_warning("unsupported", "allowedTools entry \"$name\"",
-                if sent { problem } else { "$problem; the tool is removed from the allowed tools" }))
-        }
-        if sent { entries.push(with_field(with_field(.Null, "type", .Str("function")), "name", .Str(name))) }
-        else { dropped.push(move name) }
+// Response details that go with the declared provider tools.
+priv fn hosted_includes(tools: Vec<Tool>, settings: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    let search = hosted_args(tools, "openai.web_search")
+    let sources = (settings.get("includeWebSearchSources") ?? .Null).as_bool() ?? true
+    if sources && (search.is_some() || hosted_args(tools, "openai.web_search_preview").is_some()) { names.push("web_search_call.action.sources") }
+    for tool in tools {
+        if tool.provider_tool is .Some(hosted) && hosted.id == "openai.web_search" && !names.contains("web_search_call.results") &&
+            includes_text(hosted.args.get("searchContentTypes") ?? .Null, "image") { names.push("web_search_call.results") }
     }
-    if entries.is_empty() { fail .Unsupported("allowedTools with only tools that cannot be allow-listed (${std.text.join(dropped, ", ")})") }
-    let choice = with_field(.Null, "type", .Str("allowed_tools"))
-    choice = with_field(choice, "mode", allowed.get("mode") ?? .Str("auto"))
-    with_field(choice, "tools", .List(entries.items))
+    if hosted_args(tools, "openai.code_interpreter").is_some() { names.push("code_interpreter_call.outputs") }
+    names
 }

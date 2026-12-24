@@ -17,7 +17,11 @@ priv struct ClaudeSystemTurn {
     effort: str = "",
     changes: u64 = 0,
     defines_tool: bool = false,
+    inline: Vec<InlineTool> = [],
 }
+
+// A tool added by value: its name here and in the request.
+priv struct InlineTool { name: str, sent: str }
 
 priv fn claude_system_turn(message: Message, model: Model, options: Options, mut state: ToolEncoding) -> ClaudeSystemTurn fails { Error } {
     let given = turn_level(message, 0)
@@ -35,11 +39,14 @@ priv fn claude_system_turn(message: Message, model: Model, options: Options, mut
         let entry: std.json.Value = .Null
         if tool.is_null() {
             let name = json_text(change, "toolName")
-            for item in options.tools { if item.name == name && item.anthropic_wait.is_some() { name = "wait" } }
+            let named = hosted_name(state.inline_tools, name, "anthropic")
+            if options.tools.any({ tool => tool.name == name && tool.provider_tool.is_some() }) { named = hosted_name(options.tools, name, "anthropic") }
+            name = move named
             entry = compatible_block("tool_reference", "name", .Str(name))
         } else {
             let definition = claude_inline_tool(tool, model, options, mut state)?
             if definition.is_null() { continue }
+            turn.inline.push(InlineTool { name: json_text(tool, "name"), sent: json_text(definition, "name") })
             entry = compatible_block("tool_definition", "definition", definition)
             turn.defines_tool = true
         }
@@ -62,8 +69,9 @@ priv fn claude_system_turn(message: Message, model: Model, options: Options, mut
 priv fn claude_inline_tool(tool: std.json.Value, model: Model, options: Options, mut state: ToolEncoding) -> std.json.Value fails { Error } {
     let name = json_text(tool, "name")
     if json_text(tool, "type") == "provider" {
-        let id = json_text(tool, "id")
-        if !id.starts_with("anthropic.computer_") && id != "anthropic.wait_20261101" { fail .Unsupported("provider tool in a tool change") }
+        if !claude_needs_reference(tool) {
+            return claude_hosted_tool(ProviderTool { id: json_text(tool, "id"), args: tool.get("args") ?? .Null }, mut state)?
+        }
         state.warnings.push(compatible_block("other", "message",
             .Str("The tool '$name' cannot be added by value in a tool change. Declare it in the tools option and add it by reference with toolName. The tool change has been ignored.")))
         return .Null
@@ -141,6 +149,7 @@ priv fn write_claude_system_turn(mut w: std.json.Writer, turn: ClaudeSystemTurn)
 priv fn note_claude_system_betas(turns: Vec<ClaudeSystemTurn>, mut state: ToolEncoding) {
     tool_beta(mut state, "mid-conversation-system-2026-04-07")
     for turn in turns {
+        for item in turn.inline { state.inline_sent.push(item.clone()) }
         if turn.defines_tool { tool_beta(mut state, "inline-tools-2026-09-15") }
         else if turn.changes > 0 { tool_beta(mut state, "mid-conversation-tool-changes-2026-07-01") }
         if !turn.clear_at.is_empty() { tool_beta(mut state, "mid-conversation-system-clear-at-2026-08-21") }
@@ -202,4 +211,23 @@ priv fn write_claude_messages(mut w: std.json.Writer, model: Model, messages: Ve
     for warning in move lost { state.warnings.push(move warning) }
     state.sends_system = !system.is_null()
     if !system.is_null() && !continues { w.field("system", system) }
+}
+
+// A choice that hides declared tools must not leave tools added by value.
+priv fn check_inline_choice(options: Options, state: ToolEncoding) fails { Error } {
+    let .Some(call) = state.claude else { return }
+    let answers = state.output_tool.is_some()
+    let chosen: Option<str> = match options.tool_choice {
+        .Named(name) => .Some(name.clone()),
+        .None => .None,
+        _ => return,
+    }
+    if !answers && (chosen.is_none() || call.forced_tools) { return }
+    let sent = chosen.clone() ?? ""
+    if answers { sent = hosted_name(options.tools, sent, "anthropic") }
+    for item in state.inline_sent {
+        if chosen.is_none() || (answers && chosen != .Some(item.name.clone())) || item.sent.is_empty() || item.sent != sent {
+            fail .InvalidInput("toolChoice")
+        }
+    }
 }

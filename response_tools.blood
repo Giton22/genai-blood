@@ -54,6 +54,11 @@ priv fn write_response_tools(mut w: std.json.Writer, options: Options, model: st
     let allowed: std.json.Value = .Null
     if state.openai is .Some(call) { allowed = call.settings.get("allowedTools") ?? .Null }
     for tool in options.tools {
+        if tool.provider_tool is .Some(hosted) {
+            let definition = response_hosted_tool(tool.name, hosted, model, mut state)?
+            if !definition.is_null() { groups.push(ResponseToolGroup { definitions: [definition] }) }
+            continue
+        }
         let settings = tool.provider_options.get("openai") ?? .Null
         if state.openai.is_none() && !tool.provider_options.is_null() && !settings.is_object() { fail .Unsupported("tool provider options") }
         if !optional_bool(settings, "omitFromRequestTools") { fail .InvalidInput("omitFromRequestTools") }
@@ -94,18 +99,95 @@ priv fn write_response_tools(mut w: std.json.Writer, options: Options, model: st
     w.end_array()
     if !allowed.is_null() { w.field("tool_choice", response_allowed_tools(options, allowed, mut state)?) }
     else if options.tool_choice is .Named(name) {
-        w.key("tool_choice")
-        w.begin_object()
-        match name {
-            "code_interpreter" | "file_search" | "image_generation" | "web_search_preview" | "web_search" |
-            "mcp" | "apply_patch" | "computer" | "programmatic_tool_calling" => w.field_str("type", name),
-            _ => {
-                w.field_str("type", "function")
-                w.field_str("name", name)
-            },
-        }
-        w.end_object()
+        w.field("tool_choice", response_named_choice(options.tools, name))
     } else {
         w.field_str("tool_choice", match options.tool_choice { .Auto => "auto", .None => "none", _ => "required" })
     }
+}
+
+priv fn response_named_choice(tools: Vec<Tool>, name: str) -> std.json.Value {
+    let sent = hosted_name(tools, name, "openai")
+    match sent {
+        "code_interpreter" | "file_search" | "image_generation" | "web_search_preview" | "web_search" |
+        "mcp" | "apply_patch" | "computer" | "programmatic_tool_calling" => with_field(.Null, "type", .Str(sent)),
+        _ => {
+            let custom = tools.any({ tool => tool.provider_tool is .Some(hosted) && hosted.id == "openai.custom" && tool.name == sent })
+            compatible_block(if custom { "custom" } else { "function" }, "name", .Str(sent))
+        },
+    }
+}
+
+// How one declared tool appears in a list of allowed tools.
+priv struct AllowedTool {
+    name: str,
+    /// The provider's name for the tool, when that differs.
+    alias: str = "",
+    entry: std.json.Value = .Null,
+    /// Why the tool cannot be listed.
+    problem: str = "",
+}
+
+priv fn allowed_tool(tool: Tool) -> Option<AllowedTool> {
+    let name = tool.name.clone()
+    if tool.provider_tool is .Some(hosted) {
+        let kind = hosted_kind(hosted.id, "openai")
+        if kind == "custom" { return .Some(AllowedTool { name, entry: compatible_block("custom", "name", .Str(tool.name.clone())) }) }
+        if !response_tool_named(kind) { return .None }
+        let alias = if kind == name { "" } else { kind.clone() }
+        if kind == "tool_search" || kind == "video_read" {
+            return .Some(AllowedTool { name, alias, problem: "OpenAI does not support $kind tools in tool_choice.allowed_tools" })
+        }
+        let entry = with_field(.Null, "type", .Str(kind.clone()))
+        if kind == "mcp" { entry = with_field(entry, "server_label", hosted.args.get("serverLabel") ?? .Null) }
+        return .Some(AllowedTool { name, alias, entry })
+    }
+    let settings = tool.provider_options.get("openai") ?? .Null
+    let problem = if json_flag(settings, "omitFromRequestTools") { "tools omitted from the request tools array cannot be allow-listed" }
+        else if settings.get_view("namespace").is_some() { "tools inside an OpenAI tool namespace are not visible to tool_choice.allowed_tools" }
+        else if json_flag(settings, "deferLoading") { "deferred tools are not visible to tool_choice.allowed_tools" }
+        else { "" }
+    let entry = compatible_block("function", "name", .Str(name.clone()))
+    .Some(AllowedTool { name, entry, problem: problem.clone() })
+}
+
+// A tool choice limited to some of the declared tools.
+priv fn response_allowed_tools(options: Options, allowed: std.json.Value, mut state: ToolEncoding) -> std.json.Value fails { Error } {
+    let known: Vec<AllowedTool> = []
+    for tool in options.tools { if allowed_tool(tool) is .Some(item) { known.push(item) } }
+    let entries: Vec<std.json.Value> = []
+    let names = allowed.get("toolNames") ?? .Null
+    let dropped: Vec<str> = []
+    for i in 0..names.len() {
+        let name = (names.at(i) ?? .Null).as_str() ?? ""
+        let feature = "allowedTools entry \"$name\""
+        let direct = known.filter { item => item.name == name }
+        let aliased = known.filter { item => item.alias == name }
+        if !direct.is_empty() && !aliased.is_empty() {
+            state.warnings.push(sdk_warning("unsupported", feature,
+                "this name is both a tool name and the provider tool name of another tool in this request; the tool with this name is allowed"))
+        }
+        let found = if direct.is_empty() { aliased.clone() } else { direct.clone() }
+        if found.is_empty() {
+            state.warnings.push(sdk_warning("unsupported", feature, "the tool is not part of the tools for this request and is sent as a function tool"))
+            entries.push(compatible_block("function", "name", .Str(hosted_name(options.tools, name, "openai"))))
+            continue
+        }
+        let first = found[0].clone()
+        if found.any({ item => item.problem != first.problem || item.entry.encode() != first.entry.encode() }) {
+            state.warnings.push(sdk_warning("unsupported", feature,
+                "several tools in this request share this provider tool name; use the tool name from the tools for this request instead"))
+            dropped.push(move name)
+            continue
+        }
+        if !first.problem.is_empty() {
+            state.warnings.push(sdk_warning("unsupported", feature, "${first.problem}; the tool is removed from the allowed tools"))
+            dropped.push(move name)
+            continue
+        }
+        entries.push(first.entry.clone())
+    }
+    if entries.is_empty() { fail .Unsupported("allowedTools with only tools that cannot be allow-listed (${std.text.join(dropped, ", ")})") }
+    let choice = with_field(.Null, "type", .Str("allowed_tools"))
+    choice = with_field(choice, "mode", allowed.get("mode") ?? .Str("auto"))
+    with_field(choice, "tools", .List(entries.items))
 }

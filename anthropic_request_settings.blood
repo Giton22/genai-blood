@@ -80,7 +80,7 @@ priv fn claude_native_schema(schema: std.json.Value) -> bool {
 
 priv fn js_fixed(value: f64) -> str { ui_js_number_string(value) }
 
-priv fn claude_call(model: Model, options: Options) -> ClaudeCall fails { Error } {
+priv fn claude_call(model: Model, options: Options, has_tools: bool) -> ClaudeCall fails { Error } {
     let id = model.id.clone()
     let rules = claude_model(id)
     let settings = checked_settings(options, "anthropic", claude_option_shape())?
@@ -207,7 +207,7 @@ priv fn claude_call(model: Model, options: Options) -> ClaudeCall fails { Error 
     if options.provider_options is .Anthropic(user_id) && user.is_null() { user = .Str(user_id.clone()) }
     if !user.is_null() { body = with_field(body, "metadata", with_field(.Null, "user_id", user)) }
     let forced = rules.forced_tools && kind != "enabled"
-    claude_services(mut body, settings, options, json_tool, forced, mut betas, mut after)?
+    claude_services(mut body, settings, options, json_tool, has_tools, forced, mut betas, mut after)?
 
     if settings.get_view("taskBudget").is_some() { betas.push("task-budgets-2026-03-13") }
     if json_text(settings, "speed") == "fast" { betas.push("fast-mode-2026-02-01") }
@@ -311,14 +311,12 @@ priv fn claude_thinking(id: str, rules: ClaudeModel, options: Options, mut setti
 }
 
 // MCP servers, containers, threads, safeguards, compaction and context edits.
-priv fn claude_services(mut body: std.json.Value, settings: std.json.Value, options: Options, json_tool: bool, forced: bool,
+priv fn claude_services(mut body: std.json.Value, settings: std.json.Value, options: Options, json_tool: bool, has_tools: bool, forced: bool,
     mut betas: Vec<str>, mut after: Vec<std.json.Value>) fails { Error }
 {
     let servers = settings.get("mcpServers") ?? .Null
     if servers.len() > 0 {
-        let has_tools = !options.tools.is_empty()
-        let limited = has_tools && ((options.tool_choice is .Named { .. } && (json_tool || !forced)) ||
-            (options.tool_choice is .None && json_tool))
+        let limited = (options.tool_choice is .Named { .. } && (json_tool || (has_tools && !forced))) || (options.tool_choice is .None && json_tool)
         let sent: Vec<std.json.Value> = []
         for i in 0..servers.len() {
             let server = servers.at(i) ?? .Null
@@ -386,7 +384,9 @@ priv fn claude_services(mut body: std.json.Value, settings: std.json.Value, opti
             }
             body = with_field(body, "container", with_field(project_fields(container, ["id"]), "skills", .List(sent.items)))
             for beta in ["code-execution-2025-08-25", "skills-2025-10-02", "files-api-2025-04-14"] { betas.push(beta.clone()) }
-            after.push(compatible_block("other", "message", .Str("code execution tool is required when using skills")))
+            if hosted_args(options.tools, "anthropic.code_execution_20250825").is_none() && hosted_args(options.tools, "anthropic.code_execution_20260120").is_none() {
+                after.push(compatible_block("other", "message", .Str("code execution tool is required when using skills")))
+            }
         }
     }
     if settings.get_view("thread") is .Some(thread) {
@@ -438,9 +438,9 @@ priv fn write_claude_tool_choice(mut w: std.json.Writer, options: Options, mut s
     } else if options.tool_choice is .Named(tool) {
         if forced { kind = "tool"; name = .Some(tool.clone()) }
         else {
-            let waits = false
-            for item in options.tools { if item.anthropic_wait.is_some() && item.name != tool { waits = true } }
-            let sent = if waits { "The '$tool' and wait tools are sent with 'auto' tool choice. " }
+            let kept: u64 = 0
+            for item in options.tools { if claude_keeps(item, tool) { kept += 1 } }
+            let sent = if kept > 1 { "The '$tool' and wait tools are sent with 'auto' tool choice. " }
                 else { "Only the '$tool' tool is sent with 'auto' tool choice. " }
             state.warnings.push(sdk_warning("unsupported", "toolChoice",
                 "toolChoice 'tool' is not supported with this model or thinking configuration. ${sent}Instruct the model to use the tool in the prompt and verify that a tool call was made."))
