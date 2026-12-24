@@ -58,7 +58,7 @@ Across providers, SDK mode executes tools only when the model finishes with `sto
 
 If the SDK stream fails before a step starts, `run.start_error` holds the failure. No assistant message or step is added for that request. Check for an empty `run.steps` before indexing it. Like awaiting the SDK steps promise, `run.completed_steps()?` returns earlier steps or raises `AI_NoOutputGeneratedError` when none were recorded.
 
-Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps. The [agent comparison](../parity/replay-agent.mjs) covers Chat and compatible adapters.
+Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps. The [agent comparison](../parity/replay-agent.mjs) covers buffered Chat, compatible, Responses, Anthropic and Gemini calls. Stream comparisons include Chat, compatible, Responses and Anthropic.
 
 ## Reranking results
 

@@ -51,7 +51,7 @@ priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, op
     w.end_object()
 }
 
-priv fn read_gemini(root: std.json.Cursor) -> Generation fails { std.json.Bad, Error } {
+priv fn read_gemini(root: std.json.Cursor, sdk: bool = false) -> Generation fails { std.json.Bad, Error } {
     let result = Generation { text: "" }
     let metadata = std.json.object().finish()
     if root.opt_field("candidates")? is .Some(candidates) {
@@ -59,7 +59,7 @@ priv fn read_gemini(root: std.json.Cursor) -> Generation fails { std.json.Bad, E
             metadata = google_candidate_metadata(candidate)?
             result.finish_reason = candidate.opt_str("finishReason")?
             result.continuation_token = candidate.opt_str("continuationToken")?
-            gemini_content(mut result, candidate)?
+            gemini_content(mut result, candidate, sdk)?
         }
     }
     let feedback = google_field(root, "promptFeedback")?
@@ -101,7 +101,7 @@ priv fn assign_google_ids(mut result: Generation, history: Vec<Message>) {
     }
 }
 
-priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor) fails { std.json.Bad } {
+priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor, sdk: bool) fails { std.json.Bad } {
     if candidate.opt_field("content")? is .Some(content) {
         let .Some(parts) = content.opt_field("parts")? else { return }
         while parts.next_elem()? is .Some(part) {
@@ -111,11 +111,20 @@ priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor) fails
                         let raw_id = call.str_or("id", "")?
                         let id = if raw_id.is_empty() { "gemini-${result.calls.len()}" } else { raw_id.clone() }
                         let args = google_field(call, "args")?
-                        let json = if args.is_null() { "{}" } else { args.encode() }
-                        result.calls.push(ToolCall { id, name, generated_id: raw_id.is_empty(), arguments: json, thought_signature: part.opt_str("thoughtSignature")? })
+                        let json = if args.is_null() { "{}" } else if sdk && args.is_str() { args.as_str() ?? "" } else { args.encode() }
+                        let signature = part.opt_str("thoughtSignature")?
+                        let tool = ToolCall { id, name, generated_id: raw_id.is_empty(), arguments: json, thought_signature: signature.clone() }
+                        if sdk { tool.provider_metadata = google_signature_metadata(signature) }
+                        result.calls.push(move tool)
                     }
                 }
-                if part.opt_str("text")? is .Some(text) { result.text.push(text) }
+                if part.opt_str("text")? is .Some(text) {
+                    result.text.push(text)
+                    if sdk && !text.is_empty() {
+                        result.response_text.push(ResponseText { text: text.clone(), after_calls: result.calls.len(),
+                            thought_signature: part.opt_str("thoughtSignature")? })
+                    }
+                }
             }
         }
     }
@@ -127,4 +136,20 @@ priv fn gemini_usage(mut result: Generation, usage: std.json.Cursor) fails { std
     result.reasoning_tokens = usage.opt_u64("thoughtsTokenCount")?
     result.input_tokens = .Some(token_sum(usage.opt_u64("promptTokenCount")? ?? 0, usage.opt_u64("toolUsePromptTokenCount")? ?? 0)?)
     result.output_tokens = .Some(token_sum(usage.opt_u64("candidatesTokenCount")? ?? 0, result.reasoning_tokens ?? 0)?)
+}
+
+priv fn google_signature_metadata(signature: Option<str>) -> std.json.Value {
+    let .Some(value) = signature else { return .Null }
+    if value.is_empty() { return .Null }
+    with_field(.Null, "google", with_field(.Null, "thoughtSignature", .Str(value.clone())))
+}
+
+priv fn write_google_items(mut w: std.json.Writer, items: Vec<ResponseText>, count: u64, mut cursor: u64) {
+    while cursor < items.len() && items[cursor].after_calls == count {
+        w.begin_object()
+        w.field_str("text", items[cursor].text)
+        if items[cursor].thought_signature is .Some(signature) { w.field_str("thoughtSignature", signature) }
+        w.end_object()
+        cursor += 1
+    }
 }

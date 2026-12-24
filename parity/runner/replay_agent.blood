@@ -1,11 +1,22 @@
 namespace parity
 
+priv fn agent_reply(input: std.json.Value, request: genai.Request) -> genai.Response
+    needs { std.sys.Stdio } fails { genai.Error }
+{
+    let step = if request.body.contains("tool_call_id") || request.body.contains("tool_use_id") ||
+        request.body.contains("function_call_output") || request.body.contains("functionResponse") { "second" } else { "first" }
+    fixture_response(input.get(step) ?? .Null, request)?
+}
+
+priv layer AgentBufferedTape(move input: std.json.Value): genai.Transport needs { std.sys.Stdio } {
+    fn pause(ms: u64) { completion_event("wait", .Number(std.json.Number { text: "$ms" })) }
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } { agent_reply(input, request)? }
+}
+
 priv layer AgentReplayTape(move input: std.json.Value): genai.StreamTransport needs { genai.Observer, std.sys.Stdio } {
     fn pause(ms: u64) { completion_event("wait", .Number(std.json.Number { text: "$ms" })) }
     fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
-        let step = if request.body.contains("tool_call_id") || request.body.contains("tool_use_id") ||
-            request.body.contains("function_call_output") || request.body.contains("functionResponse") { "second" } else { "first" }
-        let response = fixture_response(input.get(step) ?? .Null, request)?
+        let response = agent_reply(input, request)?
         stream.begin(response)?
         stream.feed(response.body)?
     }
@@ -46,10 +57,13 @@ priv fn test_replay_agent(input: std.json.Value) needs { std.sys.Stdio, std.task
     }
     options.tools = [move tool]
     let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
-    provide { AgentReplayTape(input.clone()), AgentReplayTools, AgentReplaySink(false), genai.AgentUI, genai.DefaultMiddleware } {
+    provide { AgentBufferedTape(input.clone()), AgentReplayTape(input.clone()), AgentReplayTools, AgentReplaySink(false), genai.AgentUI, genai.DefaultMiddleware } {
         std.sys.Stdio.write_out("[\"agent\"")?
         let model = fixture_model(input)
-        let run = genai.stream_agent_ui("r", model, messages, genai.AgentOptions { options })?
+        let buffered = fixture_flag(input, "buffered")
+        let config = genai.AgentOptions { options }
+        let run = if buffered { genai.run_agent(model, messages, config)? }
+            else { genai.stream_agent_ui("r", model, messages, config)? }
         let steps = run.completed_steps() catch {
             issue => {
                 completion_event("no-output", issue.json())
@@ -60,6 +74,10 @@ priv fn test_replay_agent(input: std.json.Value) needs { std.sys.Stdio, std.task
             completion_event("text", .Str(step.text.clone()))
             completion_event("finish", .Str(step.finish_reason_label()))
             completion_event("usage", step.sdk_usage(model.provider)?)
+            if buffered {
+                for call in step.calls { completion_event("call", call.part()?) }
+                for output in step.tool_outputs { completion_event("output", output) }
+            }
         }
         let total = run.sdk_total_usage(model.provider) catch {
             genai.SDKError { .. } => fail .InvalidResponse,

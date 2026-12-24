@@ -421,6 +421,7 @@ await (await import('./replay-agent.mjs')).testReplayAgent(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testResponsesAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testFinishGuards(compareAsync);
+await (await import('./replay-agent.mjs')).testBufferedAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testReplayUI(compareAsync);
 await (await import('./embedding.mjs')).testEmbeddings(compareAsync);
 await (await import('./rerank.mjs')).testRerank(compareAsync);

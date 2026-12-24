@@ -28,6 +28,16 @@ async function run(input) {
         return {weather:'sunny'};
       }})},
     });
+    if(input.buffered) {
+      const result=await agent.generate({prompt:'Hi'});
+      for(const step of result.steps) {
+        trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage]);
+        for(const call of step.toolCalls) trace.push(['call',call]);
+        for(const output of step.toolResults) trace.push(['output',output]);
+      }
+      trace.push(['total',result.totalUsage]);
+      return trace;
+    }
     const result = await agent.stream({prompt:'Hi'});
     for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r'})) trace.push(['ui',part]);
     trace.push(['done',null]);
@@ -314,6 +324,51 @@ export async function testFinishGuards(compare) {
   }
   for (const incomplete of ['max_output_tokens','content_filter','other',undefined]) {
     add('responses',responses([a],{incomplete}),responses(['ok']));
+  }
+  await compare('replay-agent',cases,run,project);
+}
+
+function buffered(provider,blocks,reason) {
+  const calls=blocks.filter(block=>typeof block!=='string');
+  const text=blocks.filter(block=>typeof block==='string').join('');
+  const args={city:'Rome'};
+  let body;
+  if(provider==='responses') {
+    const output=blocks.map((block,i)=>typeof block==='string'?
+      {type:'message',role:'assistant',id:'msg_'+i,phase:'commentary',content:[{type:'output_text',text:block,annotations:[]}]}:
+      {type:'function_call',name:'lookup',id:'fc_'+block.id,call_id:block.id,arguments:JSON.stringify(args),status:'completed',...block.fields});
+    body={id:'resp',created_at:1700000000,model:ids[provider],object:'response',status:reason?'incomplete':'completed',
+      output,usage:{input_tokens:3,output_tokens:1,total_tokens:4},incomplete_details:reason?{reason}:null};
+  } else if (provider==='anthropic') {
+    body={id:'msg',model:ids[provider],type:'message',role:'assistant',usage:{input_tokens:3,output_tokens:1},
+      stop_reason:reason??(calls.length?'tool_use':'end_turn'),content:blocks.map(block=>typeof block==='string'?
+        {type:'text',text:block}:{type:'tool_use',name:'lookup',id:block.id,input:args})};
+  } else if (provider==='gemini') {
+    body={candidates:[{index:0,finishReason:reason??'STOP',content:{role:'model',parts:blocks.map(block=>typeof block==='string'?
+      {text:block}:{functionCall:{id:block.id,name:'lookup',args},...block.fields})}}],
+      usageMetadata:{promptTokenCount:3,candidatesTokenCount:1,totalTokenCount:4}};
+  } else {
+    const message={role:'assistant',content:text||null};
+    if(calls.length) message.tool_calls=calls.map(({id})=>({id,type:'function',function:{name:'lookup',arguments:JSON.stringify(args)}}));
+    body={choices:[{index:0,message,finish_reason:reason??(calls.length?'tool_calls':'stop')}],
+      usage:{prompt_tokens:3,completion_tokens:1,total_tokens:4}};
+  }
+  return {status:200,headers:{'content-type':'application/json'},body:JSON.stringify(body)};
+}
+
+export async function testBufferedAgents(compare) {
+  const cases=[];
+  const a={id:'a'},b={id:'b'};
+  for(const [provider,id] of Object.entries(ids)) {
+    const ok=buffered(provider,['ok']);
+    const add=(blocks,reason,extra={})=>cases.push({provider,id,noReplay:true,buffered:true,
+      first:{attempts:[buffered(provider,blocks,reason)]},second:{attempts:[ok]},...extra});
+    for(const blocks of [['ok'],[a],['one',a],['x','y',a,b],[a,'after'],['first',a,'next',b,'end']]) add(blocks);
+    const reasons={responses:['content_filter','max_output_tokens','other'],anthropic:['max_tokens','refusal','end_turn'],
+      gemini:['MAX_TOKENS','SAFETY','OTHER']}[provider]??['length','content_filter','stop'];
+    for(const reason of reasons) add([a],reason);
+    if(provider==='responses') for(const store of [false,true]) add(['hello',{...a,fields:{async:true,caller:{type:'direct'}}},'done'],undefined,{store});
+    if(provider==='gemini') add([{...a,fields:{thoughtSignature:'c2ln'}}]);
   }
   await compare('replay-agent',cases,run,project);
 }

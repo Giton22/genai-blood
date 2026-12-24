@@ -58,7 +58,7 @@ priv fn responses_metadata(mut result: Generation, root: std.json.Cursor) fails 
     }
 }
 
-priv fn read_responses(root: std.json.Cursor, xai: bool) -> Generation fails { std.json.Bad } {
+priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generation fails { std.json.Bad } {
     let output = root.field("output")?
     let result = Generation { text: "" }
     while output.next_elem()? is .Some(item) {
@@ -67,16 +67,21 @@ priv fn read_responses(root: std.json.Cursor, xai: bool) -> Generation fails { s
             let parts = item.field("content")?
             while parts.next_elem()? is .Some(part) {
                 let part_type = part.field("type")?.as_str()?
-                if part_type == "output_text" {
-                    result.text.push(part.field("text")?.as_str()?)
-                } else if part_type == "refusal" && !xai {
-                    result.text.push(part.field("refusal")?.as_str()?)
-                    result.finish = .ContentFilter
+                let text = if part_type == "output_text" { part.field("text")?.as_str()? }
+                    else if part_type == "refusal" && !xai {
+                        result.finish = .ContentFilter
+                        part.field("refusal")?.as_str()?
+                    } else { continue }
+                result.text.push(text)
+                if sdk && !text.is_empty() {
+                    result.response_text.push(ResponseText { text: move text, item_id: item.str_or("id", "")?,
+                        phase: item.opt_str("phase")?, after_calls: result.calls.len() })
                 }
             }
         } else if kind == "function_call" {
             result.finish = .ToolCalls
-            read_call(mut result, item.field("call_id")?.as_str()?, item.field("name")?.as_str()?, item.field("arguments")?.as_str()?)
+            if sdk && item.opt_str("id")?.is_some() { result.calls.push(response_function_call(item, .None)?) }
+            else { read_call(mut result, item.field("call_id")?.as_str()?, item.field("name")?.as_str()?, item.field("arguments")?.as_str()?) }
         }
     }
     responses_metadata(mut result, root)?
@@ -130,7 +135,7 @@ priv fn write_response_caller(mut w: std.json.Writer, metadata: std.json.Value) 
     }
 }
 
-priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool) -> bool fails { Error } {
+priv fn current_response_items(message: Message) -> bool {
     // Middleware can edit the history. Fall back to the current text if
     // old item references would discard an edit.
     let joined = ""
@@ -140,7 +145,11 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: b
         joined.push(item.text)
         previous = item.after_calls
     }
-    if joined != message.text { return false }
+    joined == message.text
+}
+
+priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool) -> bool fails { Error } {
+    if !current_response_items(message) { return false }
     let used: Set<str> = Set.new()
     let count: u64 = 0
     for item in message.response_text {
