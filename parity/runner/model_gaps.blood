@@ -197,10 +197,155 @@ priv fn gap_model_call(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clo
     print_line("]")?
 }
 
-pub fn test_model_gaps(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl }
+priv fn gap_result_with_record(result: std.json.Value, endpoint: genai.Endpoint, operation: str,
+    params: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if result is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+    }
+    let record = std.json.object()
+    let target = std.json.object()
+    target.push("provider", .Str(endpoint.provider.clone()))
+    target.push("model", .Str(endpoint.model.clone()))
+    target.push("specificationVersion", .Str(endpoint.specification_version.clone()))
+    record.push("endpoint", target.finish())
+    record.push("operation", .Str(operation.clone()))
+    record.push("params", params)
+    out.push("recorded", record.finish())
+    out.finish()
+}
+
+priv layer GapVersionBackend(move result: std.json.Value): genai.Backend {
+    fn invoke(endpoint: genai.Endpoint, operation: str, payload: str) -> str fails { genai.Error } {
+        let params = std.json.Value.parse(payload) catch { std.json.Bad { .. } => fail .InvalidResponse }
+        gap_result_with_record(result, endpoint, operation, params).encode()
+    }
+}
+
+priv fn gap_snapshot(ctx: genai.ModelContext, params: std.json.Value) -> Result<std.json.Value,genai.Error> {
+    let out = std.json.object()
+    if params is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+    }
+    let snapshot = std.json.object()
+    snapshot.push("provider", .Str(ctx.provider.clone()))
+    snapshot.push("model", .Str(ctx.model.clone()))
+    snapshot.push("capabilities", ctx.capabilities)
+    out.push("snapshot", snapshot.finish())
+    .Ok(out.finish())
+}
+
+priv fn gap_layers(changes: std.json.Value) -> Vec<genai.ModelHook> {
+    let layers: Vec<genai.ModelHook> = []
+    for i in 0..changes.len() {
+        let change = changes.at(i) ?? .Null
+        let has_provider = change.get_view("providerOverride").is_some()
+        let has_model = change.get_view("modelOverride").is_some()
+        let describe: Option<fn(genai.ModelContext) -> std.json.Value> = .Some(display_override)
+        if has_provider && has_model { describe = .None }
+        else if has_provider { describe = .Some(display_model_only) }
+        else if has_model { describe = .Some(display_provider_only) }
+        let provider_text: Option<str> = .None
+        if change.get_view("providerOverride") is .Some(value) {
+            if value.as_str() is .Some(text) { provider_text = .Some(text.clone()) }
+        }
+        let model_text: Option<str> = .None
+        if change.get_view("modelOverride") is .Some(value) {
+            if value.as_str() is .Some(text) { model_text = .Some(text.clone()) }
+        }
+        let hook = genai.ModelHook { capabilities: change, describe, transform: .Some(gap_snapshot),
+            provider: provider_text, model: model_text }
+        layers.push(move hook)
+    }
+    layers
+}
+
+priv fn gap_changes(input: std.json.Value, key: str, fallback: std.json.Value) -> Vec<genai.ModelHook> {
+    if input.get_view(key) is .Some(value) {
+        if value.is_null() { return [] }
+        return gap_layers(value)
+    }
+    gap_layers(fallback)
+}
+
+priv fn gap_version_call(input: std.json.Value) needs { std.sys.Stdio }
     fails { genai.Error, std.sys.IoError }
+{
+    let version = gap_text(input, "version")
+    let family: genai.ModelFamily = match gap_text(input, "family") {
+        "image" => .Image,
+        "embedding" => .Embedding,
+        _ => .Language,
+    }
+    let op = if input.get_view("op") is .Some(value) { value.as_str() ?? "" } else {
+        if family == .Image { "image" } else if family == .Embedding { "embed" } else { "text" }
+    }
+    let changes = input.get("changes") ?? .Null
+    let language_layers = gap_changes(input, "languageChanges", changes)
+    let image_layers = gap_changes(input, "imageChanges", changes)
+    let direct_layers = if family == .Image { image_layers.clone() }
+        else if family == .Language { language_layers.clone() }
+        else { gap_layers(changes) }
+    let endpoint = genai.Endpoint { provider: "raw", model: "actual", specification_version: version.clone() }
+    let entry = genai.ProviderEntry { version: version.clone(), provider: "primary", fallback: [family],
+        aliases: [genai.ModelAlias { family, version: version.clone(), id: "alias", endpoint: endpoint.clone() }] }
+    let middleware = genai.ProviderMiddleware { language: language_layers, image: image_layers }
+    let mode = gap_text(input, "mode")
+    let model: Option<genai.WrappedModel> = match mode {
+        "provider" => match middleware.select(entry, family, "alias") {
+            .Some(selected) => .Some(selected),
+            .None => .None,
+        },
+        "registry" | "experimental" => {
+            let registry = genai.ProviderRegistry.new()
+            registry.middleware = middleware
+            registry.register("work", entry)
+            match (try registry.model(family, "work:alias")) {
+                .Ok(selected) => .Some(selected),
+                .Err(_) => .None,
+            }
+        },
+        "custom" => {
+            let custom = genai.CustomProvider { aliases: [
+                genai.ModelAlias { family, version: version.clone(), id: "alias", endpoint: endpoint.clone() },
+            ] }
+            match (try custom.resolve(family, "alias")) {
+                .Ok(resolved) => .Some(genai.WrappedModel { endpoint: resolved, family: .Some(family) }),
+                .Err(_) => .None,
+            }
+        },
+        _ => .Some(genai.WrappedModel { endpoint: endpoint.clone(), family: .Some(family),
+            middleware: direct_layers }),
+    }
+    let .Some(selected) = model else { print_line("null")?; return }
+    let model = selected.clone()
+    if gap_flag(input, "explicit") {
+        model.provider_id = .Some("fixed")
+        model.model_id = .Some("fixed-id")
+    }
+    model.capabilities = input.get("initial") ?? .Null
+    let visible = model.identity(op)
+    let result = input.get("result") ?? .Null
+    let params = input.get("params") ?? .Null
+    provide { GapVersionBackend(result.clone()) } {
+        let value = model.call(op, params)?
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.value(visible.provider)
+        w.value(visible.model)
+        w.value(visible.capabilities)
+        w.value(value)
+        w.end_array()
+        print_line(w.finish())?
+    }
+}
+
+pub fn test_model_gaps(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random, std.sys.Clock,
+    std.sys.Clock.TestControl } fails { genai.Error, std.sys.IoError }
 {
     let kind = gap_text(input, "kind")
     if kind == "model-call" { gap_model_call(input)?; return }
+    if kind == "version-call" { gap_version_call(input)?; return }
+    if kind == "mock-gap" { test_structured(input)?; return }
     fail .InvalidInput("kind")
 }
