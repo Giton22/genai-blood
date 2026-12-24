@@ -49,6 +49,56 @@ async function capture(input){
   return trace;
 }
 
+function providerCases(key){
+  const text=text=>({type:'text',text});
+  const user={role:'user',content:'hi'};
+  const remote=(toolName='weather',providerOptions,output={type:'json',value:{ok:true}},input={city:'Rome'})=>[
+    {type:'tool-call',toolCallId:'r',toolName,input,providerOptions,providerExecuted:true},
+    {type:'tool-result',toolCallId:'r',toolName,output,providerOptions},
+  ];
+  const source=(content,...tail)=>({messages:[user,{role:'assistant',content},...tail,{role:'user',content:'again'}]});
+  const g={google:{serverToolCallId:'s',serverToolType:'GOOGLE_SEARCH',thoughtSignature:'sig'}};
+  const m={anthropic:{type:'mcp-tool-use',serverName:'data'}};
+  const o={openai:{itemId:'id1'}};
+  const json=value=>({type:'json',value});
+  const error=value=>({type:'error-json',value});
+  const [call,result]=remote();
+  const local={...call,toolCallId:'b',providerExecuted:false};
+  const answer={role:'tool',content:[{...result,toolCallId:'b'}]};
+  const rows=[
+    source([call]),source(remote()),source([text('before'),...remote(),text('after')]),
+    source(remote('lookup',o)),source(remote('lookup',g)),source(remote('lookup',m)),
+    source(remote('lookup',m,error({code:500}))),source(remote('lookup',m,json('ok'))),
+    source(remote('web_search',undefined,json([]))),source(remote('web_search',undefined,error({errorCode:'unavailable'}))),
+    source([text('before'),local,...remote('lookup',{...o,...m,...g}),text('after')],answer),
+    source([local,...remote('lookup',m),text('done')]),
+    source([call,{...result,output:{type:'execution-denied',reason:'denied'}}]),
+    source([{...call,providerOptions:o},text('a'),{...result,providerOptions:{openai:{itemId:'id2'}}}]),
+  ];
+  if(key==='anthropic'){
+    rows.push(
+      source(remote('web_search',undefined,json([{type:'web_search_result',url:'https://example.com',title:null,
+        pageAge:null,encryptedContent:'opaque'}]),{query:'docs'})),
+      source(remote('web_fetch',undefined,error({errorCode:'unavailable'}))),
+      source(remote('web_fetch',undefined,json({type:'web_fetch_result',url:'https://example.com',retrievedAt:null,
+        content:{type:'document',title:'docs',source:{type:'text',mediaType:'text/plain',data:'Hello'}}}))),
+      source(remote('tool_search_tool_regex',undefined,json([{type:'tool_reference',toolName:'weather'}]))),
+      source(remote('tool_search_tool_bm25',undefined,error({errorCode:'unavailable'}))),
+      source(remote('code_execution',undefined,json({type:'code_execution_result',stdout:'2',stderr:'',return_code:0}),{code:'1+1'})),
+      source(remote('code_execution',undefined,error({errorCode:'unavailable'}),{type:'bash_code_execution',command:'echo hi'})),
+      source(remote('code_execution',undefined,error({type:'code_execution_tool_result_error',errorCode:'unavailable'}),{type:'programmatic-tool-call',code:'1+1'})),
+      source(remote('advisor',undefined,json({type:'advisor_result',text:'Hi',stopReason:'end_turn'}))),
+    );
+  }
+  if(key==='google'){
+    for(const input of [{language:'PYTHON',code:'1+1'},JSON.stringify({language:'PYTHON',code:'1+1'})]){
+      rows.push(source(remote('code_execution',undefined,json({outcome:'OUTCOME_OK',output:'2'}),input)));
+    }
+    rows.push(source(remote('lookup',g,error({message:'failed'}))));
+  }
+  return rows;
+}
+
 function uiCases(){
   const text=text=>({type:'text',text});
   const user=(...parts)=>({id:'u',role:'user',parts});
@@ -64,6 +114,10 @@ function uiCases(){
     [first,answer(text('a'),{type:'step-start'},text('b')),next],
     [first,answer({type:'source-url',sourceId:'src',url:'https://example.com'},text('a')),next],
     [first,answer(tool),next],
+    [first,answer({...tool,providerExecuted:true}),next],
+    [first,answer({...tool,providerExecuted:true,callProviderMetadata:{anthropic:{type:'mcp-tool-use',serverName:'data'},
+      google:{serverToolCallId:'x',serverToolType:'GOOGLE_SEARCH'},openai:{itemId:'id1'}}}),next],
+    [first,answer({...tool,providerExecuted:true,state:'output-error',output:undefined,errorText:'oops'}),next],
     [first,answer(text('Checking'),tool,{type:'step-start'},text('fine')),next],
     [first,answer({...tool,type:'dynamic-tool',toolName:'weather'}),next],
     [first,answer({...tool,output:undefined,state:'output-error',errorText:'unavailable'}),next],
@@ -89,7 +143,10 @@ export async function testModelPrompts(compare){
           cases.push({...base,source:[{id:'prev',role:'assistant',parts:[part]}]});
         }
       }
-      else cases.push(...promptCases(base));
+      else {
+        cases.push(...promptCases(base));
+        cases.push(...providerCases(key).map(source=>({...base,source})));
+      }
     }
     await compare('model-prompt',cases,capture,project);
   }

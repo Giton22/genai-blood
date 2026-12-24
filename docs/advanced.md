@@ -29,7 +29,9 @@ let reply = genai.generate_text_prompt(model,input)?
 
 To reuse the conversation with another native API, pass `genai.prepare_prompt(model,input)?`'s `messages` and `options` together. Preparation preserves separate instruction blocks and handles provider-specific message grouping. Pass `move options` as the third argument to carry your settings into that result. Prepare again if you change providers.
 
-Use an application-owned outer object. Copy only `messages` from untrusted client input. The host can explicitly allow leading system messages with `allow_system_in_messages`. The conversion handles text parts, [file attachments](#prompt-files) and completed local tool exchanges. Provider-executed tools and non-leading system turns remain unsupported on this path.
+Use an application-owned outer object. Copy only `messages` from untrusted client input. The host can explicitly allow leading system messages with `allow_system_in_messages`. The conversion handles text parts, [file attachments](#prompt-files) and completed local tool exchanges. Non-leading system turns remain unsupported.
+
+For a tool run by the provider, keep the `tool-call` part with `providerExecuted: true` and its `tool-result` together in the assistant history. Preserve the provider options on each part. The adapter can replay stored Responses item IDs, Anthropic server and MCP blocks, or Gemini server tool and code execution parts. Chat adapters keep the function call. These history entries do not dispatch a local tool. Rebuild the prompt from the original history after editing the assistant text or switching providers. Only replay trusted provider history because it can reference stored items.
 
 ### Prompt files
 

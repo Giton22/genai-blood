@@ -1,0 +1,113 @@
+namespace genai
+
+priv fn anthropic_server_call(part: std.json.Value, mut mcp: Set<str>) -> std.json.Value {
+    let id = json_text(part,"toolCallId")
+    let name = json_text(part,"toolName")
+    let input = part.get("input") ?? .Null
+    let options = content_options(part,"anthropic")
+    let block = std.json.object()
+    if json_text(options,"type") == "mcp-tool-use" {
+        let _ = mcp.insert(id.clone())
+        let .Some(server) = (options.get("serverName") ?? .Null).as_str() else { return .Null }
+        block.push("type",.Str("mcp_tool_use"))
+        block.push("server_name",.Str(server))
+    } else {
+        match name {
+            "code_execution" => {
+                let mode = json_text(input,"type")
+                if mode == "bash_code_execution" || mode == "text_editor_code_execution" || mode == "programmatic-tool-call" {
+                    if mode != "programmatic-tool-call" { name = move mode }
+                    input = without_fields(input,["type"])
+                }
+            },
+            "advisor" => input = std.json.object().finish(),
+            "web_search" | "web_fetch" | "tool_search_tool_regex" | "tool_search_tool_bm25" => {},
+            _ => return .Null,
+        }
+        block.push("type",.Str("server_tool_use"))
+    }
+    block.push("id",.Str(id))
+    block.push("name",.Str(name))
+    block.push("input",input)
+    block.finish()
+}
+
+priv fn anthropic_search_rows(value: std.json.Value, tools: bool) -> std.json.Value fails { Error } {
+    let .List(items) = value else { fail .InvalidInput("search results") }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let row = items.get(i)
+        if tools {
+            if !string_fields(row,["toolName"]) { fail .InvalidInput("tool reference") }
+            rows.push(compatible_block("tool_reference","tool_name",row.get("toolName") ?? .Null))
+        } else {
+            if json_text(row,"type") != "web_search_result" || !string_fields(row,["url","encryptedContent"]) {
+                fail .InvalidInput("web_search result")
+            }
+            let entry = project_fields(row,["url","title","type"])
+            entry = with_field(entry,"page_age",row.get("pageAge") ?? .Null)
+            rows.push(with_field(entry,"encrypted_content",row.get("encryptedContent") ?? .Null))
+        }
+    }
+    if tools { return compatible_block("tool_search_tool_search_result","tool_references",.List(rows.items)) }
+    .List(rows.items)
+}
+
+priv fn anthropic_fetch_doc(value: std.json.Value) -> std.json.Value {
+    let doc = value.get("content") ?? .Null
+    let data = doc.get("source") ?? .Null
+    let source = project_fields(data,["type","data"])
+    mapped_field(mut source,data,"mediaType","media_type")
+    let content = overlay(compatible_block("document","source",source),project_fields(doc,["title","citations"]))
+    let block = compatible_block("web_fetch_result","content",content)
+    mapped_field(mut block,value,"url","url")
+    if value.get_view("retrievedAt").is_some() { block = with_field(block,"retrieved_at",value.get("retrievedAt") ?? .Null) }
+    block
+}
+
+priv fn anthropic_server_part(part: std.json.Value, mut mcp: Set<str>) -> std.json.Value fails { Error } {
+    if json_text(part,"type") == "tool-call" { return anthropic_server_call(part,mut mcp) }
+    let id = json_text(part,"toolCallId")
+    let name = json_text(part,"toolName")
+    let output = part.get("output") ?? .Null
+    let kind = json_text(output,"type")
+    let value = output.get("value") ?? .Null
+    if mcp.contains(id) {
+        if kind != "json" && kind != "error-json" { return .Null }
+        let block = compatible_block("mcp_tool_result","tool_use_id",.Str(id))
+        block = with_field(block,"is_error",.Bool(kind == "error-json"))
+        return with_field(block,"content",value)
+    }
+    if kind != "json" && kind != "error-json" && !(name == "code_execution" && kind == "error-text") { return .Null }
+    let tools = name == "tool_search_tool_regex" || name == "tool_search_tool_bm25"
+    if tools { name = "tool_search" }
+    else if name != "web_search" && name != "web_fetch" && name != "code_execution" && name != "advisor" { return .Null }
+    let subtype = json_text(value,"type")
+    let content = std.json.Value.Null
+    if kind != "json" || (tools && subtype == "tool_search_tool_result_error") {
+        if value is .Str(raw) { value = (try std.json.Value.parse(raw)).ok() ?? .Null }
+        let fallback = "unavailable"
+        if name == "code_execution" {
+            if json_text(value,"type") != "code_execution_tool_result_error" { name = "bash_code_execution" }
+            fallback = "unknown"
+        }
+        let code = (value.get("errorCode") ?? .Null).as_str() ?? fallback
+        content = compatible_block("${name}_tool_result_error","error_code",.Str(code))
+    } else if name == "code_execution" {
+        if subtype == "code_execution_result" || subtype == "encrypted_code_execution_result" {
+            content = project_fields(value,["type","stdout","stderr","encrypted_stdout","return_code"])
+            let empty: Vec<std.json.Value> = []
+            content = with_field(content,"content",value.get("content") ?? .List(empty.items))
+        } else if subtype.starts_with("bash_code_execution_") || subtype.starts_with("text_editor_") {
+            name = if subtype.starts_with("bash_") { "bash_code_execution" } else { "text_editor_code_execution" }
+            content = value
+        } else { return .Null }
+    } else if name == "advisor" {
+        content = project_fields(value,["type","text"])
+        mapped_field(mut content,value,"encryptedContent","encrypted_content")
+        mapped_field(mut content,value,"stopReason","stop_reason")
+    } else if name == "web_fetch" { content = anthropic_fetch_doc(value) }
+    else { content = anthropic_search_rows(value,tools)? }
+    let block = compatible_block("${name}_tool_result","tool_use_id",.Str(id))
+    with_field(block,"content",content)
+}

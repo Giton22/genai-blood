@@ -1,0 +1,79 @@
+namespace genai
+
+/// Adapter-bound assistant history. Only prompt preparation builds the block.
+/// The block shares the text cursor so local calls can be interleaved with it.
+pub struct ProviderPromptItem {
+    priv provider: str,
+    priv block: std.json.Value,
+}
+
+priv fn google_server_part(model: Model, part: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+    let call = json_text(part,"type") == "tool-call"
+    let output = part.get("output") ?? .Null
+    let json = json_text(output,"type") == "json"
+    let value = output.get("value") ?? .Null
+    let input = part.get("input") ?? .Null
+    if input is .Str(raw) { input = parse_json(raw)? }
+    if json_text(part,"toolName") == "code_execution" {
+        if call {
+            if !string_fields(input,["language","code"]) { fail .InvalidInput("code_execution input") }
+            return with_field(.Null,"executableCode",project_fields(input,["language","code"]))
+        }
+        if json {
+            if !string_fields(value,["outcome","output"]) { fail .InvalidInput("code_execution output") }
+            return with_field(.Null,"codeExecutionResult",project_fields(value,["outcome","output"]))
+        }
+    }
+    let opts = content_options(part,"google")
+    if !string_fields(opts,["serverToolCallId","serverToolType"]) { return .Null }
+    let body = std.json.object()
+    body.push("id",opts.get("serverToolCallId") ?? .Null)
+    body.push("toolType",opts.get("serverToolType") ?? .Null)
+    if call { body.push("args",input) }
+    else { body.push("response",if json { value } else { std.json.object().finish() }) }
+    let item = with_field(.Null,if call { "toolCall" } else { "toolResponse" },body.finish())
+    if opts.get_view("thoughtSignature").is_some() { mapped_field(mut item,opts,"thoughtSignature","thoughtSignature") }
+    else if call && google_call_signatures(model.id) {
+        item = with_field(item,"thoughtSignature",.Str("skip_thought_signature_validator"))
+    }
+    item
+}
+
+priv fn responses_server_part(part: std.json.Value) -> std.json.Value {
+    let output = part.get("output") ?? .Null
+    let kind = json_text(output,"type")
+    if kind == "execution-denied" || (kind == "json" && json_text(output.get("value") ?? .Null,"type") == "execution-denied") {
+        return .Null
+    }
+    let id = (content_options(part,"openai").get("itemId") ?? .Null).as_str()
+    if id.is_none() && json_text(part,"type") == "tool-call" { return .Null }
+    compatible_block("item_reference","id",.Str(id ?? json_text(part,"toolCallId")))
+}
+
+priv fn provider_prompt_part(mut message: Message, model: Model, config: Options, part: std.json.Value, mut mcp: Set<str>)
+    fails { Error, SDKError }
+{
+    let call = json_text(part,"type") == "tool-call"
+    let block = match model.provider {
+        .Responses => responses_server_part(part),
+        .Gemini => google_server_part(model,part)?,
+        .Anthropic => anthropic_server_part(part,mut mcp)?,
+        .OpenAI | .Compatible { .. } => std.json.Value.Null,
+        _ => fail .Unsupported("provider-executed prompt tool"),
+    }
+    if block.is_null() && !(model.provider is .Responses | .Anthropic) {
+        if call { message.calls.push(prompt_call(part)) }
+        return
+    }
+    let item = ProviderPromptItem { provider: attachment_provider(model,config), block }
+    message.response_text.push(ResponseText { text: "", after_calls: message.calls.len(), provider_item: .Some(item) })
+}
+
+priv fn omitted_server_turn(message: Message) -> bool {
+    if message.role != .Assistant || !message.calls.is_empty() || message.response_text.is_empty() { return false }
+    for item in message.response_text {
+        let .Some(entry) = item.provider_item else { return false }
+        if !entry.block.is_null() { return false }
+    }
+    true
+}

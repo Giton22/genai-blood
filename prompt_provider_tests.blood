@@ -1,0 +1,29 @@
+namespace genai
+
+test "provider tool history remains ordered, belongs to one adapter and cannot hide edits" {
+    let source = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"first"},{"type":"tool-call","toolCallId":"r","toolName":"lookup","input":{},"providerExecuted":true},{"type":"tool-result","toolCallId":"r","toolName":"lookup","output":{"type":"json","value":42}},{"type":"text","text":"last"}]}]}"#)?
+    let model = Model { provider: .Responses, id:"gpt-4.1-mini", api_key:"test" }
+    let history = prepare_prompt(model,source)?
+    assert history.messages[1].calls.is_empty() && history.messages[1].text == "firstlast"
+    let req = prepare(model,history.messages,history.options)?
+    let parts = std.json.Value.parse(req.body)?.get("input") ?? .Null
+    assert parts.len() == 4 && json_text(parts.at(2) ?? .Null,"id") == "r"
+    let other = Model { provider: .Gemini, id:"gemini-2.5-flash", api_key:"test" }
+    let .Err(issue) = try prepare(other,history.messages,history.options) else { fail Error.InvalidOutput }
+    assert issue == .InvalidInput("tool provider")
+    history.messages[1].text = "edited"
+    let .Err(edited) = try prepare_stream(model,history.messages,history.options) else { fail Error.InvalidOutput }
+    assert edited == .InvalidInput("tool history")
+}
+
+test "a remote call never satisfies a pending local exchange" {
+    let model = Model { provider: .OpenAI, id:"gpt-4.1-mini", api_key:"test" }
+    let local = ToolCall { id:"local", name:"weather", arguments:"{}" }
+    let remote = ToolCall { id:"remote", name:"lookup", arguments:"{}", provider_executed:true }
+    let messages: Vec<Message> = [Message { role:.Assistant, calls:[remote,local] }]
+    let .Err(missing) = try prepare(model,messages,Options.sdk()) else { fail Error.InvalidOutput }
+    assert missing == .MissingToolResults
+    messages.push(Message { role:.User, results:[ToolResult { id:"remote", name:"lookup", json:"true" }] })
+    let .Err(extra) = try prepare(model,messages,Options.sdk()) else { fail Error.InvalidOutput }
+    assert extra == .InvalidInput("tool result")
+}
