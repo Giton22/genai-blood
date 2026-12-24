@@ -1,0 +1,174 @@
+namespace genai
+
+priv fn audio_type(encoded: str, fallback: str) -> str fails { Error } {
+    let bytes = decode_base64(encoded)?
+    if bytes.len() < 2 { return fallback.clone() }
+    if bytes[0] == 255 {
+        match bytes[1] {
+            240 | 241 | 248 | 249 => return "audio/aac",
+            251 | 250 | 243 | 242 | 227 | 226 => return "audio/mpeg",
+            _ => {},
+        }
+    }
+    if bytes.len() < 4 { return fallback.clone() }
+    let magic = bytes.slice(0, 4)
+    if magic == [79,103,103,83] { return "audio/ogg" }
+    if magic == [102,76,97,67] { return "audio/flac" }
+    if magic == [26,69,223,163] { return "audio/webm" }
+    if magic == [64,21,0,0] { return "audio/aac" }
+    if bytes.len() >= 8 && bytes.slice(0,3) == [0,0,0] && bytes.slice(4,8) == [102,116,121,112] { return "audio/mp4" }
+    if bytes.len() >= 12 && magic == [82,73,70,70] && bytes.slice(8,12) == [87,65,86,69] { return "audio/wav" }
+    fallback.clone()
+}
+
+priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
+    let family = match op {
+        "embed" => "embedding",
+        "rerank" => "reranking",
+        "decision" | "evaluation" => "decision",
+        "extraction" => "extraction",
+        "image" => "image",
+        "speech" => "speech",
+        "transcribe" => "transcription",
+        "video" | "video-start" | "video-status" => "video",
+        _ => fail .Unsupported(op.clone()),
+    }
+    let suffix = if op == "video-start" { "/start" } else if op == "video-status" { "/status" } else { "" }
+    let url = "https://ai-gateway.vercel.sh/v4/ai/${family}-model$suffix"
+    let headers: Vec<str> = [
+        "Content-Type: application/json", "Authorization: Bearer $key",
+        "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
+        "ai-model-id: ${e.model}", "ai-${family}-model-specification-version: 4",
+    ]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if op != "video-status" { ui_json(mut w, "providerOptions", e.provider_options)? }
+    match op {
+        "embed" => copy_setting(mut w, input, "values", "values")?,
+        "rerank" => {
+            w.key("documents")
+            w.begin_object()
+            w.field_str("type", "text")
+            copy_setting(mut w, input, "documents", "values")?
+            w.end_object()
+            for field in ["query","topN"] { copy_setting(mut w, input, field, field)? }
+        },
+        "image" | "video" | "video-start" => {
+            if !string_fields(input, ["prompt"]) { fail .InvalidInput("prompt") }
+            w.field_str("prompt", json_text(input, "prompt"))
+            w.field_u64("n", 1)
+            if op != "image" {
+                w.field("generateAudio", false)
+                copy_setting(mut w, input, "duration", "duration")?
+            }
+        },
+        "video-status" => copy_setting(mut w, input, "operation", "operation")?,
+        "speech" => {
+            for field in ["text","voice"] {
+                let value = json_text(input, field)
+                if !value.is_empty() { w.field_str(field, value) }
+            }
+        },
+        "transcribe" => {
+            let data = json_text(input, "data")
+            w.field_str("audio", data)
+            w.field_str("mediaType", audio_type(data, "audio/wav")?)
+        },
+        "decision" | "evaluation" | "extraction" => {
+            if !string_fields(input, ["state"]) { fail .Unsupported("multimodal state") }
+            w.key("stateParts")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", json_text(input, "state"))
+            w.end_object()
+            w.end_array()
+            let field = if op == "extraction" { "fields" } else { "questions" }
+            copy_setting(mut w, input, field, field)?
+            if op == "extraction" { copy_setting(mut w, input, "referenceDate", "referenceDate")? }
+        },
+        _ => fail .Unsupported(op.clone()),
+    }
+    w.end_object()
+    let response = send_once(Request { url, headers, body: w.finish() })?
+    if op == "video" { return video_result(response.body)? }
+    let reply = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+    match op {
+        "embed" => {
+            let .Some(rows) = reply.get_view("embeddings") else { fail .InvalidResponse }
+            if !rows.is_array() { fail .InvalidResponse }
+            rows.encode()
+        },
+        "rerank" => ranking_json(reply, "ranking", "relevanceScore")?,
+        "speech" => {
+            let audio = json_text(reply, "audio")
+            if audio.is_empty() { fail .InvalidResponse }
+            image_payload(audio_type(audio, "audio/mp3")?, audio)?
+        },
+        "transcribe" => {
+            if !string_fields(reply, ["text"]) { fail .InvalidResponse }
+            std.json.encode(json_text(reply, "text"))
+        },
+        "image" => {
+            let images = reply.get("images") ?? .Null
+            let .Some(data) = (images.at(0) ?? .Null).as_str() else { fail .NoImage }
+            let mime = if data.starts_with("/9j/") { "image/jpeg" } else if data.starts_with("UklGR") { "image/webp" }
+                else if data.starts_with("R0lGOD") { "image/gif" } else { "image/png" }
+            image_payload(mime, data)?
+        },
+        "video-start" | "video-status" => {
+            if op == "video-start" && reply.get_view("operation").is_none() { fail .InvalidResponse }
+            if op == "video-status" {
+                match json_text(reply, "status") {
+                    "pending" | "cancelled" => {},
+                    "completed" => if !(reply.get("videos") ?? .Null).is_array() { fail .InvalidResponse },
+                    "error" => if !string_fields(reply, ["error"]) { fail .InvalidResponse },
+                    _ => fail .InvalidResponse,
+                }
+            }
+            let result = project_fields(reply, ["status","operation","videos","warnings","providerMetadata","error"])
+            if op == "video-status" { result = without_fields(result, ["operation"]) }
+            if result.get_view("warnings").is_none() {
+                let empty: Vec<std.json.Value> = []
+                result = with_field(result, "warnings", .List(empty.items))
+            }
+            result.encode()
+        },
+        _ => answer_result(reply)?,
+    }
+}
+
+priv fn video_result(body: str) -> str fails { Error } {
+    let decoder = EventDecoder.new()
+    let events = decoder.feed(std.bytes.of_str(body).view_of())?
+    if events.is_empty() || json_text(events[0], "type") != "result" { fail .InvalidResponse }
+    let videos = events[0].get("videos") ?? .Null
+    let .Some(video) = videos.at_view(0) else { fail .InvalidResponse }
+    if json_text(video, "type") != "base64" { fail .Unsupported("non-inline video") }
+    if !string_fields(video, ["data","mediaType"]) { fail .InvalidResponse }
+    project_fields(video, ["data","mediaType"]).encode()
+}
+
+priv fn answer_result(reply: std.json.Value) -> str fails { Error } {
+    let .Some(answers) = reply.get_view("answers") else { fail .InvalidResponse }
+    let usage = reply.get("usage") ?? .Null
+    let input = (usage.get("inputTokens") ?? .Null).as_u64()
+    let output = (usage.get("outputTokens") ?? .Null).as_u64()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("answers", answers)
+    w.key("usage")
+    w.begin_object()
+    w.field_opt("inputTokens", input)
+    w.field_opt("outputTokens", output)
+    if input.is_some() && output.is_some() { w.field_u64("totalTokens", token_sum(input ?? 0, output ?? 0)?) }
+    w.end_object()
+    if reply.get_view("warnings") is .Some(warnings) { w.field("warnings", warnings) }
+    else {
+        w.key("warnings")
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}

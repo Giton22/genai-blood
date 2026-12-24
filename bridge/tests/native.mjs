@@ -35,7 +35,26 @@ const anthropic = {id:'demo',type:'message',role:'assistant',model:'claude-sonne
   content:[{type:'text',text:'hello'}],stop_reason:'end_turn',usage:{input_tokens:2,output_tokens:1}};
 const google = {candidates:[{index:0,finishReason:'STOP',content:{role:'model',
   parts:[{text:'hello'}]}}],usageMetadata:{promptTokenCount:2,candidatesTokenCount:1,totalTokenCount:3}};
+const decision = {state:'Ready',questions:{ok:{type:'boolean',instructions:'Ready?'}}};
+const answer = {answers:{ok:{type:'boolean',probability:1}},warnings:[]};
+const video = {type:'base64',data:'AA==',mediaType:'video/mp4'};
+const gatewayCases = [
+  ['embed',{values},{embeddings:rows}],
+  ['rerank',{documents:values,query:'q',topN:1},{ranking:[{index:1,relevanceScore:.8}]}],
+  ['image',{prompt:'demo'},{images:[pngHeader],warnings:[]}],
+  ['speech',{text:'demo',voice:'alloy'},{audio:'AQI=',warnings:[]}],
+  ['transcribe',{data:'AQI='},{text:'hello',segments:[],warnings:[]}],
+  ['decision',decision,answer],
+  ['evaluation',decision,{...answer,usage:{inputTokens:2,outputTokens:4}}],
+  ['extraction',{state:'Ada',fields:{name:{type:'text',instructions:'name'}},referenceDate:'2026-01-02'},
+    {answers:{name:{type:'text',value:'Ada'}},warnings:[],usage:{inputTokens:3,outputTokens:4}}],
+  ['video-start',{prompt:'demo',duration:4},{operation:{id:'vid'},warnings:[]}],
+  ['video-status',{operation:{id:'vid'}},{status:'pending'}],
+  ['video-status',{operation:{id:'vid'}},{status:'completed',videos:[video]}],
+  ['video',{prompt:'demo'},{type:'result',videos:[video],warnings:[]}],
+];
 const fixtures = [
+  ...gatewayCases.map(([op,input,reply])=>['gateway','openai/demo',op,input,reply,{}]),
   ['groq','demo','text',textInput,chat,{}],
   ['mistral','demo','text',textInput,chat,{}],
   ['xai','demo','text',textInput,response,{}],
@@ -76,6 +95,8 @@ export async function compareNative(cwd,runner) {
     const api = factories[provider]({apiKey:'synthetic',fetch:async(url,init)=>{
       assert.equal(init.method,'POST');
       requests.push(trace(url,init.headers,init.body));
+      if(operation==='video') return new Response('data: '+JSON.stringify(response)+'\n\n',
+        {headers:{'content-type':'text/event-stream'}});
       return Response.json(response);
     }});
     const providerOptions = {[provider]:settings};
@@ -88,7 +109,12 @@ export async function compareNative(cwd,runner) {
       const i = header.indexOf(':');
       return [header.slice(0,i),header.slice(i+1).trim()];
     }),body));
-    if(provider==='gateway') {
+    if(operation==='video-start'||operation==='video-status') {
+      // The buffered transport does not retain response timestamps or headers.
+      assert.equal(expected.response.modelId,model);
+      delete expected.response;
+    }
+    if(provider==='gateway' && operation==='text') {
       // Identify the actual caller in each implementation.
       assert.equal(recorded[0].body.headers['user-agent'],'genai-blood/0.1.0');
       assert.equal(requests[0].body.headers['user-agent'],'ai/7.1.20');
@@ -100,7 +126,8 @@ export async function compareNative(cwd,runner) {
       expected.usage = {inputTokens,outputTokens,totalTokens};
     }
     assert.deepEqual(recorded,requests,provider+' '+operation+' request');
-    assert.deepEqual(result,expected,provider+' '+operation+' result');
+    // Compare the worker's serialized output, which omits undefined fields.
+    assert.deepEqual(result,JSON.parse(JSON.stringify(expected)),provider+' '+operation+' result');
   }
   console.log('Matched',fixtures.length,'native provider fixtures');
 }
