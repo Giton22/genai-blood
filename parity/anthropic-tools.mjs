@@ -627,6 +627,11 @@ function answerRows(){
     for(let i=1;i<all.length;i++)cuts.push(events(all.slice(0,i)),events([...all.slice(0,i),err()]));
     rows.push({reply:body(content,{stop:'tool_use'}),streams:cuts,extra:{}});
   }
+  // The SDK reads tool blocks inside message_start as ordinary calls.
+  for(const stop of ['tool_use','end_turn'])for(const content of [[answer()],[answer(),text('{"city":"Oslo"}')],[local,answer()]]){
+    const [start,...rest]=frames(content.slice(1),{stop});
+    rows.push({streams:[events([{...start,message:{...start.message,content:content.slice(0,1)}},...rest])],extra:{}});
+  }
   const added=rows;
   rows=saved;
   return added;
@@ -667,4 +672,38 @@ export async function testAnswerTool(compare){
   const extra={id:'claude-3-haiku-20240307',output:{kind:'object',schema}};
   const second=events(frames([{type:'tool_use',id:'json_9',name:'json',input:{city:'Rome'}}],{stop:'tool_use'}));
   await check(compare,'anthropic',answerRows().map(row=>({...row,extra})),second);
+}
+
+// At the output limit Claude can leave out content_block_stop.
+export async function testOutputLimit(compare){
+  const rows=[];
+  const open=(id,...deltas)=>[{type:'content_block_start',content_block:{type:'tool_use',id,name:'lookup',input:{}}},
+    ...deltas.map(partial_json=>({type:'content_block_delta',delta:{type:'input_json_delta',partial_json}}))];
+  const server=[{type:'content_block_start',content_block:{type:'server_tool_use',id:'ws',name:'web_search',input:{}}},
+    {type:'content_block_delta',delta:{type:'input_json_delta',partial_json:'{"query":"x"'}}];
+  const text=[{type:'content_block_start',content_block:{type:'text',text:''}},
+    {type:'content_block_delta',delta:{type:'text_delta',text:'Looking'}}];
+  const think=[{type:'content_block_start',content_block:{type:'thinking',thinking:''}},
+    {type:'content_block_delta',delta:{type:'thinking_delta',thinking:'plan'}}];
+  const stop=[{type:'content_block_stop'}];
+  const whole=open('a','{"city":','"Rome"}'),partial=open('a','{"city":"Ro'),other=open('b','{"city":"Rome"}');
+  const blocks=[[whole],[partial],[open('a')],[open('a','')],[text,whole],[[...text,...stop],whole],[think,partial],
+    [[...whole,...stop],partial.map(event=>event.content_block?{...event,content_block:{...event.content_block,id:'c'}}:event)],
+    [whole,other],[partial,other],[whole,[...other,...stop]],[server],[server,whole],[whole,server],[whole,text]];
+  const [head,...tail]=frames([]);
+  for(const list of blocks){
+    const body=list.flatMap((block,index)=>block.map(event=>({...event,index})));
+    for(const reason of ['max_tokens','tool_use','end_turn','pause_turn']){
+      const [delta,end]=[{...tail[0],delta:{stop_reason:reason,stop_sequence:null}},tail[1]];
+      const late=list.map((_,index)=>({type:'content_block_stop',index}));
+      rows.push({streams:[events([head,...body,delta,end]),events([head,...body,delta]),
+        events([head,...body,delta,err()]),events([head,...body,delta,...late,end]),
+        events([head,...body,delta,delta,end])],extra:{}});
+    }
+  }
+  const second=events(frames([{type:'text',text:'ok'}]));
+  await check(compare,'anthropic',rows,second);
+  const schema={type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:false};
+  await check(compare,'anthropic',rows.map(({streams})=>({streams:streams.slice(0,1),extra:{output:{kind:'object',schema}}})),
+    events(frames([{type:'text',text:'{"city":"Rome"}'}])));
 }
