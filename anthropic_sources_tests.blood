@@ -1,0 +1,139 @@
+namespace genai
+
+test "Anthropic buffered citations map sources and raw metadata" {
+    let documents: Vec<AnthropicDocument> = [
+        AnthropicDocument { title: "a.txt", filename: .Some("a.txt"), media_type: "text/plain" },
+        AnthropicDocument { title: "Untitled Document", filename: .None, media_type: "application/pdf" },
+    ]
+    let body = r#"{"id":"msg","model":"claude-sonnet-4-5","type":"message","role":"assistant","usage":{"input_tokens":3,"output_tokens":1},"stop_reason":"end_turn","content":[
+      {"type":"text","text":"one","citations":[
+        {"type":"web_search_result_location","cited_text":"w","url":"https://example.test/w","title":null,"encrypted_index":"enc","extra":"drop"},
+        {"type":"search_result_location","cited_text":"s","search_result_index":1,"source":"https://example.test/s","title":"S","start_block_index":2,"end_block_index":3},
+        {"type":"page_location","cited_text":"p","document_index":0,"document_title":"Page","start_page_number":1,"end_page_number":2,"file_id":"f1","extra":1},
+        {"type":"char_location","cited_text":"c","document_index":1,"document_title":null,"start_char_index":3,"end_char_index":4,"file_id":null},
+        {"type":"content_block_location","cited_text":"b","document_index":0,"document_title":"Block","start_block_index":1,"end_block_index":2,"file_id":"fb"},
+        {"type":"page_location","cited_text":"o","document_index":5,"document_title":null,"start_page_number":1,"end_page_number":2}
+      ]}
+    ]}"#
+    let step = parse_adapter_result(.Anthropic, Response { status: 200, body }, true, "", true, documents)?
+    assert step.text == "one" && step.text_block_ends == [3]
+    assert step.sources.len() == 3 && step.response_text.len() == 1
+    let web = step.sources[0]
+    assert json_text(web, "sourceType") == "url" && json_text(web, "url") == "https://example.test/w"
+    assert web.get_view("title").is_none()
+    let web_meta = (web.get("providerMetadata") ?? .Null).get("anthropic") ?? .Null
+    assert json_text(web_meta, "citedText") == "w" && json_text(web_meta, "encryptedIndex") == "enc"
+    assert web_meta.get_view("extra").is_none()
+    let page = step.sources[1]
+    assert json_text(page, "sourceType") == "document" && json_text(page, "mediaType") == "text/plain" &&
+        json_text(page, "title") == "Page" && json_text(page, "filename") == "a.txt"
+    let page_meta = (page.get("providerMetadata") ?? .Null).get("anthropic") ?? .Null
+    assert json_text(page_meta, "citedText") == "p" && page_meta.get("startPageNumber")?.as_u64() == .Some(1) &&
+        page_meta.get("endPageNumber")?.as_u64() == .Some(2) && page_meta.get_view("document_index").is_none()
+    let char = step.sources[2]
+    assert json_text(char, "sourceType") == "document" && json_text(char, "mediaType") == "application/pdf" &&
+        json_text(char, "title") == "Untitled Document" && char.get_view("filename").is_none()
+    let char_meta = (char.get("providerMetadata") ?? .Null).get("anthropic") ?? .Null
+    assert json_text(char_meta, "citedText") == "c" && char_meta.get("startCharIndex")?.as_u64() == .Some(3) &&
+        char_meta.get("endCharIndex")?.as_u64() == .Some(4)
+
+    let text = step.response_text[0]
+    assert text.citations.len() == 6 && text.text == "one"
+    let raw = (text.provider_metadata.get("anthropic") ?? .Null).get("citations") ?? .Null
+    assert raw.len() == 6 && (raw.at(0) ?? .Null).get_view("extra").is_none() &&
+        (raw.at(2) ?? .Null).get_view("extra").is_none()
+    let inline_web = text.citations[0]
+    let web_source = inline_web.get("source") ?? .Null
+    assert json_text(inline_web, "citedText") == "w" && json_text(web_source, "sourceType") == "url" &&
+        json_text(web_source, "id") == "https://example.test/w" && web_source.get_view("title").is_none()
+    let inline_raw = (web_source.get("providerMetadata") ?? .Null).get("anthropic") ?? .Null
+    assert inline_raw.get("title")?.is_null() && json_text(inline_raw, "encrypted_index") == "enc" &&
+        inline_raw.get_view("extra").is_none()
+    let inline_search = (text.citations[1].get("source") ?? .Null)
+    assert json_text(inline_search, "sourceType") == "url" &&
+        json_text(inline_search, "id") == "https://example.test/s" && json_text(inline_search, "title") == "S"
+    let inline_page = (text.citations[2].get("source") ?? .Null)
+    assert json_text(inline_page, "id") == "f1" && json_text(inline_page, "mediaType") == "text/plain" &&
+        json_text(inline_page, "title") == "Page" && json_text(inline_page, "filename") == "a.txt"
+    let inline_char = (text.citations[3].get("source") ?? .Null)
+    assert json_text(inline_char, "id") == "1" && json_text(inline_char, "mediaType") == "application/pdf" &&
+        json_text(inline_char, "title") == "Untitled Document" && inline_char.get_view("filename").is_none()
+    let inline_char_raw = (inline_char.get("providerMetadata") ?? .Null).get("anthropic") ?? .Null
+    assert inline_char_raw.get("file_id")?.is_null()
+    let inline_block = (text.citations[4].get("source") ?? .Null)
+    assert json_text(inline_block, "id") == "fb" && json_text(inline_block, "title") == "Block" &&
+        json_text(inline_block, "filename") == "a.txt"
+    let inline_out = (text.citations[5].get("source") ?? .Null)
+    assert json_text(inline_out, "id") == "5" && json_text(inline_out, "mediaType") == "text/plain" &&
+        json_text(inline_out, "title") == "Document 5" && inline_out.get_view("filename").is_none()
+    let raw_out = (inline_out.get("providerMetadata") ?? .Null).get("anthropic") ?? .Null
+    assert raw_out.get_view("file_id").is_none()
+}
+
+test "Anthropic buffered citations keep empty text, thinking and block order" {
+    let documents: Vec<AnthropicDocument> = [
+        AnthropicDocument { title: "a.txt", filename: .Some("a.txt"), media_type: "text/plain" },
+    ]
+    let body = r#"{"stop_reason":"end_turn","content":[
+      {"type":"thinking","thinking":"hmm","signature":"sig"},
+      {"type":"text","text":"","citations":[{"type":"char_location","cited_text":"c","document_index":0,"document_title":null,"start_char_index":0,"end_char_index":1,"file_id":null}]},
+      {"type":"text","text":"two","citations":[{"type":"page_location","cited_text":"p","document_index":0,"document_title":"P","start_page_number":1,"end_page_number":1}]}
+    ]}"#
+    let step = parse_adapter_result(.Anthropic, Response { status: 200, body }, true, "", true, documents)?
+    assert step.text == "two" && step.text_block_ends == [3] && step.sources.len() == 2
+    assert step.response_text.len() == 3
+    assert step.response_text[0].reasoning_provider == .Some("anthropic")
+    assert step.response_text[1].text.is_empty() && step.response_text[1].citations.len() == 1
+    assert step.response_text[2].text == "two" && step.response_text[2].citations.len() == 1
+    let messages = step_response_messages(step, [], false)?
+    let content = messages[0].get("content") ?? .Null
+    assert content.len() == 3
+    let empty_part = content.at(1) ?? .Null
+    let empty_options = empty_part.get("providerOptions") ?? .Null
+    let empty_citations = (empty_options.get("anthropic") ?? .Null).get("citations") ?? .Null
+    assert empty_citations.len() == 1
+}
+
+test "Anthropic prompt documents feed buffered citations and history metadata" {
+    let source = std.json.Value.parse(r#"{"prompt":[{"role":"user","content":[
+      {"type":"file","filename":"a.txt","mediaType":"text/plain","data":{"type":"text","text":"Alpha"},"providerOptions":{"anthropic":{"citations":{"enabled":true}}}},
+      {"type":"file","filename":"off.txt","mediaType":"text/plain","data":{"type":"text","text":"Off"},"providerOptions":{"anthropic":{"citations":{"enabled":false}}}},
+      {"type":"file","mediaType":"text/plain","data":{"type":"text","text":"No name"},"providerOptions":{"anthropic":{"citations":{"enabled":true}}}},
+      {"type":"file","filename":"b.pdf","mediaType":"application/pdf","data":{"type":"data","data":"AAE="},"providerOptions":{"anthropic":{"citations":{"enabled":true}}}}
+    ]}]}"#)?
+    let body = r#"{"id":"msg","model":"claude-sonnet-4-5","type":"message","role":"assistant","usage":{"input_tokens":3,"output_tokens":1},"stop_reason":"end_turn","content":[{"type":"text","text":"ok","citations":[
+      {"type":"page_location","cited_text":"p","document_index":0,"document_title":null,"start_page_number":1,"end_page_number":2},
+      {"type":"char_location","cited_text":"c","document_index":1,"document_title":null,"start_char_index":0,"end_char_index":1,"file_id":null},
+      {"type":"char_location","cited_text":"d","document_index":2,"document_title":null,"start_char_index":0,"end_char_index":1},
+      {"type":"page_location","cited_text":"o","document_index":3,"document_title":null,"start_page_number":1,"end_page_number":1}
+    ]}]}"#
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" }
+    let options = Options.sdk()
+    options.max_retries = 0
+    let prepared = prepare_prompt(model, source, options)?
+    provide { MockTransport(Response { status: 200, body: body.clone() }) } {
+        let step = chat_checked(model, prepared.messages, prepared.options)?
+        assert step.sources.len() == 3
+        assert json_text(step.sources[0], "title") == "a.txt" &&
+            json_text(step.sources[0], "mediaType") == "text/plain"
+        assert json_text(step.sources[1], "title") == "Untitled Document" &&
+            step.sources[1].get_view("filename").is_none()
+        assert json_text(step.sources[2], "title") == "b.pdf" &&
+            json_text(step.sources[2], "mediaType") == "application/pdf"
+        assert step.response_text.len() == 1
+        let text = step.response_text[0]
+        assert text.citations.len() == 4
+        assert json_text(text.citations[0].get("source") ?? .Null, "title") == "a.txt"
+        assert json_text(text.citations[1].get("source") ?? .Null, "title") == "Untitled Document"
+        assert json_text(text.citations[2].get("source") ?? .Null, "id") == "2"
+        assert json_text(text.citations[3].get("source") ?? .Null, "title") == "Document 3"
+        let messages = step_response_messages(step, [], false)?
+        let message_content = messages[0].get("content") ?? .Null
+        let first_part = message_content.at(0) ?? .Null
+        let options_value = first_part.get("providerOptions") ?? .Null
+        let citations = (options_value.get("anthropic") ?? .Null).get("citations") ?? .Null
+        assert citations.len() == 4
+    }
+    let legacy = parse_result(.Anthropic, Response { status: 200, body }, true)?
+    assert legacy.text == "ok" && legacy.sources.is_empty() && legacy.response_text.is_empty()
+}

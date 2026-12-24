@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import {capture,project} from './agent-parts.mjs';
+import {buffered,events,run,claude,project as projectUI} from './replay-agent.mjs';
+import {ids} from './provider-http.mjs';
+
+// Generated source IDs are compared by identity and order, not literal bytes.
+function normalize(trace){
+  const ids=new Map(),announced=[];
+  for(const [kind,event] of trace.slice(1)){
+    if(kind!=='sources')continue;
+    for(const source of event){
+      assert.ok(source.id && !ids.has(source.id),'duplicate or empty source ID');
+      ids.set(source.id,'citation-'+ids.size);
+      source.id=ids.get(source.id);
+    }
+  }
+  const retried=trace.findLastIndex(([kind])=>kind==='wait');
+  let discarded=0;
+  for(const [index,[kind,event]] of trace.entries()){
+    if(index===0)continue;
+    const key=kind==='part'&&event.type==='source'?'id':
+      kind==='ui'&&event.type.startsWith('source-')?'sourceId':null;
+    if(!key)continue;
+    if(index<retried&&!ids.has(event[key])){
+      assert.ok(event[key],'empty source ID');
+      event[key]='discarded-'+discarded++;
+      continue;
+    }
+    assert.ok(ids.has(event[key]),'source missing from the completed step');
+    event[key]=ids.get(event[key]);
+    announced.push(event[key]);
+  }
+  if(announced.length)assert.deepEqual(announced,[...ids.values()]);
+  return trace;
+}
+
+const doc=(filename,mediaType,data,{citations=true,title}={})=>{
+  const part={type:'file',mediaType,data,...(filename==null?{}:{filename})};
+  if(citations||title)part.providerOptions={anthropic:{
+    ...(title?{title}:{}),
+    ...(citations===false?{citations:{enabled:false}}:{citations:{enabled:true}}),
+  }};
+  return part;
+};
+const textDoc=(filename,text,opts)=>doc(filename,'text/plain',{type:'text',text},opts);
+const pdfDoc=(filename,opts)=>doc(filename,'application/pdf',{type:'data',data:'AAE='},opts);
+const promptWith=parts=>[{role:'user',content:[...parts,{type:'text',text:'Ask'}]}];
+
+const web={type:'web_search_result_location',cited_text:'w',url:'https://example.test/w',title:null,encrypted_index:'enc',extra:'drop'};
+const webTitle={type:'web_search_result_location',cited_text:'wt',url:'https://example.test/w?x=1&y=2',title:'Web Title',encrypted_index:'enc2',extra:1};
+const search={type:'search_result_location',cited_text:'s',search_result_index:1,source:'https://example.test/s',title:'Search',start_block_index:2,end_block_index:3,extra:true};
+const searchNull={type:'search_result_location',cited_text:'sn',search_result_index:2,source:'https://example.test/s2',title:null,start_block_index:0,end_block_index:1};
+const page={type:'page_location',cited_text:'p',document_index:1,document_title:null,start_page_number:1,end_page_number:2,file_id:'f1',extra:2};
+const pageTitle={type:'page_location',cited_text:'pt',document_index:0,document_title:'Page Title',start_page_number:3,end_page_number:4,file_id:null};
+const pageNoFile={type:'page_location',cited_text:'pn',document_index:0,document_title:'PN',start_page_number:1,end_page_number:1};
+const pageOut={type:'page_location',cited_text:'po',document_index:5,document_title:null,start_page_number:1,end_page_number:2,file_id:'missing'};
+const pageNeg={type:'page_location',cited_text:'pn2',document_index:-1,document_title:null,start_page_number:1,end_page_number:2};
+const char={type:'char_location',cited_text:'c',document_index:0,document_title:null,start_char_index:1,end_char_index:2,file_id:null};
+const charNamed={type:'char_location',cited_text:'cn',document_index:1,document_title:'Char Title',start_char_index:3,end_char_index:4,file_id:'f2'};
+const charNoFile={type:'char_location',cited_text:'cm',document_index:0,document_title:null,start_char_index:0,end_char_index:1};
+const charOut={type:'char_location',cited_text:'co',document_index:9,document_title:null,start_char_index:0,end_char_index:2,file_id:'missing'};
+const content={type:'content_block_location',cited_text:'b',document_index:0,document_title:'Block',start_block_index:1,end_block_index:2,file_id:'fb'};
+const contentNull={type:'content_block_location',cited_text:'bn',document_index:1,document_title:null,start_block_index:0,end_block_index:1,file_id:null};
+const contentOut={type:'content_block_location',cited_text:'bo',document_index:7,document_title:null,start_block_index:0,end_block_index:1,file_id:'fz'};
+
+function reply(blocks,cites=[],options={}){
+  const response=buffered('anthropic',blocks,options.reason);
+  const body=JSON.parse(response.body);
+  let index=0;
+  for(const part of body.content){
+    if(part.type!=='text')continue;
+    const list=cites[index++] ?? [];
+    if(list===null)part.citations=null;
+    else if(list.length)part.citations=list;
+  }
+  if(options.prepend)body.content=[...options.prepend,...body.content];
+  return {...response,body:JSON.stringify(body)};
+}
+
+function bufferedRows(){
+  const documents=[textDoc('a.txt','Alpha'),pdfDoc('b.pdf')];
+  const prompt=promptWith(documents);
+  const rows=[];
+  const add=(replyBody,extra={})=>rows.push({buffered:replyBody,streams:[],...extra});
+  add(reply(['ok'],[[web]]),{prompt});
+  add(reply(['ok'],[[webTitle]]),{prompt});
+  add(reply(['ok'],[[search]]),{prompt});
+  add(reply(['ok'],[[searchNull]]),{prompt});
+  add(reply(['ok'],[[page]]),{prompt});
+  add(reply(['ok'],[[pageTitle]]),{prompt});
+  add(reply(['ok'],[[pageNoFile]]),{prompt});
+  add(reply(['ok'],[[pageOut]]),{prompt});
+  add(reply(['ok'],[[pageNeg]]),{prompt});
+  add(reply(['ok'],[[char]]),{prompt});
+  add(reply(['ok'],[[charNamed]]),{prompt});
+  add(reply(['ok'],[[charNoFile]]),{prompt});
+  add(reply(['ok'],[[charOut]]),{prompt});
+  add(reply(['ok'],[[content]]),{prompt});
+  add(reply(['ok'],[[contentNull]]),{prompt});
+  add(reply(['ok'],[[contentOut]]),{prompt});
+  add(reply(['ok'],[[web,searchNull,page,char,content,pageOut,charOut,contentOut]]),{prompt});
+  add(reply(['one','two'],[[page,web],[char,content,search]]),{prompt});
+  add(reply([''],[[char]]),{prompt});
+  add(reply(['','two'],[[char],[]]),{prompt});
+  add(reply([''],[]),{prompt});
+  add(reply(['ok'],[null]),{prompt});
+  add(reply(['ok'],[[page]],{prepend:[{type:'thinking',thinking:'hmm',signature:'sig'}]}),{prompt});
+  // Disabled documents are excluded from citationDocuments; indices shift.
+  const mixed=promptWith([textDoc('off.txt','Off',{citations:false}),textDoc('on.txt','On')]);
+  add(reply(['ok'],[[pageTitle,charNamed,pageOut]]),{prompt:mixed});
+  const trailing=promptWith([textDoc('on.txt','On'),pdfDoc('off.pdf',{citations:false})]);
+  add(reply(['ok'],[[pageTitle,page]]),{prompt:trailing});
+  const disabledOnly=promptWith([textDoc('off.txt','Off',{citations:false}),pdfDoc('off.pdf',{citations:false})]);
+  add(reply(['ok'],[[pageTitle,char]]),{prompt:disabledOnly});
+  // Missing filename uses Untitled Document; explicit title does not replace filename.
+  const untitled=promptWith([textDoc(undefined,'Untitled'),textDoc('named.txt','Named',{title:'Custom Title'})]);
+  add(reply(['ok'],[[pageTitle,charNamed,pageNoFile]]),{prompt:untitled});
+  // No file parts at all.
+  add(reply(['ok'],[[pageTitle,char,charOut]]),{});
+  return rows;
+}
+
+async function check(compare,provider,rows){
+  const full=[];
+  const base={provider,id:ids[provider],inspectSources:true,inspectCitations:true};
+  for(const {buffered:replyBody,streams,prompt} of rows){
+    const extra=prompt?{prompt}:{};
+    for(const responseBody of [true,false]){
+      full.push({...base,...extra,buffered:true,include:{responseBody},first:{attempts:[replyBody]},
+        second:{attempts:[buffered(provider,['ok'])]}});
+    }
+  }
+  for(let i=0;i<full.length;i+=40)await compare('agent-parts',full.slice(i,i+40),capture,t=>project(normalize(t)));
+}
+
+export async function testAnthropicSources(compare){
+  await check(compare,'anthropic',bufferedRows());
+}

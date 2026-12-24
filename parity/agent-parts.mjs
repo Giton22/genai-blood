@@ -77,7 +77,7 @@ async function run(input,delays,source){
       }),
     })}});
   if(input.buffered){
-    const result=await agent.generate({prompt:'Hi'});
+    const result=await agent.generate({prompt:input.prompt??'Hi'});
     for(const {request,response:{messages,...response},providerMetadata} of result.steps){
       trace.push(['metadata',{request,response,providerMetadata}]);
     }
@@ -88,7 +88,7 @@ async function run(input,delays,source){
     for(const step of result.steps)trace.push(['timing',step.performance]);
     return trace;
   }
-  const result=await agent.stream({prompt:'Hi'});
+  const result=await agent.stream({prompt:input.prompt??'Hi'});
   for await(const part of result.fullStream)trace.push(['part',part]);
   if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
     if(input.inspectSources)for(const step of await result.steps)trace.push(['sources',step.sources]);

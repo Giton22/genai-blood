@@ -40,7 +40,7 @@ export async function run(input) {
       }})},
     });
     if(input.buffered) {
-      const result=await agent.generate({prompt:'Hi'});
+      const result=await agent.generate({prompt:input.prompt??'Hi'});
       for(const step of result.steps) {
         recordStep(trace,step,input);
         for(const call of step.toolCalls) trace.push(['call',call]);
@@ -49,7 +49,7 @@ export async function run(input) {
       trace.push(['total',result.totalUsage]);
       return trace;
     }
-    const result = await agent.stream({prompt:'Hi'});
+    const result = await agent.stream({prompt:input.prompt??'Hi'});
     for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r',sendReasoning:input.sendReasoning,
       sendSources:input.sendSources})) trace.push(['ui',part]);
     trace.push(['done',null]);

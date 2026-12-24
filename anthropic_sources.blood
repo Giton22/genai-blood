@@ -1,0 +1,171 @@
+namespace genai
+
+priv struct AnthropicDocument {
+    title: str,
+    filename: Option<str>,
+    media_type: str,
+}
+
+priv fn anthropic_citation_documents(messages: Vec<Message>) -> Vec<AnthropicDocument> {
+    let documents: Vec<AnthropicDocument> = []
+    for message in messages {
+        if message.role != .User { continue }
+        for attachment in message.attachments {
+            if !attachment.citation_document { continue }
+            documents.push(AnthropicDocument { title: attachment.citation_title.clone(),
+                filename: attachment.citation_filename.clone(),
+                media_type: attachment.citation_media_type.clone() })
+        }
+    }
+    documents
+}
+
+priv fn anthropic_raw_citation(citation: std.json.Value) -> std.json.Value {
+    let kind = json_text(citation, "type")
+    let keys: Vec<str> = if kind == "web_search_result_location" {
+        ["type", "cited_text", "url", "title", "encrypted_index"]
+    } else if kind == "page_location" {
+        ["type", "cited_text", "document_index", "document_title",
+            "start_page_number", "end_page_number", "file_id"]
+    } else if kind == "char_location" {
+        ["type", "cited_text", "document_index", "document_title",
+            "start_char_index", "end_char_index", "file_id"]
+    } else if kind == "content_block_location" {
+        ["type", "cited_text", "document_index", "document_title",
+            "start_block_index", "end_block_index", "file_id"]
+    } else if kind == "search_result_location" {
+        ["type", "cited_text", "search_result_index", "source", "title",
+            "start_block_index", "end_block_index"]
+    } else { ["type"] }
+    project_fields(citation, keys)
+}
+
+priv fn anthropic_block_citations(block: std.json.Value) -> Vec<std.json.Value> {
+    let citations: Vec<std.json.Value> = []
+    let entries = block.get("citations") ?? .Null
+    if !entries.is_array() { return citations }
+    for i in 0..entries.len() {
+        citations.push(anthropic_raw_citation(entries.at(i) ?? .Null))
+    }
+    citations
+}
+
+priv fn anthropic_text_metadata(citations: Vec<std.json.Value>) -> std.json.Value {
+    if citations.is_empty() { return .Null }
+    with_field(.Null, "anthropic",
+        with_field(.Null, "citations", .List(citations.clone().items)))
+}
+
+priv fn anthropic_mapped_citations(citations: Vec<std.json.Value>, documents: Vec<AnthropicDocument>)
+    -> Vec<std.json.Value>
+{
+    let mapped: Vec<std.json.Value> = []
+    for citation in citations {
+        mapped.push(anthropic_mapped_citation(citation, documents))
+    }
+    mapped
+}
+
+priv fn anthropic_mapped_citation(citation: std.json.Value, documents: Vec<AnthropicDocument>) -> std.json.Value {
+    let raw = anthropic_raw_citation(citation)
+    let kind = json_text(raw, "type")
+    let source = std.json.object()
+    source.push("type", .Str("source"))
+    if kind == "web_search_result_location" || kind == "search_result_location" {
+        let url = if kind == "web_search_result_location" { json_text(raw, "url") } else { json_text(raw, "source") }
+        source.push("sourceType", .Str("url"))
+        source.push("id", .Str(url.clone()))
+        source.push("url", .Str(url))
+        let title = (raw.get("title") ?? .Null).as_str()
+        if title is .Some(value) { source.push("title", .Str(value.clone())) }
+        source.push("providerMetadata", with_field(.Null, "anthropic", raw))
+    } else {
+        source.push("sourceType", .Str("document"))
+        let index_value = raw.get("document_index") ?? .Null
+        let index = index_value.as_f64() ?? -1.0
+        let index_text = if index_value is .Number { value } { value.text.clone() } else { "0" }
+        let has_document = index >= 0.0 && index.floor() == index && index < documents.len().to_f64()
+        let position: u64 = if has_document { index.to_u64() } else { 0 }
+        let document_title = if has_document { documents[position].title.clone() } else { "" }
+        let document_media = if has_document { documents[position].media_type.clone() } else { "text/plain" }
+        let document_filename: Option<str> = if has_document {
+            documents[position].filename.clone()
+        } else { .None }
+        let file_id = (raw.get("file_id") ?? .Null).as_str()
+        let id = if file_id is .Some(value) { value.clone() } else { index_text.clone() }
+        source.push("id", .Str(id))
+        source.push("mediaType", .Str(document_media))
+        let cited_title = (raw.get("document_title") ?? .Null).as_str()
+        let title = if cited_title is .Some(value) { value.clone() }
+            else if has_document { document_title }
+            else { "Document $index_text" }
+        source.push("title", .Str(title))
+        if document_filename is .Some(value) { source.push("filename", .Str(value.clone())) }
+        source.push("providerMetadata", with_field(.Null, "anthropic", raw))
+    }
+    let mapped = std.json.object()
+    mapped.push("source", source.finish())
+    mapped.push("citedText", .Str(json_text(raw, "cited_text")))
+    mapped.finish()
+}
+
+priv fn anthropic_citation_source(citation: std.json.Value, documents: Vec<AnthropicDocument>)
+    -> Option<std.json.Value>
+{
+    let raw = anthropic_raw_citation(citation)
+    let kind = json_text(raw, "type")
+    if kind == "web_search_result_location" {
+        let source = std.json.object()
+        source.push("type", .Str("source"))
+        source.push("sourceType", .Str("url"))
+        source.push("url", .Str(json_text(raw, "url")))
+        let title = (raw.get("title") ?? .Null).as_str()
+        if title is .Some(value) { source.push("title", .Str(value.clone())) }
+        let detail = std.json.object()
+        detail.push("citedText", .Str(json_text(raw, "cited_text")))
+        detail.push("encryptedIndex", .Str(json_text(raw, "encrypted_index")))
+        source.push("providerMetadata", with_field(.Null, "anthropic", detail.finish()))
+        return .Some(source.finish())
+    }
+    if kind != "page_location" && kind != "char_location" { return .None }
+    let index = (raw.get("document_index") ?? .Null).as_f64() ?? -1.0
+    if index < 0.0 || index.floor() != index || index >= documents.len().to_f64() { return .None }
+    let document = documents[index.to_u64()]
+    let source = std.json.object()
+    source.push("type", .Str("source"))
+    source.push("sourceType", .Str("document"))
+    source.push("mediaType", .Str(document.media_type.clone()))
+    let document_title = (raw.get("document_title") ?? .Null).as_str()
+    let title = if document_title is .Some(value) { value.clone() } else { document.title.clone() }
+    source.push("title", .Str(title))
+    if document.filename is .Some(value) { source.push("filename", .Str(value.clone())) }
+    let detail = std.json.object()
+    detail.push("citedText", .Str(json_text(raw, "cited_text")))
+    let fields = detail.finish()
+    if kind == "page_location" {
+        mapped_field(mut fields, raw, "start_page_number", "startPageNumber")
+        mapped_field(mut fields, raw, "end_page_number", "endPageNumber")
+    } else {
+        mapped_field(mut fields, raw, "start_char_index", "startCharIndex")
+        mapped_field(mut fields, raw, "end_char_index", "endCharIndex")
+    }
+    source.push("providerMetadata", with_field(.Null, "anthropic", fields))
+    .Some(source.finish())
+}
+
+priv fn anthropic_web_search_results(root: std.json.Value) -> bool {
+    let content = root.get("content") ?? .Null
+    if !content.is_array() { return false }
+    for i in 0..content.len() {
+        let block = content.at(i) ?? .Null
+        if json_text(block, "type") != "web_search_tool_result" { continue }
+        let results = block.get("content") ?? .Null
+        if results.is_array() && results.len() > 0 { return true }
+    }
+    false
+}
+
+priv fn anthropic_response_web_results(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let value = std.json.Value.parse(std.text.from_utf8_lossy(root.raw()?))?
+    anthropic_web_search_results(value)
+}
