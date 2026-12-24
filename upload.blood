@@ -40,7 +40,9 @@ priv fn prepare_file(mut form: Multipart, provider: str, input: std.json.Value, 
     multipart_file(mut form, "file", setting_or(input, "filename", "blob"), json_text(input,"mediaType"), input)?
     if provider == "openai" {
         if !optional_string(settings, "purpose") { fail .InvalidInput("purpose") }
-        multipart_field(mut form, "purpose", setting_or(settings, "purpose", "assistants"))
+        let purpose = "assistants"
+        if settings.get_view("purpose") is .Some(_) { purpose = json_text(settings, "purpose") }
+        multipart_field(mut form, "purpose", purpose)
         if settings.get_view("expiresAfter") is .Some(expiry) {
             if expiry.as_f64().is_none() { fail .InvalidInput("expiresAfter") }
             multipart_field(mut form, "expires_after[anchor]", "created_at")
@@ -88,22 +90,58 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
     let response = Transport.post_bytes(Request { url: url.clone(), headers: post, body: "" }, form.body.view_of())?
     check_status(response.status)?
     let reply = std.json.Value.parse(response.body) catch { _ => fail .InvalidResponse }
+    if !string_fields(reply, ["id"]) { fail .InvalidResponse }
     let id = json_text(reply, "id")
-    if id.is_empty() { fail .InvalidResponse }
     let reference = std.json.object()
     reference.push(provider, .Str(id.clone()))
     let result = with_field(std.json.object().finish(), "providerReference", reference.finish())
+    let metadata = std.json.object().finish()
     if op == "file" {
-        copy_json_field(mut result, input, "filename")
-        copy_json_field(mut result, input, "mediaType")
-        mapped_field(mut result, reply, "filename", "filename")
         if provider == "anthropic" {
+            result = with_field(result, "mediaType", .Str(json_text(input, "mediaType")))
+            let input_name = json_text(input, "filename")
+            if !input_name.is_empty() { result = with_field(result, "filename", .Str(input_name.clone())) }
+            mapped_field(mut result, reply, "filename", "filename")
             mapped_field(mut result, reply, "mime_type", "mediaType")
             mapped_field(mut result, reply, "size_bytes", "byteSize")
-        } else { mapped_field(mut result, reply, "bytes", "byteSize") }
-        return result.encode()
+            if reply.get_view("created_at") is .Some(value) && !value.is_null() {
+                result = with_field(result, "createdAt", upload_time(value))
+            }
+            if reply.get_view("expires_at") is .Some(value) && !value.is_null() {
+                result = with_field(result, "expiresAt", upload_time(value))
+            }
+            mapped_field(mut metadata, reply, "filename", "filename")
+            mapped_field(mut metadata, reply, "mime_type", "mimeType")
+            mapped_field(mut metadata, reply, "size_bytes", "sizeBytes")
+            mapped_field(mut metadata, reply, "created_at", "createdAt")
+            mapped_field(mut metadata, reply, "downloadable", "downloadable")
+            mapped_field(mut metadata, reply, "expires_at", "expiresAt")
+        } else {
+            result = with_field(result, "mediaType", .Str(json_text(input, "mediaType")))
+            let input_name = json_text(input, "filename")
+            let name_value = input_name
+            if reply.get_view("filename") is .Some(value) && !value.is_null() {
+                name_value = value.as_str() ?? ""
+            }
+            if !name_value.is_empty() { result = with_field(result, "filename", .Str(name_value)) }
+            mapped_field(mut result, reply, "bytes", "byteSize")
+            if reply.get_view("created_at") is .Some(value) && !value.is_null() {
+                result = with_field(result, "createdAt", upload_time(value))
+            }
+            if reply.get_view("expires_at") is .Some(value) && !value.is_null() {
+                result = with_field(result, "expiresAt", upload_time(value))
+            }
+            mapped_field(mut metadata, reply, "filename", "filename")
+            mapped_field(mut metadata, reply, "purpose", "purpose")
+            mapped_field(mut metadata, reply, "bytes", "bytes")
+            mapped_field(mut metadata, reply, "created_at", "createdAt")
+            mapped_field(mut metadata, reply, "status", "status")
+            mapped_field(mut metadata, reply, "expires_at", "expiresAt")
+        }
+        let warnings: Vec<std.json.Value> = []
+        result = with_field(result, "providerMetadata", with_field(std.json.object().finish(), provider, metadata))
+        return with_field(result, "warnings", .List(warnings.items)).encode()
     }
-    let metadata = std.json.object().finish()
     mapped_field(mut metadata, reply, "created_at", "createdAt")
     mapped_field(mut metadata, reply, "updated_at", "updatedAt")
     mapped_field(mut result, reply, "latest_version", "latestVersion")
@@ -124,8 +162,8 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
         if !string_fields(reply, ["source","created_at","updated_at"]) { fail .InvalidResponse }
         copy_json_field(mut metadata, reply, "source")
         mapped_field(mut result, reply, "display_title", "displayTitle")
-        let version = json_text(reply, "latest_version")
-        if !version.is_empty() {
+        if reply.get_view("latest_version") is .Some(latest) && !latest.is_null() {
+            let version = json_text(reply, "latest_version")
             if version == "." || version == ".." || id == "." || id == ".." { fail .InvalidResponse }
             url.push("/")
             std.enc.push_percent(mut url, id, .Component)
@@ -142,4 +180,18 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
     let nested = with_field(std.json.object().finish(), provider, metadata)
     result = with_field(result, "providerMetadata", nested)
     with_field(result, "warnings", .List(warnings.items)).encode()
+}
+
+priv fn upload_time(value: std.json.Value) -> std.json.Value {
+    if value is .Str(text) {
+        let .Ok(stamp) = try std.time.parse_rfc3339(text) else { return .Null }
+        let milliseconds = stamp.ns / 1000000
+        if milliseconds < -8640000000000000 || milliseconds > 8640000000000000 { return .Null }
+        return .Str(image_response_date(milliseconds))
+    }
+    let .Some(seconds) = value.as_f64() else { return .Null }
+    let milliseconds_f = seconds * 1000.0
+    if milliseconds_f < -8640000000000000.0 || milliseconds_f > 8640000000000000.0 { return .Null }
+    let milliseconds = milliseconds_f.to_i64()
+    .Str(image_response_date(milliseconds))
 }

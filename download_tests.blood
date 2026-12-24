@@ -1,0 +1,53 @@
+namespace genai
+
+priv shareable service FetchAudit {
+    fn record(url: str)
+    fn count() -> u64
+}
+
+priv layer FetchCount(move count: std.sync.Atomic<u64>): FetchAudit {
+    fn record(_url: str) { let _ = count.fetch_add(1, .AcqRel) }
+    fn count() -> u64 { count.load(.Acquire) }
+}
+
+priv layer ManyHost: DownloadHost needs { FetchAudit } {
+    fn fetch(url: str, mut buffer: DownloadBuffer) fails { SDKError } {
+        FetchAudit.record(url)
+        if url == "https://example.invalid/fail" {
+            fail SDKError.download(url, .Some(404), .Some("Missing"))
+        }
+        buffer.start(200, "OK", .Some("text/plain"), .Some(1))?
+        let data: Vec<u8> = [65]
+        buffer.write(data.view_of())?
+    }
+}
+
+test "download many still starts later requests after an earlier failure" {
+    provide { FetchCount(std.sync.Atomic.new<u64>(0)), ManyHost } {
+        let download = Download { max_bytes: 8 }
+        let requests: Vec<DownloadRequest> = [
+            DownloadRequest { url: "https://example.invalid/fail" },
+            DownloadRequest { url: "https://example.invalid/b" },
+            DownloadRequest { url: "https://example.invalid/c" },
+            DownloadRequest { url: "https://example.invalid/skip", supported_by_model: true },
+        ]
+        let .Some(issue) = (try Download.many(download, requests)).err() else { assert false; return }
+        assert issue.name == "AI_DownloadError" && (issue.details.get("statusCode") ?? .Null).as_u64() == .Some(404)
+        assert FetchAudit.count() == 3
+    }
+}
+
+test "download buffer enforces status and size limits" {
+    let download = Download { max_bytes: 2 }
+    provide { FetchCount(std.sync.Atomic.new<u64>(0)), ManyHost } {
+        let .Some(error) = (try download.fetch("https://example.invalid/fail")).err() else { assert false; return }
+        assert (error.details.get("statusCode") ?? .Null).as_u64() == .Some(404)
+        let .Some(ok) = (try download.fetch("https://example.invalid/ok")).ok() else { assert false; return }
+        assert ok.data == [65] && ok.media_type == .Some("text/plain")
+    }
+    let sizeLimit = Download { max_bytes: 0 }
+    provide { FetchCount(std.sync.Atomic.new<u64>(0)), ManyHost } {
+        let .Some(error) = (try sizeLimit.fetch("https://example.invalid/b")).err() else { assert false; return }
+        assert error.message == "Download of https://example.invalid/b exceeded maximum size of 0 bytes (Content-Length: 1)."
+    }
+}

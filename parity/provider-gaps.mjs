@@ -1,5 +1,7 @@
 import * as ai from 'ai';
 import { EXPERIMENTAL_EMBEDDING_MODEL_MAX_INPUT_BYTES_PER_CALL as modelBytes } from '@ai-sdk/provider-utils';
+import { createOpenAI } from '@ai-sdk/openai';
+import { createAnthropic } from '@ai-sdk/anthropic';
 import { diagnostic, withRetryClock } from './retry.mjs';
 
 const registryMethods = ['languageModel', 'embeddingModel', 'imageModel', 'transcriptionModel', 'speechModel',
@@ -209,6 +211,7 @@ export async function testProviderGaps(compare, compareAsync) {
   }
   await testWrapperGaps(compareAsync);
   await testImageGaps(compareAsync);
+  await testUploadDownloadGaps(compareAsync);
 }
 
 const wrapFields = {
@@ -475,6 +478,278 @@ async function testImageGaps(compareAsync) {
   try {
     globalThis.AI_SDK_LOG_WARNINGS = false;
     await compareAsync('image', cases, imageReference);
+  } finally {
+    if (old === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
+    else globalThis.AI_SDK_LOG_WARNINGS = old;
+  }
+}
+
+async function runUploadGap(input) {
+  const trace = ['upload'];
+  const provider = input.provider ?? 'openai';
+  const filename = input.filename === null ? undefined : input.filename;
+  const fetch = async (url, init = {}) => {
+    const method = init.method ?? (init.body ? 'POST' : 'GET');
+    const form = init.body instanceof FormData;
+    const request = form ? new Request(url, init) : null;
+    const headers = Object.fromEntries((form ? request.headers : new Headers(init.headers ?? {})).entries());
+    let bodyBytes = Buffer.alloc(0);
+    if (form) bodyBytes = Buffer.from(await request.arrayBuffer());
+    else if (typeof init.body === 'string') bodyBytes = Buffer.from(init.body, 'utf8');
+    else if (init.body != null) bodyBytes = Buffer.from(await new Response(init.body).arrayBuffer());
+    trace.push(['request', { method, url: String(url), headers, body: bodyBytes.toString('base64') }]);
+    const replyData = method === 'GET' ? (input.getReply ?? input.reply) : input.reply;
+    return new Response(replyData?.body ?? '', {
+      status: replyData?.status ?? 200,
+      statusText: replyData?.statusText ?? '',
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  const api = provider === 'openai'
+    ? createOpenAI({ apiKey: 'synthetic', fetch })
+    : createAnthropic({ apiKey: 'synthetic', fetch });
+  try {
+    let result;
+    if (input.op === 'skill') {
+      result = await ai.uploadSkill({
+        api,
+        files: input.files.map(file => ({ path: file.path, data: { type: 'data', data: file.data } })),
+        displayTitle: input.title,
+      });
+    } else {
+      result = await ai.uploadFile({
+        api,
+        data: { type: 'data', data: input.data },
+        mediaType: input.mediaType,
+        filename,
+        ...(input.settings === undefined ? {}
+          : { providerOptions: { [provider]: input.settings } }),
+      });
+    }
+    trace.push(['result', JSON.parse(JSON.stringify(result))]);
+  } catch (error) {
+    trace.push(['error', { name: error.name, message: error.message, ...JSON.parse(JSON.stringify(error)) }]);
+  }
+  return trace;
+}
+
+async function runDownloadGap(input) {
+  const trace = ['download'];
+  const fetch = async url => {
+    trace.push(['fetch', String(url)]);
+    const script = input.scripts?.[String(url)] ?? input.script ?? {};
+    const headers = {};
+    if (script.mime !== undefined && script.mime !== null) headers['content-type'] = script.mime;
+    if (script.length !== undefined && script.length !== null) headers['content-length'] = String(script.length);
+    const bytes = Buffer.concat((script.chunks ?? []).map(chunk => Buffer.from(chunk)));
+    return new Response(bytes, {
+      status: script.status ?? 200,
+      statusText: script.statusText ?? '',
+      headers,
+    });
+  };
+  const maxBytes = input.max === undefined || input.max === null ? undefined : input.max;
+  const download = ai.createDownload({ maxBytes, fetch });
+  try {
+    if (input.mode === 'many') {
+      const results = await download(input.requests.map(request => ({
+        url: new URL(request.url), isUrlSupportedByModel: request.supported ?? false,
+      })));
+      trace.push(['result', results.map(result => result == null ? null
+        : { data: Array.from(result.data), ...(result.mediaType !== undefined ? { mediaType: result.mediaType } : {}) })]);
+    } else {
+      const result = await download({ url: new URL(input.url) });
+      trace.push(['result', { data: Array.from(result.data),
+        ...(result.mediaType !== undefined ? { mediaType: result.mediaType } : {}) }]);
+    }
+  } catch (error) {
+    trace.push(['error', { ...error, message: error.message }]);
+  }
+  return trace;
+}
+
+function normalizeUploadTrace(trace) {
+  if (!Array.isArray(trace) || (trace[0] !== 'upload' && trace[0] !== 'download')) return trace;
+  return trace.map(entry => {
+    if (!Array.isArray(entry)) return entry;
+    const [kind, data] = entry;
+    if (kind !== 'request' || data == null) return entry;
+    const rawHeaders = data.headers;
+    const headers = {};
+    if (Array.isArray(rawHeaders)) {
+      for (const header of rawHeaders) {
+        const index = header.indexOf(':');
+        if (index < 0) continue;
+        headers[header.slice(0, index).trim().toLowerCase()] = header.slice(index + 1).trim();
+      }
+    } else {
+      for (const [key, value] of Object.entries(rawHeaders ?? {})) headers[key.toLowerCase()] = String(value).trim();
+    }
+    delete headers['user-agent'];
+    delete headers['content-length'];
+    let body = Buffer.from(data.body ?? '', 'base64').toString('latin1');
+    const contentType = headers['content-type'] ?? '';
+    const match = /boundary=([^;]+)/.exec(contentType);
+    if (match) {
+      const boundary = match[1].trim().replace(/^"|"$/g, '');
+      body = body.split('--' + boundary).join('--BOUNDARY');
+      headers['content-type'] = 'multipart/form-data';
+    }
+    return ['request', { method: data.method, url: data.url, headers, body }];
+  });
+}
+
+async function testUploadDownloadGaps(compareAsync) {
+  const reply = (value, extra = {}) => ({ body: JSON.stringify(value), ...extra });
+  const uploadCases = [];
+  const fileBase = {
+    kind: 'upload', op: 'file', provider: 'openai', filename: 'note.txt',
+    mediaType: 'text/plain', data: Buffer.from([0, 1, 2, 255]).toString('base64'),
+  };
+  const openaiFileReplies = [
+    { id: 'file-1' },
+    { id: 'file-1', object: 'file', bytes: 4, created_at: 1700000000, filename: 'server.txt',
+      purpose: 'assistants', status: 'processed', expires_at: 1700086400 },
+    { id: 'file-1', filename: null, bytes: 0, created_at: 0, expires_at: 0, purpose: null },
+    { id: 'file-1', filename: '', created_at: 1700000000.25, expires_at: -1 },
+    { id: '', bytes: 4, created_at: 1700000000 },
+  ];
+  for (const body of openaiFileReplies) uploadCases.push({ ...fileBase, reply: reply(body) });
+  for (const settings of [{}, { purpose: 'batch' }, { purpose: '' }, { purpose: 'vision', expiresAfter: 3600 },
+    { expiresAfter: 1.5 }, { extra: true }]) {
+    uploadCases.push({ ...fileBase, settings, reply: reply(openaiFileReplies[1]) });
+  }
+  for (const filename of [null, 'résumé "leaf".txt', 'a;b.txt']) {
+    uploadCases.push({ ...fileBase, filename, reply: reply(openaiFileReplies[1]) });
+  }
+  const anthropicFileReplies = [
+    { id: 'file-1' },
+    { id: 'file-1', type: 'file', filename: 'server.pdf', mime_type: 'application/pdf', size_bytes: 4,
+      created_at: '2024-01-02T03:04:05Z', downloadable: true, expires_at: '2024-01-03T04:05:06.789Z' },
+    { id: 'file-1', filename: null, mime_type: null, size_bytes: null, created_at: null, expires_at: null },
+    { id: 'file-1', filename: '', mime_type: '', size_bytes: 0,
+      created_at: '2024-01-02T03:04:05+02:00', expires_at: '2024-01-03T04:05:06.123456Z' },
+    { id: '', created_at: '2024-01-02T03:04:05Z' },
+  ];
+  for (const body of anthropicFileReplies) uploadCases.push({ ...fileBase, provider: 'anthropic', reply: reply(body) });
+  uploadCases.push({ ...fileBase, provider: 'anthropic',
+    reply: reply({ id: 'file-1', created_at: 'not-a-date', expires_at: '2030-13-40T99:99:99Z' }) });
+  uploadCases.push({ ...fileBase, reply: reply({ id: 'file-1', created_at: null, expires_at: null,
+    filename: null, bytes: null }) });
+  uploadCases.push({ ...fileBase, settings: { expiresAfter: -1 }, reply: reply(openaiFileReplies[1]) });
+  uploadCases.push({ ...fileBase, settings: { expiresAfter: 0 }, reply: reply(openaiFileReplies[1]) });
+  for (const filename of [null, 'résumé "leaf".txt']) {
+    uploadCases.push({ ...fileBase, provider: 'anthropic', filename, reply: reply(anthropicFileReplies[1]) });
+  }
+  const skillBase = {
+    kind: 'upload', op: 'skill', provider: 'openai', title: 'My Skill',
+    files: [{ path: 'SKILL.md', data: Buffer.from('hello').toString('base64') },
+      { path: 'ref/notes.txt', data: Buffer.from([0, 255]).toString('base64') }],
+  };
+  const openaiSkillReplies = [
+    { id: 'skill-1', created_at: 1700000000 },
+    { id: 'skill-1', name: 'demo', description: 'desc', default_version: 'v1', latest_version: 'v2',
+      created_at: 1700000000, updated_at: 1700000100 },
+    { id: '', created_at: 0, name: '', description: '', default_version: '', latest_version: '',
+      updated_at: 0 },
+  ];
+  for (const body of openaiSkillReplies) {
+    for (const title of ['My Skill', '']) uploadCases.push({ ...skillBase, title, reply: reply(body) });
+  }
+  const anthropicSkillBase = { ...skillBase, provider: 'anthropic', title: 'My Skill' };
+  const anthropicVersionReply = reply({ type: 'skill_version', skill_id: 'skill-1', name: 'versioned', description: 'version desc' });
+  const anthropicSkillReplies = [
+    { id: 'skill-1', display_title: 'Server Title', name: 'base', description: 'base desc', latest_version: '1.0',
+      source: 'custom', created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06.789Z' },
+    { id: 'skill-1', latest_version: '', source: 'custom',
+      created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06.789Z' },
+    { id: 'skill-1', display_title: null, name: null, description: null, latest_version: null,
+      source: 'custom', created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06.789Z' },
+  ];
+  for (const body of anthropicSkillReplies) {
+    uploadCases.push({ ...anthropicSkillBase, reply: reply(body), getReply: anthropicVersionReply });
+  }
+  uploadCases.push({ ...anthropicSkillBase,
+    reply: reply({ id: 'skill/ with space+plus', display_title: '', name: '',
+      latest_version: 'v 1.0+build', source: 'custom',
+      created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06.789Z' }),
+    getReply: reply({ type: 'skill_version', skill_id: 'skill/ with space+plus', name: 'v', description: '' }) });
+  uploadCases.push({ ...anthropicSkillBase,
+    reply: reply({ id: 'skill-1', source: 'custom',
+      created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06.789Z' }) });
+
+  const downloadCases = [];
+  const url = 'https://example.com/file.bin';
+  const baseScript = { status: 200, statusText: 'OK', mime: 'application/octet-stream', chunks: [[0, 1, 2], [255]] };
+  for (const max of [undefined, null, 0, 1, 2, 3, 4, 5]) {
+    for (const script of [
+      baseScript,
+      { ...baseScript, mime: null },
+      { ...baseScript, mime: '' },
+      { ...baseScript, chunks: [] },
+      { ...baseScript, chunks: [[], [0], []] },
+    ]) {
+      const input = { kind: 'download', mode: 'fetch', url, script };
+      if (max !== undefined) input.max = max;
+      downloadCases.push(input);
+    }
+  }
+  for (const script of [
+    { ...baseScript, status: 201, statusText: 'Created' },
+    { ...baseScript, status: 299, statusText: 'Edge' },
+    { ...baseScript, status: 300, statusText: 'Multiple', chunks: [] },
+    { ...baseScript, status: 400, statusText: 'Bad', chunks: [[1]] },
+    { ...baseScript, status: 500, statusText: '', chunks: [] },
+  ]) downloadCases.push({ kind: 'download', mode: 'fetch', url, script });
+  for (const length of [0, 2, 3, 4, 5, 10]) {
+    downloadCases.push({ kind: 'download', mode: 'fetch', url, max: 4,
+      script: { ...baseScript, length, chunks: [[0, 1], [2]] } });
+  }
+  const manyBase = {
+    kind: 'download', mode: 'many', max: 8,
+    scripts: {
+      'https://example.com/a': baseScript,
+      'https://example.com/b': { ...baseScript, mime: 'text/plain', chunks: [[65]] },
+    },
+  };
+  downloadCases.push({ ...manyBase, requests: [
+    { url: 'https://example.com/a' },
+    { url: 'https://example.com/b' },
+    { url: 'https://example.com/a', supported: true },
+  ] });
+  downloadCases.push({ ...manyBase, scripts: {
+    'https://example.com/a': { ...baseScript, status: 404, statusText: 'Missing', chunks: [] },
+    'https://example.com/b': { ...baseScript, mime: 'text/plain', chunks: [[65]] },
+    'https://example.com/c': baseScript,
+  }, requests: [
+    { url: 'https://example.com/a' },
+    { url: 'https://example.com/b' },
+    { url: 'https://example.com/c' },
+  ] });
+  downloadCases.push({ ...manyBase, scripts: {
+    'https://example.com/a': baseScript,
+    'https://example.com/b': { ...baseScript, status: 500, statusText: 'Fail', chunks: [] },
+    'https://example.com/c': baseScript,
+  }, requests: [
+    { url: 'https://example.com/a' },
+    { url: 'https://example.com/b' },
+    { url: 'https://example.com/c' },
+    { url: 'https://example.com/a', supported: true },
+  ] });
+  downloadCases.push({ ...manyBase, requests: [] });
+  downloadCases.push({ ...manyBase, requests: [{ url: 'https://example.com/a', supported: true }] });
+  downloadCases.push({ ...manyBase, scripts: {
+    'https://example.com/pass': baseScript,
+  }, requests: [
+    { url: 'https://example.com/a', supported: true },
+    { url: 'https://example.com/pass' },
+  ] });
+
+  const old = globalThis.AI_SDK_LOG_WARNINGS;
+  try {
+    globalThis.AI_SDK_LOG_WARNINGS = false;
+    await compareAsync('provider-gap', uploadCases, runUploadGap, normalizeUploadTrace);
+    await compareAsync('provider-gap', downloadCases, runDownloadGap, normalizeUploadTrace);
   } finally {
     if (old === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = old;

@@ -16,3 +16,85 @@ test "bad multipart names, content types and expiry fail before dispatch" {
         assert (try upload_file(endpoint, "f", media)).err() == .Some(Error.Unsupported("binary POST"))
     }
 }
+
+priv layer UploadReply(move body: str): Transport {
+    fn post(_request: Request) -> Response { Response { status: 200, body: body.clone() } }
+    fn post_bytes(_request: Request, _bytes: [u8]) -> Response { Response { status: 200, body: body.clone() } }
+}
+
+priv layer SkillTape: Transport {
+    fn post(_request: Request) -> Response { Response { status: 500, body: "{}" } }
+    fn post_bytes(request: Request, _bytes: [u8]) -> Response {
+        assert request.url == "https://api.anthropic.com/v1/skills"
+        Response { status: 200, body: r#"{"id":"skill-1","display_title":"Title","name":"base","description":"base","latest_version":"","source":"custom","created_at":"2024-01-02T03:04:05Z","updated_at":"2024-01-03T04:05:06.789Z"}"# }
+    }
+    fn get(request: Request) -> Response {
+        assert request.url == "https://api.anthropic.com/v1/skills/skill-1/versions/"
+        Response { status: 200, body: r#"{"type":"skill_version","skill_id":"skill-1","name":"versioned","description":"version desc"}"# }
+    }
+}
+
+test "native uploads preserve SDK result metadata and timestamps" {
+    let endpoint = Endpoint { provider: "openai", model: "files" }
+    let media = Media { media_type: "text/plain", bytes: [0, 255] }
+    let body = r#"{"id":"file-1","bytes":2,"created_at":1700000000,"filename":"server.txt","purpose":"assistants","status":"processed","expires_at":1700086400}"#
+    provide { UploadReply(body), Native("openai", "synthetic") } {
+        let raw = upload_file(endpoint, "note.txt", media)?
+        let result = std.json.Value.parse(raw)?
+        assert json_text(result, "filename") == "server.txt"
+        assert json_text(result, "mediaType") == "text/plain"
+        assert (result.get("byteSize") ?? .Null).as_u64() == .Some(2)
+        assert json_text(result, "createdAt") == "2023-11-14T22:13:20.000Z"
+        assert json_text(result, "expiresAt") == "2023-11-15T22:13:20.000Z"
+        assert result.get_view("warnings").is_some()
+        let metadata = result.get("providerMetadata") ?? .Null
+        let openai = metadata.get("openai") ?? .Null
+        assert json_text(openai, "createdAt") == ""
+        assert (openai.get("createdAt") ?? .Null).as_u64() == .Some(1700000000)
+        assert json_text(openai, "status") == "processed"
+    }
+}
+
+test "native uploads accept an empty provider id and identify missing ids" {
+    let endpoint = Endpoint { provider: "openai", model: "files" }
+    let media = Media { media_type: "text/plain", bytes: [65] }
+    provide { UploadReply(r#"{"id":""}"#), Native("openai", "synthetic") } {
+        let raw = upload_file(endpoint, "a.txt", media)?
+        let result = std.json.Value.parse(raw)?
+        let reference = result.get("providerReference") ?? .Null
+        assert reference.get_view("openai").is_some() && json_text(reference, "openai") == ""
+    }
+    let missingEndpoint = Endpoint { provider: "openai", model: "files" }
+    let missingMedia = Media { media_type: "text/plain", bytes: [65] }
+    provide { UploadReply(r#"{"bytes":1}"#), Native("openai", "synthetic") } {
+        assert (try upload_file(missingEndpoint, "a.txt", missingMedia)).err() == .Some(Error.InvalidResponse)
+    }
+}
+
+test "Anthropic skill uploads fetch empty versions and parse timestamps" {
+    let skill = Endpoint { provider: "anthropic", model: "skills" }
+    let files: Vec<SkillFile> = [SkillFile { path: "SKILL.md", bytes: [65] }]
+    provide { SkillTape, Native("anthropic", "synthetic") } {
+        let raw = upload_skill(skill, "Family", files)?
+        let result = std.json.Value.parse(raw)?
+        assert json_text(result, "displayTitle") == "Title"
+        assert json_text(result, "name") == "versioned"
+        assert json_text(result, "latestVersion") == ""
+        let metadata = result.get("providerMetadata") ?? .Null
+        let anthropic = metadata.get("anthropic") ?? .Null
+        assert json_text(anthropic, "source") == "custom"
+        assert json_text(anthropic, "createdAt") == "2024-01-02T03:04:05Z"
+    }
+    let fileEndpoint = Endpoint { provider: "anthropic", model: "files" }
+    let media = Media { media_type: "text/plain", bytes: [65] }
+    provide { UploadReply(r#"{"id":"file-1","created_at":"2024-01-02T03:04:05+02:00","expires_at":"not-a-date","downloadable":true}"#), Native("anthropic", "synthetic") } {
+        let raw = upload_file(fileEndpoint, "note.txt", media)?
+        let result = std.json.Value.parse(raw)?
+        assert json_text(result, "createdAt") == "2024-01-02T01:04:05.000Z"
+        assert (result.get("expiresAt") ?? .Bool(false)).is_null()
+        let metadata = result.get("providerMetadata") ?? .Null
+        let anthropic = metadata.get("anthropic") ?? .Null
+        assert json_flag(metadata, "openai") == false
+        assert (anthropic.get("downloadable") ?? .Null).as_bool() == .Some(true)
+    }
+}
