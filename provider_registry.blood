@@ -1,0 +1,105 @@
+namespace genai
+
+/// Error details use the field names exposed by the SDK. No stack or credentials
+/// are added to the serialized form.
+pub struct SDKError {
+    pub name: str,
+    pub message: str,
+    pub details: std.json.Value = .Null,
+}
+
+pub fn SDKError.json(error: SDKError) -> std.json.Value {
+    let result = with_field(error.details, "name", .Str(error.name.clone()))
+    with_field(result, "message", .Str(error.message.clone()))
+}
+
+@derive(Copy, Eq)
+pub enum ModelFamily {
+    Language, Embedding, Image, Transcription, Speech, Reranking, Video, Decision, Extraction, Files, Skills,
+}
+
+pub fn ModelFamily.method(family: ModelFamily) -> str {
+    match family {
+        .Language => "languageModel",
+        .Embedding => "embeddingModel",
+        .Image => "imageModel",
+        .Transcription => "transcriptionModel",
+        .Speech => "speechModel",
+        .Reranking => "rerankingModel",
+        .Video => "videoModel",
+        .Decision => "decisionModel",
+        .Extraction => "extractionModel",
+        .Files => "files",
+        .Skills => "skills",
+    }
+}
+
+pub struct ModelAlias {
+    pub family: ModelFamily,
+    pub id: str,
+    pub endpoint: Endpoint,
+}
+
+/// Explicit aliases take precedence over a family-wide fallback. A provider
+/// with no fallback families accepts only models registered by name.
+pub struct ProviderEntry {
+    pub provider: str,
+    pub fallback: Vec<ModelFamily> = [],
+    pub aliases: Vec<ModelAlias> = [],
+}
+
+pub struct ProviderRegistry {
+    pub separator: str = ":",
+    priv providers: Map<str, ProviderEntry>,
+}
+
+pub fn ProviderRegistry.new() -> ProviderRegistry {
+    ProviderRegistry { providers: Map.new() }
+}
+
+pub fn ProviderRegistry.register(mut registry: ProviderRegistry, name: str, move provider: ProviderEntry) {
+    registry.providers.insert(name.clone(), move provider)
+}
+
+priv fn lookup_error(id: str, method: str, message: str) -> SDKError {
+    let details = std.json.object()
+    details.push("modelId", .Str(id.clone()))
+    details.push("modelType", .Str(method.clone()))
+    SDKError { name: "AI_NoSuchModelError", message: message.clone(), details: details.finish() }
+}
+
+pub fn ProviderRegistry.resolve(registry: ProviderRegistry, family: ModelFamily, id: str) -> Endpoint fails { SDKError } {
+    let upload = family == .Files || family == .Skills
+    let method = if upload { "languageModel" } else { family.method() }
+    let provider = id.clone()
+    let model = ""
+    if !upload {
+        let separator = registry.separator
+        let .Some(index) = (try id.find(separator)).ok() else {
+            fail lookup_error(id, method, "Invalid $method id for registry: $id (must be in the format \"providerId${separator}modelId\")")
+        }
+        provider = id[0..index].clone()
+        model = id[index + separator.len()..id.len()].clone()
+    }
+    let .Some(entry) = registry.providers.get_view(provider) else {
+        let names: Vec<str> = []
+        for name in registry.providers.keys_view() { names.push(name.clone()) }
+        let error = lookup_error(provider, method, "No such provider: $provider (available providers: ${std.text.join(names, ",")})")
+        error.name = "AI_NoSuchProviderError"
+        error.details = with_field(error.details, "providerId", .Str(provider.clone()))
+        let available = names.map { name => std.json.Value.Str(name.clone()) }
+        error.details = with_field(error.details, "availableProviders", .List(available.items))
+        fail error
+    }
+    for alias in entry.aliases {
+        if alias.family == family && alias.id == model { return alias.endpoint.clone() }
+    }
+    if entry.fallback.contains(family) {
+        return Endpoint { provider: entry.provider.clone(), model: if upload { family.method() } else { model.clone() } }
+    }
+    if upload {
+        let feature = if family == .Files { "file uploads" } else { "skills" }
+        fail SDKError { name: "Error", message: "The provider \"$id\" does not support $feature. Make sure it exposes a ${family.method()}() method." }
+    }
+    fail lookup_error(id, method, "No such $method: $id")
+}
