@@ -70,6 +70,125 @@ test "Anthropic buffered citations map sources and raw metadata" {
     assert raw_out.get_view("file_id").is_none()
 }
 
+priv fn anthropic_sse(frame: str) -> str { "data: $frame\n\n" }
+
+priv layer AnthropicSourcesChecked(move expected: Vec<str>, move seen: std.sync.Atomic<u64>,
+    move text_ends: std.sync.Atomic<u64>): Observer {
+    fn model_parts() -> bool { true }
+    fn on_event(_event: Event) {}
+    fn on_source(source: std.json.Value) {
+        let index = seen.fetch_add(1, .AcqRel)
+        assert index < expected.len()
+        let label = json_text(source, "url")
+        if label.is_empty() { label = json_text(source, "title") }
+        assert label == expected[index]
+    }
+    fn on_model_part(part: std.json.Value) {
+        if json_text(part, "type") != "text-end" { return }
+        let _ = text_ends.fetch_add(1, .AcqRel)
+        let id = json_text(part, "id")
+        let citations = part.get("citations") ?? .Null
+        let meta = (part.get("providerMetadata") ?? .Null).get("anthropic") ?? .Null
+        let raw = meta.get("citations") ?? .Null
+        if id == "1" {
+            assert citations.len() == 2 && raw.len() == 2
+            assert (raw.at(0) ?? .Null).get_view("extra").is_none()
+        } else if id == "2" {
+            assert citations.len() == 2 && raw.len() == 2
+        } else { assert false }
+    }
+    fn on_model_finish(_generation: Generation, _started_step: bool) {
+        assert seen.load(.Acquire) == expected.len()
+        assert text_ends.load(.Acquire) == 2
+    }
+}
+
+test "Anthropic streamed citations emit sources and text-end metadata in SDK order" {
+    let source = std.json.Value.parse(r#"{"prompt":[{"role":"user","content":[
+      {"type":"file","filename":"a.txt","mediaType":"text/plain","data":{"type":"text","text":"Alpha"},"providerOptions":{"anthropic":{"citations":{"enabled":true}}}},
+      {"type":"file","filename":"b.pdf","mediaType":"application/pdf","data":{"type":"data","data":"AAE="},"providerOptions":{"anthropic":{"citations":{"enabled":true}}}},
+      {"type":"text","text":"Ask"}
+    ]}]}"#)?
+    let chunks: Vec<str> = [
+        anthropic_sse(r#"{"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}}"#),
+        anthropic_sse(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#),
+        anthropic_sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#),
+        anthropic_sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#),
+        anthropic_sse(r#"{"type":"content_block_stop","index":0}"#),
+        anthropic_sse(r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#),
+        anthropic_sse(r#"{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"page_location","cited_text":"p","document_index":1,"document_title":null,"start_page_number":1,"end_page_number":2,"file_id":"f1","extra":1}}}"#),
+        anthropic_sse(r#"{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","cited_text":"w","url":"https://example.test/w","title":null,"encrypted_index":"enc","extra":"drop"}}}"#),
+        anthropic_sse(r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ok"}}"#),
+        anthropic_sse(r#"{"type":"content_block_stop","index":1}"#),
+        anthropic_sse(r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#),
+        anthropic_sse(r#"{"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{"type":"char_location","cited_text":"c","document_index":0,"document_title":null,"start_char_index":1,"end_char_index":2,"file_id":null}}}"#),
+        anthropic_sse(r#"{"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{"type":"content_block_location","cited_text":"b","document_index":0,"document_title":"Block","start_block_index":1,"end_block_index":2,"file_id":"fb"}}}"#),
+        anthropic_sse(r#"{"type":"content_block_stop","index":2}"#),
+        anthropic_sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}"#),
+        anthropic_sse(r#"{"type":"message_stop"}"#),
+    ]
+    let expected: Vec<str> = ["b.pdf", "a.txt", "https://example.test/w"]
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" }
+    let prepared = prepare_prompt(model, source, Options.sdk())?
+    provide { AnthropicSourcesChecked(expected, std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)),
+        MockStream(move chunks) } {
+        let step = stream_text(model, prepared.messages, prepared.options)?
+        assert step.text == "ok" && step.text_block_ends == [2] && step.sources.len() == 3
+        let texts: Vec<ResponseText> = []
+        for item in move step.response_text.clone() {
+            if item.reasoning_provider.is_none() { texts.push(item) }
+        }
+        assert texts.len() == 2
+        assert texts[0].text == "ok" && texts[0].citations.len() == 2
+        let first_raw = (texts[0].provider_metadata.get("anthropic") ?? .Null).get("citations") ?? .Null
+        assert first_raw.len() == 2 && (first_raw.at(0) ?? .Null).get_view("extra").is_none()
+        assert texts[1].text.is_empty() && texts[1].citations.len() == 2
+        assert json_text(texts[1].citations[0].get("source") ?? .Null, "title") == "a.txt"
+        assert json_text(texts[1].citations[1].get("source") ?? .Null, "id") == "fb"
+    }
+}
+
+test "Anthropic truncated and failed streams do not emit held web sources before message_stop" {
+    let source = std.json.Value.parse(r#"{"prompt":[{"role":"user","content":[
+      {"type":"file","filename":"a.txt","mediaType":"text/plain","data":{"type":"text","text":"Alpha"},"providerOptions":{"anthropic":{"citations":{"enabled":true}}}},
+      {"type":"text","text":"Ask"}
+    ]}]}"#)?
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" }
+    let prepared = prepare_prompt(model, source, Options.sdk())?
+    let frames: Vec<str> = [
+        r#"{"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"page_location","cited_text":"p","document_index":0,"document_title":null,"start_page_number":1,"end_page_number":2,"file_id":"f1"}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","cited_text":"w","url":"https://example.test/w","title":null,"encrypted_index":"enc"}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+    ]
+    let truncated: Vec<str> = []
+    for frame in frames.clone() { truncated.push(anthropic_sse(frame)) }
+    provide { Silent, MockStream(move truncated) } {
+        let step = stream_text(model, prepared.messages, prepared.options)?
+        assert step.interrupted && step.text == "ok" && step.sources.len() == 1
+        assert json_text(step.sources[0], "title") == "a.txt"
+        let texts: Vec<ResponseText> = []
+        for item in move step.response_text.clone() {
+            if item.reasoning_provider.is_none() { texts.push(item) }
+        }
+        assert texts.len() == 1 && texts[0].citations.len() == 2
+    }
+    let failed: Vec<str> = []
+    for frame in frames { failed.push(anthropic_sse(frame)) }
+    failed.push(anthropic_sse(r#"{"type":"error","error":{"type":"overloaded_error","message":"Busy"}}"#))
+    provide { Silent, MockStream(move failed) } {
+        let step = stream_text(model, prepared.messages, prepared.options)?
+        assert step.stream_error.is_some() && step.text == "ok" && step.sources.len() == 1
+        let texts: Vec<ResponseText> = []
+        for item in move step.response_text.clone() {
+            if item.reasoning_provider.is_none() { texts.push(item) }
+        }
+        assert texts.len() == 1 && texts[0].citations.len() == 2
+    }
+}
+
 test "Anthropic buffered citations keep empty text, thinking and block order" {
     let documents: Vec<AnthropicDocument> = [
         AnthropicDocument { title: "a.txt", filename: .Some("a.txt"), media_type: "text/plain" },

@@ -243,7 +243,12 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         }
     } else if kind == "content_block_start" {
         let block = root.field("content_block")?
+        let block_value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
         let block_type = block.str_or("type", "")?
+        if stream.sdk && block_type == "web_search_tool_result" {
+            let results = block_value.get("content") ?? .Null
+            if results.is_array() && results.len() > 0 { stream.has_web_search_sources = true }
+        }
         if stream.sdk && (block_type == "thinking" || block_type == "redacted_thinking") {
             let index = root.field("index")?.as_u64()?
             stream.anthropic_thinking = .Some(index)
@@ -275,7 +280,15 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.held_text.push(block.str_or("text", "")?)
                 return ""
             }
-            restart_provider_text(mut stream)
+            if stream.sdk {
+                stream.end_annotations = stream.annotations.clone()
+                restart_provider_text(mut stream)
+                stream.annotations = []
+                stream.end_annotations = []
+                stream.anthropic_text = root.opt_u64("index")?
+            } else {
+                restart_provider_text(mut stream)
+            }
             stream.boundary = .Start
             if stream.parts {
                 let index = root.field("index")?.as_u64()?
@@ -293,6 +306,10 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         }
         if stream.output_index.is_some() && stream.output_index == root.opt_u64("index")? {
             stream.output_index = .None
+        }
+        if stream.sdk && stream.anthropic_text == root.opt_u64("index")? {
+            stream.end_annotations = stream.annotations.clone()
+            stream.anthropic_text = .None
         }
         stream.boundary = .End
         if stream.sdk && !stream.pending.is_empty() {
@@ -322,6 +339,17 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             if stream.output_tool.is_none() { return delta.field("text")?.as_str()? }
             stream.held_text.push(delta.field("text")?.as_str()?)
         }
+        if stream.sdk && delta.field("type")?.as_str()? == "citations_delta" {
+            let citation = std.json.Value.parse(std.text.from_utf8_lossy(delta.field("citation")?.raw()?))?
+            let raw = anthropic_raw_citation(citation)
+            let index = root.field("index")?.as_u64()?
+            if stream.anthropic_text == .Some(index) { stream.annotations.push(raw.clone()) }
+            if json_text(raw, "type") == "web_search_result_location" {
+                stream.fallback_sources.push(raw)
+            } else if anthropic_citation_source(raw, stream.anthropic_documents) is .Some(source) {
+                stream.result.sources.push(source)
+            }
+        }
     } else if kind == "message_delta" {
         stream.result.finish_reason = root.field("delta")?.opt_str("stop_reason")?
         if root.opt_field("usage")? is .Some(usage) {
@@ -333,6 +361,16 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             }
         }
     } else if kind == "message_stop" {
+        if stream.sdk && !stream.fallback_sources.is_empty() {
+            let held = std.mem.take(mut stream.fallback_sources)
+            if !stream.has_web_search_sources {
+                for citation in move held {
+                    if anthropic_citation_source(citation, stream.anthropic_documents) is .Some(source) {
+                        stream.result.sources.push(source)
+                    }
+                }
+            }
+        }
         stream.done = true
         // A recoverable parse error can precede a valid usage and stop frame.
         if stream.sdk { generation_metadata(mut stream.result,.Anthropic,"") }

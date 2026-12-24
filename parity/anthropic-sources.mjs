@@ -77,11 +77,47 @@ function reply(blocks,cites=[],options={}){
   return {...response,body:JSON.stringify(body)};
 }
 
+function streamFrames(body,order='before',usage={}){
+  const frames=[{type:'message_start',message:{id:body.id,type:'message',role:'assistant',content:[],
+    model:body.model,stop_reason:null,stop_sequence:null,
+    usage:{input_tokens:body.usage?.input_tokens??3,output_tokens:1,...usage}}}];
+  for(const [index,part] of body.content.entries()){
+    if(part.type==='text'){
+      frames.push({type:'content_block_start',index,content_block:{type:'text',text:''}});
+      const citations=(part.citations??[]).map(citation=>({type:'content_block_delta',index,
+        delta:{type:'citations_delta',citation}}));
+      const text=part.text?[{type:'content_block_delta',index,delta:{type:'text_delta',text:part.text}}]:[];
+      frames.push(...(order==='before'?[...citations,...text]:[...text,...citations]));
+      frames.push({type:'content_block_stop',index});
+    } else if(part.type==='thinking'){
+      frames.push({type:'content_block_start',index,content_block:{type:'thinking',thinking:''}});
+      if(part.thinking)frames.push({type:'content_block_delta',index,delta:{type:'thinking_delta',thinking:part.thinking}});
+      if(part.signature)frames.push({type:'content_block_delta',index,delta:{type:'signature_delta',signature:part.signature}});
+      frames.push({type:'content_block_stop',index});
+    } else if(part.type==='tool_use'){
+      frames.push({type:'content_block_start',index,content_block:{type:'tool_use',id:part.id,name:part.name,input:{}}});
+      frames.push({type:'content_block_delta',index,delta:{type:'input_json_delta',partial_json:JSON.stringify(part.input)}});
+      frames.push({type:'content_block_stop',index});
+    }
+  }
+  frames.push({type:'message_delta',delta:{stop_reason:body.stop_reason,stop_sequence:null},
+    usage:{output_tokens:body.usage?.output_tokens??1}},{type:'message_stop'});
+  return frames;
+}
+
+function streamsFor(response){
+  const body=JSON.parse(response.body);
+  const hasCitations=body.content.some(part=>Array.isArray(part.citations)&&part.citations.length>0);
+  const orders=hasCitations?['before','after']:['before'];
+  const streams=orders.map(order=>events(streamFrames(body,order)));
+  return streams.filter((stream,index)=>streams.findIndex(other=>other.body===stream.body)===index);
+}
+
 function bufferedRows(){
   const documents=[textDoc('a.txt','Alpha'),pdfDoc('b.pdf')];
   const prompt=promptWith(documents);
   const rows=[];
-  const add=(replyBody,extra={})=>rows.push({buffered:replyBody,streams:[],...extra});
+  const add=(replyBody,extra={})=>rows.push({buffered:replyBody,streams:streamsFor(replyBody),...extra});
   add(reply(['ok'],[[web]]),{prompt});
   add(reply(['ok'],[[webTitle]]),{prompt});
   add(reply(['ok'],[[search]]),{prompt});
@@ -120,8 +156,29 @@ function bufferedRows(){
   return rows;
 }
 
-async function check(compare,provider,rows){
-  const full=[];
+function interruptedRows(){
+  const documents=[textDoc('a.txt','Alpha'),pdfDoc('b.pdf')];
+  const prompt=promptWith(documents);
+  const citations=[web,page,char,content,search,pageOut,contentOut];
+  const response=reply(['ok'],[[...citations]]);
+  const body=JSON.parse(response.body);
+  const frames=streamFrames(body,'before');
+  const start=frames.findIndex(frame=>frame.type==='content_block_start');
+  const stop=frames.findIndex(frame=>frame.type==='content_block_stop');
+  const citationsEnd=stop-2; // last citation_delta before text_delta
+  const error={type:'error',error:{type:'overloaded_error',message:'Busy'}};
+  const streams=[
+    frames.slice(0,stop),
+    frames.slice(0,stop+1),
+    frames.slice(0,citationsEnd+1).concat([error]),
+    frames.slice(0,stop).concat([error]),
+    frames.slice(0,stop+1).concat([error]),
+  ].map(frames=>events(frames));
+  return [{buffered:response,streams,prompt}];
+}
+
+async function check(compare,provider,rows,second){
+  const full=[],ui=[];
   const base={provider,id:ids[provider],inspectSources:true,inspectCitations:true};
   for(const {buffered:replyBody,streams,prompt} of rows){
     const extra=prompt?{prompt}:{};
@@ -129,10 +186,22 @@ async function check(compare,provider,rows){
       full.push({...base,...extra,buffered:true,include:{responseBody},first:{attempts:[replyBody]},
         second:{attempts:[buffered(provider,['ok'])]}});
     }
+    for(const stream of streams)for(const retry of [false,true]){
+      // A replayable stream discards an in-band failure and starts again.
+      const failed=stream.body.includes('"type":"error"');
+      const attempts=retry&&failed?[stream,second]:[stream];
+      const item={...base,...extra,first:{attempts},second:{attempts:[second]}};
+      for(const rawChunks of [false,true])full.push({...item,retry,include:{rawChunks}});
+      for(const sendSources of [false,true])ui.push({...item,noReplay:!retry,sendSources});
+    }
   }
   for(let i=0;i<full.length;i+=40)await compare('agent-parts',full.slice(i,i+40),capture,t=>project(normalize(t)));
+  for(let i=0;i<ui.length;i+=40)await compare('replay-agent',ui.slice(i,i+40),run,t=>projectUI(normalize(t)));
 }
 
 export async function testAnthropicSources(compare){
-  await check(compare,'anthropic',bufferedRows());
+  const ok={id:'msg',model:ids.anthropic,usage:{input_tokens:3,output_tokens:1},stop_reason:'end_turn',
+    content:[{type:'text',text:'ok'}]};
+  await check(compare,'anthropic',bufferedRows(),events(streamFrames(ok)));
+  await check(compare,'anthropic',interruptedRows(),events(streamFrames(ok)));
 }

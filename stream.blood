@@ -104,6 +104,8 @@ pub struct Stream {
     priv fallback_sources: Vec<std.json.Value> = [],
     priv has_web_search_sources: bool = false,
     priv has_file_search_results: bool = false,
+    priv anthropic_documents: Vec<AnthropicDocument> = [],
+    priv anthropic_text: Option<u64> = .None,
     priv google: GoogleStream = GoogleStream {},
     priv ready: Vec<DeferredPart> = [],
     priv anthropic_thinking: Option<u64> = .None,
@@ -213,6 +215,9 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let stream = new_stream(format)
         stream.retain_text = collect
         stream.sdk = request.capture_headers
+        if stream.sdk && format == .Anthropic {
+            stream.anthropic_documents = anthropic_citation_documents(messages)
+        }
         if stream.sdk {
             stream.event_schema = stream_schema(model.provider)?
             if !stream.event_schema.is_null() { stream.event_provider = .Some(model.provider.clone()) }
@@ -842,10 +847,15 @@ priv fn Stream.remember_text(mut stream: Stream) {
     if stream.sdk && stream.format == .Anthropic && stream.retain_text && stream.pipeline.stages.is_empty() {
         let size = stream.result.text.len()
         let ends = stream.result.text_block_ends.len()
-        if size > 0 && (ends == 0 || stream.result.text_block_ends[ends-1] < size) {
-            stream.result.text_block_ends.push(size)
+        let fresh = size > 0 && (ends == 0 || stream.result.text_block_ends[ends-1] < size)
+        if fresh || !stream.end_annotations.is_empty() {
+            if fresh { stream.result.text_block_ends.push(size) }
+            let start = stream.text_offset
+            let text: str = if size > start { stream.result.text[start..size].clone() } else { "" }
             stream.result.response_text.push(ResponseText { after_calls: stream.closed_inputs,
-                text: stream.result.text[stream.text_offset..size].clone() })
+                provider_metadata: anthropic_text_metadata(stream.end_annotations),
+                citations: anthropic_mapped_citations(stream.end_annotations, stream.anthropic_documents),
+                text })
         }
     }
 }
@@ -953,6 +963,14 @@ priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
     let edge = v4_boundary(kind, stream.text_id)
     if stream.format == .Gemini && kind == "text-start" && !stream.google.delta_metadata.is_null() {
         return with_field(edge, "providerMetadata", stream.google.delta_metadata)
+    }
+    if stream.format == .Anthropic {
+        if kind == "text-end" && !stream.end_annotations.is_empty() {
+            let citations = anthropic_mapped_citations(stream.end_annotations, stream.anthropic_documents)
+            let part = with_field(edge, "citations", .List(citations.items))
+            return with_field(part, "providerMetadata", anthropic_text_metadata(stream.end_annotations))
+        }
+        return edge
     }
     if stream.format != .Responses { return edge }
     let metadata = with_field(.Null, "itemId", .Str(stream.provider_id.clone()))
