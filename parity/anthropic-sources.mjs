@@ -14,6 +14,13 @@ function normalize(trace){
       source.id=ids.get(source.id);
     }
   }
+  const hasSources=trace.some(([kind])=>kind==='sources');
+  if(!hasSources){
+    for(const [kind,event] of trace){
+      if(kind==='part'&&event?.type==='source'&&event.id&&!ids.has(event.id))ids.set(event.id,'citation-'+ids.size);
+      if(kind==='ui'&&event?.type?.startsWith('source-')&&event.sourceId&&!ids.has(event.sourceId))ids.set(event.sourceId,'citation-'+ids.size);
+    }
+  }
   const retried=trace.findLastIndex(([kind])=>kind==='wait');
   let discarded=0;
   for(const [index,[kind,event]] of trace.entries()){
@@ -174,6 +181,7 @@ function interruptedRows(){
   const citationsEnd=stop-2; // last citation_delta before text_delta
   const error={type:'error',error:{type:'overloaded_error',message:'Busy'}};
   const streams=[
+    frames.slice(0,citationsEnd+1),
     frames.slice(0,stop),
     frames.slice(0,stop+1),
     frames.slice(0,citationsEnd+1).concat([error]),
