@@ -222,6 +222,7 @@ const exampleTools = {tools:[{type:'function',name:'a',description:'demo',
   inputExamples:[{input:{value:1}},{input:{value:2}}]},
   {type:'provider',name:'b'},{type:'function',name:'c',inputExamples:[]}]};
 await (await import('./tool-wire.mjs')).testExamples(compareAsync,exampleTools);
+await (await import('./text-middleware.mjs')).testSimulation(compareAsync);
 const buffered = {content:[{type:'reasoning',text:'r'},{type:'text',text:'result'},
   {type:'text',text:''},call],response:{id:'demo'},warnings:[],finishReason:{unified:'stop'},usage:{}};
 await compareAsync('simulate',[buffered,{...buffered,content:[{type:'text',text:'',citations:[{id:'one'}]}]}],
