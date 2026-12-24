@@ -117,7 +117,11 @@ function bufferedRows(){
   const documents=[textDoc('a.txt','Alpha'),pdfDoc('b.pdf')];
   const prompt=promptWith(documents);
   const rows=[];
-  const add=(replyBody,extra={})=>rows.push({buffered:replyBody,streams:streamsFor(replyBody),...extra});
+  const add=(replyBody,extra={},secondReply)=>{
+    const resolvedSecond=secondReply??buffered('anthropic',['ok']);
+    rows.push({buffered:replyBody,streams:streamsFor(replyBody),secondBuffered:resolvedSecond,
+      secondStream:events(streamFrames(JSON.parse(resolvedSecond.body),'before')),...extra});
+  };
   add(reply(['ok'],[[web]]),{prompt});
   add(reply(['ok'],[[webTitle]]),{prompt});
   add(reply(['ok'],[[search]]),{prompt});
@@ -141,6 +145,8 @@ function bufferedRows(){
   add(reply([''],[]),{prompt});
   add(reply(['ok'],[null]),{prompt});
   add(reply(['ok'],[[page]],{prepend:[{type:'thinking',thinking:'hmm',signature:'sig'}]}),{prompt});
+  // The cited text and tool call return to the next request; documents stay available.
+  add(reply(['cited',{id:'a'}],[[page,web]]),{prompt},reply(['after'],[[pageTitle,charNamed,pageOut]]));
   // Disabled documents are excluded from citationDocuments; indices shift.
   const mixed=promptWith([textDoc('off.txt','Off',{citations:false}),textDoc('on.txt','On')]);
   add(reply(['ok'],[[pageTitle,charNamed,pageOut]]),{prompt:mixed});
@@ -177,14 +183,16 @@ function interruptedRows(){
   return [{buffered:response,streams,prompt}];
 }
 
-async function check(compare,provider,rows,second){
+async function check(compare,provider,rows,defaultSecond){
   const full=[],ui=[];
   const base={provider,id:ids[provider],inspectSources:true,inspectCitations:true};
-  for(const {buffered:replyBody,streams,prompt} of rows){
+  for(const {buffered:replyBody,streams,prompt,secondBuffered,secondStream} of rows){
     const extra=prompt?{prompt}:{};
+    const secondBody=secondBuffered??buffered(provider,['ok']);
+    const second=secondStream??defaultSecond;
     for(const responseBody of [true,false]){
       full.push({...base,...extra,buffered:true,include:{responseBody},first:{attempts:[replyBody]},
-        second:{attempts:[buffered(provider,['ok'])]}});
+        second:{attempts:[secondBody]}});
     }
     for(const stream of streams)for(const retry of [false,true]){
       // A replayable stream discards an in-band failure and starts again.
