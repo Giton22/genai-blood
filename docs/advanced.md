@@ -120,9 +120,11 @@ options.reasoning = .Some("high")
 options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"serviceTier":"standard_only"}}"#)?
 ```
 
-OpenAI Chat reads the `openai` key. Blood applies the SDK's rules for the chosen model. It checks option values before sending, picks the thinking mode or effort and the token limit, and adds Claude's beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
+OpenAI Chat and Responses read the `openai` key. Blood applies the SDK's rules for the chosen model. It checks option values before sending, picks the thinking mode or effort and the token limit, and adds Claude's beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
 
 For Claude, set `includePings` to `true` to receive `ping` parts from streams through `Observer.on_model_part`. UI streams leave them out, as the SDK does.
+
+With a Responses `conversation`, keep passing the full history. Blood leaves out replies the conversation already holds, using the item IDs stored in each message. With `previousResponseId`, send only the turns after that response.
 
 ### Anthropic streaming tools
 

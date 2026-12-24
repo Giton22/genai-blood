@@ -1,36 +1,50 @@
 namespace genai
 
-/// Returns warnings about history that the request cannot carry.
-priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options) -> Vec<std.json.Value> fails { Error } {
+priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options, mut state: ToolEncoding) fails { Error } {
     w.field_str("model", model.id)
-    if options.max_tokens > 0 { w.field_u64("max_output_tokens", options.max_tokens) }
-    write_sampling(mut w, model, options)
-    if options.provider_options is .OpenAI(store) {
-        w.field_bool("store", store)
-        if !store && openai_reasoning(model) {
-            let include: Vec<str> = ["reasoning.encrypted_content"]
-            w.field("include", include)
+    let reasons = openai_reasoning(model)
+    let history = ResponseHistory { stored: !(options.provider_options is .OpenAI(false)) }
+    let compacts = false
+    if state.openai is .Some(call) {
+        reasons = call.reasons
+        history = call.history
+        compacts = call.compacts
+        write_fields(mut w, call.body)
+        w.key("input")
+        w.begin_array()
+        if call.effort_update is .Some(effort) {
+            let update = with_field(.Null, "type", .Str("configuration_update"))
+            w.value(with_field(update, "reasoning", with_field(.Null, "effort", .Str(effort.clone()))))
         }
+        write_system_mode(mut w, options, call.system_mode, mut state)
+    } else {
+        if options.max_tokens > 0 { w.field_u64("max_output_tokens", options.max_tokens) }
+        write_sampling(mut w, model, options)
+        if options.provider_options is .OpenAI(store) {
+            w.field_bool("store", store)
+            if !store && reasons {
+                let include: Vec<str> = ["reasoning.encrypted_content"]
+                w.field("include", include)
+            }
+        }
+        w.key("input")
+        w.begin_array()
+        write_system_messages(mut w,options,reasons)
     }
-    w.key("input")
-    w.begin_array()
-    write_system_messages(mut w,options,openai_reasoning(model))
-    let state = ToolEncoding {}
     for tool in options.tools {
         let settings = tool.provider_options.get("openai") ?? .Null
         if (settings.get("outputSchema") ?? .Null).is_object() { state.output_schemas.push(tool.name.clone()) }
     }
-    let stored = !(options.provider_options is .OpenAI(false))
     let seen: Set<str> = Set.new()
     for message in messages {
         if !message.provider_approvals.is_empty() || !message.results.is_empty() {
-            write_response_decisions(mut w,message,stored,mut seen,mut state)?
+            write_response_decisions(mut w,message,history,mut seen,mut state)?
             continue
         }
         if !message.response_text.is_empty() || !message.provider_results.is_empty() ||
             responses_has_provider_call(message.calls) {
             if message.role == .Assistant && message.parts.is_empty() && message.results.is_empty() &&
-                write_response_items(mut w, message, stored, openai_reasoning(model), mut state)? { continue }
+                write_response_items(mut w, message, history, reasons, mut state)? { continue }
         }
         if !message.calls.is_empty() {
             write_exchange(mut w, .Responses, message, mut state)?
@@ -41,8 +55,8 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
         write_content(mut w, .Responses, message)
         w.end_object()
     }
+    if compacts { w.value(with_field(.Null, "type", .Str("compaction_trigger"))) }
     w.end_array()
-    state.warnings
 }
 
 priv fn responses_metadata(mut result: Generation, root: std.json.Cursor, read_identity: bool = true) fails { std.json.Bad } {
@@ -256,15 +270,10 @@ priv fn responses_has_provider_call(calls: Vec<ToolCall>) -> bool {
     for call in calls { if call.provider_executed { return true } }
     false
 }
-priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderResult, stored: bool, call: Option<ToolCall>, mut state: ToolEncoding) {
-    if !stored {
-        if result.name == "code_interpreter" {
-            if call is .Some(match_call) {
-                if responses_code_wire_result(result, match_call) is .Some(item) { w.value(item) }
-            }
-            return
-        }
-        if result.name == "programmatic_tool_calling" { w.value(responses_program_output(result)) }
+priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderResult, history: ResponseHistory, sent: Set<str>, mut state: ToolEncoding) {
+    if history.conversation || sent.contains(result.id) { return }
+    if !history.stored {
+        if result.name == "programmatic_tool_calling" { if !result.is_error { w.value(responses_program_output(result)) } }
         else if responses_web_wire_result(result) is .Some(item) { w.value(item) }
         else {
             state.warnings.push(compatible_block("other", "message",
@@ -279,51 +288,62 @@ priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderRes
     w.end_object()
 }
 
-priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, stored: bool) fails { Error } {
+// Without storage a code call and its result are one item at the call's position.
+priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, message: Message, history: ResponseHistory, mut sent: Set<str>) fails { Error } {
+    if history.conversation && !json_text(call.provider_metadata.get("openai") ?? .Null, "itemId").is_empty() { return }
     if call.provider_executed {
-        if responses_hosted_call(call, stored) is .Some(item) { w.value(item) }
+        if !history.stored && call.name == "code_interpreter" {
+            if history.conversation { return }
+            let .Some(result) = message_provider_result(message, call.id) else { return }
+            if responses_code_wire_result(result, call) is .Some(item) {
+                w.value(item)
+                let _ = sent.insert(call.id.clone())
+            }
+            return
+        }
+        if responses_hosted_call(call, history.stored) is .Some(item) { w.value(item) }
         return
     }
     write_response_function(mut w, call)?
 }
 
-priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool, reasoning_model: bool, mut state: ToolEncoding) -> bool fails { Error } {
+priv fn write_response_items(mut w: std.json.Writer, message: Message, history: ResponseHistory, reasoning_model: bool, mut state: ToolEncoding) -> bool fails { Error } {
+    let stored = history.stored
     if !current_response_items(message) { return false }
     let groups = response_summaries(message, stored)
     let can_reference = !reasoning_model
     let used: Set<str> = Set.new()
+    let sent: Set<str> = Set.new()
     let count: u64 = 0
     let cursor: u64 = 0
     for i in 0..(message.calls.len()+1) {
         while count < i {
-            write_response_stored_call(mut w, message.calls[count], stored)?
+            write_response_stored_call(mut w, message.calls[count], message, history, mut sent)?
             count += 1
         }
         for result in message.provider_results {
-            if result.after_calls == i {
-                let matching: Option<ToolCall> = .None
-                for call in message.calls {
-                    if call.id == result.id { matching = .Some(call.clone()) }
-                }
-                write_response_stored_result(mut w, result, stored, matching, mut state)
-            }
+            if result.after_calls == i { write_response_stored_result(mut w, result, history, sent, mut state) }
         }
         while cursor < message.response_text.len() && message.response_text[cursor].after_calls == i {
             let item = message.response_text[cursor]
             cursor += 1
             if item.custom_kind.is_some() {
-                write_response_custom(mut w, item, stored)
+                if !history.conversation || response_item_id(item).is_empty() { write_response_custom(mut w, item, stored) }
                 continue
             }
             if item.provider_item is .Some(entry) {
-                if stored && !entry.block.is_null() { w.value(entry.block) }
+                if entry.call_id.is_some() { write_response_stored_call(mut w, prompt_call(entry.source), message, history, mut sent)? }
+                // A denied call has no block and no result to report.
+                else if !entry.block.is_null() { write_response_stored_result(mut w, prompt_provider_result(entry.source), history, sent, mut state) }
                 continue
             }
             if item.reasoning_provider.is_some() {
-                write_response_summary(mut w, item, stored, mut groups)
                 can_reference = true
+                if (history.conversation || history.chained) && !response_item_id(item).is_empty() { continue }
+                write_response_summary(mut w, item, stored, mut groups)
                 continue
             }
+            if history.conversation && !item.item_id.is_empty() { continue }
             if stored && can_reference && !item.item_id.is_empty() {
                 if !used.insert(item.item_id.clone()) { continue }
                 w.begin_object()
@@ -340,3 +360,5 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: b
     }
     true
 }
+
+priv fn response_item_id(item: ResponseText) -> str { json_text(item.provider_metadata.get("openai") ?? .Null, "itemId") }

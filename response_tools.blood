@@ -1,39 +1,5 @@
 namespace genai
 
-// The pinned OpenAI model catalog disables async tools on its listed
-// pre-GPT-6 models. Unlisted reasoning deployments use the latest defaults.
-priv fn model_number(text: str) -> Option<u64> {
-    let n: Option<u64> = try std.num.parse_u64(text)
-    n
-}
-
-priv fn supports_async_tools(id: str) -> bool {
-    let listed: Vec<str> = [
-        "gpt-5.6", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
-        "gpt-5.5", "gpt-5.4-pro", "gpt-5.4", "gpt-5.4-mini",
-        "gpt-5.4-nano", "gpt-5.3-chat-latest", "gpt-5.2-pro", "gpt-5.2-chat-latest",
-        "gpt-5.2", "gpt-5.1-codex-mini", "gpt-5.1-codex", "gpt-5.1-chat-latest",
-        "gpt-5.1", "gpt-5-pro", "gpt-5", "gpt-5-mini",
-        "gpt-5-nano", "gpt-5-codex", "gpt-5-chat-latest", "gpt-5-2025-08-07",
-        "gpt-5-mini-2025-08-07", "gpt-5-nano-2025-08-07", "gpt-5.1-2025-11-13", "gpt-5.2-2025-12-11",
-        "gpt-5.2-pro-2025-12-11", "gpt-5.4-2026-03-05", "gpt-5.4-mini-2026-03-17", "gpt-5.4-nano-2026-03-17",
-        "gpt-5.4-pro-2026-03-05", "gpt-5.5-2026-04-23", "o1", "o1-2024-12-17",
-        "o3", "o3-2025-04-16", "o3-mini", "o3-mini-2025-01-31",
-        "o4-mini", "o4-mini-2025-04-16", "gpt-5-pro-2025-10-06", "gpt-5.1-codex-max",
-        "gpt-5.2-codex", "gpt-5.3-codex",
-    ]
-    if listed.contains(id) { return false }
-    let parts = id.split("-")
-    if id.starts_with("o") && parts[0].len() > 1 {
-        return model_number(parts[0][1..parts[0].len()]).is_some()
-    }
-    if parts.len() < 2 || parts[0] != "gpt" { return false }
-    let version = parts[1].split(".")
-    if version.len() > 2 || (version.len() == 2 && model_number(version[1]).is_none()) { return false }
-    let major = model_number(version[0]) ?? 0
-    major >= 5 && !(version.len() == 1 && parts.len() > 2 && parts[2].starts_with("chat"))
-}
-
 priv fn tool_warning(mut state: ToolEncoding, kind: str, feature: str, details: str) {
     let warning = std.json.object()
     warning.push("type", .Str(kind.clone()))
@@ -51,7 +17,7 @@ priv fn response_function(tool: Tool, settings: std.json.Value, model: str, mut 
     out.push("strict", .Bool(tool.strict ?? false))
     if settings.get_view("async") is .Some(flag) {
         if !flag.is_bool() { fail .InvalidInput("async") }
-        if flag.as_bool() == .Some(false) || supports_async_tools(model) { out.push("async", flag) }
+        if flag.as_bool() == .Some(false) || openai_model(model).async_tools { out.push("async", flag) }
         else {
             tool_warning(mut state, "unsupported", "async tool calling for \"${tool.name}\"",
                 "Async tool calling is only supported by GPT-6 and later models.")
@@ -85,13 +51,15 @@ priv struct ResponseToolGroup {
 priv fn write_response_tools(mut w: std.json.Writer, options: Options, model: str, mut state: ToolEncoding) fails { Error } {
     let groups: Vec<ResponseToolGroup> = []
     let positions: Map<str,u64> = Map.new()
+    let allowed: std.json.Value = .Null
+    if state.openai is .Some(call) { allowed = call.settings.get("allowedTools") ?? .Null }
     for tool in options.tools {
         let settings = tool.provider_options.get("openai") ?? .Null
         if !tool.provider_options.is_null() && !settings.is_object() { fail .Unsupported("tool provider options") }
         if !optional_bool(settings, "omitFromRequestTools") { fail .InvalidInput("omitFromRequestTools") }
         if json_flag(settings, "omitFromRequestTools") {
             if options.tool_choice is .Named(forced) {
-                if forced == tool.name { fail .Unsupported("forcing omitted tool") }
+                if forced == tool.name && allowed.is_null() { fail .Unsupported("forcing omitted tool") }
             }
             continue
         }
@@ -124,7 +92,8 @@ priv fn write_response_tools(mut w: std.json.Writer, options: Options, model: st
         } else { w.value(group.definitions[0]) }
     }
     w.end_array()
-    if options.tool_choice is .Named(name) {
+    if !allowed.is_null() { w.field("tool_choice", response_allowed_tools(options, allowed, mut state)?) }
+    else if options.tool_choice is .Named(name) {
         w.key("tool_choice")
         w.begin_object()
         match name {

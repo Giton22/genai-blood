@@ -79,3 +79,65 @@ export async function testOpenAIChatOptions(compare){
     logitBias:[{},{50256:-100},{'1.5':1},{abc:1},{1:'x'},[]],maxCompletionTokens:[0,5,1.5,'x'],prediction:[{type:'content',content:'x'},{},'x',[]],
   },[{user:'u',store:true,metadata:{a:'b'},parallelToolCalls:false,textVerbosity:'low',promptCacheKey:'k',safetyIdentifier:'s',serviceTier:'auto'}])]);
 }
+
+export async function testOpenAIResponsesModels(compare){await compareRequests(compare,modelRows('responses'))}
+
+export async function testOpenAIResponsesOptions(compare){
+  const text={type:'json_schema',name:'answer',schema:schema({city:{type:'string',pattern:'(?=a)b'}})};
+  const compaction=[{type:'compaction',compactThreshold:1000}];
+  await compareRequests(compare,[...schemaRows('responses'),...optionRows('responses',{...common,
+    conversation:['c','',1],include:[[],['reasoning.encrypted_content'],['file_search_call.results','message.output_text.logprobs'],
+      ['web_search_call.action.sources'],'x'],includeWebSearchSources:[true,false,1],instructions:['Be kind','',1],maxToolCalls:[0,3,1.5,'x'],
+    metadata:[{a:1},'x',[],1],previousResponseId:['r','',1],reasoningEffort:['low','none','anything','',1],
+    reasoningEffortUpdate:['none','low','minimal','max','x'],reasoningMode:['standard','pro','x'],reasoningContext:['auto','all_turns','x'],
+    promptCacheOptions:[{},{mode:'implicit'},{ttl:'12h',prewarm:true,comparisonResponseId:'r'},{ttl:'1h'},{prewarm:1},{extra:1},'x'],
+    passThroughUnsupportedFiles:[true,false,1],truncation:['auto','disabled','x'],
+    textFormat:[{type:'text'},text,{...text,strict:false,description:'d'},{...text,name:''},{...text,name:'a b'},{...text,name:'n'.repeat(65)},
+      {type:'json_schema',name:'a'},{type:'x'},{...text,extra:1}],
+    contextManagement:[[],compaction,[{type:'x',compactThreshold:1}],[{type:'compaction'}],{}],compactionTrigger:[true,false,1],
+    allowedTools:[{toolNames:['lookup']},{toolNames:['lookup','other'],mode:'required'},{toolNames:['other']},{toolNames:[]},{toolNames:['lookup'],mode:'x'},{}],
+  },[{conversation:'c',previousResponseId:'r'},{store:false,previousResponseId:'r',include:['reasoning.encrypted_content']},
+    {allowedTools:{toolNames:['lookup']}},{user:'u',store:true,metadata:{a:'b'},parallelToolCalls:false,textVerbosity:'low',serviceTier:'auto'}])]);
+  // Rules that depend on several settings.
+  const rows=[];
+  for(const id of ['gpt-5.5','gpt-5.4-2026-03-05','gpt-6-sol','gpt-6-astra','gpt-4.1'])for(const reasoningEffortUpdate of ['none','low','max'])
+    for(const extra of [{},{reasoningMode:'pro'},{contextManagement:[]},{contextManagement:compaction},{truncation:'auto'},{truncation:'disabled'},
+      {reasoningEffort:'none'},{reasoningEffort:'low',logprobs:3},{logprobs:true,include:['file_search_call.results']},{compactionTrigger:true}])
+      rows.push({provider:'responses',id,settings:{temperature:.5,topP:.5},providerOptions:{openai:{reasoningEffortUpdate,...extra}},instructions:'Be brief'});
+  for(const id of ['gpt-5.5','gpt-4.1'])for(const reasoningSummary of [undefined,null,'auto'])for(const reasoning of [undefined,'none','high'])
+    for(const store of [undefined,true,false])rows.push({provider:'responses',id,settings:{reasoning},providerOptions:{openai:{reasoningSummary,store}}});
+  for(const textFormat of [{type:'text'},text])for(const textVerbosity of [undefined,'high'])for(const output of [undefined,city])
+    rows.push({provider:'responses',providerOptions:{openai:{textFormat,textVerbosity}},output});
+  await compareRequests(compare,rows);
+}
+
+/** History already held by a conversation or an earlier response is not sent again. */
+export async function testOpenAIStoredHistory(compare){
+  const mark=itemId=>({providerOptions:{openai:{itemId}}}),user=content=>({role:'user',content}),rows=[];
+  const say={type:'text',text:'Hello'},call={type:'tool-call',toolCallId:'c1',toolName:'lookup',input:{city:'Rome'}};
+  const result={role:'tool',content:[{type:'tool-result',toolCallId:'c1',toolName:'lookup',output:{type:'text',value:'ok'}}]};
+  const think={type:'reasoning',text:'plan',providerOptions:{openai:{itemId:'rs',reasoningEncryptedContent:'e'}}};
+  const loose={type:'reasoning',text:'plan',providerOptions:{openai:{reasoningEncryptedContent:'e'}}};
+  const search=[{type:'tool-call',toolCallId:'ws',toolName:'web_search',input:{},providerExecuted:true,...mark('ws')},
+    {type:'tool-result',toolCallId:'ws',toolName:'web_search',output:{type:'json',value:{action:{type:'search',query:'x'},sources:[]}},...mark('ws')}];
+  const code=[{type:'tool-call',toolCallId:'ci',toolName:'code_interpreter',input:{code:'1',containerId:'k'},providerExecuted:true,...mark('ci')},
+    {type:'tool-result',toolCallId:'ci',toolName:'code_interpreter',output:{type:'json',value:{outputs:[]}},...mark('ci')}];
+  const program=[{type:'tool-call',toolCallId:'p',toolName:'programmatic_tool_calling',input:{code:'1',fingerprint:'f'},providerExecuted:true,...mark('pc')},
+    {type:'tool-result',toolCallId:'p',toolName:'programmatic_tool_calling',output:{type:'json',value:{result:'r',status:'completed'}},...mark('po')}];
+  const files=[{type:'tool-call',toolCallId:'fs',toolName:'file_search',input:{},providerExecuted:true,...mark('fs')},
+    {type:'tool-result',toolCallId:'fs',toolName:'file_search',output:{type:'json',value:{queries:[],results:null}},...mark('fs')}];
+  const denied=[search[0],{...search[1],output:{type:'execution-denied',reason:'no'}}];
+  const compacted={type:'custom',kind:'openai.compaction',providerOptions:{openai:{itemId:'cmp',encryptedContent:'e'}}};
+  const turns=[[say],[{...say,...mark('msg')}],[think,{...say,...mark('msg')}],[loose,say],[call],[{...call,...mark('fc')}],[think,{...call,...mark('fc')}],
+    [{...say,...mark('msg')},{...call,...mark('fc')}],[say,{...call,...mark('fc')}],[...search,{...say,...mark('msg')}],[...code,say],[compacted,say],[think],program,files,denied,
+    [code[0],search[0],code[1],search[1]],[code[0],say],[code[1],say],[{...code[0],input:{}},code[1]]];
+  for(const id of ['gpt-4.1-mini','gpt-5.5'])for(const options of [{},{store:false},{conversation:'c'},{conversation:'c',store:false},{conversation:''},
+    {previousResponseId:'r'},{previousResponseId:'r',store:false},{conversation:'c',previousResponseId:'r'},{forceReasoning:true},{forceReasoning:false}])
+    for(const content of turns)rows.push({provider:'responses',id,tools:true,providerOptions:{openai:options},
+      messages:[user('Hi'),{role:'assistant',content},...(content.some(part=>part.toolName==='lookup')?[result]:[]),user('Again')]});
+  for(const passThroughUnsupportedFiles of [undefined,true,false])for(const mediaType of ['text/csv','application/pdf','image/png'])
+    // The SDK downloads a URL that OpenAI cannot read itself.
+    for(const data of ['YQ==',...(mediaType==='text/csv'?[]:[new URL('https://example.com/a')])])for(const filename of ['a.csv',undefined])rows.push({provider:'responses',providerOptions:{openai:{passThroughUnsupportedFiles}},
+      messages:[user([{type:'file',mediaType,data,filename}])]});
+  await compareRequests(compare,rows);
+}

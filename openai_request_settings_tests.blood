@@ -1,5 +1,13 @@
 namespace genai
 
+priv fn responses_request(id: str, settings: str, options: Options = Options.sdk(), history: Vec<Message> = []) -> Request fails { Error, std.json.Bad } {
+    let config = options.clone()
+    config.provider_settings = std.json.Value.parse(settings)?
+    let messages = history.clone()
+    messages.push(Message { role: .User, text: "Hi" })
+    prepare(Model { provider: .Responses, id: id.clone(), api_key: "test" }, messages, config)?
+}
+
 priv fn openai_request(id: str, settings: str, options: Options = Options.sdk()) -> Request fails { Error, std.json.Bad } {
     let config = options.clone()
     config.provider_settings = std.json.Value.parse(settings)?
@@ -54,4 +62,38 @@ test "the typed store option still applies" {
     let options = Options.sdk()
     options.provider_options = .OpenAI(false)
     assert openai_request("gpt-4.1", "{}", options)?.body.contains(r#""store":false"#)
+}
+
+test "Responses keeps null settings and asks for encrypted reasoning without storage" {
+    let request = responses_request("gpt-5.5", r#"{"openai":{"store":false,"user":null,"reasoningEffort":"low"}}"#)?
+    assert request.body.contains(r#""user":null"#) && request.body.contains(r#""include":["reasoning.encrypted_content"]"#)
+    assert request.body.contains(r#""summary":"detailed""#)
+    let plain = responses_request("gpt-4.1", r#"{"openai":{"reasoningEffort":"low"}}"#)?
+    assert !plain.body.contains("effort") && plain.sdk_warnings.len() == 1
+}
+
+test "Responses effort updates come first in the input" {
+    let request = responses_request("gpt-6-sol", r#"{"openai":{"reasoningEffortUpdate":"low","compactionTrigger":true}}"#)?
+    assert request.body.contains(r#""input":[{"type":"configuration_update","reasoning":{"effort":"low"}}"#)
+    assert request.body.contains(r#"{"type":"compaction_trigger"}]"#)
+    let older = responses_request("gpt-5.5", r#"{"openai":{"reasoningEffortUpdate":"low"}}"#)?
+    assert !older.body.contains("configuration_update") && older.sdk_warnings.len() == 1
+}
+
+test "a conversation is not sent items it already holds" {
+    let reply = Message { role: .Assistant, text: "Hello", response_text: [ResponseText { text: "Hello", item_id: "msg", after_calls: 0 }] }
+    assert responses_request("gpt-4.1", "{}", Options.sdk(), [reply.clone()])?.body.contains(r#""id":"msg""#)
+    let request = responses_request("gpt-4.1", r#"{"openai":{"conversation":"c"}}"#, Options.sdk(), [reply])?
+    assert !request.body.contains("msg") && !request.body.contains("Hello")
+}
+
+test "Responses limits a tool choice to the allowed tools" {
+    let options = Options.sdk()
+    options.tools = [lookup_tool()]
+    let request = responses_request("gpt-4.1", r#"{"openai":{"allowedTools":{"toolNames":["lookup","other"]}}}"#, options)?
+    assert request.body.contains(r#""tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"lookup"}"#)
+    assert request.sdk_warnings.len() == 1
+    options.tools[0].provider_options = std.json.Value.parse(r#"{"openai":{"deferLoading":true}}"#)?
+    let sent: Option<Request> = try responses_request("gpt-4.1", r#"{"openai":{"allowedTools":{"toolNames":["lookup"]}}}"#, options)
+    assert sent.is_none()
 }

@@ -9,10 +9,19 @@ priv struct OpenAICall {
     before: Vec<std.json.Value> = [],
     after: Vec<std.json.Value> = [],
     system_mode: str = "system",
+    reasons: bool = false,
+    history: ResponseHistory = ResponseHistory {},
+    /// Items around the Responses input that control the request.
+    effort_update: Option<str> = .None,
+    compacts: bool = false,
 }
 
+// What a Responses request can leave out because the API has it already.
+@derive(Copy)
+priv struct ResponseHistory { stored: bool = true, conversation: bool = false, chained: bool = false }
+
 priv fn uses_openai_settings(model: Model, options: Options) -> bool {
-    model.provider is .OpenAI && (options.sdk_defaults || options.reasoning.is_some() || !options.provider_settings.is_null())
+    model.provider is .OpenAI | .Responses && (options.sdk_defaults || options.reasoning.is_some() || !options.provider_settings.is_null())
 }
 
 priv fn openai_chat_option_shape() -> str { r#"{"obj":{
@@ -194,10 +203,189 @@ priv fn write_system_mode(mut w: std.json.Writer, options: Options, mode: str, m
     for _ in 0..count { state.warnings.push(openai_message_warning("system messages are removed for this model")) }
 }
 
-priv fn openai_responses_settings(mut _request: Request, _model: Model, options: Options, _streaming: bool) fails { Error } {
-    no_provider_settings(options, "openai")?
-}
-
 priv fn compatible_request_settings(mut _request: Request, _model: Model, options: Options, _streaming: bool) fails { Error } {
     no_provider_settings(options, options.compatible_name)?
+}
+
+priv fn openai_responses_option_shape() -> str { r#"{"obj":{
+  "conversation??":"str","include??":{"list":{"in":["reasoning.encrypted_content","file_search_call.results","web_search_call.results","message.output_text.logprobs"]}},
+  "includeWebSearchSources?":"bool","instructions??":"str","logprobs?":{"or":["bool",{"range":[1,20]}]},"maxToolCalls??":"num","metadata??":"any",
+  "parallelToolCalls??":"bool","previousResponseId??":"str","promptCacheKey??":"str",
+  "promptCacheOptions?":{"obj":{"mode?":{"in":["implicit","explicit"]},"ttl?":{"in":["30m","12h"]},"prewarm?":"bool","comparisonResponseId?":"str"}},
+  "promptCacheRetention??":{"in":["in_memory","24h"]},"reasoningEffort??":"str",
+  "reasoningEffortUpdate?":{"in":["none","low","medium","high","xhigh","max"]},"reasoningMode?":{"in":["standard","pro"]},
+  "reasoningContext?":{"in":["auto","current_turn","all_turns"]},"reasoningSummary??":"str","safetyIdentifier??":"str",
+  "serviceTier??":{"in":["auto","flex","priority","fast","ultrafast","default"]},"store??":"bool","passThroughUnsupportedFiles?":"bool",
+  "strictJsonSchema??":"bool","textVerbosity??":{"in":["low","medium","high"]},
+  "textFormat?":{"or":[{"obj":{"type":{"in":["text"]}}},
+    {"obj":{"type":{"in":["json_schema"]},"name":{"token":64},"schema":"record","description?":"str","strict?":"bool"}}]},
+  "truncation??":{"in":["auto","disabled"]},"user??":"str","systemMessageMode?":{"in":["system","developer","remove"]},"forceReasoning?":"bool",
+  "contextManagement??":{"list":{"obj":{"type":{"in":["compaction"]},"compactThreshold":"num"}}},"compactionTrigger?":"bool",
+  "allowedTools?":{"obj":{"toolNames":{"some":"str"},"mode?":{"in":["auto","required"]}}}
+}}"# }
+
+/// Whether the API stores this response, if the caller chose.
+priv fn openai_store(options: Options) -> Option<bool> {
+    let given = (request_settings(options, "openai").get("store") ?? .Null).as_bool()
+    if given.is_none() && options.provider_options is .OpenAI(store) { return .Some(store) }
+    given
+}
+
+priv fn update_problem(id: str, rules: OpenAIModel, settings: std.json.Value, effort: str) -> str {
+    if !rules.updates { return "Configuration updates are only supported by GPT-6 and later models" }
+    if json_text(settings, "reasoningMode") == "pro" || !(settings.get("contextManagement") ?? .Null).is_null() ||
+        json_text(settings, "truncation") == "auto" {
+        return "Configuration updates require standard reasoning mode without automatic compaction or automatic truncation"
+    }
+    let efforts = effort_names(rules.efforts)
+    if efforts.contains(effort) { return "" }
+    "$id only supports the following reasoning efforts: ${std.text.join(efforts, ", ")}"
+}
+
+priv fn response_reasoning(settings: std.json.Value, effort: Option<str>) -> std.json.Value {
+    let summary = settings.get("reasoningSummary") ?? .Null
+    let out: std.json.Value = .Null
+    if effort is .Some(level) {
+        out = with_field(out, "effort", .Str(level.clone()))
+        if settings.get_view("reasoningSummary").is_none() && level != "none" { summary = .Str("detailed") }
+    }
+    if !summary.is_null() { out = with_field(out, "summary", summary) }
+    mapped_field(mut out, settings, "reasoningMode", "mode")
+    mapped_field(mut out, settings, "reasoningContext", "context")
+    out
+}
+
+priv fn openai_responses_call(model: Model, options: Options) -> OpenAICall fails { Error } {
+    let rules = openai_model(model.id)
+    let settings = checked_settings(options, "openai", openai_responses_option_shape())?
+    let before: Vec<std.json.Value> = []
+    let after: Vec<std.json.Value> = []
+    for (given, feature) in [(options.top_k.is_some(), "topK"), (options.seed.is_some(), "seed"),
+        (options.presence_penalty.is_some(), "presencePenalty"), (options.frequency_penalty.is_some(), "frequencyPenalty"),
+        (!options.stop_sequences.is_empty(), "stopSequences")] {
+        if given { before.push(sdk_warning("unsupported", feature, "")) }
+    }
+    let effort = openai_effort(settings, options, effort_names(if rules.reasons { rules.efforts } else { 127 }), mut before)
+    let reasons = (settings.get("forceReasoning") ?? .Null).as_bool() ?? rules.reasons
+    if !json_text(settings, "conversation").is_empty() && !json_text(settings, "previousResponseId").is_empty() {
+        before.push(sdk_warning("unsupported", "conversation", "conversation and previousResponseId cannot be used together"))
+    }
+
+    let body = std.json.object().finish()
+    for (name, field) in [("conversation", "conversation"), ("maxToolCalls", "max_tool_calls"), ("metadata", "metadata"),
+        ("parallelToolCalls", "parallel_tool_calls"), ("previousResponseId", "previous_response_id"), ("user", "user"),
+        ("instructions", "instructions"), ("serviceTier", "service_tier"), ("promptCacheKey", "prompt_cache_key"),
+        ("promptCacheRetention", "prompt_cache_retention"), ("safetyIdentifier", "safety_identifier"), ("truncation", "truncation")] {
+        if settings.get_view(name) is .Some(value) { body = with_field(body, field, value) }
+    }
+    let store = openai_store(options)
+    if store is .Some(flag) { body = with_field(body, "store", .Bool(flag)) }
+    if settings.get_view("promptCacheOptions") is .Some(cache) {
+        let sent = project_fields(cache, ["mode", "ttl", "prewarm"])
+        mapped_field(mut sent, cache, "comparisonResponseId", "comparison_response_id")
+        body = with_field(body, "prompt_cache_options", sent)
+    }
+    let edits = settings.get("contextManagement") ?? .Null
+    if edits.is_array() {
+        let sent: Vec<std.json.Value> = []
+        for i in 0..edits.len() {
+            let edit = edits.at(i) ?? .Null
+            let item = project_fields(edit, ["type"])
+            mapped_field(mut item, edit, "compactThreshold", "compact_threshold")
+            sent.push(move item)
+        }
+        body = with_field(body, "context_management", .List(sent.items))
+    }
+    if options.max_tokens > 0 { body = with_field(body, "max_output_tokens", json_number(options.max_tokens.to_f64())) }
+    if options.temperature is .Some(number) { body = with_field(body, "temperature", json_number(number)) }
+    if options.top_p is .Some(number) { body = with_field(body, "top_p", json_number(number)) }
+
+    // A supported update comes first in the input and sets the effort from there on.
+    let effort_update: Option<str> = .None
+    if (settings.get("reasoningEffortUpdate") ?? .Null).as_str() is .Some(level) {
+        let problem = update_problem(model.id, rules, settings, level)
+        if problem.is_empty() { effort_update = .Some(level.clone()) }
+        else { after.push(sdk_warning("unsupported", "reasoningEffortUpdate", problem)) }
+    }
+    let format = settings.get("textFormat") ?? .Null
+    if format.is_null() { format = openai_answer_format(options, settings, mut after)? }
+    else if format.get_view("schema") is .Some(schema) { format = with_field(format, "schema", openai_schema(schema, mut after)?) }
+    let text: std.json.Value = .Null
+    if !format.is_null() { text = with_field(text, "format", format) }
+    mapped_field(mut text, settings, "textVerbosity", "verbosity")
+    if !text.is_null() { body = with_field(body, "text", text) }
+
+    let include: Vec<str> = []
+    let listed = settings.get("include") ?? .Null
+    for i in 0..listed.len() { include.push((listed.at(i) ?? .Null).as_str() ?? "") }
+    let logprobs = settings.get("logprobs") ?? .Null
+    if logprobs.as_bool() == .Some(true) { logprobs = json_number(20.0) }
+    if logprobs.as_f64().is_some() {
+        body = with_field(body, "top_logprobs", logprobs)
+        if !include.contains("message.output_text.logprobs") { include.push("message.output_text.logprobs") }
+    }
+    if store == .Some(false) && reasons && !include.contains("reasoning.encrypted_content") { include.push("reasoning.encrypted_content") }
+    let sends_include = !include.is_empty() || listed.is_array()
+    if reasons {
+        let reasoning = response_reasoning(settings, effort)
+        if !reasoning.is_null() { body = with_field(body, "reasoning", reasoning) }
+    }
+
+    drop_cache_retention(mut body, rules, mut after)
+    if !reasons {
+        for name in ["reasoningEffort", "reasoningSummary", "reasoningMode", "reasoningContext"] {
+            if !(settings.get(name) ?? .Null).is_null() {
+                after.push(sdk_warning("unsupported", name, "$name is not supported for non-reasoning models"))
+            }
+        }
+    } else if (effort_update.clone() ?? effort.clone() ?? "") != "none" || !rules.samples_at_none {
+        drop_sampling(mut body, mut after)
+        if rules.strict_logprobs && include.contains("message.output_text.logprobs") {
+            body = without_fields(body, ["top_logprobs"])
+            include = include.filter { item => item != "message.output_text.logprobs" }
+            sends_include = !include.is_empty()
+            after.push(sdk_warning("unsupported", "logprobs", "logprobs is not supported for reasoning models"))
+        }
+    }
+    if sends_include {
+        let items: Vec<std.json.Value> = []
+        for item in include { items.push(.Str(item.clone())) }
+        body = with_field(body, "include", .List(items.items))
+    } else if settings.get_view("include").is_some() && listed.is_null() { body = with_field(body, "include", .Null) }
+    check_service_tier(mut body, rules, mut after)
+    let history = ResponseHistory { stored: store ?? true, conversation: !(settings.get("conversation") ?? .Null).is_null(),
+        chained: !(settings.get("previousResponseId") ?? .Null).is_null() }
+    OpenAICall { settings, body, before, after, system_mode: openai_system_mode(settings, reasons || rules.reasons), reasons, history,
+        effort_update, compacts: (settings.get("compactionTrigger") ?? .Null).as_bool() == .Some(true) }
+}
+
+// A tool choice limited to some of the declared tools.
+priv fn response_allowed_tools(options: Options, allowed: std.json.Value, mut state: ToolEncoding) -> std.json.Value fails { Error } {
+    let entries: Vec<std.json.Value> = []
+    let names = allowed.get("toolNames") ?? .Null
+    let dropped: Vec<str> = []
+    for i in 0..names.len() {
+        let name = (names.at(i) ?? .Null).as_str() ?? ""
+        let problem = "the tool is not part of the tools for this request and is sent as a function tool"
+        let sent = true
+        for tool in options.tools {
+            if tool.name != name { continue }
+            let settings = tool.provider_options.get("openai") ?? .Null
+            sent = false
+            if json_flag(settings, "omitFromRequestTools") { problem = "tools omitted from the request tools array cannot be allow-listed" }
+            else if settings.get_view("namespace").is_some() { problem = "tools inside an OpenAI tool namespace are not visible to tool_choice.allowed_tools" }
+            else if json_flag(settings, "deferLoading") { problem = "deferred tools are not visible to tool_choice.allowed_tools" }
+            else { problem = ""; sent = true }
+        }
+        if !problem.is_empty() {
+            state.warnings.push(sdk_warning("unsupported", "allowedTools entry \"$name\"",
+                if sent { problem } else { "$problem; the tool is removed from the allowed tools" }))
+        }
+        if sent { entries.push(with_field(with_field(.Null, "type", .Str("function")), "name", .Str(name))) }
+        else { dropped.push(move name) }
+    }
+    if entries.is_empty() { fail .Unsupported("allowedTools with only tools that cannot be allow-listed (${std.text.join(dropped, ", ")})") }
+    let choice = with_field(.Null, "type", .Str("allowed_tools"))
+    choice = with_field(choice, "mode", allowed.get("mode") ?? .Str("auto"))
+    with_field(choice, "tools", .List(entries.items))
 }
