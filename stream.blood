@@ -321,6 +321,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let close = !stream.sdk || format == .Chat || format == .Gemini ||
             (stream.result.stream_error.is_none() && !(previews.agent_parts && stream.result.interrupted))
         if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini)) { stream.close_text()? }
+        if !close && stream.text_open && previews.agent { stream.remember_text() }
         if close && format == .Gemini { stream.reason_end(.Null)? }
         if !stream.extracted_reasoning.is_empty() {
             stream.result.reasoning = .Some(move stream.extracted_reasoning)
@@ -451,7 +452,12 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     }
     if stream.sdk && stream.format == .Anthropic && !message_open && stream.message_started {
         stream.begin_step()?
-        if stream.parts { Observer.on_model_part(anthropic_message_start(stream.result))? }
+        let start = anthropic_message_start(stream.result)
+        if stream.sdk && stream.retain_text {
+            let custom = project_fields(start,["type","kind"])
+            stream.result.custom_content.push(message_options(move custom,start.get("providerMetadata") ?? .Null))
+        }
+        if stream.parts { Observer.on_model_part(start)? }
     }
     if stream.sdk && (!stream.ready.is_empty() ||
         (stream.format == .Gemini && (!stream.pending.is_empty() || !stream.google.active.is_empty()))) {
@@ -588,6 +594,14 @@ priv fn Stream.text_boundary(mut stream: Stream, boundary: TextBoundary) needs {
 priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error } {
     if !stream.text_open { return }
     stream.text_open = false
+    stream.remember_text()
+    if stream.pipeline.stages.is_empty() { stream.end_output()? }
+    else { stream.transformed(v4_boundary("text-end", "t0"))? }
+}
+
+// An interrupted provider may leave a visible text part open. Snapshot it
+// without emitting an end frame that never arrived.
+priv fn Stream.remember_text(mut stream: Stream) {
     if stream.sdk && stream.format == .Responses && stream.retain_text &&
         stream.pipeline.stages.is_empty() && stream.text_offset < stream.result.text.len() {
         stream.result.response_text.push(ResponseText { item_id: stream.provider_id.clone(),
@@ -608,8 +622,6 @@ priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error }
                 text: stream.result.text[stream.text_offset..size].clone() })
         }
     }
-    if stream.pipeline.stages.is_empty() { stream.end_output()? }
-    else { stream.transformed(v4_boundary("text-end", "t0"))? }
 }
 
 priv fn Stream.accept_text(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {

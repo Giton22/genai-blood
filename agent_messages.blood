@@ -1,0 +1,87 @@
+namespace genai
+
+// Preserve model-facing input and output separately from tool events, which
+// also contain runtime-only properties such as dynamic, title and error.
+priv fn message_options(move part: std.json.Value, metadata: std.json.Value) -> std.json.Value {
+    if metadata.is_null() { return move part }
+    with_field(part,"providerOptions",metadata)
+}
+
+priv fn assistant_content(item: ResponseText) -> std.json.Value {
+    let kind = if item.reasoning_provider.is_some() { "reasoning" } else { "text" }
+    let metadata = item.provider_metadata.clone()
+    if metadata.is_null() && !item.item_id.is_empty() {
+        let detail = with_field(.Null,"itemId",.Str(item.item_id.clone()))
+        if item.phase is .Some(phase) { detail = with_field(detail,"phase",.Str(phase.clone())) }
+        metadata = with_field(.Null,"openai",detail)
+    }
+    if metadata.is_null() { metadata = google_signature_metadata(item.thought_signature) }
+    message_options(extracted_part(kind,item.text),metadata)
+}
+
+priv fn call_message_part(call: ToolCall) -> std.json.Value fails { Error } {
+    let part = std.json.object()
+    part.push("type",.Str("tool-call"))
+    part.push("toolCallId",.Str(call.id.clone()))
+    part.push("toolName",.Str(call.name.clone()))
+    part.push("input",tool_input(history_call(call))?)
+    if call.provider_executed { part.push("providerExecuted",.Bool(true)) }
+    message_options(part.finish(),call.provider_metadata)
+}
+
+priv fn result_message_part(result: ToolResult) -> std.json.Value fails { Error } {
+    let part = std.json.object()
+    part.push("type",.Str("tool-result"))
+    part.push("toolCallId",.Str(result.id.clone()))
+    part.push("toolName",.Str(result.name.clone()))
+    part.push("output",result.output()?)
+    message_options(part.finish(),result.provider_metadata)
+}
+
+priv fn step_response_messages(step: Generation, results: Vec<ToolResult>, streaming: bool)
+    -> Vec<std.json.Value> fails { Error }
+{
+    let messages: Vec<std.json.Value> = []
+    let content = step.custom_content.clone()
+    let tools: Vec<std.json.Value> = []
+    let cursor: u64 = 0
+    let approval: u64 = 0
+    let has_text = false
+    for item in step.response_text { if item.reasoning_provider.is_none() { has_text = true } }
+    if !has_text && !step.text.is_empty() { content.push(extracted_part("text",step.text)) }
+    for i in 0..(step.calls.len()+1) {
+        while cursor < step.response_text.len() && step.response_text[cursor].after_calls == i {
+            let item = step.response_text[cursor]
+            let part = assistant_content(item)
+            if !item.text.is_empty() || item.reasoning_provider.is_some() || part.get_view("providerOptions").is_some() {
+                content.push(move part)
+            }
+            cursor += 1
+        }
+        if i == step.calls.len() { break }
+        let call = step.calls[i]
+        content.push(call_message_part(call)?)
+        if streaming && approval < step.approvals.len() && step.approvals[approval].request.call_id == call.id {
+            content.push(step.approvals[approval].request_chunk())
+            approval += 1
+        }
+    }
+    // A buffered generation appends its approval requests after model
+    // content. A stream publishes each one immediately after its call.
+    let index: u64 = 0
+    for event in step.approvals {
+        if !streaming { content.push(event.request_chunk()) }
+        if event.response_chunk() is .Some(response) { tools.push(move response) }
+        if event.decision.status == .Denied && index < results.len() {
+            tools.push(result_message_part(results[index])?)
+            index += 1
+        }
+    }
+    while index < results.len() {
+        tools.push(result_message_part(results[index])?)
+        index += 1
+    }
+    if !content.is_empty() { messages.push(model_message("assistant",content)) }
+    if !tools.is_empty() { messages.push(model_message("tool",tools)) }
+    messages
+}

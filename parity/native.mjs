@@ -449,6 +449,7 @@ await (await import('./agent-parts.mjs')).testAgentTimings(compareAsync);
 await (await import('./agent-parts.mjs')).testBufferedPerformance(compareAsync);
 await (await import('./agent-parts.mjs')).testBufferedMetadata(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentInclude(compareAsync);
+await (await import('./agent-parts.mjs')).testAgentMessages(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testResponsesAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testFinishGuards(compareAsync);

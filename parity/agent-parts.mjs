@@ -63,11 +63,15 @@ async function run(input,delays){
     for(const {request,response:{messages,...response},providerMetadata} of result.steps){
       trace.push(['metadata',{request,response,providerMetadata}]);
     }
+    for(const step of result.steps)trace.push(['messages',step.response.messages]);
     for(const step of result.steps)trace.push(['timing',step.performance]);
     return trace;
   }
   const result=await agent.stream({prompt:'Hi'});
   for await(const part of result.fullStream)trace.push(['part',part]);
+  if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
+    for(const step of await result.steps)trace.push(['messages',step.response.messages]);
+  }
   if(input.include){
     for(const step of await result.steps)trace.push(['request',step.request]);
   }
@@ -86,7 +90,20 @@ function project([,...trace]){
   const requests=[],parts=[],approvals=new Map(),textIds=new Map(),responseIds=new Set();
   for(const [kind,event] of trace){
     if(kind==='post'||kind==='wait'){requests.push(event);continue}
-    if(kind==='step'||kind==='timing'||kind==='request'){parts.push([kind,event]);continue}
+    if(kind==='messages'){
+      for(const {content} of event)for(const part of content){
+        if(part.type==='tool-approval-request'){
+          assert.ok(part.approvalId);
+          if(!approvals.has(part.approvalId))approvals.set(part.approvalId,part.toolCallId);
+          assert.equal(approvals.get(part.approvalId),part.toolCallId);
+        }
+        if(part.approvalId){
+          assert.ok(approvals.has(part.approvalId));
+          part.approvalId=approvals.get(part.approvalId);
+        }
+      }
+    }
+    if(kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&event.type.startsWith('text-')){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);
@@ -322,6 +339,26 @@ export async function testAgentInclude(compare){
         add([call('a'),call('failed')],{dynamic:true});
         add([call('a')],{retry:true});
         add([call('a')],{decision:'denied'});
+      }
+    }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testAgentMessages(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    for(const isBuffered of [false,true]){
+      const reply=isBuffered?buffered:stream;
+      const call=id=>({id,args:['{"city":"Rome"}']});
+      const add=(blocks,extra={})=>cases.push({provider,id,buffered:isBuffered,...extra,
+        first:{attempts:[reply(provider,blocks)]},second:{attempts:[reply(provider,['ok'])]}});
+      for(const decision of [undefined,'approved','denied','user-approval']){
+        add([call('b'),call('a')],{decision});
+        if(isBuffered||!['chat','compatible'].includes(provider)){
+          add(['before',call('a'),'after'],{decision});
+          add([call('a'),'middle',call('failed')],{decision});
+        }
       }
     }
   }
