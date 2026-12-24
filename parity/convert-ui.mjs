@@ -21,6 +21,20 @@ const mixed=[text,{...text,text:' again',providerMetadata:{x:{y:2}}},file,
 const assistant=parts=>({role:'assistant',parts});
 const user={role:'user',parts:[text]};
 
+// Hosts, paths and prefixes combined the way `new URL` receives them. Hosts that
+// need IDNA mapping and long-form IPv6 addresses are outside the Blood normalizer.
+const hosts=['example.com','EXAMPLE.com:443','exa mple.com','a<b.com','a%41.com','a%zz.com','%2e%2e','127.1',
+  '0x7f.1','2130706433','1.2.3.256','[::1]','[bad','a:b@h.com','a b:c d@h.com','@h.com','h.com:','h.com:99999',
+  'h.com:0','h.com:080','a..b','.','a^b.com','a|b.com','a\\b.com','','user@','h.com.'];
+const tails=['','/','/a b','/a/../../b','/%2e%2e/x','/%2E/y','/a//b','/é?q=é#é',"/?q='a'",'/a|b^c`d{e}','?x','#y',
+  '/a\\b','/a/.','/..'];
+const urls=[...new Set([
+  ...['https://','HTTP://','https:','https:/','https:///','ws://','ftp://'].flatMap(start=>hosts.map(host=>start+host+'/p')),
+  ...['https://h.com','file:///c:','file://host','foo://H.com','data:text/plain,','mailto:a@b'].flatMap(start=>tails.map(tail=>start+tail)),
+  '','a','//h.com','javascript:alert(1)','JavaScript:alert(1)',' https://h.com ','ht\ntps://h.com','1http://h',
+  'blob:https://h.com/x','data:text/plain;base64,QQ== ','foo:','foo:bar/../baz','file:c:/x','file:/a/../b',
+  'file://LOCALHOST/x','file:///C|/x'])];
+
 export async function testConversion(compareAsync) {
   const histories=[[],[user],[{role:'unknown',parts:[text]}],[assistant([request]),user],
     [assistant([step,text,{type:'steering-message',parts:[file,text]},step,text])],
@@ -74,6 +88,7 @@ export async function testConversion(compareAsync) {
   ];
   histories.push(...extraHistories);
   const cases=histories.flatMap(messages=>[true,false].flatMap(ignore=>[true,false].map(format=>[messages,ignore,format])));
+  cases.push(...urls.map(url=>[[{role:'user',parts:[{type:'file',url,mediaType:'text/plain'}]}],false,false]));
   await compareAsync('convert-ui',cases,async ([messages,ignoreIncompleteToolCalls,format])=>{
     const options={ignoreIncompleteToolCalls};
     if(format) {
@@ -81,6 +96,6 @@ export async function testConversion(compareAsync) {
       options.tools={run:{toModelOutput:()=>({type:'text',value:'formatted'})}};
     }
     try {return await convertToModelMessages(messages,options)}
-    catch(error) {return {...error,message:error.message}}
+    catch(error) {return {...error,name:error.name,message:error.message}}
   });
 }
