@@ -48,6 +48,12 @@ If the SDK stream fails before a step starts, `run.start_error` holds the failur
 
 Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps. The [agent comparison](../parity/replay-agent.mjs) covers Chat and compatible adapters.
 
+## Reranking results
+
+Use `rerank_checked(endpoint, query, documents, options)?` with a [RerankingModel](../rerank.blood), `std.sys.Random` and `std.sys.Clock`. Pass a vector of JSON strings or objects. The model receives the document type, original values, optional `top_n`, headers and provider options. Empty input skips the model. The checked API preserves model order and repeated indices and rejects invalid indices before looking up documents. The existing `rerank` convenience function keeps its stricter text and count checks.
+
+`RerankResult.json()` includes the original documents, scores with original indices and documents, the response and any provider metadata. Call `reranked_documents()` to retrieve just the ordered documents. Implement `observe()` and `event(name, event)` to receive lifecycle events, including warnings. Only send events to trusted handlers since they can contain raw headers and documents. Custom models implement `pause(ms)` for retry delays and `cancelled()` for cancellation checks between calls.
+
 ## Embedding results and batch limits
 
 For OpenAI, Google, Cohere or Mistral, use `NativeEmbedding` with `ParallelCurl` or your own `ParallelTransport`. This separate HTTP service allows concurrent calls without changing existing implementations of `Transport`. The provider ID must match the one supplied with the key.

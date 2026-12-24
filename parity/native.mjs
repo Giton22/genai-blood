@@ -420,3 +420,4 @@ await (await import('./retry-stream.mjs')).testStreamReplay(compareAsync);
 await (await import('./replay-agent.mjs')).testReplayAgent(compareAsync);
 await (await import('./replay-agent.mjs')).testReplayUI(compareAsync);
 await (await import('./embedding.mjs')).testEmbeddings(compareAsync);
+await (await import('./rerank.mjs')).testRerank(compareAsync);

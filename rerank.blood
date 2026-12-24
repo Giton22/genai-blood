@@ -1,0 +1,180 @@
+namespace genai
+
+pub struct RerankOptions {
+    pub top_n: Option<i64> = .None,
+    pub max_retries: u64 = 2,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    pub runtime_context: std.json.Value = .Null,
+}
+
+pub struct RerankCall {
+    pub query: str,
+    pub documents: Vec<std.json.Value>,
+    pub top_n: Option<i64> = .None,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    pub attempt: u64 = 0,
+}
+
+pub fn RerankCall.document_type(call: RerankCall) -> str {
+    if !call.documents.is_empty() && call.documents[0].is_str() { "text" } else { "object" }
+}
+
+pub fn RerankCall.json(call: RerankCall) -> std.json.Value {
+    let docs = std.json.object()
+    docs.push("type", .Str(call.document_type()))
+    docs.push("values", .List(call.documents.clone().items))
+    let obj = std.json.object()
+    obj.push("documents", docs.finish())
+    obj.push("query", .Str(call.query.clone()))
+    if call.top_n is .Some(n) { obj.push("topN", .Number(std.json.Number { text: "$n" })) }
+    if !call.headers.is_null() { obj.push("headers", call.headers) }
+    if !call.provider_options.is_null() { obj.push("providerOptions", call.provider_options) }
+    obj.finish()
+}
+
+pub struct RerankBatch {
+    /// Raw V4 rows with index and relevanceScore. Validate before indexing.
+    pub ranking: Vec<std.json.Value> = [],
+    pub warnings: Vec<std.json.Value> = [],
+    pub provider_metadata: std.json.Value = .Null,
+    pub response: std.json.Value = .Null,
+}
+
+pub service RerankingModel {
+    fn do_rerank(endpoint: Endpoint, call: RerankCall) -> RerankBatch fails { SDKError }
+    fn provider_name(endpoint: Endpoint) -> str { endpoint.provider.clone() }
+    fn observe() -> bool { false }
+    fn event(_name: str, _event: std.json.Value) {}
+    fn cancelled() -> bool { false }
+    fn pause(_ms: u64) {}
+}
+
+pub struct RerankResult {
+    pub original_documents: Vec<std.json.Value>,
+    pub ranking: Vec<std.json.Value>,
+    pub response: std.json.Value,
+    pub provider_metadata: std.json.Value = .Null,
+}
+
+pub fn RerankResult.reranked_documents(result: RerankResult) -> Vec<std.json.Value> {
+    result.ranking.map { row => row.get("document") ?? .Null }
+}
+
+pub fn RerankResult.json(result: RerankResult) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("originalDocuments", .List(result.original_documents.clone().items))
+    obj.push("ranking", .List(result.ranking.clone().items))
+    obj.push("response", result.response)
+    if !result.provider_metadata.is_null() { obj.push("providerMetadata", result.provider_metadata) }
+    obj.finish()
+}
+
+priv fn rerank_response(endpoint: Endpoint, response: std.json.Value) -> std.json.Value needs { std.sys.Clock } {
+    let out = project_fields(response, ["id","headers","body"])
+    out = with_field(out, "modelId", .Str((response.get("modelId") ?? .Null).as_str() ?? endpoint.model.clone()))
+    if response.get_view("timestamp") is .Some(stamp) && !stamp.is_null() {
+        return with_field(out, "timestamp", stamp)
+    }
+    let ms = std.sys.Clock.wall().ns / 1000000
+    let part = (ms % 1000 + 1000) % 1000
+    let fraction = std.text.show(1000 + part)
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: (ms - part) * 1000000 })
+    with_field(out, "timestamp", .Str(date.replace("Z", ".${fraction[1..4]}Z")))
+}
+
+priv fn rerank_start(endpoint: Endpoint, call: RerankCall, options: RerankOptions)
+    -> std.json.Value needs { RerankingModel, std.sys.Random } fails { SDKError }
+{
+    if !RerankingModel.observe() { return .Null }
+    let trace = with_field(call.json(), "documents", .List(call.documents.clone().items))
+    trace = with_field(trace, "callId", .Str(operation_id()?))
+    trace = with_field(trace, "operationId", .Str("ai.rerank"))
+    trace = with_field(trace, "provider", .Str(RerankingModel.provider_name(endpoint)))
+    trace = with_field(trace, "modelId", .Str(endpoint.model.clone()))
+    trace = with_field(trace, "runtimeContext", if options.runtime_context.is_null() { std.json.object().finish() } else { options.runtime_context.clone() })
+    trace = with_field(trace, "maxRetries", .Number(std.json.Number { text: "${options.max_retries}" }))
+    RerankingModel.event("onStart", trace)
+    trace
+}
+
+priv fn rerank_work(endpoint: Endpoint, mut call: RerankCall, trace: std.json.Value, max_retries: u64)
+    -> RerankBatch needs { RerankingModel, std.sys.Clock } fails { SDKError }
+{
+    if call.documents.is_empty() { return RerankBatch {} }
+    let retry = RetryState.new(max_retries)
+    let event: std.json.Value = .Null
+    if !trace.is_null() {
+        event = project_fields(trace, ["callId","provider","modelId","documents","query","topN"])
+        event = with_field(event, "operationId", .Str("ai.rerank.doRerank"))
+        event = with_field(event, "aiVersion", .Str("7.1.20"))
+        event = with_field(event, "documentsType", .Str(call.document_type()))
+    }
+    loop {
+        if RerankingModel.cancelled() { fail SDKError.abort() }
+        if !event.is_null() { RerankingModel.event("onRerankStart", event) }
+        let batch = RerankingModel.do_rerank(endpoint, call) catch {
+            issue => {
+                let now = std.sys.Clock.wall()
+                let delay = retry.failed_at(issue, now.ns / 1000000, std.sys.Clock.zone_offset(now) ?? 0)?
+                RerankingModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+                call.attempt += 1
+                continue
+            },
+        }
+        if RerankingModel.cancelled() { fail SDKError.abort() }
+        if !event.is_null() {
+            let end = without_fields(event, ["documents","query","topN"])
+            RerankingModel.event("onRerankEnd", with_field(end, "ranking", .List(batch.ranking.clone().items)))
+        }
+        let rows: Vec<std.json.Value> = []
+        for row in batch.ranking {
+            let raw = row.get("index") ?? .Null
+            let index = raw.as_f64() ?? -1.0
+            if index < 0.0 || index >= call.documents.len().to_f64() || index.to_u64().to_f64() != index {
+                let label = if row.get_view("index").is_none() { "undefined" } else { raw.as_str() ?? raw.encode() }
+                let message = "Invalid ranking index $label. Expected an integer between 0 and ${call.documents.len() - 1}."
+                fail SDKError.invalid_response_data(.List(batch.ranking.clone().items), .Some(message))
+            }
+            let item = std.json.object()
+            item.push("originalIndex", raw)
+            if row.get_view("relevanceScore") is .Some(score) { item.push("score", score) }
+            item.push("document", call.documents[index.to_u64()])
+            rows.push(item.finish())
+        }
+        batch.ranking = move rows
+        return batch
+    }
+}
+
+pub fn rerank_checked(endpoint: Endpoint, query: str, documents: Vec<std.json.Value>, options: RerankOptions = RerankOptions {})
+    -> RerankResult needs { RerankingModel, std.sys.Random, std.sys.Clock } fails { SDKError, Error }
+{
+    let call = RerankCall { documents: documents.clone(), query: query.clone(), headers: options.headers.clone(),
+        top_n: options.top_n, provider_options: options.provider_options.clone() }
+    if call.provider_options.is_null() && endpoint.provider_options != "{}" {
+        call.provider_options = std.json.Value.parse(endpoint.provider_options) catch { _ => fail .InvalidInput("provider_options") }
+    }
+    let trace = rerank_start(endpoint, call, options)?
+    let batch = rerank_work(endpoint, mut call, trace, options.max_retries) catch {
+        issue => {
+            if !trace.is_null() {
+                let info = with_field(project_fields(trace, ["callId"]), "aiVersion", .Str("7.1.20"))
+                RerankingModel.event("onError", with_field(info, "error", issue.fields()))
+            }
+            fail issue
+        },
+    }
+    let result = RerankResult { original_documents: move call.documents, ranking: move batch.ranking,
+        response: rerank_response(endpoint, batch.response), provider_metadata: move batch.provider_metadata }
+    if !trace.is_null() {
+        let end = project_fields(trace, ["callId","operationId","provider","modelId","runtimeContext","documents","query"])
+        end = with_field(end, "ranking", .List(result.ranking.clone().items))
+        end = with_field(end, "warnings", .List(batch.warnings.clone().items))
+        if !result.provider_metadata.is_null() { end = with_field(end, "providerMetadata", result.provider_metadata) }
+        RerankingModel.event("onEnd", with_field(end, "response", result.response))
+        result.response = rerank_response(endpoint, batch.response)
+    }
+    result
+}
