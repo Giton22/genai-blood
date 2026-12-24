@@ -26,8 +26,10 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
             write_response_decisions(mut w,message,stored,mut seen,mut state)?
             continue
         }
-        if !message.response_text.is_empty() && message.role == .Assistant && message.parts.is_empty() && message.results.is_empty() {
-            if write_response_items(mut w, message, stored, openai_reasoning(model))? { continue }
+        if !message.response_text.is_empty() || !message.provider_results.is_empty() ||
+            responses_has_provider_call(message.calls) {
+            if message.role == .Assistant && message.parts.is_empty() && message.results.is_empty() &&
+                write_response_items(mut w, message, stored, openai_reasoning(model))? { continue }
         }
         if !message.calls.is_empty() {
             write_exchange(mut w, .Responses, message, mut state)?
@@ -70,6 +72,7 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generatio
     } else { (false, false) }
     let output = root.field("output")?
     let result = Generation { text: "" }
+    let retrieved: Set<str> = Set.new()
     while output.next_elem()? is .Some(item) {
         let kind = item.field("type")?.as_str()?
         if kind == "message" {
@@ -112,6 +115,18 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generatio
             }
         } else if sdk && !xai && kind == "reasoning" {
             read_response_reasoning(mut result, item)?
+        } else if annotations_enabled && kind == "web_search_call" {
+            let value = responses_cursor_value(item)?
+            result.calls.push(responses_web_call(value))
+            let after = result.calls.len()
+            result.provider_results.push(responses_web_result(value, after))
+            let _ = responses_append_web_sources(value, mut result.sources)
+        } else if annotations_enabled && kind == "file_search_call" {
+            let value = responses_cursor_value(item)?
+            result.calls.push(responses_file_call(value))
+            let after = result.calls.len()
+            result.provider_results.push(responses_file_result(value, after))
+            responses_file_sources(value, mut retrieved, mut result.sources)
         } else if kind == "function_call" {
             result.finish = .ToolCalls
             if sdk && item.opt_str("id")?.is_some() { result.calls.push(response_function_call(item, .None)?) }
@@ -179,7 +194,29 @@ priv fn current_response_items(message: Message) -> bool {
         if item.reasoning_provider.is_none() { joined.push(item.text) }
         previous = item.after_calls
     }
+    previous = 0
+    for result in message.provider_results {
+        if result.after_calls < previous || result.after_calls > message.calls.len() { return false }
+        previous = result.after_calls
+    }
     joined == message.text
+}
+
+priv fn responses_has_provider_call(calls: Vec<ToolCall>) -> bool {
+    for call in calls { if call.provider_executed { return true } }
+    false
+}
+priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderResult, stored: bool) {
+    if !stored { return }
+    w.begin_object()
+    w.field_str("type", "item_reference")
+    w.field_str("id", result.id)
+    w.end_object()
+}
+
+priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall) fails { Error } {
+    if call.provider_executed { return }
+    write_response_function(mut w, call)?
 }
 
 priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool, reasoning_model: bool) -> bool fails { Error } {
@@ -188,36 +225,40 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: b
     let can_reference = !reasoning_model
     let used: Set<str> = Set.new()
     let count: u64 = 0
-    for item in message.response_text {
-        while count < item.after_calls {
-            write_response_function(mut w, message.calls[count])?
+    let cursor: u64 = 0
+    for i in 0..(message.calls.len()+1) {
+        while count < i {
+            write_response_stored_call(mut w, message.calls[count])?
             count += 1
         }
-        if item.provider_item is .Some(entry) {
-            if stored && !entry.block.is_null() { w.value(entry.block) }
-            continue
+        for result in message.provider_results {
+            if result.after_calls == i { write_response_stored_result(mut w, result, stored) }
         }
-        if item.reasoning_provider.is_some() {
-            write_response_summary(mut w, item, stored, mut groups)
-            can_reference = true
-            continue
+        while cursor < message.response_text.len() && message.response_text[cursor].after_calls == i {
+            let item = message.response_text[cursor]
+            cursor += 1
+            if item.provider_item is .Some(entry) {
+                if stored && !entry.block.is_null() { w.value(entry.block) }
+                continue
+            }
+            if item.reasoning_provider.is_some() {
+                write_response_summary(mut w, item, stored, mut groups)
+                can_reference = true
+                continue
+            }
+            if stored && can_reference && !item.item_id.is_empty() {
+                if !used.insert(item.item_id.clone()) { continue }
+                w.begin_object()
+                w.field_str("type", "item_reference")
+                w.field_str("id", item.item_id)
+            } else {
+                w.begin_object()
+                w.field_str("role", "assistant")
+                w.field_str("content", item.text)
+                if item.phase is .Some(phase) { w.field_str("phase", phase) }
+            }
+            w.end_object()
         }
-        if stored && can_reference && !item.item_id.is_empty() {
-            if !used.insert(item.item_id.clone()) { continue }
-            w.begin_object()
-            w.field_str("type", "item_reference")
-            w.field_str("id", item.item_id)
-        } else {
-            w.begin_object()
-            w.field_str("role", "assistant")
-            w.field_str("content", item.text)
-            if item.phase is .Some(phase) { w.field_str("phase", phase) }
-        }
-        w.end_object()
-    }
-    while count < message.calls.len() {
-        write_response_function(mut w, message.calls[count])?
-        count += 1
     }
     true
 }

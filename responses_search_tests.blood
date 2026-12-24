@@ -1,0 +1,128 @@
+namespace genai
+
+priv fn search_buffered(body: str) -> Generation fails { Error } {
+    parse_adapter_result(.Responses, Response { status: 200, body: body.clone() }, true, "", true)?
+}
+
+test "Responses buffered search items produce provider calls, results and deduplicated sources" {
+    let body = r#"{"id":"resp","created_at":1700000000,"model":"gpt-test","status":"completed","output":[
+      {"type":"message","role":"assistant","id":"msg_0","phase":"commentary","content":[{"type":"output_text","text":"before","annotations":[]}]},
+      {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"blood","sources":[
+        {"type":"url","url":"https://example.test/a"},{"type":"api","name":"x"},{"type":"url","url":"https://example.test/b"}]},
+        "results":[{"type":"text_result","url":"https://example.test/a","title":"A","snippet":"snip"},
+          {"type":"image_result","image_url":"https://example.test/i.png","source_website_url":"https://example.test/a","thumbnail_url":"https://example.test/t.png","caption":"cap","image_width":10,"image_height":20,"thumbnail_width":2,"thumbnail_height":4}]},
+      {"type":"file_search_call","id":"fs_1","queries":["q1","q2"],"results":[
+        {"attributes":{"k":"v"},"file_id":"file-1","filename":"one.txt","score":0.9,"text":"hello"},
+        {"attributes":{},"file_id":"file-1","filename":"one.txt","score":0.5,"text":"again"},
+        {"attributes":{"n":2,"b":true},"file_id":"file-2","filename":"two.txt","score":0.4,"text":"world"}]},
+      {"type":"message","role":"assistant","id":"msg_1","phase":"commentary","content":[{"type":"output_text","text":"after","annotations":[]}]}
+    ],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}"#
+    let step = search_buffered(body)?
+    assert step.finish == .Stop && step.text == "beforeafter"
+    assert step.calls.len() == 2 && step.calls[0].id == "ws_1" && step.calls[0].name == "web_search"
+    assert step.calls[0].provider_executed && step.calls[0].arguments == "{}"
+    assert step.calls[1].id == "fs_1" && step.calls[1].name == "file_search" && step.calls[1].provider_executed
+    assert step.provider_results.len() == 2
+    assert step.provider_results[0].after_calls == 1 && step.provider_results[1].after_calls == 2
+    assert !step.provider_results[0].is_error && !step.provider_results[1].is_error
+    let web = step.provider_results[0].value
+    let action = web.get("action") ?? .Null
+    assert json_text(action, "type") == "search" && json_text(action, "query") == "blood"
+    assert (web.get("sources") ?? .Null).len() == 3
+    let results = web.get("results") ?? .Null
+    assert results.len() == 2 && json_text(results.at(0) ?? .Null, "type") == "textResult"
+    assert json_text(results.at(0) ?? .Null, "title") == "A"
+    let image = results.at(1) ?? .Null
+    assert json_text(image, "type") == "imageResult" && json_text(image, "imageUrl") == "https://example.test/i.png"
+    assert json_text(image, "sourceWebsiteUrl") == "https://example.test/a"
+    assert (image.get("thumbnailWidth") ?? .Null).as_f64() == .Some(2.0)
+    let file = step.provider_results[1].value
+    assert (file.get("queries") ?? .Null).len() == 2
+    let file_rows = file.get("results") ?? .Null
+    assert file_rows.len() == 3 && json_text(file_rows.at(0) ?? .Null, "fileId") == "file-1"
+    assert json_text(file_rows.at(1) ?? .Null, "fileId") == "file-1"
+    assert json_text(file_rows.at(2) ?? .Null, "fileId") == "file-2"
+    assert step.sources.len() == 4
+    assert json_text(step.sources[0], "sourceType") == "url" && json_text(step.sources[0], "url") == "https://example.test/a"
+    assert json_text(step.sources[1], "url") == "https://example.test/b"
+    assert json_text(step.sources[2], "sourceType") == "document" &&
+        json_text(step.sources[2], "title") == "one.txt" && json_text(step.sources[2], "filename") == "one.txt"
+    assert json_text(step.sources[3], "title") == "two.txt"
+    let messages = step_response_messages(step,[],false)?
+    assert messages.len() == 1
+    let content = messages[0].get("content") ?? .Null
+    assert content.len() == 6
+    assert json_text(content.at(0) ?? .Null, "type") == "text"
+    assert json_text(content.at(1) ?? .Null, "type") == "tool-call" &&
+        json_text(content.at(1) ?? .Null, "toolName") == "web_search" &&
+        (content.at(1) ?? .Null).get("providerExecuted")?.as_bool() == .Some(true)
+    let first_result = content.at(2) ?? .Null
+    assert json_text(first_result, "type") == "tool-result" &&
+        json_text(first_result.get("output") ?? .Null, "type") == "json" &&
+        !first_result.encode().contains("providerExecuted")
+    assert json_text(content.at(3) ?? .Null, "type") == "tool-call"
+    assert json_text(content.at(4) ?? .Null, "type") == "tool-result"
+    assert json_text(content.at(5) ?? .Null, "type") == "text"
+}
+
+test "Responses buffered search output maps optional actions, sources and results" {
+    let body = r#"{"id":"resp","status":"completed","output":[
+      {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":null,"queries":["one","two"],"sources":[]},"results":[]},
+      {"type":"web_search_call","id":"ws_2","status":"completed","action":{"type":"open_page","url":"https://example.test/page"},"results":null},
+      {"type":"web_search_call","id":"ws_3","status":"completed","action":{"type":"find_in_page","pattern":"needle"}},
+      {"type":"file_search_call","id":"fs_1","queries":[],"results":null},
+      {"type":"file_search_call","id":"fs_2","queries":["x"],"results":[]}
+    ],"usage":{"input_tokens":1,"output_tokens":1}}"#
+    let step = search_buffered(body)?
+    assert step.finish == .Stop && step.calls.len() == 5
+    let first = step.provider_results[0].value
+    let search = first.get("action") ?? .Null
+    assert json_text(search, "type") == "search" && search.get_view("query").is_none()
+    assert (search.get("queries") ?? .Null).len() == 2 && (first.get("results") ?? .Null).len() == 0
+    assert (first.get("sources") ?? .Null).len() == 0
+    let open = step.provider_results[1].value
+    assert json_text(open.get("action") ?? .Null, "type") == "openPage" &&
+        json_text(open.get("action") ?? .Null, "url") == "https://example.test/page"
+    assert open.get_view("results").is_none()
+    let find = step.provider_results[2].value
+    assert json_text(find.get("action") ?? .Null, "type") == "findInPage" &&
+        json_text(find.get("action") ?? .Null, "pattern") == "needle"
+    assert (find.get("action") ?? .Null).get_view("url").is_none()
+    assert (step.provider_results[3].value.get("results") ?? .Null).is_null()
+    assert (step.provider_results[4].value.get("results") ?? .Null).len() == 0
+}
+
+test "Responses buffered search errors use tool-error output and empty optional objects" {
+    let body = r#"{"id":"resp","status":"completed","output":[
+      {"type":"web_search_call","id":"ws_1","status":"in_progress","action":{"type":"search","sources":[{"type":"api","name":"x"}]}},
+      {"type":"web_search_call","id":"ws_2","status":"failed"},
+      {"type":"web_search_call","id":"ws_3","status":"completed","action":null,"results":null}
+    ],"usage":{"input_tokens":1,"output_tokens":1}}"#
+    let step = search_buffered(body)?
+    assert step.provider_results.len() == 3
+    let failed = step.provider_results[0]
+    assert failed.is_error && json_text(failed.value, "status") == "in_progress"
+    assert step.provider_results[1].is_error && json_text(step.provider_results[1].value, "status") == "failed"
+    let empty = step.provider_results[2]
+    assert !empty.is_error && empty.value.len() == 0
+    let messages = step_response_messages(step,[],false)?
+    let content = messages[0].get("content") ?? .Null
+    assert json_text(content.at(1) ?? .Null, "type") == "tool-result" &&
+        json_text((content.at(1) ?? .Null).get("output") ?? .Null, "type") == "error-json"
+    let outputs = responses_provider_parts(step.provider_results, step.calls)?
+    assert json_text(outputs[0], "type") == "tool-error" &&
+        json_text(outputs[0].get("error") ?? .Null, "status") == "in_progress"
+    assert json_text(outputs[2], "type") == "tool-result"
+    assert outputs[0].get_view("dynamic").is_none()
+}
+
+test "Responses buffered search items stay hidden for xai and non-sdk decoding" {
+    let body = r#"{"id":"resp","status":"completed","output":[
+      {"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","sources":[{"type":"url","url":"https://example.test/a"}]}},
+      {"type":"file_search_call","id":"fs","queries":[],"results":[{"attributes":{},"file_id":"f","filename":"f.txt","score":1,"text":"t"}]}
+    ],"usage":{"input_tokens":1,"output_tokens":1}}"#
+    let legacy = parse_adapter_result(.Responses, Response { status: 200, body: body.clone() }, true, "", false)?
+    assert legacy.calls.is_empty() && legacy.provider_results.is_empty() && legacy.sources.is_empty()
+    let xai = parse_adapter_result(.Responses, Response { status: 200, body }, true, "xai", true)?
+    assert xai.calls.is_empty() && xai.provider_results.is_empty() && xai.sources.is_empty()
+}

@@ -302,6 +302,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             AgentDriver.operation() == "streamText", step.following_previews, context, previews.bindings)?
         step.following_previews.clear()
         let calls = batch.calls
+        let local_calls = calls.filter { call => !call.provider_executed }
         step.approvals = batch.approvals.clone()
         run.pending = batch.pending.clone()
         step.calls = calls.clone()
@@ -309,6 +310,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         let snapshot = options.sdk_defaults || !step.request_metadata.is_null()
         let assistant = Message { role: .Assistant, text: step.text.clone(),
             response_text: step.response_text.clone(),
+            provider_results: step.provider_results.clone(),
             text_block_ends: if step.text_block_ends.len() > 1 { step.text_block_ends.clone() } else { [] },
             calls: calls.map { item => history_call(item) } }
         AgentDriver.inputs(calls, batch.approvals, config.redact_tool_errors, step.following_inputs)?
@@ -326,7 +328,8 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             return run
         }
         let completed = StepDelivery {}
-        let dispatch = !calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty()
+        let dispatch = !local_calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty()
+        step.tool_outputs = responses_provider_parts(step.provider_results, calls)?
         if dispatch {
             bind_execution_contexts(mut batch.execute, tools.authorized, context)?
             // Borrow this step's original messages throughout foreground execution.
@@ -342,8 +345,9 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             // A successful search survives a later Middleware.prepare that
             // prunes history. This step's execution bindings stay unchanged.
             for result in executed { load_search_result(mut loaded, result, config) }
-            results = ordered_results(calls, executed, batch.synthetic)
-            step.tool_outputs = tool_output_parts(calls, results, AgentDriver.operation() == "streamText")?
+            results = ordered_results(local_calls, executed, batch.synthetic)
+            let parts = tool_output_parts(local_calls, results, AgentDriver.operation() == "streamText")?
+            for part in move parts { step.tool_outputs.push(move part) }
             if AgentDriver.operation() == "streamText" {
                 order_step_outputs(mut step.tool_outputs, completed.finished)
             }
@@ -358,7 +362,8 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         if snapshot { step.response_messages = step_response_messages(step,results,streaming)? }
         if dispatch {
             if !results.is_empty() { append_agent_results(mut run.history, move results, streaming) }
-            else if calls.is_empty() && step.text.is_empty() && step.response_text.is_empty() {
+            else if local_calls.is_empty() && step.text.is_empty() && step.response_text.is_empty() &&
+                step.provider_results.is_empty() {
                 // A user message can wake a held wait on an empty turn.
                 assert (try run.history.pop()).is_ok()
             }
@@ -374,7 +379,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             return run
         }
         Middleware.steer(info, mut steering)
-        if calls.is_empty() && completed.late.is_empty() && !steering_advance(mut steering, info.finish) { return run }
+        if local_calls.is_empty() && completed.late.is_empty() && !steering_advance(mut steering, info.finish) { return run }
         if Middleware.stop(info) {
             run.stop = .Tool
             return run
