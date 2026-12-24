@@ -9,13 +9,14 @@ const text={type:'text',value:'ok'};
 const value={tools:[{name:'hidden'}]};
 const found={type:'json',value};
 
-async function run({history,active,callers,announce=true,ask,order,additional=[]}) {
+async function run({history,active,callers,announce=true,ask,second,order,additional=[]}) {
   const events=['discovery'];
   const base={...tool(),deferLoading:true,description:'find'};
   const local=ai.experimental_toolCaller(tool(),{type:'local',bind:()=>tool(),
     prepareModelMessage:announce?targets=>'sees '+Object.keys(targets):undefined});
   const remote=ai.experimental_toolCaller(tool(),{type:'provider',prepareProviderOptions:()=>({})});
   const tools={local,remote,hidden:base,other:{...base},...Object.fromEntries(additional.map(name=>[name,tool()])),discover:ai.toolSearch()};
+  if(second) tools.lookup=ai.toolSearch({maxResults:1});
   const messages=[{role:'user',content:'Hi'}];
   if(history) {
     const {name,output}=history;
@@ -27,13 +28,16 @@ async function run({history,active,callers,announce=true,ask,order,additional=[]
     const announcements=prompt.filter(m=>m.role==='user'&&m.content[0]?.text?.startsWith('sees ')).map(m=>m.content[0].text);
     const query=ask&&events.length===1;
     events.push(['step',names,announcements]);
-    return {content:query?[call(search,'query',JSON.stringify({query:'find'}))]:[{type:'text',text:'done'}],
+    const input=JSON.stringify({query:'find'});
+    const calls=[call(search,'query',input)];
+    if(second) calls.push(call('lookup','extra',input));
+    return {content:query?calls:[{type:'text',text:'done'}],
       finishReason:{unified:query?'tool-calls':'stop'},warnings:[],usage:{inputTokens:{},outputTokens:{}}};
   }});
   try {
     const result=await ai.generateText({model,tools,messages,activeTools:active,toolOrder:order,
       experimental_toolCallers:callers,stopWhen:ai.stepCountIs(2)});
-    if(ask) events.push(['matches',result.steps[0].toolResults[0].output]);
+    if(ask) for(const part of result.steps[0].toolResults) events.push(['matches',part.output]);
   } catch(error) {
     if(!ai.InvalidArgumentError.isInstance(error)) throw error;
     events.push(['error',{...error,message:error.message}]);
@@ -65,6 +69,18 @@ export async function testDiscovery(compare) {
   const additional=['\uE000','☀','\uFFFF','💫','a','À','b','aa','A','𐐀'];
   for(const order of [undefined,[],['☀','a','local','☀'],['b','other','\uE000']]) {
     cases.push({ask:true,additional,order});
+  }
+  for(const hidden of [[],[direct],['local'],['local',direct]]) {
+    for(const lookup of [[direct,'local'],[direct],[direct,'remote']]) {
+      for(const discover of [[direct],[direct,'local']]) {
+        for(const active of [undefined,['discover','lookup','hidden','other'],['discover','lookup','local','hidden']]) {
+          cases.push({ask:true,second:true,active,callers:{hidden,discover,lookup}});
+        }
+      }
+    }
+  }
+  for(const name of ['lookup','discover','unknown']) for(const output of [found,{type:'error-json',value}]) {
+    cases.push({second:true,history:{name,output}});
   }
   await compare('discovery',cases,run);
 }

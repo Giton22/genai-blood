@@ -8,6 +8,8 @@ pub struct AgentOptions {
     pub callers: Option<ToolRoutes> = .None,
     pub steering: Vec<SteeringMessage> = [],
     pub search: Option<ToolSearch> = .None,
+    /// Additional named searches in declaration order. Names must be unique.
+    pub searches: Vec<ToolSearch> = [],
     pub max_steps: u64 = 20,
     pub stop_when: Vec<StopCondition> = [],
     pub parallel: bool = false,
@@ -98,13 +100,11 @@ priv fn execute_batch(calls: Vec<ToolCall>, tools: AgentTools, config: AgentOpti
     let results: Vec<ToolResult> = []
     for call in calls {
         check_cancel()?
-        if config.search is .Some(search) {
-            if call.name == search.name {
-                let output = traced_search(call, tools.eligible, search, descriptions)?
-                AgentDriver.result(output, config.redact_tool_errors)?
-                results.push(move output)
-                continue
-            }
+        if is_search(config, call.name) {
+            let output = run_search(call, tools.eligible, config, descriptions)?
+            AgentDriver.result(output, config.redact_tool_errors)?
+            results.push(move output)
+            continue
         }
         let output = traced_tool(call, tools.bindings)?
         AgentDriver.result(output, config.redact_tool_errors)?
@@ -168,23 +168,18 @@ priv struct AgentTools {
 priv fn agent_tools(mut options: Options, mut history: Vec<Message>, mut loaded: Set<str>, config: AgentOptions)
     -> AgentTools fails { Error }
 {
-    if config.search is .Some(search) {
-        for tool in options.tools {
-            if tool.name == search.name { fail .InvalidInput("duplicate search tool") }
-        }
-        options.tools.push(search.definition()?)
-    }
+    if config.search is .Some(search) { register_search(mut options.tools, search)? }
+    for search in config.searches { register_search(mut options.tools, search)? }
     if config.callers is .Some(plan) {
         plan.validate(options.tools)?
-        plan.check_search(options.tools, config.search) catch { _ => fail .InvalidInput("tool discovery route") }
+        plan.check_searches(options.tools, search_names(config)) catch { _ => fail .InvalidInput("tool discovery route") }
     }
     let eligible = filter_active_tools(options.tools, options.active_tools)
-    restore_tools(mut loaded, history, config.search)
+    restore_tools(mut loaded, history, config)
     options.tools = eligible.filter { tool => !tool.defer_loading || loaded.contains(tool.name) }
     let bindings: Vec<BoundCaller> = []
     let authorized = options.tools.clone()
     if config.callers is .Some(plan) {
-        if config.search is .Some(search) { eligible = search_candidates(plan, eligible, search) }
         let prepared = plan.prepare(options.tools)?
         prepared.append_messages(mut history)
         options.tools = prepared.model.clone()
@@ -252,9 +247,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             let executed = execute_batch(batch.execute, tools, config, options.descriptions)?
             // A successful search survives a later Middleware.prepare that
             // prunes history. This step's execution bindings stay unchanged.
-            if config.search.is_some() {
-                for result in executed { load_search_result(mut loaded, result, config.search) }
-            }
+            for result in executed { load_search_result(mut loaded, result, config) }
             let results = ordered_results(calls, executed, batch.synthetic)
             step.tool_outputs = tool_output_parts(calls, results)?
             AgentDriver.finish_tools()?

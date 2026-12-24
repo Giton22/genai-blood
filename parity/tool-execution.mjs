@@ -39,7 +39,8 @@ function agent(model,fixture) {
     for(const name of ['alpha','beta','gamma']) tools[name]=tool({
       inputSchema:jsonSchema({type:'object'}),description:'find '+name,deferLoading:true,
     });
-    for(const {name,maxResults} of fixture.searches) tools[name]=toolSearch({maxResults});
+    for(const {name,maxResults,reverse} of fixture.searches) tools[name]=toolSearch({maxResults,
+      search:reverse?({tools})=>['unknown',...tools.reverse().flatMap(t=>[t.name,t.name])]:undefined});
   }
   return new ToolLoopAgent({model,tools,maxOutputTokens:1024,maxRetries:0,
     toolCallConcurrency:Object.hasOwn(fixture,'toolCallConcurrency')?fixture.toolCallConcurrency:fixture.parallel?2:1,
@@ -84,6 +85,14 @@ function mixedCalls() {
     const query=(id,query)=>({id,type:'function',function:{name:'discover',arguments:JSON.stringify({query})}});
     const a=query('first','find'), b=query('second','beta'), c=query('last','missing');
     for(const calls of [[a,call('success')],[call('success'),b,a,call('fail')],[c,a,b],[a,b,c,call('success'),call('fail')]]) {
+      cases.push({searches,calls,toolCallConcurrency});
+    }
+  }
+  for(const toolCallConcurrency of [1,2,4]) {
+    const searches=[{name:'discover',maxResults:1},{name:'reverse',maxResults:2,reverse:true}];
+    const query=(id,name,query)=>({id,type:'function',function:{name,arguments:JSON.stringify({query})}});
+    const a=query('first','discover','find'), b=query('second','reverse','unmatched');
+    for(const calls of [[a,b],[b,call('success'),a],[a,call('fail'),b,call('success')],[b,call('success')]]) {
       cases.push({searches,calls,toolCallConcurrency});
     }
   }

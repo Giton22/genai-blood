@@ -421,6 +421,8 @@ Use `options.descriptions.realtime_tools(options.tools)` for typed Blood tools o
 
 Set `Tool.defer_loading` and supply `AgentOptions.search = .Some(genai.ToolSearch {})`. The built-in search considers active deferred tools that share a caller with the search tool. For local callers, supply an announcement callback. Use `ToolRoutes.check_search` to validate discovery routes and get an SDK error before starting the agent.
 
+Use `AgentOptions.searches` to register several search tools. If you also set `search`, it is registered first. All tool names must be distinct. Each search has its own caller restrictions, ranking callback and result limit. For example, `searches: [genai.ToolSearch { name: "quick", max_results: 1 }, genai.ToolSearch { name: "all_matches", max_results: 20 }]` offers two limits. Use `ToolRoutes.check_searches(tools, ["quick","all_matches"])` to check both routes. The model sees newly discovered tools on the next step. Search results from earlier messages restore visibility only within the active tool catalog.
+
 Search results become available on the following step. During the run they survive history pruning. A new run can restore names from JSON search results and successful direct calls in trusted history. Error outputs and denials do not load a tool. Continue to restrict each step with `Options.active_tools` and use approvals for sensitive actions.
 
 Set `Options.tool_order` to `.Some(["lookup", "discover"])` to put those declarations first. Other declarations follow in UTF-16 name order. An empty list sorts all declarations. Leaving it unset keeps registration order. This option does not change ranking or grant execution permissions.

@@ -1,6 +1,6 @@
 namespace parity
 
-priv layer DiscoveryTape(move ask: bool): genai.Transport needs { std.sys.Stdio } {
+priv layer DiscoveryTape(move ask: bool, move second: bool): genai.Transport needs { std.sys.Stdio } {
     fn post(req: genai.Request) -> genai.Response fails { genai.Error } {
         let body = std.json.Value.parse(req.body) catch { _ => fail .InvalidResponse }
         let tools = body.get("tools") ?? .Null
@@ -19,6 +19,9 @@ priv layer DiscoveryTape(move ask: bool): genai.Transport needs { std.sys.Stdio 
         let event = ",[\"step\",${std.json.encode(names)},${std.json.encode(announcements)}]"
         assert (try std.sys.Stdio.write_out(event)).is_ok()
         if ask && !req.body.contains("tool_call_id") {
+            if second {
+                return genai.Response { status: 200, body: r#"{"choices":[{"message":{"tool_calls":[{"id":"query","function":{"name":"discover","arguments":"{\"query\":\"find\"}"}},{"id":"extra","function":{"name":"lookup","arguments":"{\"query\":\"find\"}"}}]},"finish_reason":"tool_calls"}]}"# }
+            }
             return genai.Response { status: 200, body: r#"{"choices":[{"message":{"tool_calls":[{"id":"query","function":{"name":"discover","arguments":"{\"query\":\"find\"}"}}]},"finish_reason":"tool_calls"}]}"# }
         }
         genai.Response { status: 200, body: r#"{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}"# }
@@ -53,9 +56,17 @@ priv fn test_discovery(input: std.json.Value) needs { std.sys.Stdio, std.tasks.T
     let search = genai.ToolSearch { name: "discover" }
     std.sys.Stdio.write_out("[\"discovery\"")?
     let config = genai.AgentOptions { search: .Some(search), options: opts }
+    let second = fixture_flag(input, "second")
+    let search_names: Vec<str> = ["discover"]
+    if second {
+        config.searches.push(genai.ToolSearch { name: "lookup", max_results: 1 })
+        config.parallel = true
+        search_names.push("lookup")
+    }
     if input.get_view("callers") is .Some(callers) {
         let routes: Vec<genai.ToolRoute> = []
-        for name in ["hidden","discover"] {
+        for name in ["hidden","discover","lookup"] {
+            if name == "lookup" && !second { continue }
             let names = std.json.decode<Vec<str>>((callers.get(name) ?? .Null).encode()) catch { _ => fail .InvalidInput("route") }
             routes.push(genai.ToolRoute { name: name.clone(), callers: names })
         }
@@ -64,7 +75,7 @@ priv fn test_discovery(input: std.json.Value) needs { std.sys.Stdio, std.tasks.T
             .Local { name: "local", bind: bind_caller, announce: if announce { .Some(describe_caller) } else { .None } },
             .Provider { name: "remote", prepare: caller_provider },
         ] }
-        plan.check_search(config.options.tools, config.search) catch {
+        plan.check_searches(config.options.tools, search_names) catch {
             issue => {
                 completion_event("error", issue.json())
                 return print_line("]")?
@@ -73,12 +84,12 @@ priv fn test_discovery(input: std.json.Value) needs { std.sys.Stdio, std.tasks.T
         config.callers = .Some(move plan)
     }
     let model = genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
-    provide { DiscoveryTape(ask), NoDiscoveryExecution, genai.DefaultMiddleware } {
+    provide { DiscoveryTape(ask, second), NoDiscoveryExecution, genai.DefaultMiddleware } {
         let run = genai.run_agent(model, history, config)?
         if ask {
             for message in run.history {
                 for result in message.results {
-                    if result.id == "query" { completion_event("matches", result.value()?) }
+                    if result.id == "query" || result.id == "extra" { completion_event("matches", result.value()?) }
                 }
             }
         }
