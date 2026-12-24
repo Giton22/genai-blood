@@ -1,0 +1,82 @@
+namespace genai
+
+// Only include the request URL and JSON body, never outgoing headers.
+priv fn request_fields(request: Request) -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("url", .Str(request.url.clone()))
+    if (try std.json.Value.parse(request.body)) is .Ok(body) { fields.push("requestBodyValues", body) }
+    fields.finish()
+}
+
+priv fn response_fields(request: Request, response: Response) -> std.json.Value {
+    let fields = request_fields(request)
+    fields = with_field(fields, "statusCode", .Number(std.json.Number { text: "${response.status}" }))
+    fields = with_field(fields, "responseHeaders", if response.headers.is_null() { std.json.object().finish() } else { response.headers.clone() })
+    with_field(fields, "responseBody", .Str(response.body.clone()))
+}
+
+priv fn invalid_http_json(request: Request, response: Response) -> SDKError {
+    let cause = match (try parse_json(response.body)) {
+        .Err(issue) => issue.clone(),
+        .Ok(value) => SDKError.type_validation(value, .Exception { name: "Error", message: "Invalid provider response" }),
+    }
+    SDKError.api_call("Invalid JSON response", response_fields(request, response), .Sdk(cause))
+}
+
+priv fn anthropic_failure_details(value: std.json.Value) -> std.json.Value {
+    let data = std.json.object()
+    if value.get_view("error_code") is .Some(code) {
+        if code.is_null() || code.is_str() { data.push("error_code", code) }
+    }
+    if value.get_view("unsupported") is .Some(items) {
+        let valid = items.is_array() || items.is_null()
+        if items.is_array() {
+            for i in 0..items.len() { if !(items.at(i) ?? .Null).is_str() { valid = false; break } }
+        }
+        if valid { data.push("unsupported", items) }
+    }
+    data.finish()
+}
+
+priv fn provider_failure_data(provider: Provider, value: std.json.Value) -> Option<std.json.Value> {
+    let .Some(error) = value.get_view("error") else { return .None }
+    if !string_fields(error, ["message"]) { return .None }
+    let result = std.json.object()
+    if provider is .Anthropic {
+        if json_text(value, "type") != "error" || !string_fields(error, ["type"]) { return .None }
+        let fields = project_fields(error, ["type","message"])
+        if error.get_view("details") is .Some(details) {
+            if details.is_null() { fields = with_field(fields, "details", .Null) }
+            if details.is_object() { fields = with_field(fields, "details", anthropic_failure_details(details)) }
+        }
+        result.push("type", .Str("error"))
+        result.push("error", fields)
+    } else if provider is .Gemini {
+        let .Some(code) = error.get_view("code") else { return .None }
+        if (!code.is_null() && code.as_f64().is_none()) || !string_fields(error, ["status"]) { return .None }
+        if error.get_view("details") is .Some(items) {
+            if !items.is_array() && !items.is_null() { return .None }
+        }
+        result.push("error", project_fields(error, ["code","message","status","details"]))
+    } else if provider is .Custom { .. } { return .None }
+    else {
+        let kind = error.get("type") ?? .Null
+        let code = error.get("code") ?? .Null
+        if !kind.is_null() && !kind.is_str() { return .None }
+        if !code.is_null() && !code.is_str() && code.as_f64().is_none() { return .None }
+        result.push("error", project_fields(error, ["message","type","param","code"]))
+    }
+    .Some(result.finish())
+}
+
+priv fn http_failure(provider: Provider, request: Request, response: Response) -> SDKError {
+    let fields = response_fields(request, response)
+    let message = response.status_text.clone()
+    if (try parse_json(response.body)) is .Ok(value) {
+        if provider_failure_data(provider, value) is .Some(data) {
+            message = json_text(data.get("error") ?? .Null, "message")
+            fields = with_field(fields, "data", data)
+        }
+    }
+    SDKError.api_call(message, fields)
+}

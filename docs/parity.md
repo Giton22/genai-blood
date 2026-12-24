@@ -22,7 +22,7 @@ Follow the [development commands](../README.md#development) with Blood on PATH. 
 
 - `.OpenAI` preserves Chat Completions. `.Responses` selects the endpoint used by the SDK's default OpenAI factory. The initial GPT-4.1 fixture exposed a token-limit field mismatch, corrected for GPT-4 IDs.
 - The initial filtered-output fixture exposed an empty-text mismatch. The reference suite selects `allow_empty: true` to return a normalized finish reason with an empty string. Existing Blood calls default to `NoText`.
-- Retries default to zero in Blood. The reference suite passes zero explicitly for buffered comparisons. Opt-in curl retries use bounded exponential delays. Blood reports the last failure on exhaustion.
+- [Checked buffered calls](advanced.md#buffered-text-with-sdk-retry-defaults) default to two retries, use retry headers and preserve typed error histories. The original `Options {}` keeps zero retries by default and bounded backoff for explicit retries.
 - Streaming uses synchronous Blood services. The tests cover the compatible wire over real loopback HTTP and additional provider formats through incremental decoder fixtures. Native events are separate from AI SDK UI message events.
 - The runtime inventory tracks partial equivalents. Expand coverage for individual options, provider-specific metadata and model defaults before marking an entire export verified.
 

@@ -26,9 +26,41 @@ pub layer StreamCurl: StreamTransport needs { std.sys.Process, std.sys.Clock, Ob
 
 priv struct Headers {
     line: std.bytes.Bytes,
+    capture: bool = false,
+    fields: Map<str,str>,
+    reason: str = "",
     status: u64 = 0,
     size: u64 = 0,
     complete: bool = false,
+}
+
+priv fn Headers.new(capture: bool) -> Headers {
+    Headers { line: std.bytes.Bytes.new(), capture, fields: Map.new() }
+}
+
+priv fn Headers.json(headers: Headers) -> std.json.Value {
+    let result = std.json.object()
+    for key in headers.fields.keys_view() { result.push(key, .Str(headers.fields.get(key) ?? "")) }
+    result.finish()
+}
+
+priv fn Headers.field(mut headers: Headers) {
+    let line = headers.line.to_str() ?? ""
+    let .Some(split) = (try line.find(":")).ok() else { return }
+    let key = std.text.ascii_lower_str(line[0..split].clone())
+    let value = trim_header(line[split+1..line.len()].clone())
+    if key != "set-cookie" {
+        if headers.fields.get_view(key) is .Some(previous) { value = "$previous, $value" }
+    }
+    headers.fields.insert(move key, move value)
+}
+
+priv fn buffered_headers(reply: Response) -> Response fails { Error } {
+    let headers = Headers.new(true)
+    let offset = headers.consume(reply.body)?
+    if !headers.complete || headers.status != reply.status { fail .InvalidResponse }
+    Response { status: reply.status, status_text: headers.reason.clone(), headers: headers.json(),
+        body: reply.body[offset..reply.body.len()].clone() }
 }
 
 priv fn Headers.consume(mut headers: Headers, chunk: [u8]) -> u64 fails { Error } {
@@ -45,7 +77,6 @@ priv fn Headers.consume(mut headers: Headers, chunk: [u8]) -> u64 fails { Error 
                 if headers.status < 200 {
                     headers.status = 0
                 } else {
-                    check_status(headers.status)?
                     headers.complete = true
                 }
             } else if headers.status == 0 {
@@ -54,7 +85,11 @@ priv fn Headers.consume(mut headers: Headers, chunk: [u8]) -> u64 fails { Error 
                 if fields.len() < 2 || !fields[0].starts_with("HTTP/") { fail .InvalidResponse }
                 headers.status = std.num.parse_u64(fields[1]) ?? 0
                 if headers.status < 100 || headers.status > 599 { fail .InvalidResponse }
-            }
+                if headers.capture && headers.status >= 200 {
+                    let start = fields[0].len() + fields[1].len() + 1
+                    headers.reason = trim_header(status_line[start..status_line.len()].clone())
+                }
+            } else if headers.capture && headers.status >= 200 { headers.field() }
             headers.line.clear()
         } else if b != '\r' {
             headers.line.push_byte(b)
@@ -66,7 +101,7 @@ priv fn Headers.consume(mut headers: Headers, chunk: [u8]) -> u64 fails { Error 
 priv fn pump(mut child: std.sys.PipeChild, t: Timeouts, mut stream: Stream)
     needs { std.sys.Process, std.sys.Clock, Observer } fails { Error, std.sys.IoError }
 {
-    let headers = Headers { line: std.bytes.Bytes.new() }
+    let headers = Headers.new(false)
     let bytes = std.bytes.Bytes.new()
     let started = std.sys.Clock.now()
     let last = started
@@ -84,6 +119,7 @@ priv fn pump(mut child: std.sys.PipeChild, t: Timeouts, mut stream: Stream)
         if count == 0 { return }
         let chunk = bytes.view_of()
         let offset = headers.consume(chunk)?
+        if headers.complete { check_status(headers.status)? }
         if offset < count {
             last = std.sys.Clock.now()
             stream.feed(chunk[offset..count])?

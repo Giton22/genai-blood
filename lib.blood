@@ -92,6 +92,8 @@ pub struct Timeouts {
 }
 
 pub struct Options {
+    /// Use Options.sdk() for SDK request defaults and the checked retry policy.
+    pub sdk_defaults: bool = false,
     /// Provider name for legacy string file IDs on OpenAI-compatible endpoints.
     pub compatible_name: str = "compatible",
     pub multipart_tool_content: bool = false,
@@ -125,6 +127,7 @@ pub struct Options {
 pub enum Finish { Stop, Length, ContentFilter, ToolCalls, Error, Other }
 
 pub struct Generation {
+    pub response_headers: std.json.Value = .Null,
     pub sdk_warnings: Vec<std.json.Value> = [],
     pub tool_outputs: Vec<std.json.Value> = [],
     pub approvals: Vec<ApprovalEvent> = [],
@@ -172,6 +175,8 @@ pub enum Error {
 }
 
 pub struct Request {
+    pub capture_headers: bool = false,
+    pub attempt: u64 = 0,
     pub sdk_warnings: Vec<std.json.Value> = [],
     pub timeouts: Timeouts = Timeouts {},
     pub url: str,
@@ -180,12 +185,17 @@ pub struct Request {
 }
 
 pub struct Response {
+    pub headers: std.json.Value = .Null,
+    pub status_text: str = "",
     pub status: u64,
     pub body: str,
 }
 
 /// Implement this service to substitute your own HTTP client.
 pub service Transport {
+    fn cancelled() -> bool { false }
+    fn wall_ms() -> i64 { 0 }
+    fn offset_seconds() -> i64 { 0 }
     fn post_bytes(_request: Request, _bytes: [u8]) -> Response fails { Error } { fail .Unsupported("binary POST") }
     fn get(_request: Request) -> Response fails { Error } { fail .Unsupported("GET") }
     fn post(request: Request) -> Response fails { Error }
@@ -197,6 +207,12 @@ pub fn generate_text(model: Model, prompt: str) -> Generation needs { Transport 
 }
 
 pub fn chat(model: Model, messages: Vec<Message>, options: Options) -> Generation needs { Transport } fails { Error } {
+    if options.sdk_defaults {
+        return chat_checked(model, messages, options) catch {
+            SDKError { name, details, .. } => fail generation_error_code(name, details),
+            _ => ?,
+        }
+    }
     let request = prepare(model, messages, options)?
     loop (attempt: u64 = 0) {
         let outcome: Result<Generation, Error> = if model.provider is .Gemini {
@@ -210,11 +226,7 @@ pub fn chat(model: Model, messages: Vec<Message>, options: Options) -> Generatio
         }
         match move outcome {
             .Ok(result) => {
-                if model.provider is .Gemini { assign_google_ids(mut result, messages) }
-                result.sdk_warnings = request.sdk_warnings.clone()
-                apply_transforms(mut result, options.transforms)?
-                verify_generation(mut result, options)?
-                return result
+                return finish_chat(move result, model, messages, request, options)?
             },
             .Err(err) => {
                 if attempt >= options.max_retries || !retryable(err) { fail err }

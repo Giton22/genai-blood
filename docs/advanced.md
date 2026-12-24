@@ -2,6 +2,22 @@
 
 Start with the [native text example](../README.md). Code fragments below use its `model` and the [chat history](../README.md#chat-with-history). The [compatibility matrix](parity.md) lists the versions and test evidence. Features are experimental.
 
+## Buffered text with SDK retry defaults
+
+Use [generate_text_checked or chat_checked](../checked_generation.blood) with the same model and transport as the native example. Both can raise `genai.Error` for local problems and `genai.SDKError` for provider failures. Omitting options selects `Options.sdk()`. It allows empty text, uses the SDK tool choice rules and defaults to two retries. The request omits the output token limit unless required by the provider. To override one setting, start with the SDK defaults.
+
+```blood
+let options = genai.Options.sdk()
+options.max_tokens = 2048
+let result = genai.generate_text_checked(model, "Explain this code.", options)?
+```
+
+The original `generate_text` and `Options {}` retain their 1024-token limit and zero retries. Passing `Options.sdk()` to `chat` enables the new request and retry policy while keeping its existing error type.
+
+`Curl` captures the final response headers for checked calls. Custom transports should supply `Response.headers` with lowercase names, `status_text`, `wall_ms()` in Unix milliseconds, `offset_seconds()` east of UTC and `pause(ms)`. Implement `cancelled()` and interrupt pending requests and waits in your transport to support cancellation. A model call starts at `Request.attempt == 0`.
+
+The first retry waits two seconds and the next waits four unless a usable retry header overrides the delay. `Retry-After-Ms` takes precedence over `Retry-After`. The latter accepts seconds or an HTTP date. Inspect `SDKError.fields()` for the serialized error or `SDKError.json()` for detailed attempt messages. The error can include prompts, tool data, response headers, URLs and response bodies. Review or redact it before logging.
+
 ## UI streams
 
 For a chat POST, decode the body with `genai.ui_messages(body)?`. It accepts a nonempty array under `messages`, requires IDs and joins text parts in each user or assistant message. It skips reasoning, step markers and custom data, rejects unsupported parts including tool history, and rejects system messages. Supply system instructions on the server. Keep authoritative tool history in the application.

@@ -15,6 +15,7 @@ const prompt = 'Hello';
 
 export async function testStream(cwd, runner) {
   await testBinary(cwd, runner);
+  await testCheckedRetries(cwd,runner);
   let sdkRequest, reply=first+final;
   const provider = createOpenAICompatible({name:'demo', apiKey:'synthetic',
     baseURL:'http://127.0.0.1/v1', fetch:async (url, init) => {
@@ -139,4 +140,53 @@ async function testBinary(cwd,runner) {
     assert.deepEqual(received,['POST','Bearer synthetic','application/octet-stream',0,255,1,13,10]);
     console.log("Matched binary POST over curl");
   } finally { server.close(); }
+}
+
+async function testCheckedRetries(cwd,runner) {
+  for (const mode of ['success','denied','exhausted']) {
+    const attempts = [];
+    const server = createServer(async (req,res)=>{
+      const body = [];
+      for await (const part of req) body.push(part);
+      attempts.push(JSON.parse(Buffer.concat(body)));
+      res.writeEarlyHints({link:'</style.css>; rel=preload; as=style','x-provisional':'ignore'});
+      res.setHeader('X-Sequence',String(attempts.length));
+      res.setHeader('X-Joined',['a','b']);
+      if (mode === 'denied') res.writeHead(401,'Rejected').end('plain failure');
+      else if (mode === 'exhausted' || attempts.length < 3) {
+        res.writeHead(429,'Busy',{'Retry-After-Ms':'1','Retry-After':'50'})
+          .end(JSON.stringify({error:{message:'wait'}}));
+      } else res.end(JSON.stringify({choices:[{message:{content:'ok'},finish_reason:'stop'}]}));
+    });
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    try {
+      const base = 'http://127.0.0.1:'+server.address().port+'/v1';
+      const child = spawn(runner,[base,'checked-'+mode],{cwd,timeout:5000,windowsHide:true,
+        env:{...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1'}});
+      let stdout='',stderr='';
+      child.stdout.setEncoding('utf8').on('data',data=>{stdout+=data});
+      child.stderr.on('data',data=>{stderr+=data});
+      const [code] = await once(child,'close');
+      assert.equal(code,0,mode+' '+stderr);
+      const result = JSON.parse(stdout);
+      assert.equal(attempts.length,mode==='denied'?1:3);
+      for (const body of attempts) assert.deepEqual(body,{model:modelId,messages:[{role:'user',content:prompt}]});
+      assert.ok(!stdout.includes('synthetic'));
+      if (mode==='success') assert.equal(result[0],'ok');
+      else if (mode==='denied') {
+        assert.equal(result.message,'Rejected');
+        assert.equal(result.responseBody,'plain failure');
+      } else {
+        assert.equal(result.reason,'maxRetriesExceeded');
+        assert.deepEqual(result.errors.map(e=>e.responseHeaders['x-sequence']),['1','2','3']);
+        assert.equal(result.lastError.message,'wait');
+      }
+      const fields = mode==='success'?result[1]:(result.lastError??result).responseHeaders;
+      assert.equal(fields['x-joined'],'a, b');
+      assert.equal(fields['x-sequence'],String(attempts.length));
+      assert.ok(!('x-provisional' in fields));
+      console.log('Checked curl',mode,'passed, attempts',attempts.length);
+    } finally { server.closeAllConnections();server.close(); }
+  }
 }

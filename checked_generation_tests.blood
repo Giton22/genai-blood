@@ -1,0 +1,58 @@
+namespace genai
+
+priv layer CheckedRateLimit: Transport needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn post(request: Request) -> Response {
+        assert request.attempt == 0 && request.capture_headers
+        assert !request.body.contains("max_tokens")
+        Response { status: 429, body: r#"{"error":{"message":"later"}}"# }
+    }
+    fn pause(ms: u64) {
+        assert ms == 2000
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fn cancelled() -> bool { std.sys.Clock.Test.reading() > 0 }
+}
+
+test "SDK buffered retries check cancellation after waiting" {
+    let model = Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
+    provide { std.sys.Clock.Test, CheckedRateLimit } {
+        std.sys.Clock.Test.reset()
+        let _ = generate_text_checked(model, "hi") catch {
+            SDKError { name, .. } => { assert name == "AbortError"; return },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+priv layer CheckedFailure: Transport {
+    fn post(request: Request) -> Response {
+        assert request.attempt == 0
+        Response { status: 401, status_text: "Not authorized", body: "denied" }
+    }
+}
+
+test "SDK buffered failures expose request values without outgoing credentials" {
+    let model = Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "fixture-private" }
+    provide { CheckedFailure } {
+        assert (try chat(model, history(), Options.sdk())).err() == .Some(Error.Http(401))
+        let _ = generate_text_checked(model, "hi") catch {
+            SDKError { kind, details, message, .. } => {
+                assert kind == .Some(.ApiCall) && message == "Not authorized"
+                assert !details.encode().contains("fixture-private")
+                assert json_text(details.get("requestBodyValues") ?? .Null, "model") == "gpt-4.1-mini"
+                return
+            },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "buffered response keeps final headers separate from hints and body" {
+    let raw = "HTTP/1.1 103 Early Hints\r\nX-Test: ignore\r\n\r\nHTTP/2 503\r\nRetry-After: 2\r\nX-Test: yes\r\nx-test: ok\r\n\r\nhi🌍"
+    let reply = buffered_headers(Response { status: 503, body: raw.clone() })?
+    assert reply.body == "hi🌍" && reply.status_text.is_empty()
+    assert json_text(reply.headers, "x-test") == "yes, ok"
+    assert (try buffered_headers(Response { status: 500, body: raw.clone() })).is_err()
+}
