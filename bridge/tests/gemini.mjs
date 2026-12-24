@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import { generateText } from 'ai';
+import { generateText, streamText } from 'ai';
 
 const detail=(modality,tokenCount)=>({modality,tokenCount});
 function hop(text,finishReason,continuationToken,usageMetadata) {
@@ -28,6 +28,8 @@ const cases=[
   [{first,middle:hop('B','MAX_TOKENS','manual')}],
   [{first:hop('partial','MAX_TOKENS','manual')}],
   [{first:hop('no token','CONTINUATION')}],
+  [{first:hop('no token','CONTINUATION',undefined,first.usageMetadata)}],
+  [{first,middle:hop('B','STOP',undefined,{promptTokenCount:2,candidatesTokenCount:4})}],
   [{middle,last},{continuationToken:'middle'}],
   [{first,middle:hop('B','CONTINUATION','last'),last:hop('C','STOP')}],
   [{first:hop('A','CONTINUATION','last'),last:hop('B','STOP')}],
@@ -35,29 +37,47 @@ const cases=[
 
 export async function compareGemini(cwd,runner) {
   let count=0;
-  for(const [tape,settings={}] of cases) for(const mode of ['native','chat']) {
-    const requests=[];
-    const provider=createGoogleGenerativeAI({apiKey:'synthetic',fetch:async(url,init)=>{
-      const body=JSON.parse(init.body);
-      const reply=tape[body.continuationToken??'first'];
-      assert.ok(reply);
-      requests.push({url,body});
-      assert.ok(requests.length<=Object.keys(tape).length);
-      return Response.json(reply);
-    }});
-    const result=await generateText({model:provider.languageModel('gemini-4-flash'),prompt:'Hi',
-      maxOutputTokens:111,maxRetries:0,providerOptions:{google:settings}});
-    const {text,finishReason,totalUsage:usage,providerMetadata:{google}}=result;
-    const expected=mode==='native'?{text,finishReason,usage}:{text,finishReason,
-      input:usage.inputTokens,output:usage.outputTokens,initial:google.initialPromptTokenCount,
-      resume:google.continuationToken,raw:usage.raw};
-    const lines=execFileSync(runner,['gemini-chain',mode,JSON.stringify(tape),JSON.stringify(settings)],
-      {cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n/).map(line=>JSON.parse(line));
-    const actual=lines.pop();
-    if(actual.raw) actual.raw=JSON.parse(actual.raw);
-    assert.deepEqual(lines.map(({url,body})=>({url,body:JSON.parse(body)})),requests,mode+' requests');
-    assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),mode+' reply');
-    count++;
+  const streamingCases=[
+    [{first:[hop('first ',undefined,'checkpoint',{promptTokenCount:3}),first],middle:[middle],last:[last]}],
+    [{first:[hop('X',undefined,'saved'),hop('Y','MAX_TOKENS')]}],
+    [{first:[first],middle:[hop('C',undefined,'checkpoint'),hop('D','STOP')]}],
+  ];
+  for(const mode of ['native','chat','stream','low']) {
+    const streaming=mode==='stream'||mode==='low';
+    for(const [tape,settings={}] of streaming?[...cases,...streamingCases]:cases) {
+      const requests=[];
+      const provider=createGoogleGenerativeAI({apiKey:'synthetic',fetch:async(url,init)=>{
+        const body=JSON.parse(init.body);
+        const reply=tape[body.continuationToken??'first'];
+        assert.ok(reply);
+        requests.push({url,body});
+        assert.ok(requests.length<=Object.keys(tape).length);
+        if(streaming) return new Response([reply].flat().map(x=>'data: '+JSON.stringify(x)+'\n\n').join(''),
+          {headers:{'content-type':'text/event-stream'}});
+        return Response.json(reply);
+      }});
+      const result=await (streaming?streamText:generateText)({model:provider.languageModel('gemini-4-flash'),prompt:'Hi',
+        maxOutputTokens:111,maxRetries:0,providerOptions:{google:settings}});
+      const events=[];
+      if(streaming) for await(const part of result.fullStream) {
+        if(part.type==='text-delta') events.push(['text',part.text]);
+        if(part.type==='start'||part.type==='finish') events.push([part.type]);
+        if(part.type==='error') throw part.error;
+      }
+      const text=mode==='low'?'':await result.text,finishReason=await result.finishReason;
+      const usage=await result.totalUsage,google=(await result.providerMetadata).google;
+      const expected=mode==='native'?{text,finishReason,usage}:{text,finishReason,
+        input:usage.inputTokens,output:usage.outputTokens,initial:google.initialPromptTokenCount,
+        resume:google.continuationToken,raw:usage.raw};
+      const lines=execFileSync(runner,['gemini-chain',mode,JSON.stringify(tape),JSON.stringify(settings)],
+        {cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n/).map(line=>JSON.parse(line));
+      const actual=lines.pop();
+      if(actual.raw) actual.raw=JSON.parse(actual.raw);
+      assert.deepEqual(lines.filter(Array.isArray),events,mode+' events');
+      assert.deepEqual(lines.filter(x=>!Array.isArray(x)).map(({url,body})=>({url,body:JSON.parse(body)})),requests,mode+' requests');
+      assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),mode+' reply');
+      count++;
+    }
   }
   console.log('Matched',count,'Gemini continuation fixtures');
 }

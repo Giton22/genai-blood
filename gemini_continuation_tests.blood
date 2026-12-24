@@ -37,3 +37,30 @@ test "Gemini refuses continuation cycles and overflowing usage" {
     let other = Model { provider: .OpenAI, id: "demo", api_key: "test" }
     assert (try prepare(other, history(), Options { continuation_token: .Some("no") })).is_err()
 }
+
+priv layer ResumeFailure(move status: u64): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        if request.body.contains("continuationToken") {
+            if status == 0 { return }
+            fail .Http(status)
+        }
+        stream.feed("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"retry\"}]}\n\n")?
+    }
+}
+
+priv layer NoReplay: Observer {
+    fn on_event(event: Event) fails { Error } {
+        if event is .Retry(_) || event is .Finish(_) { fail .ConsumerFailed }
+    }
+}
+
+test "Gemini cannot replay delivered stream content after a continuation failure" {
+    let model = Model { provider: .Gemini, id: "gemini-4-flash", api_key: "test" }
+    let opts = Options { max_retries: 2 }
+    provide { NoReplay, ResumeFailure(503) } {
+        assert (try stream_text(model, history(), opts)).err() == .Some(Error.Http(503))
+    }
+    provide { NoReplay, ResumeFailure(0) } {
+        assert (try stream_text_low_memory(model, history(), opts)).err() == .Some(Error.InvalidResponse)
+    }
+}

@@ -36,7 +36,9 @@ User and assistant turns accept a string or an array of text parts. User turns c
 
 ### Gemini long responses
 
-`chat`, `generate_text` and Native Google text requests follow Gemini's `CONTINUATION` signal when a token is present. Each follow-up sends the original request with the new token and the same output budget. Blood joins the text, validates structured output once, and adds usage across requests. A repeated continuation token fails with `InvalidResponse` to prevent a request loop.
+`chat`, `generate_text`, `stream_text`, `stream_text_low_memory` and Native Google text requests follow Gemini's `CONTINUATION` signal when a token is present. Each follow-up sends the original request with the new token and the same output budget. Blood joins the text, validates structured output once, and adds usage across requests. A repeated continuation token fails with `InvalidResponse` to prevent a request loop.
+
+Streaming emits one start, the ordered text deltas and a single finish. The low-memory path discards plain text after delivery. A failed follow-up raises the Blood transport error and does not replay a partially delivered answer.
 
 A `MAX_TOKENS` response stops the call. If `Generation.continuation_token` is present, resume by passing it to `Options.continuation_token` with the original history and a higher cumulative `max_tokens`. `Generation.initial_prompt_tokens` reports the first request's prompt count for an automatically continued answer when available. `input_tokens` includes repeated prompt billing. The Native endpoint's short text result exposes the cumulative usage and omits the resume fields.
 

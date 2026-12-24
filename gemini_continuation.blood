@@ -58,11 +58,12 @@ priv fn GeminiChain.new() -> GeminiChain { GeminiChain { seen: Set.new() } }
 
 // Request usage is cumulative within one response. Account for it once, at
 // the request boundary. Only CONTINUATION authorizes an automatic follow-up.
-priv fn GeminiChain.advance(mut chain: GeminiChain, mut request: Request, mut result: Generation) -> bool fails { Error } {
+priv fn GeminiChain.advance(mut chain: GeminiChain, mut request: Request, mut result: Generation, streaming: bool) -> bool fails { Error } {
     let resume = result.finish_reason == .Some("CONTINUATION") && result.continuation_token.is_some()
-    if !resume && chain.seen.len() == 0 { return false }
+    let checkpoint = streaming && result.finish_reason == .Some("CONTINUATION")
+    if !resume && !checkpoint && chain.seen.len() == 0 { return false }
     let usage = std.json.Value.parse(result.raw_usage ?? "null") catch { std.json.Bad { .. } => fail .InvalidResponse }
-    if chain.seen.len() == 0 { chain.first_prompt = (usage.get("promptTokenCount") ?? .Null).as_u64() }
+    if chain.seen.len() == 0 || (checkpoint && chain.usage.is_null()) { chain.first_prompt = (usage.get("promptTokenCount") ?? .Null).as_u64() }
     chain.usage = sum_google_usage(chain.usage, usage)?
     if !resume {
         result.initial_prompt_tokens = chain.first_prompt
@@ -94,7 +95,7 @@ priv fn gemini_generate(original: Request, allow_empty: bool) -> Generation need
     let calls: Vec<ToolCall> = []
     loop {
         let result = parse_adapter_result(.Gemini, send_once(request)?, true, "google")?
-        let more = chain.advance(mut request, mut result)?
+        let more = chain.advance(mut request, mut result, false)?
         if !more && chain.seen.len() == 0 {
             if !allow_empty && result.text.is_empty() && result.calls.is_empty() { fail .NoText(result.finish_reason.clone()) }
             return result
@@ -106,5 +107,29 @@ priv fn gemini_generate(original: Request, allow_empty: bool) -> Generation need
         result.text = move text
         result.calls = move calls
         return result
+    }
+}
+
+// Allow one logical stream to span multiple Gemini HTTP requests. Retain
+// delivered text, pending calls and partial JSON state across boundaries.
+priv fn send_stream_attempt(original: Request, mut stream: Stream, gemini: bool)
+    needs { StreamTransport, Observer } fails { Error }
+{
+    StreamTransport.send(original, mut stream)?
+    if !gemini || !stream.done { return }
+    let request = original.clone()
+    let chain = GeminiChain.new()
+    while chain.advance(mut request, mut stream.result, true)? {
+        if Observer.cancelled() { fail .Cancelled }
+        stream.continued = true
+        stream.events = EventDecoder.new()
+        stream.received = 0
+        stream.done = false
+        stream.result.finish = .Other
+        stream.result.finish_reason = .None
+        stream.result.continuation_token = .None
+        stream.result.raw_usage = .None
+        StreamTransport.send(request, mut stream)?
+        if !stream.done { return }
     }
 }
