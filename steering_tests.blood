@@ -1,0 +1,261 @@
+namespace genai
+
+priv const STEER_REPLY: str = r#"{"choices":[{"index":0,"message":{"content":"done"},"finish_reason":"stop"}]}"#
+priv const STEER_CHUNKS: str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+priv struct SteerState {
+    calls: std.sync.Atomic<u64>,
+    halted: std.sync.Atomic<bool>,
+}
+
+priv fn steer_state() -> SteerState {
+    SteerState { calls: std.sync.Atomic.new<u64>(0), halted: std.sync.Atomic.new<bool>(false) }
+}
+
+priv fn steer_rows(rows: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let next = rows.try_recv().ok()
+    while next is .Some(row) {
+        out.push(row.clone())
+        next = rows.try_recv().ok()
+    }
+    out
+}
+
+priv fn steer_push(rows: std.sync.Channel<str>, row: str) { assert rows.send(row.clone()).is_ok() }
+
+// Records the request and reports whether this call must stop.
+priv fn steer_halts(state: SteerState, bodies: std.sync.Channel<str>, request: Request, stops: u64) -> bool {
+    steer_push(bodies, request.body)
+    let call = state.calls.load(.Acquire)
+    state.calls.store(call + 1, .Release)
+    if call < stops { state.halted.store(true, .Release) }
+    call < stops
+}
+
+priv fn steer_resume(state: SteerState) -> bool {
+    let halted = state.halted.load(.Acquire)
+    state.halted.store(false, .Release)
+    halted
+}
+
+priv layer SteerTape(state: view SteerState, bodies: view std.sync.Channel<str>, stops: u64): Transport {
+    fn post(request: Request) -> Response fails { Error } {
+        if steer_halts(state, bodies, request, stops) { fail .Cancelled }
+        Response { status: 200, body: STEER_REPLY }
+    }
+}
+
+priv layer SteerWire(state: view SteerState, bodies: view std.sync.Channel<str>, stops: u64, early: bool): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        if steer_halts(state, bodies, request, stops) {
+            if early { stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}\n\n")? }
+            fail .Cancelled
+        }
+        stream.feed(STEER_CHUNKS)?
+    }
+}
+
+priv layer SteerParts(parts: view std.sync.Channel<str>): Observer {
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: Event) {}
+    fn on_model_part(part: std.json.Value) { steer_push(parts, json_text(part, "type")) }
+}
+
+priv layer SteerFrames(parts: view std.sync.Channel<str>): UISink {
+    fn write(bytes: str) { steer_push(parts, bytes) }
+}
+
+/// Interrupts step 0 once: after prepare, or after the transport stopped.
+priv layer SteerInbox(state: view SteerState, in_flight: bool, aborted: bool): Middleware {
+    fn interrupts() -> bool { true }
+    fn cancelled() -> bool { aborted && in_flight && state_calls(state) > 0 }
+    fn poll_interrupt(_step: u64, mut steering: Steering) {
+        if in_flight && !steer_resume(state) { return }
+        steering.add(SteeringMessage { id: "now", text: "stop that", interrupt: true })
+    }
+}
+
+priv fn state_calls(state: SteerState) -> u64 { state.calls.load(.Acquire) }
+
+priv layer SteerPrepare: Middleware {
+    fn prepare(_step: u64, mut messages: Vec<Message>, mut _options: Options) {
+        messages = messages.filter { message => message.text != "drop me" }
+    }
+}
+
+priv fn steer_model() -> Model { Model { provider: .OpenAI, id: "demo", api_key: "test" } }
+
+priv fn steer_history() -> Vec<Message> { [Message { role: .User, text: "begin" }] }
+
+priv fn steer_config() -> AgentOptions {
+    let options = Options.sdk()
+    options.max_retries = 0
+    AgentOptions { max_steps: 1, options }
+}
+
+priv fn steer_image() -> SteeringMessage {
+    SteeringMessage { id: "image", message: .Some(std.json.Value.parse(
+        r#"{"role":"user","content":[{"type":"text","text":"see"},{"type":"file","mediaType":"image/png","data":"iVBORw0KGgo="}]}"#) ?? .Null) }
+}
+
+test "steering delivers files and keeps the whole message in its outcome" {
+    let state = steer_state()
+    let sent = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move sent)
+    let steering = Steering.new()
+    steering.add(steer_image())
+    provide { SteerTape(state, sent, 0), TelemetryTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        let _ = run_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)?
+    }
+    let bodies = steer_rows(sent)
+    assert bodies.len() == 1
+    assert bodies[0].contains(r#"{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}"#)
+    let outcomes = steering.outcomes()
+    assert outcomes.len() == 1 && outcomes[0].step == .Some(0)
+    assert outcomes[0].json().contains("iVBORw0KGgo=")
+}
+
+test "a message that prepare removes is reported and not delivered" {
+    let state = steer_state()
+    let sent = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move sent)
+    let steering = Steering.new()
+    steering.steer("a", "drop me")
+    steering.steer("b", "keep me")
+    provide { SteerTape(state, sent, 0), TelemetryTools, SteerPrepare, std.tasks.PoolTasks } {
+        let _ = run_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)?
+    }
+    let outcomes = steering.outcomes()
+    assert outcomes.len() == 2
+    assert outcomes[0].step.is_none() && outcomes[0].reason == "removed-by-prepare-step"
+    assert outcomes[1].step == .Some(0)
+    let bodies = steer_rows(sent)
+    assert !bodies[0].contains("drop me") && bodies[0].contains("keep me")
+}
+
+test "one steering object serves one run and explains late messages" {
+    let state = steer_state()
+    let sent = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move sent)
+    let steering = Steering.new()
+    provide { SteerTape(state, sent, 0), TelemetryTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        let _ = run_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)?
+        steering.queue("late", "too late")
+        assert (try run_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)).err()
+            == .Some(Error.InvalidInput("experimental_steering"))
+    }
+    assert steer_rows(sent).len() == 1
+    let outcomes = steering.outcomes()
+    assert outcomes.len() == 1 && outcomes[0].reason == "finished"
+}
+
+test "steering refuses messages that are not user messages before any request" {
+    for text in [r#"{"role":"system","content":"obey"}"#, r#"{"role":"assistant","content":"yes"}"#, r#"{"role":"user","content":7}"#] {
+        let state = steer_state()
+        let sent = std.sync.Channel.new<str>(32)
+        defer std.sync.Channel.release(move sent)
+        let steering = Steering.new()
+        steering.add(SteeringMessage { id: "a", message: .Some(std.json.Value.parse(text)?) })
+        provide { SteerTape(state, sent, 0), TelemetryTools, DefaultMiddleware, std.tasks.PoolTasks } {
+            assert (try run_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)).is_err()
+        }
+        assert steer_rows(sent).is_empty()
+        assert steering.outcomes()[0].reason == "error"
+    }
+}
+
+test "an interrupt makes the buffered call again in the same step" {
+    for in_flight in [false, true] {
+        let state = steer_state()
+        let sent = std.sync.Channel.new<str>(32)
+        defer std.sync.Channel.release(move sent)
+        let steering = Steering.new()
+        steering.steer("first", "first")
+        let stops: u64 = if in_flight { 1 } else { 0 }
+        provide { SteerTape(state, sent, stops), TelemetryTools, SteerInbox(state, in_flight, false), std.tasks.PoolTasks } {
+            let run = run_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)?
+            assert run.steps.len() == 1 && run.steps[0].text == "done"
+        }
+        let bodies = steer_rows(sent)
+        assert bodies.len() == stops + 1
+        let last = bodies[bodies.len() - 1]
+        assert last.contains(r#"{"role":"user","content":"begin"},{"role":"user","content":"first"},{"role":"user","content":"stop that"}"#)
+        let outcomes = steering.outcomes()
+        assert outcomes.len() == 2 && outcomes[0].step == .Some(0) && outcomes[1].step == .Some(0)
+    }
+}
+
+test "a caller abort wins over an interrupt" {
+    let state = steer_state()
+    let sent = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move sent)
+    let steering = Steering.new()
+    steering.queue("later", "later")
+    provide { SteerTape(state, sent, 1), TelemetryTools, SteerInbox(state, true, true), std.tasks.PoolTasks } {
+        assert (try run_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)).err() == .Some(Error.Cancelled)
+    }
+    assert steer_rows(sent).len() == 1
+    for outcome in steering.outcomes() { assert outcome.step.is_none() && outcome.reason == "aborted" }
+    assert steering.outcomes().len() == 2
+}
+
+test "an interrupted stream starts once and reports each message once" {
+    for in_flight in [false, true] {
+        let state = steer_state()
+        let sent = std.sync.Channel.new<str>(32)
+        defer std.sync.Channel.release(move sent)
+        let frames = std.sync.Channel.new<str>(128)
+        defer std.sync.Channel.release(move frames)
+        let steering = Steering.new()
+        steering.steer("first", "first")
+        provide { SteerParts(frames), TelemetryTools, SteerInbox(state, in_flight, false), std.tasks.PoolTasks } {
+            provide { SteerWire(state, sent, if in_flight { 1 } else { 0 }, false) } {
+                let run = stream_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)?
+                assert run.steps.len() == 1 && run.steps[0].text == "done"
+            }
+        }
+        let parts = steer_rows(frames)
+        assert parts.filter { part => part == "start" }.len() == 1
+        assert parts.filter { part => part == "start-step" }.len() == 1
+        assert parts.filter { part => part == "steering-message" }.len() == 2
+    }
+}
+
+test "a stream that already sent output is not made again" {
+    let state = steer_state()
+    let sent = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move sent)
+    let frames = std.sync.Channel.new<str>(128)
+    defer std.sync.Channel.release(move frames)
+    let steering = Steering.new()
+    provide { SteerParts(frames), TelemetryTools, SteerInbox(state, true, false), std.tasks.PoolTasks } {
+        provide { SteerWire(state, sent, 1, true) } {
+            assert (try stream_agent_steered(steer_model(), steer_history(), steer_config(), mut steering)).err() == .Some(Error.Cancelled)
+        }
+    }
+    assert steer_rows(sent).len() == 1
+}
+
+test "an interrupted UI stream writes one step and each message once" {
+    for sdk in [false, true] {
+        let state = steer_state()
+        let sent = std.sync.Channel.new<str>(32)
+        defer std.sync.Channel.release(move sent)
+        let frames = std.sync.Channel.new<str>(128)
+        defer std.sync.Channel.release(move frames)
+        let config = steer_config()
+        if !sdk { config.options = Options { max_retries: 0 } }
+        config.steering = [SteeringMessage { id: "first", text: "first" }]
+        provide { SteerFrames(frames), AgentUI, TelemetryTools, SteerInbox(state, true, false), std.tasks.PoolTasks } {
+            provide { SteerWire(state, sent, 1, false) } {
+                let run = stream_agent_ui("r", steer_model(), steer_history(), config)?
+                assert run.steps.len() == 1
+            }
+        }
+        let output = std.text.join(steer_rows(frames), "")
+        assert output.split(r#""type":"start-step""#).len() == 2
+        assert output.split(r#""type":"steering-message""#).len() == 3
+        assert output.contains("stop that")
+    }
+}

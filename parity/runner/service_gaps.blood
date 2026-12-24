@@ -177,6 +177,161 @@ priv fn service_gateway(input: std.json.Value) needs { std.sys.Stdio } fails { s
     print_line("{\"trace\":[${std.text.join(rows, ",")}],$outcome}")?
 }
 
+priv fn service_message(entry: std.json.Value) -> genai.SteeringMessage {
+    let message: Option<std.json.Value> = .None
+    if entry.get_view("content") is .Some(content) {
+        let turn = std.json.object()
+        turn.push("role", .Str("user"))
+        turn.push("content", content.to_owned())
+        if entry.get_view("providerOptions") is .Some(options) { turn.push("providerOptions", options.to_owned()) }
+        message = .Some(turn.finish())
+    }
+    genai.SteeringMessage { id: service_text(entry, "id"), text: service_text(entry, "text"), message,
+        queued: (entry.get("queued") ?? .Null).as_bool() ?? false, interrupt: (entry.get("interrupt") ?? .Null).as_bool() ?? false }
+}
+
+// Messages arrive at the step and phase that each entry of "during" names.
+priv fn service_arrivals(input: std.json.Value, step: u64, when: str, used: std.sync.Shared<std.sync.Mutex<Vec<str>>>, mut steering: genai.Steering) {
+    let entries = input.get("during") ?? .Null
+    for i in 0..entries.len() {
+        let entry = entries.at(i) ?? .Null
+        if service_text(entry, "when") != when || (entry.get("step") ?? .Null).as_u64() != .Some(step) { continue }
+        let fresh = std.sync.Shared.with_mutex(used) { mut rows =>
+            let known = rows.contains("$i")
+            if !known { rows.push("$i") }
+            if !known && entry.get_view("abort").is_some() { rows.push("abort") }
+            !known && entry.get_view("abort").is_none()
+        }
+        if fresh { steering.add(service_message(entry)) }
+    }
+}
+
+// prepareStep can abort the run before Blood polls for new messages.
+priv fn service_abort(input: std.json.Value, step: u64, used: std.sync.Shared<std.sync.Mutex<Vec<str>>>) {
+    let entries = input.get("during") ?? .Null
+    for i in 0..entries.len() {
+        let entry = entries.at(i) ?? .Null
+        if entry.get_view("abort").is_none() || service_text(entry, "when") != "prepare" { continue }
+        if (entry.get("step") ?? .Null).as_u64() == .Some(step) { std.sync.Shared.with_mutex(used) { mut rows => rows.push("abort") } }
+    }
+}
+
+priv layer ServiceInbox(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    used: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, halted: view std.sync.Shared<std.sync.Mutex<bool>>): genai.Middleware
+{
+    fn prepare(step: u64, mut messages: Vec<genai.Message>, mut _options: genai.Options) {
+        let row = std.json.object()
+        row.push("prepare", service_number(.Some(step)))
+        service_row(log, row.finish())
+        service_abort(input, step, used)
+        if (input.get("removeStep") ?? .Null).as_u64() == .Some(step) {
+            let text = service_text(input, "removeText")
+            messages = messages.filter { message => message.text != text }
+        }
+    }
+    fn cancelled() -> bool { std.sync.Shared.with_mutex(used) { mut rows => rows.contains("abort") } }
+    fn interrupts() -> bool { true }
+    fn poll_interrupt(step: u64, mut steering: genai.Steering) {
+        let stopped = std.sync.Shared.with_mutex(halted) { mut value => std.mem.replace(mut value, false) }
+        service_arrivals(input, step, if stopped { "request" } else { "prepare" }, used, mut steering)
+    }
+    fn steer(info: genai.StepInfo, mut steering: genai.Steering) { service_arrivals(input, info.step, "end", used, mut steering) }
+}
+
+priv fn service_request(input: std.json.Value, request: genai.Request, log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    count: std.sync.Atomic<u64>, halted: std.sync.Shared<std.sync.Mutex<bool>>) -> genai.Response fails { genai.Error }
+{
+    let row = std.json.object()
+    row.push("request", std.json.Value.parse(request.body) ?? .Null)
+    service_row(log, row.finish())
+    let reply = service_reply(input, count, halted)?
+    if reply.status == 0 {
+        std.sync.Shared.with_mutex(halted) { mut value => value = true }
+        fail .Cancelled
+    }
+    reply
+}
+
+priv layer ServiceSteerTape(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    count: view std.sync.Atomic<u64>, halted: view std.sync.Shared<std.sync.Mutex<bool>>): genai.Transport
+{
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } { service_request(input, request, log, count, halted)? }
+}
+
+priv layer ServiceParts(seen: view std.sync.Shared<std.sync.Mutex<Vec<str>>>): genai.Observer {
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: genai.Event) {}
+    fn on_model_part(part: std.json.Value) {
+        service_row(seen, if service_text(part, "type") == "steering-message" { part.clone() } else { part.get("type") ?? .Null })
+    }
+}
+
+priv layer ServiceSteerStream(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    count: view std.sync.Atomic<u64>, halted: view std.sync.Shared<std.sync.Mutex<bool>>): genai.StreamTransport needs { genai.Observer }
+{
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let reply = service_request(input, request, log, count, halted)?
+        stream.begin(reply)?
+        stream.feed(reply.body)?
+    }
+}
+
+priv fn service_outcomes(steering: genai.Steering) -> str {
+    let rows: Vec<str> = []
+    for outcome in steering.outcomes() { rows.push(outcome.json()) }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn service_steering(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let seen = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let used = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let halted = std.sync.Shared.new_mutex<bool>(false)
+    let tool_stop = halted.share()
+    let count = std.sync.Atomic.new<u64>(0)
+    let model = service_model(service_text(input, "provider"))
+    let history: Vec<genai.Message> = [genai.Message { role: .User, text: "begin" }]
+    let options = genai.Options.sdk()
+    options.max_retries = 0
+    let config = genai.AgentOptions { max_steps: (input.get("limit") ?? .Null).as_u64() ?? 1, options }
+    let steering = genai.Steering.new()
+    let messages = input.get("messages") ?? .Null
+    for i in 0..messages.len() { steering.add(service_message(messages.at(i) ?? .Null)) }
+    let streamed = (input.get("stream") ?? .Null).as_bool() ?? false
+    let texts: Vec<str> = []
+    let failed: Vec<bool> = []
+    provide { ServiceInbox(input, log, used, halted), ServiceTools(false, false, tool_stop) } {
+        let runs: u64 = if (input.get("reuse") ?? .Null).as_bool() ?? false { 2 } else { 1 }
+        for _ in 0..runs {
+            let outcome = if streamed {
+                provide { ServiceParts(seen), ServiceSteerStream(input, log, count, halted) } { try genai.stream_agent_steered(model, history, config, mut steering) }
+            } else {
+                provide { ServiceSteerTape(input, log, count, halted) } { try genai.run_agent_steered(model, history, config, mut steering) }
+            }
+            match move outcome {
+                .Ok(run) => {
+                    failed.push(run.start_error.is_some())
+                    if !run.steps.is_empty() { texts.push(run.steps[run.steps.len() - 1].text.clone()) }
+                },
+                .Err(_) => failed.push(true),
+            }
+        }
+    }
+    let late = input.get("late") ?? .Null
+    for i in 0..late.len() { steering.add(service_message(late.at(i) ?? .Null)) }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
+    let parts: Vec<str> = []
+    std.sync.Shared.with_mutex(seen) { mut items => parts = std.mem.take(mut items) }
+    let aborted = std.sync.Shared.with_mutex(used) { mut rows => rows.contains("abort") }
+    let shown = if aborted { "" } else { "\"parts\":[${std.text.join(parts, ",")}]," }
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.release_mutex(move used)
+    std.sync.Shared.release_mutex(move halted)
+    print_line("{\"calls\":[${std.text.join(rows, ",")}],$shown\"texts\":${std.json.encode(texts)},\"failed\":${std.json.encode(failed)},\"outcomes\":${service_outcomes(steering)}}")?
+}
+
 pub fn test_service_gap(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, genai.Error } {
     let kind = (input.get("kind") ?? .Null).as_str() ?? ""
     if kind == "telemetry" {
@@ -187,5 +342,6 @@ pub fn test_service_gap(input: std.json.Value) needs { std.sys.Stdio, std.tasks.
         service_gateway(input)?
         return
     }
+    if kind == "steering" { return service_steering(input)? }
     fail .InvalidInput("kind")
 }

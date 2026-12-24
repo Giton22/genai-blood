@@ -318,12 +318,149 @@ function gatewayCases() {
   return cases;
 }
 
+async function steeringReference(input) {
+  const steering = ai.experimental_createSteering();
+  // Calls and parts are separate lists: JavaScript scheduling alone decides how a reader and a request interleave.
+  const calls = [], parts = [], outcomes = [], pending = [], seen = new Set();
+  const add = entry => {
+    const { id, text, content, providerOptions, queued, interrupt } = entry;
+    const message = content === undefined ? text
+      : { role: 'user', content, ...(providerOptions !== undefined && { providerOptions }) };
+    const outcome = queued ? steering.queue(message, { id }) : steering.steer(message, { id, interrupt });
+    // A repeated ID returns the first outcome, which is already recorded.
+    if (!seen.has(id)) pending.push(outcome.then(value => { outcomes.push(value); }));
+    seen.add(id);
+  };
+  const used = new Set();
+  const caller = new AbortController();
+  const arrive = (step, when) => (input.during ?? []).forEach((entry, index) => {
+    if (entry.step !== step || entry.when !== when || used.has(index)) return;
+    used.add(index);
+    if (entry.abort) caller.abort(); else add(entry);
+  });
+  for (const entry of input.messages ?? []) add(entry);
+  let replies = 0, current = 0;
+  const fetch = async (_url, init) => {
+    // The SDK still calls the model after an interrupt during prepareStep, with an aborted signal.
+    init.signal?.throwIfAborted();
+    calls.push({ request: JSON.parse(init.body) });
+    const reply = input.replies[replies++];
+    if (reply.status === 0) {
+      arrive(current, 'request');
+      init.signal.throwIfAborted();
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    return new Response(reply.body, { status: reply.status, headers: {
+      'content-type': input.stream && reply.status === 200 ? 'text/event-stream' : 'application/json' } });
+  };
+  const texts = [], failed = [];
+  for (let run = 0; run < (input.reuse ? 2 : 1); run++) {
+    const settings = {
+      model: telemetryModels[input.provider](fetch), prompt: 'begin', maxRetries: 0,
+      stopWhen: ai.isStepCount(input.limit ?? 1), experimental_steering: steering, abortSignal: caller.signal,
+      prepareStep: ({ stepNumber, messages }) => {
+        current = stepNumber;
+        calls.push({ prepare: stepNumber });
+        arrive(stepNumber, 'prepare');
+        return stepNumber === input.removeStep
+          ? { messages: messages.filter(message => message.content !== input.removeText) } : {};
+      },
+      onStepEnd: ({ stepNumber }) => arrive(stepNumber, 'end'),
+    };
+    try {
+      if (input.stream) {
+        const result = ai.streamText({ ...settings, onError: () => {} });
+        for await (const part of result.stream) parts.push(part.type === 'steering-message' ? part : part.type);
+        texts.push(await result.text);
+      } else texts.push((await ai.generateText(settings)).text);
+      failed.push(false);
+    } catch {
+      failed.push(true);
+    }
+  }
+  await Promise.all(pending.splice(0));
+  for (const entry of input.late ?? []) add(entry);
+  await Promise.all(pending);
+  // A cancelled Blood stream fails with Cancelled and has no abort part.
+  return { calls, ...(!caller.signal.aborted && { parts }), texts, failed, outcomes };
+}
+
+function steeringCases() {
+  const cases = [];
+  const pixel = 'iVBORw0KGgo=';
+  const contents = [
+    { content: 'hello' }, { content: '' }, { content: [{ type: 'text', text: 'hello' }] },
+    { content: [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }] },
+    { content: [{ type: 'file', mediaType: 'image/png', data: pixel }] },
+    { content: [{ type: 'text', text: 'see' }, { type: 'image', image: pixel, mediaType: 'image/png' }] },
+    { content: [{ type: 'file', mediaType: 'image/png', data: pixel }, { type: 'text', text: 'after' }] },
+    { content: [{ type: 'file', mediaType: 'application/pdf', data: 'JVBERi0=', filename: 'a.pdf' }] },
+    { content: 'hello', providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } },
+    { content: [{ type: 'text', text: 'hello', providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }] },
+  ];
+  const halt = { status: 0 };
+  for (const stream of [false, true]) {
+    const done = provider => provider === 'chat'
+      ? (stream ? chatStream({ content: 'done' }, 'stop') : chatReply({ content: 'done' })) : providerReplies[provider][stream ? 1 : 0];
+    const finish = reason => stream ? chatStream({ content: 'cut' }, reason)
+      : { status: 200, body: JSON.stringify({ choices: [{ index: 0, message: { content: 'cut' }, finish_reason: reason }], usage: telemetryUsage }) };
+    const add = (fields, provider = 'chat', replies = Array(6).fill(done(provider))) =>
+      cases.push({ kind: 'steering', provider, stream, replies, ...fields });
+    for (const provider of ['chat', 'responses', 'anthropic', 'google']) {
+      for (const content of contents) {
+        add({ messages: [{ id: 'a', ...content }] }, provider);
+        add({ limit: 2, messages: [{ id: 'q', ...content, queued: true }] }, provider);
+        add({ limit: 2, during: [{ when: 'end', step: 0, id: 'e', ...content }] }, provider);
+      }
+    }
+    const [text, parts] = [{ id: 'a', text: 'first' }, { id: 'p', ...contents[3] }];
+    for (const reason of ['stop', 'length', 'content_filter']) for (const limit of [1, 2, 3]) {
+      add({ limit, messages: [text, parts, { id: 'q', text: 'later', queued: true }],
+        late: [{ id: 'l', text: 'late' }, { id: 'm', text: 'late', queued: true }, { id: 'a', text: 'again' }, { id: 'n', ...contents[4], interrupt: true }] },
+      'chat', [finish(reason), finish(reason), finish(reason)]);
+    }
+    for (const removeText of ['first', 'begin', 'none']) add({ messages: [text, parts], removeStep: 0, removeText });
+
+    // Interrupts before the run and between steps only wait for the next step.
+    const cut = { id: 'i', text: 'now', interrupt: true };
+    add({ messages: [cut] });
+    add({ limit: 2, messages: [{ ...cut, queued: true }] });
+    for (const when of ['end', 'prepare']) for (const step of [0, 1]) for (const message of [cut, { ...cut, ...contents[5] }, { ...cut, interrupt: false }]) {
+      add({ limit: 3, messages: [text, { id: 'q', text: 'later', queued: true }], during: [{ when, step, ...message }] });
+    }
+    add({ messages: [text], during: [{ when: 'prepare', step: 0, ...cut }, { when: 'prepare', step: 0, id: 'j', text: 'too' }] });
+    add({ messages: [text], removeStep: 0, removeText: 'first', during: [{ when: 'prepare', step: 0, ...cut }] });
+    add({ messages: [text], removeStep: 0, removeText: 'now', during: [{ when: 'prepare', step: 0, ...cut }] });
+    // An interrupt stops the request in flight.
+    for (const provider of ['chat', 'responses', 'anthropic', 'google']) {
+      add({ messages: [text], during: [{ when: 'request', step: 0, ...cut }] }, provider, [halt, done(provider)]);
+    }
+    add({ limit: 2, messages: [text, parts], during: [{ when: 'request', step: 0, ...cut, ...contents[5] }, { when: 'end', step: 0, id: 'e', text: 'more' }] },
+      'chat', [halt, done('chat'), done('chat')]);
+    add({ limit: 2, during: [{ when: 'end', step: 0, id: 'e', text: 'more' }, { when: 'request', step: 1, ...cut }] },
+      'chat', [done('chat'), halt, done('chat')]);
+    // A caller abort ends the run, also when an interrupt arrives with it.
+    for (const when of ['prepare', 'request', 'end']) for (const step of [0, 1]) for (const extra of [[], [{ when, step, ...cut }]]) {
+      // A Blood stream does not poll for messages after an abort during prepare.
+      if (stream && when === 'prepare' && extra.length) continue;
+      const replies = Array(3).fill(done('chat'));
+      if (when === 'request') replies.splice(step, 0, halt);
+      add({ limit: 3, messages: [text, { id: 'q', text: 'later', queued: true }, { id: 'r', text: 'last', queued: true }],
+        during: [...extra, { when, step, abort: true }], late: [{ id: 'l', text: 'late' }] }, 'chat', replies);
+    }
+    if (!stream) add({ messages: [text], reuse: true, late: [cut] });
+    if (!stream) add({ limit: 2, messages: [{ id: 'q', text: 'later', queued: true }], late: [cut] }, 'chat', [refusal]);
+  }
+  return cases;
+}
+
 export async function testServiceGaps(compare, compareAsync) {
   const logging = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;
   try {
     await compareAsync('service-gap', telemetryCases(), telemetryReference);
     await compareAsync('service-gap', gatewayCases(), gatewayReference, projectBloodGateway);
+    await compareAsync('service-gap', steeringCases(), steeringReference);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = logging;

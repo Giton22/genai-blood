@@ -104,6 +104,12 @@ pub service Middleware {
     /// to wake the wait. Queued messages wait for the current task to finish.
     fn poll_steering(_step: u64, mut _steering: Steering) {}
     fn steer(_info: StepInfo, mut _steering: Steering) {}
+    /// Return true to let poll_interrupt cancel model calls. Each step then keeps a copy of its history.
+    fn interrupts() -> bool { false }
+    /// Runs after a step is prepared, and after its request stopped with Cancelled before any output.
+    /// Add a message with interrupt set to make the call again in the same step, with that message.
+    /// To stop a request in flight, let the transport fail with Cancelled, then clear that state here.
+    fn poll_interrupt(_step: u64, mut _steering: Steering) {}
     fn delivery(_outcome: SteeringOutcome) {}
     /// Runs once per step, after its tools have finished.
     fn observe(_info: StepInfo) {}
@@ -152,7 +158,18 @@ pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> A
     provide { BufferedDriver(config.options.sdk_defaults,config.options.output.clone()) } { agent_loop(model, history, config)? }
 }
 
+/// As run_agent, with a steering object that the caller keeps. It serves one run only.
+pub fn run_agent_steered(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering) -> AgentRun
+    needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    provide { BufferedDriver(config.options.sdk_defaults,config.options.output.clone()) } {
+        steered_loop(model, history, config, mut steering)?
+    }
+}
+
 priv service AgentDriver {
+    /// True when the last failed call produced no output that a consumer could see.
+    fn silent() -> bool { true }
     fn operation() -> str { "generateText" }
     fn clock_ns() -> Option<u64> { .None }
     fn input_previews() -> bool { false }
@@ -215,19 +232,30 @@ priv fn buffered_step(model: Model, history: Vec<Message>, options: Options, out
 priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
-    if config.tool_call_concurrency == .Some(0) { fail .InvalidInput("toolCallConcurrency") }
-    if config.max_steps == 0 { fail .InvalidInput("max_steps") }
-    let operation = AgentDriver.operation()
-    provide { RunTrace(config.call_id.clone()) } { traced_loop(operation, model, history, config)? }
+    let steering = Steering.new()
+    steered_loop(model, history, config, mut steering)?
 }
 
-priv fn traced_loop(operation: str, model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
+priv fn steered_loop(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering) -> AgentRun
+    needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    steering_begin(mut steering)?
+    let invalid = if config.tool_call_concurrency == .Some(0) { "toolCallConcurrency" }
+        else if config.max_steps == 0 { "max_steps" } else { "" }
+    if !invalid.is_empty() {
+        let _ = steering_end(mut steering, "error")
+        fail .InvalidInput(invalid)
+    }
+    let operation = AgentDriver.operation()
+    provide { RunTrace(config.call_id.clone()) } { traced_loop(operation, model, history, config, mut steering)? }
+}
+
+priv fn traced_loop(operation: str, model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering) -> AgentRun
     needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     let failed = true
     trace_run(operation, .Start, model, config.options)
     defer trace_run(operation, .Finish, model, config.options, failed)
-    let steering = Steering.new()
     for message in config.steering { steering.add(message) }
     match (try schedule_steps(model, history, config, mut steering)) {
         .Err(err) => {
@@ -287,6 +315,13 @@ priv fn agent_tools(mut options: Options, mut history: Vec<Message>, mut loaded:
     AgentTools { eligible, authorized, bindings, execution: ToolExecution { call_id: config.call_id.clone() } }
 }
 
+/// What a step starts from. An interrupted model call goes back to it.
+priv struct StepStart {
+    priv history: Vec<Message>,
+    priv context: AgentContext,
+    priv options: Options,
+}
+
 priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering,
     mut background: BackgroundState) -> AgentRun
     needs { AgentDriver, Tools, Middleware, std.tasks.Tasks, BackgroundQueue } fails { Error }
@@ -304,21 +339,50 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         defer trace_event("step", .Finish, .Some(i), step_failed)
         let options = config.options.clone()
         if i > 0 { options.prompt_denials.clear() }
-        steering_append(steering, mut run.history)
-        Middleware.prepare_context(i, run.history, mut context)?
-        Middleware.prepare(i, mut run.history, mut options)?
-        apply_agent_context(context, mut options)?
-        let tools = step_tools(mut options, mut run.history, mut loaded, config, background.declarations)?
-        let delivered = steering_resolve(mut steering, i, run.history)
+        steering_append(mut steering, model, options, mut run.history)?
+        let redo: Option<StepStart> = if Middleware.interrupts() {
+            .Some(StepStart { history: run.history.clone(), context: context.clone(), options: options.clone() })
+        } else { .None }
+        let delivered: Vec<SteeringMessage> = []
+        let tools = AgentTools { eligible: [], authorized: [], bindings: [] }
         let previews = InputPreviews { agent: true, step: i }
-        if AgentDriver.input_previews() && !(options.tool_choice is .None) && !tools.authorized.is_empty() {
-            previews.allowed = tools.authorized.clone()
-            previews.contexts = context.tools_context.clone()
+        let history_start: u64 = 0
+        let step_start: Option<u64> = .None
+        let called = false
+        let step = loop {
+            Middleware.prepare_context(i, run.history, mut context)?
+            Middleware.prepare(i, mut run.history, mut options)?
+            apply_agent_context(context, mut options)?
+            tools = step_tools(mut options, mut run.history, mut loaded, config, background.declarations)?
+            // streamText delivers nothing after an abort. generateText still counts these as delivered.
+            let stopped = AgentDriver.operation() == "streamText" && (Middleware.cancelled() || AgentDriver.cancelled())
+            if !stopped { for item in steering_resolve(mut steering, i, run.history)? { delivered.push(item.clone()) } }
+            previews = InputPreviews { agent: true, step: i }
+            if AgentDriver.input_previews() && !(options.tool_choice is .None) && !tools.authorized.is_empty() {
+                previews.allowed = tools.authorized.clone()
+                previews.contexts = context.tools_context.clone()
+            }
+            history_start = run.history.len()
+            step_start = AgentDriver.clock_ns()
+            options.trace_call_id = config.call_id.clone()
+            if redo.is_none() || !steering_interrupted(i, mut steering) {
+                called = true
+                match (try AgentDriver.generate(model, run.history, options, mut text_ids, delivered, mut previews)) {
+                    .Ok(result) => break result,
+                    .Err(err) => {
+                        if redo.is_none() || err != .Cancelled || !AgentDriver.silent() || !steering_interrupted(i, mut steering) { fail err }
+                    },
+                }
+            }
+            let .Some(start) = redo else { fail .Cancelled }
+            run.history = start.history.clone()
+            context = start.context.clone()
+            options = start.options.clone()
+            // The first call reported these before its request.
+            if called { options.prompt_denials.clear() }
+            steering_append(mut steering, model, options, mut run.history)?
+            redo = .Some(StepStart { history: run.history.clone(), context: context.clone(), options: options.clone() })
         }
-        let history_start = run.history.len()
-        let step_start = AgentDriver.clock_ns()
-        options.trace_call_id = config.call_id.clone()
-        let step = AgentDriver.generate(model, run.history, options, mut text_ids, delivered, mut previews)?
         if AgentDriver.operation() == "generateText" && step_start is .Some(before) && AgentDriver.clock_ns() is .Some(end) {
             let timing = ModelTiming { start:before }
             step.performance = response_performance(mut timing,step,model.provider,end)?

@@ -7,7 +7,41 @@ pub fn stream_agent(model: Model, history: Vec<Message>, config: AgentOptions) -
     provide { StreamDriver(false,false) } { agent_loop(model, history, config)? }
 }
 
+/// As stream_agent, with a steering object that the caller keeps. It serves one run only.
+pub fn stream_agent_steered(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering) -> AgentRun
+    needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    provide { StreamDriver(false,false) } { steered_loop(model, history, config, mut steering)? }
+}
+
+/// Tells an interrupted step's second call what the first one already sent.
+priv struct StepOutput {
+    step: std.sync.Atomic<u64>,
+    steering: std.sync.Atomic<u64>,
+    seen: std.sync.Atomic<bool>,
+}
+
+priv fn step_output() -> StepOutput {
+    StepOutput { step: std.sync.Atomic.new<u64>(0), steering: std.sync.Atomic.new<u64>(0), seen: std.sync.Atomic.new<bool>(false) }
+}
+
+/// Returns the number of steering messages sent before, or None for a new step.
+priv fn reopen_step(output: StepOutput, step: u64, steering: u64) -> Option<u64> {
+    output.seen.store(false, .Release)
+    let again = output.step.load(.Acquire) == step + 1
+    let sent = output.steering.load(.Acquire)
+    output.step.store(step + 1, .Release)
+    output.steering.store(steering, .Release)
+    if again { .Some(sent) } else { .None }
+}
+
+priv fn is_silent(output: StepOutput) -> bool { !output.seen.load(.Acquire) }
+
+priv fn note_output(output: StepOutput) { output.seen.store(true, .Release) }
+
 priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer, Middleware } {
+    let sent: StepOutput = step_output()
+    fn silent() -> bool { is_silent(sent) }
     fn operation() -> str { "streamText" }
     fn clock_ns() -> Option<u64> {
         if Observer.agent_parts() { return .Some(agent_now()) }
@@ -16,12 +50,13 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
     fn input_previews() -> bool { Observer.input_previews() }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
         previews.agent_parts = Observer.agent_parts()
-        previews.started = if previews.step == 0 { started } else { previews.agent_parts }
+        let again = reopen_step(sent, previews.step, steering.len()).is_some()
+        previews.started = again || if previews.step == 0 { started } else { previews.agent_parts }
         let span = model_span(model, options)
         open_span(span)
         defer close_span(span)
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
-        provide { StreamAttemptTrace(span) } { stream_call(model, history, options, true, mut ids, mut previews, steering)? }
+        provide { StreamAttemptTrace(span, sent) } { stream_call(model, history, options, true, mut ids, mut previews, steering)? }
     }
 
     fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, _redact: bool, following: Vec<AfterInput>) fails { Error } {
@@ -116,18 +151,22 @@ priv fn send_agent_output(result: ToolResult, redact: bool) needs { UISink } fai
 }
 
 priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Middleware } {
+    let sent: StepOutput = step_output()
+    fn silent() -> bool { is_silent(sent) }
     fn operation() -> str { "streamText" }
     fn input_previews() -> bool { Observer.input_previews() }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
+        let before = reopen_step(sent, previews.step, steering.len())
         if !(options.sdk_defaults || options.stream_retries.is_some()) || !Observer.model_parts() {
-            for item in steering { write_model_part(steering_part(item))? }
-            UISink.write("data: {\"type\":\"start-step\"}\n\n")?
+            for i in (before ?? 0)..steering.len() { write_model_part(steering_part(steering[i]))? }
+            if before.is_none() { UISink.write("data: {\"type\":\"start-step\"}\n\n")? }
         }
+        if before.is_some() { previews.started = true }
         let span = model_span(model, options)
         open_span(span)
         defer close_span(span)
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
-        provide { StreamAttemptTrace(span) } { stream_call(model, history, options, true, mut ids, mut previews, steering)? }
+        provide { StreamAttemptTrace(span, sent) } { stream_call(model, history, options, true, mut ids, mut previews, steering)? }
     }
 
     fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, redact: bool, following: Vec<AfterInput>) fails { Error } {

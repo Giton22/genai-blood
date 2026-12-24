@@ -1,11 +1,23 @@
 namespace genai
 
-/// Text steering messages are scoped to one agent run. Reusing an ID keeps
+/// Steering messages are scoped to one agent run. Reusing an ID keeps
 /// the first message and its delivery outcome.
 pub struct SteeringMessage {
     pub id: str,
-    pub text: str,
+    pub text: str = "",
     pub queued: bool = false,
+    /// An SDK user message, for content other than text. It replaces text.
+    pub message: Option<std.json.Value> = .None,
+    /// Make the current model call again with this message. See Middleware.poll_interrupt.
+    /// It has no effect on queued messages or between steps.
+    pub interrupt: bool = false,
+}
+
+priv fn SteeringMessage.model_message(item: SteeringMessage) -> std.json.Value {
+    if item.message is .Some(value) {
+        return if value.get_view("role").is_some() { value.clone() } else { with_field(value, "role", .Str("user")) }
+    }
+    with_field(with_field(.Null, "role", .Str("user")), "content", .Str(item.text.clone()))
 }
 
 pub struct SteeringOutcome {
@@ -18,11 +30,7 @@ pub fn SteeringOutcome.json(outcome: SteeringOutcome) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("id", outcome.message.id)
-    w.key("message")
-    w.begin_object()
-    w.field_str("role", "user")
-    w.field_str("content", outcome.message.text)
-    w.end_object()
+    w.field("message", outcome.message.model_message())
     if outcome.step is .Some(n) {
         w.field_str("type", "delivered")
         w.field("stepNumber", n)
@@ -34,18 +42,30 @@ pub fn SteeringOutcome.json(outcome: SteeringOutcome) -> str {
     w.finish()
 }
 
+/// Create one for each run. Pass it to run_agent_steered or stream_agent_steered to read
+/// the outcomes after a failed run, or to learn why later messages were not delivered.
 pub struct Steering {
     priv seen: Set<str>,
     priv waiting: Vec<SteeringMessage> = [],
     priv queued: Vec<SteeringMessage> = [],
     priv next: u64 = 0,
     priv outcomes: Vec<SteeringOutcome> = [],
+    /// The content of each waiting message as the history holds it.
+    priv taken: Vec<std.json.Value> = [],
+    priv interrupted: bool = false,
+    priv started: bool = false,
+    priv ended: Option<str> = .None,
 }
 
 pub fn Steering.new() -> Steering { Steering { seen: Set.new() } }
 
 pub fn Steering.add(mut state: Steering, message: SteeringMessage) {
     if !state.seen.insert(message.id.clone()) { return }
+    if state.ended is .Some(reason) {
+        state.outcomes.push(SteeringOutcome { message: message.clone(), reason: reason.clone() })
+        return
+    }
+    if message.interrupt && !message.queued { state.interrupted = true }
     if message.queued { state.queued.push(message.clone()) }
     else { state.waiting.push(message.clone()) }
 }
@@ -58,6 +78,20 @@ pub fn Steering.queue(mut state: Steering, id: str, text: str) {
     state.add(SteeringMessage { id: id.clone(), text: text.clone(), queued: true })
 }
 
+/// Outcomes so far, in delivery order. Messages that still wait have none.
+pub fn Steering.outcomes(state: Steering) -> Vec<SteeringOutcome> { state.outcomes.clone() }
+
+priv fn steering_begin(mut state: Steering) fails { Error } {
+    if state.started { fail .InvalidInput("experimental_steering") }
+    state.started = true
+}
+
+// A caller abort wins over an interrupt.
+priv fn steering_interrupted(step: u64, mut state: Steering) -> bool needs { Middleware, AgentDriver } {
+    Middleware.poll_interrupt(step, mut state)
+    std.mem.take(mut state.interrupted) && !Middleware.cancelled() && !AgentDriver.cancelled()
+}
+
 priv fn steering_advance(mut state: Steering, finish: Finish) -> bool {
     if finish == .Error { return false }
     if !state.waiting.is_empty() { return true }
@@ -67,31 +101,59 @@ priv fn steering_advance(mut state: Steering, finish: Finish) -> bool {
     true
 }
 
-priv fn steering_append(state: Steering, mut messages: Vec<Message>) {
-    for item in state.waiting { messages.push(Message { role: .User, text: item.text.clone() }) }
-}
-
-priv fn sent_text(messages: Vec<Message>, text: str) -> bool {
-    for message in messages {
-        if message.role != .User || message.system { continue }
-        if !message.attachments.is_empty() { continue }
-        if message.text == text && message.parts.is_empty() { return true }
-        if message.parts.len() == 1 && message.text.is_empty() {
-            if message.parts[0] is .Text(content) { if content == text { return true } }
-        }
-    }
-    false
-}
-
-priv fn steering_resolve(mut state: Steering, step: u64, sent: Vec<Message>) -> Vec<SteeringMessage> needs { Middleware } {
-    let delivered: Vec<SteeringMessage> = []
+// The step boundary delivers every waiting message, so earlier interrupts have no effect.
+priv fn steering_append(mut state: Steering, model: Model, options: Options, mut messages: Vec<Message>) fails { Error } {
+    state.interrupted = false
+    state.taken.clear()
     for item in state.waiting {
+        let message = steering_turn(item, model, options)?
+        state.taken.push(sent_content(message)?)
+        messages.push(move message)
+    }
+}
+
+priv fn steering_turn(item: SteeringMessage, model: Model, options: Options) -> Message fails { Error } {
+    if item.message.is_none() { return Message { role: .User, text: item.text.clone() } }
+    let turn = item.model_message()
+    if json_text(turn, "role") != "user" { fail .InvalidInput("steering message") }
+    let scratch = options.clone()
+    let input: Vec<std.json.Value> = [move turn]
+    let messages = try {
+        let prompt = standardize_prompt(with_field(.Null, "messages", .List(input.items)))?
+        native_prompt(model, prompt.language_model_messages(options.prompt_assets)?, mut scratch)?
+    } catch {
+        SDKError { .. } => fail .InvalidInput("steering message"),
+        _ => ?,
+    }
+    if messages.len() != 1 { fail .InvalidInput("steering message") }
+    messages[0].clone()
+}
+
+// Middleware.prepare can rebuild a message, so compare its content without provider options.
+priv fn sent_content(message: Message) -> std.json.Value fails { Error } {
+    let content = request_turn(message)?.get("content") ?? .Null
+    let parts: Vec<std.json.Value> = []
+    if content.is_str() { parts.push(extracted_part("text", content.as_str() ?? "")) }
+    for i in 0..content.len() { parts.push(without_fields(content.at(i) ?? .Null, ["providerOptions"])) }
+    .List(parts.items)
+}
+
+priv fn steering_resolve(mut state: Steering, step: u64, sent: Vec<Message>) -> Vec<SteeringMessage>
+    needs { Middleware } fails { Error }
+{
+    let delivered: Vec<SteeringMessage> = []
+    if state.waiting.is_empty() { return delivered }
+    let contents: Vec<std.json.Value> = []
+    for message in sent {
+        if message.role == .User && !message.system && message.results.is_empty() { contents.push(sent_content(message)?) }
+    }
+    for i in 0..state.waiting.len() {
+        let item = state.waiting[i]
         let outcome = SteeringOutcome { message: item.clone() }
-        if sent_text(sent, item.text) {
+        if (contents.any { content => is_deep_equal_data(content, state.taken[i]) }) {
             outcome.step = .Some(step)
             delivered.push(item.clone())
-        }
-        else { outcome.reason = "removed-by-prepare-step" }
+        } else { outcome.reason = "removed-by-prepare-step" }
         Middleware.delivery(outcome)
         state.outcomes.push(move outcome)
     }
@@ -102,8 +164,7 @@ priv fn steering_resolve(mut state: Steering, step: u64, sent: Vec<Message>) -> 
 priv fn steering_part(item: SteeringMessage) -> std.json.Value {
     let part = with_field(.Null, "type", .Str("steering-message"))
     part = with_field(part, "id", .Str(item.id.clone()))
-    let message = with_field(.Null, "role", .Str("user"))
-    with_field(part, "message", with_field(message, "content", .Str(item.text.clone())))
+    with_field(part, "message", item.model_message())
 }
 
 priv fn steering_end(mut state: Steering, reason: str) -> Vec<SteeringOutcome> needs { Middleware } {
@@ -113,5 +174,9 @@ priv fn steering_end(mut state: Steering, reason: str) -> Vec<SteeringOutcome> n
         Middleware.delivery(outcome)
         state.outcomes.push(move outcome)
     }
+    state.waiting.clear()
+    state.queued.clear()
+    state.next = 0
+    state.ended = .Some(reason.clone())
     state.outcomes.clone()
 }
