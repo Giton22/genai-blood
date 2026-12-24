@@ -215,6 +215,7 @@ priv fn responses_file_sources(item: std.json.Value, mut seen: Set<str>, mut sou
 priv fn responses_provider_parts(results: Vec<ProviderResult>, calls: Vec<ToolCall>) -> Vec<std.json.Value> fails { Error } {
     let parts: Vec<std.json.Value> = []
     for result in results {
+        if result.is_error { continue }
         let found = false
         let input = std.json.Value.Null
         let call_dynamic = false
@@ -226,18 +227,117 @@ priv fn responses_provider_parts(results: Vec<ProviderResult>, calls: Vec<ToolCa
             break
         }
         let part = std.json.object()
-        if result.is_error { part.push("type", .Str("tool-error")) }
-        else { part.push("type", .Str("tool-result")) }
+        part.push("type", .Str("tool-result"))
         part.push("toolCallId", .Str(result.id.clone()))
         part.push("toolName", .Str(result.name.clone()))
         if found { part.push("input", input) }
-        if result.is_error { part.push("error", result.value) }
-        else { part.push("output", result.value) }
+        part.push("output", result.value)
         part.push("providerExecuted", .Bool(true))
         if call_dynamic { part.push("dynamic", .Bool(true)) }
         parts.push(part.finish())
     }
     parts
+}
+
+priv fn responses_web_wire_row(item: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if json_text(item, "type") == "imageResult" {
+        out.push("type", .Str("image_result"))
+        if item.get_view("imageUrl") is .Some(value) { out.push("image_url", value.clone()) }
+        if item.get_view("sourceWebsiteUrl") is .Some(value) { out.push("source_website_url", value.clone()) }
+        if item.get_view("thumbnailUrl") is .Some(value) {
+            if !value.is_null() { out.push("thumbnail_url", value.clone()) }
+        }
+        if item.get_view("caption") is .Some(value) {
+            if !value.is_null() { out.push("caption", value.clone()) }
+        }
+        if item.get_view("imageWidth") is .Some(value) {
+            if !value.is_null() { out.push("image_width", value.clone()) }
+        }
+        if item.get_view("imageHeight") is .Some(value) {
+            if !value.is_null() { out.push("image_height", value.clone()) }
+        }
+        if item.get_view("thumbnailWidth") is .Some(value) {
+            if !value.is_null() { out.push("thumbnail_width", value.clone()) }
+        }
+        if item.get_view("thumbnailHeight") is .Some(value) {
+            if !value.is_null() { out.push("thumbnail_height", value.clone()) }
+        }
+        return out.finish()
+    }
+    out.push("type", .Str("text_result"))
+    if item.get_view("url") is .Some(value) {
+        if !value.is_null() { out.push("url", value.clone()) }
+    }
+    if item.get_view("title") is .Some(value) {
+        if !value.is_null() { out.push("title", value.clone()) }
+    }
+    if item.get_view("snippet") is .Some(value) {
+        if !value.is_null() { out.push("snippet", value.clone()) }
+    }
+    out.finish()
+}
+
+// With store disabled the SDK reconstructs the web search item in the next request.
+priv fn responses_web_wire_result(result: ProviderResult) -> Option<std.json.Value> {
+    if result.is_error || !result.name.starts_with("web_search") { return .None }
+    let value = result.value
+    if !value.is_object() { return .None }
+    let action = value.get("action") ?? .Null
+    let has_action = !action.is_null()
+    let mapped: Vec<std.json.Value> = []
+    let has_results = false
+    if value.get_view("results") is .Some(results) && results.is_array() {
+        has_results = true
+        for i in 0..results.len() { mapped.push(responses_web_wire_row(results.at(i) ?? .Null)) }
+    }
+    if !has_action && !has_results { return .None }
+    let out = std.json.object()
+    out.push("type", .Str("web_search_call"))
+    out.push("id", .Str(result.id.clone()))
+    out.push("status", .Str("completed"))
+    if !action.is_null() {
+        let current = action
+        let kind = json_text(current, "type")
+        let wire = std.json.object()
+        if kind == "search" {
+            wire.push("type", .Str("search"))
+            if current.get_view("query") is .Some(query) {
+                if !query.is_null() { wire.push("query", query.clone()) }
+            }
+            if current.get_view("queries") is .Some(queries) {
+                if !queries.is_null() { wire.push("queries", queries.clone()) }
+            }
+            if value.get_view("sources") is .Some(sources) {
+                if !sources.is_null() { wire.push("sources", sources.clone()) }
+            }
+            out.push("action", wire.finish())
+        } else if kind == "openPage" {
+            wire.push("type", .Str("open_page"))
+            if current.get_view("url") is .Some(url) { wire.push("url", url.clone()) }
+            out.push("action", wire.finish())
+        } else if kind == "findInPage" {
+            wire.push("type", .Str("find_in_page"))
+            if current.get_view("url") is .Some(url) { wire.push("url", url.clone()) }
+            if current.get_view("pattern") is .Some(pattern) { wire.push("pattern", pattern.clone()) }
+            out.push("action", wire.finish())
+        } else { return .None }
+    }
+    if has_results { out.push("results", .List(mapped.items)) }
+    .Some(out.finish())
+}
+
+priv fn responses_stream_result_part(result: ProviderResult, call: ToolCall, has_call: bool) -> std.json.Value fails { Error } {
+    let part = std.json.object()
+    if result.is_error { part.push("type", .Str("tool-error")) }
+    else { part.push("type", .Str("tool-result")) }
+    part.push("toolCallId", .Str(result.id.clone()))
+    part.push("toolName", .Str(result.name.clone()))
+    if has_call { part.push("input", tool_input(call)?) }
+    if result.is_error { part.push("error", result.value) }
+    else { part.push("output", result.value) }
+    part.push("providerExecuted", .Bool(true))
+    part.finish()
 }
 
 priv fn responses_provider_message_part(result: ProviderResult) -> std.json.Value {

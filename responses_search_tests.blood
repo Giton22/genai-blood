@@ -110,10 +110,197 @@ test "Responses buffered search errors use tool-error output and empty optional 
     assert json_text(content.at(1) ?? .Null, "type") == "tool-result" &&
         json_text((content.at(1) ?? .Null).get("output") ?? .Null, "type") == "error-json"
     let outputs = responses_provider_parts(step.provider_results, step.calls)?
-    assert json_text(outputs[0], "type") == "tool-error" &&
-        json_text(outputs[0].get("error") ?? .Null, "status") == "in_progress"
-    assert json_text(outputs[2], "type") == "tool-result"
-    assert outputs[0].get_view("dynamic").is_none()
+    assert outputs.len() == 1 && json_text(outputs[0], "type") == "tool-result"
+    let error_part = responses_stream_result_part(failed, step.calls[0], true)?
+    assert json_text(error_part, "type") == "tool-error" &&
+        json_text(error_part.get("error") ?? .Null, "status") == "in_progress"
+    assert error_part.get_view("dynamic").is_none()
+}
+
+test "Responses streamed search items produce provider calls, results and deduplicated sources" {
+    let chunks: Vec<str> = [
+        response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"blood","sources":[{"type":"url","url":"https://example.test/a"},{"type":"api","name":"x"},{"type":"url","url":"https://example.test/b"}]},"results":[{"type":"text_result","url":"https://example.test/a","title":"A"}]}}"#),
+        response_sse(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"file_search_call","id":"fs_1","queries":["q"],"results":[{"attributes":{},"file_id":"shared","filename":"one.txt","score":1,"text":"a"}]}}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"file_search_call","id":"fs_1","queries":["q"],"results":[{"attributes":{},"file_id":"shared","filename":"one.txt","score":1,"text":"a"}]}}"#),
+        response_sse(r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"file_search_call","id":"fs_2","queries":["q2"],"results":null}}"#),
+        response_sse(r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"file_search_call","id":"fs_2","queries":["q2"],"results":[{"attributes":{"k":2},"file_id":"shared","filename":"one.txt","score":0.5,"text":"b"}]}}"#),
+        response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#),
+    ]
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { Silent, MockStream(move chunks) } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],Options.sdk())?
+        assert step.finish == .Stop && step.calls.len() == 3
+        assert step.calls[0].id == "ws_1" && step.calls[0].name == "web_search" && step.calls[0].provider_executed
+        assert step.calls[1].id == "fs_1" && step.calls[1].name == "file_search" && !step.calls[1].input_streamed
+        assert step.calls[2].id == "fs_2"
+        assert step.provider_results.len() == 3
+        assert step.provider_results[0].after_calls == 1 && step.provider_results[1].after_calls == 2 &&
+            step.provider_results[2].after_calls == 3
+        assert json_text(step.provider_results[0].value.get("action") ?? .Null, "type") == "search"
+        assert (step.provider_results[1].value.get("results") ?? .Null).len() == 1
+        assert step.provider_results[2].after_calls == 3
+        assert step.sources.len() == 3
+        assert json_text(step.sources[0], "url") == "https://example.test/a" &&
+            json_text(step.sources[1], "url") == "https://example.test/b"
+        assert json_text(step.sources[2], "title") == "one.txt" &&
+            json_text((step.sources[2].get("providerMetadata") ?? .Null).get("openai") ?? .Null, "fileId") == "shared"
+    }
+}
+
+priv layer RejectSearchParts: Observer {
+    fn model_parts() -> bool { true }
+    fn on_event(_event: Event) {}
+    fn on_model_part(part: std.json.Value) fails { Error } {
+        let kind = json_text(part, "type")
+        if kind == "tool-input-start" || kind == "tool-input-end" || kind == "tool-call" ||
+            kind == "tool-result" || kind == "tool-error" || kind == "source" { fail .ConsumerFailed }
+    }
+}
+
+priv layer ResponsesRetrySearchTape: StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        if request.attempt == 0 {
+            stream.feed(response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}"#))?
+            stream.feed(response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","sources":[{"type":"url","url":"https://example.test/discarded"}]},"results":[{"type":"text_result","url":"https://example.test/discarded"}]}}"#))?
+            stream.feed(response_sse(r#"{"type":"error","sequence_number":1,"code":"server_error","message":"failed","param":null}"#))?
+        } else {
+            stream.feed(response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_ok"}}"#))?
+            stream.feed(response_sse(r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_ok","delta":"kept"}"#))?
+            stream.feed(response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_ok"}}"#))?
+            stream.feed(response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#))?
+        }
+    }
+}
+
+test "Responses retries discard streamed search parts, results and sources" {
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    let options = Options.sdk()
+    options.stream_retries = .Some(1)
+    provide { RejectSearchParts, ResponsesRetrySearchTape } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],options)?
+        assert step.text == "kept" && step.finish == .Stop
+        assert step.calls.is_empty() && step.provider_results.is_empty() && step.sources.is_empty()
+    }
+}
+
+priv layer ResponsesSearchErrorTape: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.feed(response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}"#))?
+        stream.feed(response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"failed","action":{"type":"open_page","url":"https://example.test/page"}}}"#))?
+        stream.feed(response_sse(r#"{"type":"response.completed","response":{"id":"resp","status":"completed"}}"#))?
+    }
+}
+
+test "Responses streamed incomplete web searches map tool errors without dynamic fields" {
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { Silent, ResponsesSearchErrorTape } {
+        let step = stream_text(model,[Message { role:.User, text:"hi" }],Options.sdk())?
+        assert step.calls.len() == 1 && step.provider_results.len() == 1
+        let result = step.provider_results[0]
+        assert result.is_error && json_text(result.value, "status") == "failed"
+        let outputs = responses_stream_result_part(result, step.calls[0], true)?
+        assert json_text(outputs, "type") == "tool-error" &&
+            json_text(outputs.get("error") ?? .Null, "status") == "failed"
+        assert outputs.get_view("dynamic").is_none()
+        let messages = step_response_messages(step,[],true)?
+        let content = messages[0].get("content") ?? .Null
+        assert json_text(content.at(1) ?? .Null, "type") == "tool-result" &&
+            json_text((content.at(1) ?? .Null).get("output") ?? .Null, "type") == "error-json"
+    }
+}
+
+priv layer NoSearchExecution: Tools {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+}
+
+test "Responses provider search calls are not executed locally or continued alone" {
+    let body = r#"{"id":"resp","created_at":1700000000,"model":"gpt-test","object":"response","status":"completed","output":[
+      {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"blood"},"results":[{"type":"text_result","url":"https://example.test/a"}]},
+      {"type":"file_search_call","id":"fs_1","queries":["q"],"results":[{"attributes":{},"file_id":"file-1","filename":"one.txt","score":1,"text":"hello"}]}
+    ],"usage":{"input_tokens":3,"output_tokens":2}}"#
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    provide { NoSearchExecution, MockTransport(Response { status:200, body }), DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = run_agent(model, history(), AgentOptions { options: Options.sdk() })?
+        assert run.steps.len() == 1 && run.stop == .Complete
+        let step = run.steps[0]
+        assert step.finish == .Stop && step.calls.len() == 2
+        assert step.calls[0].provider_executed && step.calls[0].input_error.is_some() && step.calls[0].dynamic
+        assert step.calls[1].provider_executed && step.calls[1].input_error.is_some()
+        assert step.tool_outputs.len() == 2
+        assert json_text(step.tool_outputs[0], "type") == "tool-result" &&
+            json_text(step.tool_outputs[0], "toolCallId") == "ws_1"
+        assert json_text(step.tool_outputs[1], "toolCallId") == "fs_1"
+        let content = step.response_messages[0].get("content") ?? .Null
+        assert content.len() == 4
+        assert json_text(content.at(0) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(1) ?? .Null, "type") == "tool-result" &&
+            json_text(content.at(2) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(3) ?? .Null, "type") == "tool-result"
+    }
+}
+
+test "Responses provider search call matching a local declaration still never executes" {
+    let body = r#"{"id":"resp","status":"completed","output":[
+      {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","sources":[{"type":"url","url":"https://example.test/a"}]}}
+    ],"usage":{"input_tokens":1,"output_tokens":1}}"#
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    let options = Options.sdk()
+    options.tools = [Tool { name:"web_search", schema:r#"{"type":"object"}"# }]
+    provide { NoSearchExecution, MockTransport(Response { status:200, body }), DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = run_agent(model, history(), AgentOptions { options })? 
+        assert run.steps.len() == 1
+        let step = run.steps[0]
+        assert step.finish == .Stop && step.calls.len() == 1
+        let call = step.calls[0]
+        assert call.provider_executed && call.input_error.is_none() && !call.dynamic
+        assert step.tool_outputs.len() == 1 && json_text(step.tool_outputs[0], "toolCallId") == "ws_1"
+        let content = step.response_messages[0].get("content") ?? .Null
+        assert json_text(content.at(0) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(0) ?? .Null, "toolName") == "web_search" &&
+            content.at(0)?.get_view("providerExecuted").is_some() &&
+            json_text(content.at(1) ?? .Null, "type") == "tool-result"
+    }
+}
+
+priv layer SearchAgentTape(move count: std.sync.Atomic<u64>): Transport {
+    fn post(req: Request) -> Response {
+        let index = count.fetch_add(1, .AcqRel)
+        if index == 0 {
+            return Response { status:200, body: r#"{"id":"resp","created_at":1700000000,"model":"gpt-test","object":"response","status":"completed","output":[
+              {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"blood"},"results":[{"type":"text_result","url":"https://example.test/a"}]},
+              {"type":"file_search_call","id":"fs_1","queries":["q"],"results":[{"attributes":{},"file_id":"file-1","filename":"one.txt","score":1,"text":"hello"}]},
+              {"type":"function_call","id":"fc_a","call_id":"a","name":"lookup","arguments":"{\"city\":\"Rome\"}","status":"completed"}
+            ],"usage":{"input_tokens":3,"output_tokens":2}}"# }
+        }
+        assert req.body.contains(r#""type":"item_reference","id":"ws_1""#) ||
+            req.body.contains(r#""type": "item_reference", "id": "ws_1""#)
+        assert req.body.contains(r#""id":"fs_1""#) && req.body.contains(r#""call_id":"a""#) &&
+            req.body.contains(r#""type":"function_call_output""#)
+        Response { status:200, body: r#"{"id":"resp2","created_at":1700000001,"model":"gpt-test","object":"response","status":"completed","output":[{"type":"message","role":"assistant","id":"msg_2","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":4,"output_tokens":1}}"# }
+    }
+}
+
+test "Responses provider search results replay as item references before local tool calls" {
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    let options = Options.sdk()
+    options.tools = [lookup_tool()]
+    provide { Lookup, SearchAgentTape(std.sync.Atomic.new<u64>(0)), DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = run_agent(model, history(), AgentOptions { options })? 
+        assert run.steps.len() == 2 && run.steps[1].text == "ok"
+        let first = run.steps[0]
+        assert first.calls.len() == 3 && first.tool_outputs.len() == 3
+        assert json_text(first.tool_outputs[0], "toolCallId") == "ws_1" &&
+            json_text(first.tool_outputs[1], "toolCallId") == "fs_1" &&
+            json_text(first.tool_outputs[2], "toolCallId") == "a"
+        let content = first.response_messages[0].get("content") ?? .Null
+        assert content.len() == 5
+        assert json_text(content.at(0) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(1) ?? .Null, "type") == "tool-result" &&
+            json_text(content.at(2) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(3) ?? .Null, "type") == "tool-result" &&
+            json_text(content.at(4) ?? .Null, "type") == "tool-call"
+    }
 }
 
 test "Responses buffered search items stay hidden for xai and non-sdk decoding" {

@@ -58,7 +58,68 @@ priv fn Stream.chat_delta(mut stream: Stream, root: std.json.Cursor) -> str need
     ""
 }
 
-priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+priv fn Stream.response_provider_start(mut stream: Stream, call: ToolCall) {
+    if !stream.parts { return }
+    let part = std.json.object()
+    part.push("type", .Str("tool-input-start"))
+    part.push("id", .Str(call.id.clone()))
+    part.push("toolName", .Str(call.name.clone()))
+    part.push("providerExecuted", .Bool(true))
+    let dynamic = false
+    let title: Option<str> = .None
+    let metadata = std.json.Value.Null
+    for tool in stream.input_tools {
+        if tool.name != call.name { continue }
+        dynamic = tool.dynamic
+        title = tool.title.clone()
+        metadata = tool.metadata.clone()
+        break
+    }
+    part.push("dynamic", .Bool(dynamic))
+    if title is .Some(value) { part.push("title", .Str(value)) }
+    if !metadata.is_null() { part.push("toolMetadata", metadata) }
+    emit_provider_part(mut stream, part.finish())
+}
+
+priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor) fails { std.json.Bad, Error } {
+    let value = responses_cursor_value(item)?
+    let kind = json_text(value, "type")
+    if kind == "web_search_call" {
+        let result = responses_web_result(value, stream.result.calls.len())
+        let call: Option<ToolCall> = .None
+        for existing in stream.result.calls {
+            if existing.id == result.id { call = .Some(existing.clone()) }
+        }
+        let has_call = call is .Some(_)
+        let found_call = if call is .Some(value) { value } else {
+            ToolCall { id: "", name: "", arguments: "{}" }
+        }
+        let part = responses_stream_result_part(result, found_call, has_call)?
+        stream.emitted = true
+        emit_provider_part(mut stream, move part)
+        stream.result.provider_results.push(result)
+        let found = responses_append_web_sources(value, mut stream.result.sources)
+        if found { stream.has_web_search_sources = true }
+    } else if kind == "file_search_call" {
+        let result = responses_file_result(value, stream.result.calls.len())
+        let call: Option<ToolCall> = .None
+        for existing in stream.result.calls {
+            if existing.id == result.id { call = .Some(existing.clone()) }
+        }
+        let has_call = call is .Some(_)
+        let found_call = if call is .Some(value) { value } else {
+            ToolCall { id: "", name: "", arguments: "{}" }
+        }
+        let part = responses_stream_result_part(result, found_call, has_call)?
+        stream.emitted = true
+        emit_provider_part(mut stream, move part)
+        stream.result.provider_results.push(result)
+        if responses_file_results(value) { stream.has_file_search_results = true }
+        responses_file_sources(value, mut stream.retrieved_file_ids, mut stream.result.sources)
+    }
+}
+
+priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str needs { Observer } fails { std.json.Bad, Error } {
     let kind = root.field("type")?.as_str()?
     if stream.sdk && !stream.emitted && !stream.response_released &&
         (kind == "response.in_progress" || stream.response_wait.is_some()) {
@@ -76,11 +137,29 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
         },
         "response.output_item.added" => {
             let item = root.field("item")?
+            let item_type = item.str_or("type", "")?
             if stream.sdk {
                 stream.emitted = true
-                if item.str_or("type", "")? == "reasoning" { start_response_reasoning(mut stream, item)? }
+                if item_type == "reasoning" { start_response_reasoning(mut stream, item)? }
             }
-            if item.str_or("type", "")? == "message" {
+            if stream.sdk && item_type == "web_search_call" {
+                let value = responses_cursor_value(item)?
+                let call = responses_web_call(value)
+                let index = root.opt_u64("output_index")? ?? 0
+                stream.pending.push(PendingCall { index, call: call.clone() })
+                stream.result.calls.push(call.clone())
+                stream.response_provider_start(call)
+                stream.input_closed = true
+            } else if stream.sdk && item_type == "file_search_call" {
+                let value = responses_cursor_value(item)?
+                let call = responses_file_call(value)
+                let index = root.opt_u64("output_index")? ?? 0
+                stream.pending.push(PendingCall { index, call: call.clone() })
+                stream.result.calls.push(call)
+                start_step_now(mut stream)?
+                stream.input_closed = true
+            }
+            if item_type == "message" {
                 if stream.sdk {
                     stream.end_annotations = stream.annotations.clone()
                     restart_provider_text(mut stream)
@@ -93,7 +172,7 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     stream.end_annotations = []
                 }
             }
-            if item.str_or("type", "")? == "function_call" {
+            if item_type == "function_call" {
                 let index = root.field("output_index")?.as_u64()?
                 fragment(mut stream, index, item.field("call_id")?.as_str()?, item.field("name")?.as_str()?,
                     if stream.sdk { "" } else { item.str_or("arguments", "")? })
@@ -123,10 +202,8 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     }
                     stream.result.calls.push(response_function_call(item, fallback)?)
                     stream.input_closed = true
-                } else if item_type == "web_search_call" {
-                    if responses_web_search_sources(item)? { stream.has_web_search_sources = true }
-                } else if item_type == "file_search_call" {
-                    if responses_file_search_results(item)? { stream.has_file_search_results = true }
+                } else if item_type == "web_search_call" || item_type == "file_search_call" {
+                    stream.response_provider_done(item)?
                 }
             }
             ""

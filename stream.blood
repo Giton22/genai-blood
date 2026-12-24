@@ -106,6 +106,7 @@ pub struct Stream {
     priv has_file_search_results: bool = false,
     priv anthropic_documents: Vec<AnthropicDocument> = [],
     priv anthropic_text: Option<u64> = .None,
+    priv retrieved_file_ids: Set<str>,
     priv google: GoogleStream = GoogleStream {},
     priv ready: Vec<DeferredPart> = [],
     priv anthropic_thinking: Option<u64> = .None,
@@ -154,7 +155,8 @@ pub struct Stream {
 }
 
 priv fn new_stream(format: Wire) -> Stream {
-    Stream { format, used_ids: Set.new(), source_keys: Set.new(), events: EventDecoder.new() }
+    Stream { format, used_ids: Set.new(), source_keys: Set.new(), retrieved_file_ids: Set.new(),
+        events: EventDecoder.new() }
 }
 
 pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Generation
@@ -368,7 +370,13 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if stream.sdk && format == .Responses {
             // Only output_item.done identifies a completed client function.
             stream.pending.clear()
-            if incomplete && !proposals { stream.result.calls.clear() }
+            if incomplete && !proposals {
+                let kept: Vec<ToolCall> = []
+                for call in stream.result.calls {
+                    if call.provider_executed { kept.push(call.clone()) }
+                }
+                stream.result.calls = move kept
+            }
         }
         for pending in stream.pending {
             if incomplete && format != .Chat && stream.result.calls.len() >= stream.closed_inputs { break }
@@ -396,7 +404,9 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         // Chat and Google close open text on provider failure. Anthropic
         // and Responses only close it on the provider's end frame or replay.
         let close = !stream.sdk || format == .Chat || format == .Gemini ||
-            (!stream.response_failed && stream.result.stream_error.is_none() && !(stream.parts && stream.result.interrupted))
+            (!stream.response_failed && stream.result.stream_error.is_none() &&
+                !(stream.parts && stream.result.interrupted) &&
+                !(format == .Responses && stream.text_open))
         let compatible = stream.event_provider is .Some(.Compatible { .. })
         if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini) || compatible) { stream.close_text()? }
         if !close && stream.text_open && previews.agent { stream.remember_text() }
@@ -996,11 +1006,22 @@ priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
 pub struct AfterInput { pub count: u64, pub part: std.json.Value }
 
 priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observer } fails { Error } {
-    Observer.on_stream_error(issue)?
-    if stream.agent_start.is_some() {
+    let deferred = stream.closed_inputs > 0 && Observer.ordered_inputs() && stream.sdk &&
+        stream.format == .Responses
+    if !deferred { Observer.on_stream_error(issue)? }
+    if stream.agent_start.is_some() || deferred {
         if Observer.cancelled() { fail .Cancelled }
         stream.emit_part(compatible_block("error","error",issue.fields()))?
     }
+}
+
+priv fn start_step_now(mut stream: Stream) needs { Observer } fails { Error } {
+    stream.begin_step()?
+}
+
+priv fn emit_provider_part(mut stream: Stream, move part: std.json.Value) {
+    if stream.replayable && !stream.pending.is_empty() { stream.deferred.push(.Raw { part }) }
+    else { stream.ready.push(.Raw { part }) }
 }
 
 priv fn Stream.emit_part(mut stream: Stream, move part: std.json.Value) needs { Observer } fails { Error } {

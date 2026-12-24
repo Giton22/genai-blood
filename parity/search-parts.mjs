@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import {capture,project} from './agent-parts.mjs';
-import {buffered,run,project as projectUI} from './replay-agent.mjs';
+import {buffered,events,run,project as projectUI} from './replay-agent.mjs';
 import {ids} from './provider-http.mjs';
 
 const usage={input_tokens:3,output_tokens:2,total_tokens:5};
-const textItem=(text,index=0,annotations=[])=>({type:'message',role:'assistant',id:'msg_'+index,
-  phase:'commentary',content:[{type:'output_text',text,annotations}]});
-const response=(output,extra={})=>({status:200,headers:{'content-type':'application/json'},
-  body:JSON.stringify({id:'resp',created_at:1700000000,model:ids.responses,object:'response',
-    status:'completed',output,usage,...extra})});
-const web=(fields={})=>({type:'web_search_call',id:'ws_1',status:'completed',
+const link={type:'url_citation',url:'https://example.test/cited',title:'Cited',start_index:0,end_index:2};
+const fileCitation={type:'file_citation',file_id:'file-1',filename:'one.txt',index:2};
+const container={type:'container_file_citation',container_id:'c1',file_id:'file-b',
+  filename:'b.txt',start_index:0,end_index:2};
+const text=(value,annotations=[])=>({kind:'text',text:value,annotations});
+const web=(fields={})=>({kind:'web',fields});
+const file=(fields={})=>({kind:'file',fields});
+const call=(id)=>({kind:'call',id});
+const webFields=(fields={})=>({type:'web_search_call',id:'ws_1',status:'completed',
   action:{type:'search',query:'blood',sources:[
     {type:'url',url:'https://example.test/a'},{type:'api',name:'x'},
     {type:'url',url:'https://example.test/b'}]},
@@ -18,42 +21,103 @@ const web=(fields={})=>({type:'web_search_call',id:'ws_1',status:'completed',
     {type:'image_result',image_url:'https://example.test/i.png',
       source_website_url:'https://example.test/a',thumbnail_url:'https://example.test/t.png',
       caption:'cap',image_width:10,image_height:20,thumbnail_width:2,thumbnail_height:4}],...fields});
-const file=(fields={})=>({type:'file_search_call',id:'fs_1',queries:['q1','q2'],
+const fileFields=(fields={})=>({type:'file_search_call',id:'fs_1',queries:['q1','q2'],
   results:[
     {attributes:{k:'v'},file_id:'file-1',filename:'one.txt',score:0.9,text:'hello'},
     {attributes:{},file_id:'file-1',filename:'one.txt',score:0.5,text:'again'},
     {attributes:{n:2,b:true},file_id:'file-2',filename:'two.txt',score:0.4,text:'world'}],...fields});
-const call={index:0,id:'a',type:'function',function:{name:'lookup',arguments:'{"city":"Rome"}'}};
-const link={type:'url_citation',url:'https://example.test/cited',title:'Cited',start_index:0,end_index:2};
-const fileCitation={type:'file_citation',file_id:'file-1',filename:'one.txt',index:2};
-const container={type:'container_file_citation',container_id:'c1',file_id:'file-b',
-  filename:'b.txt',start_index:0,end_index:2};
+
+function outputItem(block,index) {
+  if(block.kind==='text') return {type:'message',role:'assistant',id:'msg_'+index,
+    phase:'commentary',content:[{type:'output_text',text:block.text,annotations:block.annotations}]};
+  if(block.kind==='call') return {type:'function_call',id:'fc_'+block.id,call_id:block.id,
+    name:'lookup',arguments:'{"city":"Rome"}',status:'completed'};
+  if(block.kind==='web') {
+    const fields=block.fields??{};
+    return webFields(fields.id===undefined?fields:{...fields});
+  }
+  return fileFields(block.fields??{});
+}
+function response(blocks,extra={}) {
+  const output=blocks.map((block,index)=>outputItem(block,index));
+  return {status:200,headers:{'content-type':'application/json'},
+    body:JSON.stringify({id:'resp',created_at:1700000000,model:ids.responses,object:'response',
+      status:'completed',output,usage,...extra})};
+}
+function frames(blocks,{lateAnnotations=false,complete=true,error=null,omitDone=null}={}) {
+  const output=[];
+  for(const [index,block] of blocks.entries()) {
+    const item=outputItem(block,index);
+    if(block.kind==='text') {
+      output.push({type:'response.output_item.added',output_index:index,
+        item:{type:'message',id:item.id,phase:item.phase}});
+      const annotations=block.annotations.map(annotation=>
+        ({type:'response.output_text.annotation.added',annotation}));
+      if(!lateAnnotations)output.push(...annotations);
+      output.push({type:'response.output_text.delta',output_index:index,item_id:item.id,delta:item.content[0].text});
+      if(lateAnnotations)output.push(...annotations);
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else if(block.kind==='call') {
+      output.push({type:'response.output_item.added',output_index:index,
+        item:{type:'function_call',id:item.id,call_id:block.id,name:'lookup',arguments:''}});
+      output.push({type:'response.function_call_arguments.delta',output_index:index,item_id:item.id,
+        delta:item.arguments});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else if(block.kind==='web') {
+      const added={...item,status:'in_progress'};
+      output.push({type:'response.output_item.added',output_index:index,item:added});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else {
+      output.push({type:'response.output_item.added',output_index:index,item});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    }
+  }
+  if(error)output.push(error);
+  else if(complete)output.push({type:'response.completed',response:{id:'resp',status:'completed',usage}});
+  return output;
+}
+function streamRows(blocks,options={}) {
+  return [events(frames(blocks,options))];
+}
+function row(blocks,{extra={},streams=streamRows(blocks),streamOptions=[]}={}) {
+  return {buffered:response(blocks,extra),streams:[...streams,...streamOptions.map(o=>events(frames(blocks,o)))]};
+}
 
 function searchRows(){
   const rows=[];
-  const add=(reply,options={})=>rows.push({buffered:reply,streams:options.streams??[]});
-  // Search items with text before and after, optional actions and results.
-  add(response([textItem('before'),web(),file(),textItem('after',1)]));
-  add(response([web({action:null}),file({results:null})]));
-  add(response([web({action:{type:'open_page',url:'https://example.test/page'},results:null}),
-    file({results:[]})]));
-  add(response([web({action:{type:'find_in_page',url:'https://example.test/page',pattern:'needle'}})]));
-  add(response([web({action:{type:'search',query:null,queries:['one','two'],sources:[]}})]));
-  add(response([web({status:'in_progress',action:{type:'search',sources:[{type:'url',url:'https://example.test/x'}]}})]));
-  add(response([web({results:[{type:'text_result'}]}),file({results:[
+  const add=(blocks,options={})=>rows.push(row(blocks,options));
+  add([text('before'),web(),file(),text('after')]);
+  add([web({action:null}),file({results:null})]);
+  add([web({action:{type:'open_page',url:'https://example.test/page'},results:null}),file({results:[]})]);
+  add([web({action:{type:'find_in_page',url:'https://example.test/page',pattern:'needle'}})]);
+  add([web({action:{type:'search',query:null,queries:['one','two'],sources:[]}})]);
+  add([web({status:'failed',action:{type:'search',sources:[{type:'url',url:'https://example.test/x'}]}})]);
+  add([web({results:[{type:'text_result'}]}),file({results:[
     {attributes:{},file_id:'dup',filename:'dup.txt',score:1,text:'one'},
-    {attributes:{k:2},file_id:'dup',filename:'dup.txt',score:0.2,text:'two'}]})]));
-  // Retrieval sources supersede citation-derived fallback sources.
+    {attributes:{k:2},file_id:'dup',filename:'dup.txt',score:0.2,text:'two'}]})]);
+  add([web({result:undefined}),web({id:'ws_2',action:{type:'open_page'}}),
+    web({id:'ws_3',action:{type:'find_in_page',pattern:null}}),file({id:'fs_2',queries:[],results:[]})]);
   const cited=[link,fileCitation,container];
-  add(response([textItem('cited',0,cited),web(),file()]));
-  add(response([textItem('cited',0,cited),web({action:{type:'open_page',url:'https://example.test/page'}}),
-    file({results:[]})]));
-  add(response([textItem('cited',0,cited)]));
-  // A local function call in the same response continues to a second step.
-  add(response([textItem('before'),web(),file(),{type:'function_call',id:'fc_a',call_id:'a',
-    name:'lookup',arguments:'{"city":"Rome"}',status:'completed'}]));
-  add(response([{type:'function_call',id:'fc_a',call_id:'a',name:'lookup',
-    arguments:'{"city":"Rome"}',status:'completed'},web(),textItem('after')]));
+  add([text('cited',cited),web(),file()]);
+  add([text('cited',cited),web({action:{type:'open_page',url:'https://example.test/page'}}),file({results:[]})]);
+  add([text('cited',cited)]);
+  add([text('before'),web(),file(),call('a')],{streamOptions:[{lateAnnotations:true}]});
+  add([call('a'),web(),text('after')]);
+  add([web({id:'ws_1'}),web({id:'ws_2',action:{type:'open_page',url:'https://example.test/p'}}),file()]);
+  add([web({action:undefined,results:undefined}),file({results:undefined})]);
+  add([file({id:'fs_1',results:[{attributes:{},file_id:'shared',filename:'s.txt',score:1,text:'a'}]}),
+    file({id:'fs_2',results:[{attributes:{k:1},file_id:'shared',filename:'s.txt',score:0.5,text:'b'}]})]);
+  add([web({action:{type:'search',query:'',queries:undefined,sources:undefined},
+    results:[{type:'image_result',image_url:'https://i',source_website_url:'https://s',thumbnail_url:null,
+      caption:'',image_width:0,thumbnail_height:null},{type:'text_result',url:null,title:'',snippet:null}]})]);
+  add([text('cited',[link,fileCitation]),web({action:{type:'search',sources:[{type:'api',name:'x'}]}}),
+    file({results:[]})]);
+  // A stream that fails after a provider item must retry cleanly.
+  const failed=[...frames([web()],{complete:false}),{type:'error',sequence_number:1,code:'server_error',message:'failed',param:null}];
+  const ok=frames([text('ok')]);
+  rows.push({buffered:response([text('ok')]),streams:[events(failed)]});
+  rows.push({buffered:response([text('ok')]),streams:[events(frames([text('ok')],{complete:false}))]});
+  rows.push({buffered:response([text('ok')]),streams:[events(frames([web(),text('ok')],{omitDone:1}))]});
   return rows;
 }
 
@@ -67,17 +131,19 @@ function normalize(trace){
       source.id=ids.get(source.id);
     }
   }
+  const retried=trace.findLastIndex(([kind])=>kind==='wait');
   let discarded=0;
   for(const [index,[kind,event]] of trace.entries()){
     if(index===0)continue;
     const key=kind==='part'&&event.type==='source'?'id':
       kind==='ui'&&event.type.startsWith('source-')?'sourceId':null;
     if(!key)continue;
-    if(!ids.has(event[key])){
+    if(index<retried&&!ids.has(event[key])){
       assert.ok(event[key],'empty source ID');
       event[key]='discarded-'+discarded++;
       continue;
     }
+    assert.ok(ids.has(event[key]),'source missing from the completed step');
     event[key]=ids.get(event[key]);
     announced.push(event[key]);
   }
@@ -86,18 +152,32 @@ function normalize(trace){
 }
 
 async function check(compare,provider,rows,second){
-  const full=[];
+  const full=[],ui=[];
   const base={provider,id:ids[provider],inspectSources:true,inspectContent:true,
     inspectCitations:provider==='responses'};
+  const okBuffered=response([text('ok')]);
   for(const {buffered:reply,streams} of rows){
     for(const responseBody of [true,false]){
       full.push({...base,buffered:true,include:{responseBody},first:{attempts:[reply]},
-        second:{attempts:[buffered(provider,['ok'])]}});
+        second:{attempts:[okBuffered]}});
+    }
+    ui.push({...base,buffered:true,noReplay:true,first:{attempts:[reply]},
+      second:{attempts:[okBuffered]}});
+    ui.push({...base,buffered:true,noReplay:true,store:false,first:{attempts:[reply]},
+      second:{attempts:[okBuffered]}});
+    for(const stream of streams)for(const retry of [false,true]){
+      const failed=stream.body.includes('"type":"error"');
+      const attempts=retry&&failed?[stream,second]:[stream];
+      const item={...base,first:{attempts},second:{attempts:[second]}};
+      for(const rawChunks of [false,true])full.push({...item,retry,include:{rawChunks}});
+      for(const sendSources of [false,true])ui.push({...item,noReplay:!retry,sendSources});
+      ui.push({...item,noReplay:!retry,sendSources:false,store:false});
     }
   }
   for(let i=0;i<full.length;i+=40)await compare('agent-parts',full.slice(i,i+40),capture,t=>project(normalize(t)));
+  for(let i=0;i<ui.length;i+=40)await compare('replay-agent',ui.slice(i,i+40),run,t=>projectUI(normalize(t)));
 }
 
 export async function testSearch(compare){
-  await check(compare,'responses',searchRows(),buffered('responses',['ok']));
+  await check(compare,'responses',searchRows(),events(frames([text('ok')])));
 }
