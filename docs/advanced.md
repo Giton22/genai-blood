@@ -325,7 +325,7 @@ let reply = genai.chat(model, [
 let output = reply.output
 ```
 
-Provide the same transport as for ordinary chat. On a final text turn, `Generation.output` contains the validated JSON value. A tool-only turn can defer the final output. Use `genai.validate_json(schema, text)?` for standalone validation. Use `.Partial(json)` and `partial_json(prefix)` only for display. A preview may contain just the complete top-level members of an unfinished object or array.
+Provide the same transport as for ordinary chat. On a final text turn, `Generation.output` contains the validated JSON value. A tool-only turn can defer the final output. Use `genai.validate_json(schema, text)?` for standalone validation. Use `.Partial(json)` and `partial_json(prefix)` only for display. A preview may contain just the complete top-level members of an unfinished object or array. UI streams send previews as `data-partial` chunks, which the SDK does not have. Return `false` from `UISink.send_partial_output()` to leave them out.
 
 The [validator](../schema.blood) accepts typed schemas and `anyOf` branches. It supports `const`, `$schema`, `properties`, `required`, boolean `additionalProperties`, `items`, item and string length bounds, `minimum`, `maximum`, `enum`, `title` and `description`. Unsupported keywords and nesting deeper than 32 levels fail validation. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
 

@@ -1,0 +1,65 @@
+namespace genai
+
+priv layer AnswerSteps(move final: str): Transport {
+    fn post(request: Request) -> Response {
+        let head = r#"{"id":"msg","model":"claude-3-haiku-20240307","type":"message","role":"assistant","usage":{"input_tokens":3,"output_tokens":1},"content":["#
+        let content = if request.body.contains("tool_result") { final.clone() } else {
+            r#"{"type":"text","text":"Let me look"},{"type":"tool_use","id":"a","name":"lookup","input":{"city":"Rome"}},{"type":"text","text":"Not JSON"}],"stop_reason":"end_turn"}"#
+        }
+        Response { status: 200, body: "$head$content" }
+    }
+}
+
+priv fn answer_options() -> Options fails { Error } {
+    let options = Options.sdk()
+    options.tools = [lookup_tool()]
+    let shape = Shape.object()
+    shape.field("city", Shape.scalar("string"))?
+    options.output = .Some(Output.object(shape))
+    options
+}
+
+priv fn answer_run(final: str) -> AgentRun needs { std.tasks.Tasks } fails { Error } {
+    let model = Model { provider: .Anthropic, id: "claude-3-haiku-20240307", api_key: "test" }
+    provide { AnswerSteps(final.clone()), Lookup, DefaultMiddleware } {
+        run_agent(model, history(), AgentOptions { options: answer_options()? })?
+    }
+}
+
+test "an agent reads its structured answer from the last step only" {
+    provide { std.tasks.PoolTasks } {
+        let run = answer_run(r#"{"type":"text","text":"Here it is"},{"type":"tool_use","id":"j","name":"json","input":{"city":"Rome"}},{"type":"text","text":"Done"}],"stop_reason":"tool_use"}"#)?
+        assert run.steps.len() == 2
+        assert run.steps[0].text == "Not JSON" && run.steps[0].output.is_none()
+        assert run.steps[1].text == r#"{"city":"Rome"}"# && run.steps[1].calls.is_empty()
+        assert run.steps[1].finish == .Stop && run.steps[1].answer_tool == .Some(true)
+        let .Some(value) = run.steps[1].output else { fail Error.InvalidOutput }
+        assert value.encode() == r#"{"city":"Rome"}"#
+        let failed = try answer_run(r#"{"type":"text","text":"No answer"}],"stop_reason":"end_turn"}"#)
+        assert failed is .Err(.InvalidOutput)
+    }
+}
+
+priv layer AnswerFrames: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"city\\\":\"}}]}\n\n")?
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\"Rome\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv layer AnswerSink(move partial: bool): UISink needs { OutputAudit } {
+    fn send_partial_output() -> bool { partial }
+    fn write(bytes: str) fails { Error } { if bytes.contains("data-partial") { OutputAudit.delivered() } }
+}
+
+test "a UI sink can leave out partial structured output" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    for partial in [true, false] {
+        provide { OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)), AnswerSink(partial), AgentUI,
+            AnswerFrames, Lookup, DefaultMiddleware, std.tasks.PoolTasks } {
+            let run = stream_agent_ui("r", model, history(), AgentOptions { options: answer_options()? })?
+            assert run.steps[0].output.is_some()
+            assert (OutputAudit.count() > 0) == partial
+        }
+    }
+}

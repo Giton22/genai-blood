@@ -4,6 +4,7 @@ import {z} from 'zod';
 import {betaHeader,fixtureModel,ids} from './provider-http.mjs';
 import {completionGate} from './agent-resume.mjs';
 import {withRetryClock} from './retry.mjs';
+import {outputFixture} from './output.mjs';
 
 export async function run(input) {
   return withRetryClock(0,async delays => {
@@ -20,7 +21,7 @@ export async function run(input) {
       return new Response(row.body,row);
     });
     const wait=completionGate(input.releaseAfter);
-    const agent = new ToolLoopAgent({model,toolCallConcurrency:wait?2:undefined,streamRetries:input.noReplay?undefined:1,onError(){},
+    const agent = new ToolLoopAgent({model,output:input.output?outputFixture(input.output):undefined,toolCallConcurrency:wait?2:undefined,streamRetries:input.noReplay?undefined:1,onError(){},
       providerOptions:input.store!=null?{openai:{store:input.store}}:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}},
       tools:{lookup:tool({inputSchema:input.wide?jsonSchema({$schema:'http://json-schema.org/draft-07/schema#',
           type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:true}):z.object({city:z.string()}),

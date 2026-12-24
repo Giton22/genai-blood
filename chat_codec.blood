@@ -177,15 +177,24 @@ priv fn chat_metadata(mut result: Generation, root: std.json.Cursor, first_only:
     }
 }
 
-priv fn read_anthropic(root: std.json.Cursor, sdk: bool, move documents: Vec<AnthropicDocument> = [])
+priv fn read_anthropic(root: std.json.Cursor, sdk: bool, move documents: Vec<AnthropicDocument> = [],
+    answer_tool: Option<str> = .None)
     -> Generation fails { std.json.Bad, Error } {
     let has_web_results = if sdk { anthropic_response_web_results(root)? } else { false }
     let blocks = root.field("content")?
     let result = Generation { text: "", finish_reason: root.opt_str("stop_reason")? }
+    let kept: Set<u64> = Set.new()
+    if sdk && answer_tool.is_some() {
+        result.answer_tool = .Some(false)
+        kept = anthropic_fallback_text(root, answer_tool ?? "")?
+    }
+    let position: u64 = 0
     while blocks.next_elem()? is .Some(block) {
+        position += 1
         if result.finish_reason == .Some("schema_enforcement_failed") { continue }
         let block_type = block.str_or("type", "")?
         if block_type == "text" {
+            if result.answer_tool.is_some() && !kept.contains(position) { continue }
             let text = block.field("text")?.as_str()?
             result.text.push(text)
             if sdk {
@@ -259,6 +268,16 @@ priv fn read_anthropic(root: std.json.Cursor, sdk: bool, move documents: Vec<Ant
         } else if sdk && (block_type == "container_upload" || block_type == "fallback") {
             let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
             result.response_text.push(anthropic_custom_block(value, result.calls.len()))
+        } else if result.answer_tool.is_some() && block_type == "tool_use" && block.opt_str("name")? == answer_tool {
+            // The answer keeps its place between the other blocks.
+            result.answer_tool = .Some(true)
+            let input = block.opt_field("input")?
+            let text = if input is .Some(value) {
+                std.json.Value.parse(std.text.from_utf8_lossy(value.raw()?))?.encode()
+            } else { "" }
+            result.text.push(text)
+            if !text.is_empty() { result.text_block_ends.push(result.text.len()) }
+            result.response_text.push(ResponseText { text: move text, after_calls: result.calls.len() })
         } else if block_type == "tool_use" && block.opt_field("input")?.is_some() {
             let args = std.text.from_utf8_lossy(block.field("input")?.raw()?)
             read_call(mut result, block.field("id")?.as_str()?, block.field("name")?.as_str()?, args)

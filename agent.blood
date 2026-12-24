@@ -134,7 +134,7 @@ priv fn run_tool_batch(calls: Vec<ToolCall>, tools: AgentTools, config: AgentOpt
 pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
-    provide { BufferedDriver(config.options.sdk_defaults) } { agent_loop(model, history, config)? }
+    provide { BufferedDriver(config.options.sdk_defaults,config.options.output.clone()) } { agent_loop(model, history, config)? }
 }
 
 priv service AgentDriver {
@@ -146,21 +146,22 @@ priv service AgentDriver {
     fn progress(_part: std.json.Value) fails { Error } {}
     fn result(_output: ToolResult, _redact: bool, _calls: Vec<ToolCall>) fails { Error } {}
     fn finish_tools(_delivery: StepDelivery, _step: Generation, _model: Model) fails { Error } {}
-    fn finish_run(_run: AgentRun, _model: Model) fails { Error } {}
+    fn finish_run(mut _run: AgentRun, _model: Model) fails { Error } {}
     fn cancelled() -> bool { false }
 }
 
-priv layer BufferedDriver(move timed: bool): AgentDriver needs { Transport } {
+priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentDriver needs { Transport } {
     fn clock_ns() -> Option<u64> {
         if timed { .Some(Transport.monotonic_ns()) } else { .None }
     }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, _steering: Vec<SteeringMessage>, mut _previews: InputPreviews) -> Generation fails { Error } {
         if !options.sdk_defaults { return chat(model,history,options)? }
         let request = prepare(model,history,options)?
+        // An output that Middleware.prepare adds applies to its own step.
         // Only these adapters need the raw body to extract provider metadata.
         let capture = model.provider is .Responses || model.provider is .Anthropic
         request.capture_body = capture
-        let step = run_checked_request(model,history,options,move request,false) catch {
+        let step = run_checked_request(model,history,options,move request,output.is_some()) catch {
             SDKError { name, details, .. } => fail generation_error_code(name,details),
             _ => ?,
         }
@@ -177,6 +178,15 @@ priv layer BufferedDriver(move timed: bool): AgentDriver needs { Transport } {
         if step.response_timestamp.is_none() { step.response_timestamp = .Some(image_response_date(Transport.wall_ms())) }
         if step.model_id.is_none() { step.model_id = .Some(model.id.clone()) }
         step
+    }
+    // Only the last step holds the answer. Text of earlier steps need not parse.
+    fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
+        if !timed || run.steps.is_empty() { return }
+        let last = run.steps.len() - 1
+        resolve_output(mut run.steps[last], model, Options { output: output.clone() }) catch {
+            SDKError { .. } => fail .InvalidOutput,
+            _ => ?,
+        }
     }
 }
 
@@ -199,7 +209,7 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
             let run = move result
             let last = if run.start_error.is_some() || run.steps.is_empty() { Finish.Error } else { run.steps[run.steps.len() - 1].finish }
             run.deliveries = steering_end(mut steering, if run.stop != .Complete { "stop-condition" } else if last == .Error { "error" } else { "finished" })
-            AgentDriver.finish_run(run, model)?
+            AgentDriver.finish_run(mut run, model)?
             run
         },
     }

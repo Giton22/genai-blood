@@ -1,11 +1,12 @@
 import {withFrameClock} from './response-grace.mjs';
 import assert from 'node:assert/strict';
-import {ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
+import {NoObjectGeneratedError,ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
 import {z} from 'zod';
 import {betaHeader,fixtureModel,ids} from './provider-http.mjs';
 import {stream} from './tool-order.mjs';
 import {buffered,claude,events,google,responses} from './replay-agent.mjs';
 import {withRetryClock} from './retry.mjs';
+import {outputFixture} from './output.mjs';
 import {completionGate,resumeSettings} from './agent-resume.mjs';
 
 const wallMs=1700000000123;
@@ -56,7 +57,7 @@ async function run(input,delays,source){
     return new Response(row.frames?source(row.frames,trace):row.body,row);
   });
   const effects=input.effect?resumeSettings(input).tools.work:null;
-  const agent=new ToolLoopAgent({model,include:input.include,toolCallConcurrency:wait?2:1,onError(){},
+  const agent=new ToolLoopAgent({model,output:input.output?outputFixture(input.output):undefined,include:input.include,toolCallConcurrency:wait?2:1,onError(){},
     maxRetries:input.retry?1:0,streamRetries:input.retry?1:undefined,
     providerOptions:input.store==null?undefined:{openai:{store:input.store}},
     stopWhen:stepCountIs(input.limit??20),
@@ -78,7 +79,13 @@ async function run(input,delays,source){
       }),
     })}});
   if(input.buffered){
-    const result=await agent.generate({prompt:input.prompt??'Hi'});
+    let result;
+    try {result=await agent.generate({prompt:input.prompt??'Hi'})}
+    catch(error) {
+      // An answer that does not parse ends the run after its last request.
+      if(!input.output||!NoObjectGeneratedError.isInstance(error))throw error;
+      return [...trace,['failed','invalid output']];
+    }
     for(const {request,response:{messages,...response},providerMetadata} of result.steps){
       trace.push(['metadata',{request,response,providerMetadata}]);
     }
@@ -129,7 +136,7 @@ export function project([,...trace]){
         }
       }
     }
-    if(kind==='sources'||kind==='citations'||kind==='warnings'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
+    if(kind==='failed'||kind==='sources'||kind==='citations'||kind==='warnings'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&/^(text|reasoning)-/.test(event.type)){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);

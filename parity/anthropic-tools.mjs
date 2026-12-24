@@ -21,6 +21,8 @@ function frames(content,{stop='end_turn',error=null,omitStart=false,omitEnd=fals
     if(block.type==='text'){
       out.push({type:'content_block_start',index,content_block:{type:'text',text:''}});
       if(block.text&&!omitDelta)out.push({type:'content_block_delta',index,delta:{type:'text_delta',text:block.text}});
+      if(block.__stream&&!omitDelta)for(const citation of block.citations)out.push({type:'content_block_delta',index,
+        delta:{type:'citations_delta',citation}});
       if(!omitStops)out.push({type:'content_block_stop',index});
     } else if(block.type==='server_tool_use'){
       const start={type:block.type,id:block.id,name:block.name};
@@ -84,7 +86,7 @@ const pageCitation=(over={})=>({type:'page_location',cited_text:'cited',document
 const webCitation=(over={})=>({type:'web_search_result_location',cited_text:'web',
   url:'https://example.test/cited',title:null,encrypted_index:'idx',...over});
 
-const rows=[];
+let rows=[];
 function add({content,streams,stop,secondContent,extra={},streamOnly}){
   const reply=streamOnly?null:body(content,{stop});
   const list=(streams??[{content,stop}]).map(({content:items,stop:finish,options={}})=>
@@ -573,6 +575,63 @@ function normalize(trace){
   return trace;
 }
 
+// Older Claude models answer structured output requests with a JSON tool.
+function answerRows(){
+  const saved=rows;
+  rows=[];
+  const answer=(over={})=>({type:'tool_use',id:'json_1',name:'json',input:{city:'Rome'},...over});
+  const text=(text,citations)=>({type:'text',text,...(citations&&{citations,__stream:true})});
+  const think={type:'thinking',thinking:'plan',signature:'s',__signed:true};
+  const again={secondContent:[answer({id:'json_2'})]};
+  const search=[webCall(),searchResult([webResult()])];
+  for(const stop of ['tool_use','end_turn','max_tokens','pause_turn','refusal']){
+    add({content:[answer()],stop});
+    add({content:[text('{"city":"Oslo"}')],stop});
+    add({content:[text('before'),think,text('after')],stop});
+    add({content:[text('{"city":'),think,text('"Oslo"}')],stop});
+    add({content:[text('before'),...search,think,text('{"city":"Oslo"}')],stop});
+    add({content:[text('before'),answer(),text('after')],stop});
+    add({content:[text('before'),local,text('after')],stop,...again});
+    add({content:[text('before'),...search,text('{"city":'),text('"Bergen"}')],stop});
+  }
+  add({content:[think,answer()],stop:'tool_use'});
+  add({content:[answer(),answer({id:'json_2',input:{city:'Oslo'}})],stop:'tool_use'});
+  add({content:[answer(),local],stop:'tool_use',...again});
+  add({content:[local,answer()],stop:'tool_use',...again});
+  add({content:[answer(),...search],stop:'tool_use'});
+  add({content:[...search,answer()],stop:'tool_use'});
+  add({content:[answer(),codeCall(),codeResult(codeOut())],stop:'tool_use'});
+  for(const block of [compaction('Summary'),compaction('Summary',{signature:'sig'}),compaction(null),fallback(),mcpCall()]){
+    add({content:[block,answer()],stop:'tool_use'});
+    add({content:[text('one'),block,text('two')]});
+    add({content:[text('one'),block]});
+    add({content:[text('one'),block,text('{"city":"Oslo"}')]});
+    add({content:[text('{"city":"Oslo"}'),block]});
+  }
+  // Citations of dropped text leave no source in a buffered step.
+  const document=[fetchCall(),fetchResult(fetchContent())];
+  add({content:[...document,text('cited',[pageCitation()])]});
+  add({content:[...document,text('{"city":"Oslo"}',[pageCitation()])]});
+  add({content:[text('web',[webCitation()]),...document,text('{"city":"Oslo"}',[pageCitation()])]});
+  add({content:[...document,text('cited',[pageCitation()]),answer()],stop:'tool_use'});
+  add({content:[...document,text('cited',[pageCitation()]),local],stop:'tool_use',...again});
+  add({content:[text('web',[webCitation()])]});
+  add({content:[text('{"city":"Oslo"}',[webCitation()])]});
+  add({content:[text('web',[webCitation()]),answer()],stop:'tool_use'});
+  add({content:[text(''),text('tail')]});
+  add({content:[answer({input:{city:'Rome',extra:null}})],stop:'tool_use'});
+  add({content:[answer({input:'text'})],stop:'tool_use',streams:[]});
+  add({content:[text('partial')],stop:'schema_enforcement_failed'});
+  for(const content of [[text('before'),answer()],[text('one'),local,answer()],[think,text('{"city":"Oslo"}')]]){
+    const all=frames(content,{stop:'tool_use'}),cuts=[];
+    for(let i=1;i<all.length;i++)cuts.push(events(all.slice(0,i)),events([...all.slice(0,i),err()]));
+    rows.push({reply:body(content,{stop:'tool_use'}),streams:cuts,extra:{}});
+  }
+  const added=rows;
+  rows=saved;
+  return added;
+}
+
 async function check(compare,provider,rows,defaultSecond){
   const full=[],ui=[];
   const base={provider,id:ids[provider],inspectSources:true,inspectContent:true,inspectCitations:true};
@@ -601,4 +660,11 @@ async function check(compare,provider,rows,defaultSecond){
 export async function testAnthropicTools(compare){
   const ok={id:'msg',model,usage,stop_reason:'end_turn',content:[{type:'text',text:'ok'}]};
   await check(compare,'anthropic',rows,events(frames([{type:'text',text:'ok'}])));
+}
+
+export async function testAnswerTool(compare){
+  const schema={type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:false};
+  const extra={id:'claude-3-haiku-20240307',output:{kind:'object',schema}};
+  const second=events(frames([{type:'tool_use',id:'json_9',name:'json',input:{city:'Rome'}}],{stop:'tool_use'}));
+  await check(compare,'anthropic',answerRows().map(row=>({...row,extra})),second);
 }
