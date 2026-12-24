@@ -1,6 +1,8 @@
 namespace genai
 
 pub struct AgentOptions {
+    /// Share a host-supplied generation ID across all tool executions in this run.
+    pub call_id: Option<str> = .None,
     pub runtime_context: std.json.Value = .Null,
     pub tools_context: std.json.Value = .Null,
     /// Let the model receive invalid calls as tool errors and try again.
@@ -102,18 +104,18 @@ priv fn execute_batch(calls: Vec<ToolCall>, tools: AgentTools, config: AgentOpti
     check_cancel()?
     let limit = config.tool_call_concurrency ?? if config.parallel { calls.len() } else { 1 }
     if limit > 1 && calls.len() > 1 {
-        return parallel_tool_outputs(calls, tools.bindings, tools.eligible, config, descriptions, limit)?
+        return parallel_tool_outputs(calls, tools.bindings, tools.eligible, config, descriptions, limit, tools.execution)?
     }
     let results: Vec<ToolResult> = []
     for call in calls {
         check_cancel()?
         if is_search(config, call.name) {
-            let output = run_search(call, tools.eligible, config, descriptions)?
+            let output = run_search(call, tools.eligible, config, descriptions, tools.execution)?
             AgentDriver.result(output, config.redact_tool_errors)?
             results.push(move output)
             continue
         }
-        let output = traced_tool(call, tools.bindings)?
+        let output = traced_tool(call, tools.bindings, tools.execution)?
         AgentDriver.result(output, config.redact_tool_errors)?
         results.push(move output)
     }
@@ -168,13 +170,14 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
 }
 
 priv struct AgentTools {
+    priv execution: ToolExecution = ToolExecution {},
     priv eligible: Vec<Tool>,
     priv authorized: Vec<Tool>,
     priv bindings: Vec<BoundCaller>,
 }
 
-priv fn agent_tools(mut options: Options, mut history: Vec<Message>, mut loaded: Set<str>, config: AgentOptions)
-    -> AgentTools fails { Error }
+priv fn agent_tools(mut options: Options, mut history: Vec<Message>, mut loaded: Set<str>, config: AgentOptions,
+    announce: bool = true) -> AgentTools fails { Error }
 {
     if config.search is .Some(search) { register_search(mut options.tools, search)? }
     for search in config.searches { register_search(mut options.tools, search)? }
@@ -189,7 +192,7 @@ priv fn agent_tools(mut options: Options, mut history: Vec<Message>, mut loaded:
     let authorized = options.tools.clone()
     if config.callers is .Some(plan) {
         let prepared = plan.prepare(options.tools)?
-        prepared.append_messages(mut history)
+        if announce { prepared.append_messages(mut history) }
         options.tools = prepared.model.clone()
         authorized = prepared.execution.filter { tool => has_tool(prepared.model, tool.name) }
         bindings = prepared.bindings.clone()
@@ -205,7 +208,7 @@ priv fn agent_tools(mut options: Options, mut history: Vec<Message>, mut loaded:
         }
     }
     options.active_tools = .None
-    AgentTools { eligible, authorized, bindings }
+    AgentTools { eligible, authorized, bindings, execution: ToolExecution { call_id: config.call_id.clone() } }
 }
 
 priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering,
@@ -259,25 +262,34 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         step.approvals = batch.approvals.clone()
         run.pending = batch.pending.clone()
         step.calls = calls.clone()
-        run.history.push(Message { role: .Assistant, text: step.text.clone(),
+        let assistant = Message { role: .Assistant, text: step.text.clone(),
             response_text: step.response_text.clone(),
             text_block_ends: if step.text_block_ends.len() > 1 { step.text_block_ends.clone() } else { [] },
-            calls: calls.map { item => history_call(item) } })
+            calls: calls.map { item => history_call(item) } }
         AgentDriver.inputs(calls, batch.approvals, config.redact_tool_errors, step.following_inputs)?
         step.following_inputs.clear()
         if !calls.is_empty() && (options.sdk_defaults || options.stream_retries.is_some()) &&
             (step.interrupted || !(step.finish is .ToolCalls | .Stop)) {
             // A proposed input is visible, but a truncated or rejected
             // model call cannot authorize an execution or a continuation.
+            run.history.push(move assistant)
             AgentDriver.finish_tools(StepDelivery {})?
             run.steps.push(move step)
             run.pending.clear()
             return run
         }
         let completed = StepDelivery {}
-        if !calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty() {
+        let dispatch = !calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty()
+        if dispatch {
             bind_execution_contexts(mut batch.execute, tools.authorized, context)?
+            // Borrow this step's original messages throughout foreground execution.
+            // Only work that outlives the step needs its own snapshot.
+            tools.execution.messages = std.mem.take(mut run.history)
             completed = step_execution(mut background, mut steering, batch.execute, step, tools, config, options.descriptions, i)?
+            run.history = std.mem.take(mut tools.execution.messages)
+        }
+        run.history.push(move assistant)
+        if dispatch {
             let executed = completed.current
             // A successful search survives a later Middleware.prepare that
             // prunes history. This step's execution bindings stay unchanged.

@@ -46,7 +46,11 @@ async function capture(fixture){
     onInputStart:({context})=>event('start',context),
     onInputDelta:({context,inputTextDelta})=>event('delta',context,inputTextDelta),
     onInputAvailable:({context})=>event('available',context),
-    execute:async (_,{context})=>{event('execute',context);return true},
+    execute:async (_,{context,messages,toolCallId})=>{
+      event('execute',context,messages);
+      if(fixture.fail&&toolCallId==='first-id')throw {code:'failed'};
+      return true;
+    },
   });
   const toolApproval=global?({runtimeContext,toolsContext})=>{
     event('global',toolsContext,runtimeContext);
@@ -55,7 +59,14 @@ async function capture(fixture){
     event('approval',toolContext,runtimeContext);
     return 'not-applicable';
   }};
+  const record=({toolExecutionMs,...info})=>{
+    if(toolExecutionMs!==undefined&&!(toolExecutionMs>=0))trace.push(['invalid duration',toolExecutionMs]);
+    trace.push([toolExecutionMs===undefined?'execution-start':'execution-end',info]);
+    if(fixture.throwHooks)throw new Error('observer failed');
+  };
   const agent=new ToolLoopAgent({
+    _internal:{generateCallId:()=> 'generation-test'},
+    onToolExecutionStart:record,onToolExecutionEnd:record,
     model,tools:{work},streamRetries:fixture.replay?1:undefined,toolApproval,toolsContext:contexts,runtimeContext:runtime,
     maxRetries:0,maxOutputTokens:1024,toolCallConcurrency:1,
     prepareStep:({stepNumber,toolsContext,runtimeContext})=>{
@@ -92,4 +103,10 @@ export async function testAgentContext(compareAsync){
   const streaming=cases.map((entry,i)=>({...entry,stream:true,replay:i%3===0,
     first:streamReply('first-id'),second:streamReply('second-id'),end:streamReply()}));
   await compareAsync('agent-context',streaming,capture);
+  const errors=[];
+  for(const entry of [...cases,...streaming]){
+    if(entry.schema||entry.next||entry.normalize)continue;
+    for(const throwHooks of [true,false])errors.push({...entry,throwHooks,fail:true});
+  }
+  await compareAsync('agent-context',errors,capture);
 }

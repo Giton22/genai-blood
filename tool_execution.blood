@@ -1,0 +1,65 @@
+namespace genai
+
+/// Messages sent to the model for this step, before the current assistant
+/// response. On resume, Blood keeps approval answers separate from messages.
+pub struct ToolExecution {
+    pub call_id: Option<str> = .None,
+    pub messages: Vec<Message> = [],
+    pub approval_answers: Vec<ApprovalAnswer> = [],
+}
+
+pub enum ToolInvocation {
+    Default,
+    Json { json: str },
+    Stream { handle: str },
+}
+
+pub fn AgentOptions.assign_call_id(mut config: AgentOptions) needs { std.sys.Random } fails { SDKError } {
+    config.call_id = .Some(operation_id()?)
+}
+
+priv fn start_execution(call: ToolCall, execution: ToolExecution) -> Option<u64> needs { Tools } {
+    // As with SDK notify(), telemetry failures do not interrupt a tool.
+    Tools.on_execution_start(call, execution) catch { issue => Tools.on_notification_error("onToolExecutionStart", issue) }
+    Tools.execution_clock_ms()
+}
+
+priv fn finish_execution(call: ToolCall, execution: ToolExecution, start: Option<u64>,
+    move outcome: Result<ToolResult,Error>) -> ToolResult needs { Tools } fails { Error }
+{
+    let elapsed: Option<u64> = .None
+    if start is .Some(before) {
+        if Tools.execution_clock_ms() is .Some(after) {
+            if after >= before { elapsed = .Some(after - before) }
+        }
+    }
+    Tools.on_execution_end(call, execution, outcome, elapsed) catch { issue => Tools.on_notification_error("onToolExecutionEnd", issue) }
+    match move outcome {
+        .Ok(result) => move result,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn map_tool_result(call: ToolCall, move result: ToolResult) -> ToolResult needs { Tools } fails { Error } {
+    if result.execution_error.is_none() {
+        let mapped = Tools.to_model_output(call, result.value()?)?
+        if mapped is .Some(value) { let _ = ToolResult.from_output(call, value)? }
+        result.model_output = move mapped
+    }
+    move result
+}
+
+priv fn agent_invoke(call: ToolCall, bindings: Vec<BoundCaller>, execution: ToolExecution)
+    -> ToolResult needs { Tools, ToolProgress } fails { Error }
+{
+    let start = start_execution(call, execution)
+    let outcome = try invoke_bound(call, bindings, execution, true)
+    let result = finish_execution(call, execution, start, move outcome)?
+    map_tool_result(call, move result)?
+}
+
+priv fn agent_search(task: SearchTask, execution: ToolExecution) -> ToolResult needs { Tools } fails { Error } {
+    let start = start_execution(task.call, execution)
+    let outcome = try execute_search(task)
+    finish_execution(task.call, execution, start, move outcome)?
+}

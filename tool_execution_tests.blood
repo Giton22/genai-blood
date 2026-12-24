@@ -49,3 +49,65 @@ test "agent execution failure mapping excludes cancellation, sink failures and i
         assert (try invoke(call)).err() == .Some(Error.InvalidInput("tool output type"))
     }
 }
+
+priv layer ExecutionAudit(move broken: bool): Tools needs { OutputAudit } {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+    fn approve(call: ToolCall) -> bool { call.name == "lookup" }
+    fn execution_clock_ms() -> Option<u64> { .Some(OutputAudit.count()) }
+    fn on_execution_start(call: ToolCall, execution: ToolExecution) {
+        assert execution.messages.len() == 3 && execution.messages[2].text == history()[2].text
+        assert execution.approval_answers.is_empty()
+        assert (execution.call_id ?? "").starts_with("call-")
+        assert OutputAudit.count() == if call.id == "a" { 0 } else { 4 }
+        OutputAudit.delivered()
+    }
+    fn invoke_context(_call: ToolCall, execution: ToolExecution, targets: Option<Vec<Tool>>) -> ToolInvocation {
+        assert targets.is_none() && execution.messages[0].text == "Hello"
+        assert OutputAudit.count() % 4 == 1
+        OutputAudit.delivered()
+        if broken { return .Json("{") }
+        .Json(r#"{"raw":"original"}"#)
+    }
+    fn on_execution_end(call: ToolCall, execution: ToolExecution, outcome: Result<ToolResult,Error>,
+        elapsed: Option<u64>) fails { Error }
+    {
+        assert execution.messages.len() == 3 && elapsed == .Some(1)
+        assert OutputAudit.count() % 4 == 2
+        if broken { assert outcome is .Err(Error.InvalidOutput) }
+        else {
+            let .Ok(result) = outcome else { fail .InvalidOutput }
+            assert result.model_output.is_none() && result.id == call.id
+            assert result.part(call)?.encode().contains("original")
+        }
+        fail .ConsumerFailed
+    }
+    fn on_notification_error(event: str, issue: Error) {
+        assert event == "onToolExecutionEnd" && issue == .ConsumerFailed
+        OutputAudit.delivered()
+    }
+    fn to_model_output(_call: ToolCall, output: std.json.Value) -> Option<std.json.Value> {
+        assert OutputAudit.count() % 4 == 3 && json_text(output,"raw") == "original"
+        OutputAudit.delivered()
+        .Some(with_field(with_field(.Null,"type",.Str("text")),"value",.Str("sunny")))
+    }
+}
+
+test "execution callbacks time the tool and preserve the original outcome through observer errors" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    for broken in [false,true] {
+        provide { std.sys.Host, TwoSteps, DefaultMiddleware, std.tasks.PoolTasks,
+            OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)), ExecutionAudit(broken) }
+        {
+            let cfg = AgentOptions { options: Options { tools: [lookup_tool()] }, parallel: false }
+            cfg.assign_call_id()?
+            let outcome = try run_agent(model, history(), cfg)
+            if broken {
+                assert outcome.err() == .Some(Error.InvalidOutput)
+                assert OutputAudit.count() == 3
+            } else {
+                let .Ok(run) = outcome else { fail Error.InvalidOutput }
+                assert run.steps[1].text == "Nice day" && OutputAudit.count() == 8
+            }
+        }
+    }
+}

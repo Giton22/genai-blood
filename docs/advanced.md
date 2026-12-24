@@ -228,6 +228,18 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 
 The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
+### Tool execution callbacks
+
+Implement these optional methods on your `Tools` layer to inspect or handle authorized agent calls.
+
+- `on_execution_start(call, execution)` runs before local execution. The validated tool context is in `call.context`. The current step's input messages are in `execution.messages`. Resumed executions receive the saved messages and a separate `execution.approval_answers` list.
+- `invoke_context(call, execution, targets)` can return `.Json(encoded)` for a JSON result, `.Stream(handle)` for the output reader, or `.Default` to keep using `open_output`, `execute` and `execute_bound`. For a bound caller, restrict nested calls to the supplied targets. Built-in searches use their own executor.
+- `on_execution_end(call, execution, outcome, elapsed_ms)` runs before `to_model_output`. For `.Ok(result)`, `result.part(call)?` returns the application-facing tool result or recovered tool error. A strict failure arrives as `.Err(error)`. Errors from either notification go to `on_notification_error(event, issue)` and leave the outcome intact.
+
+Each callback runs synchronously on the worker handling the call. Parallel and background calls may overlap. Treat messages, context and results as private. These callbacks apply to agent runs, including resumed runs. A standalone `ToolSession.run` keeps its existing behavior.
+
+To correlate the callbacks, set `AgentOptions.call_id` or call `config.assign_call_id()?` once per generation with `std.sys.Random` available. For durations, implement `Tools.execution_clock_ms()` with a monotonic clock. The ID and duration default to `.None`. See the [execution tests](../tool_execution_tests.blood) for a complete layer with a deterministic clock.
+
 ### Agent and tool context
 
 Set `AgentOptions.runtime_context` for generation-wide JSON data and `AgentOptions.tools_context` for an object keyed by tool name. `Middleware.prepare_context(step, history, mut context)` can replace either value. Changes carry forward within the run. Each step retains raw snapshots in `runtime_context` and `tools_context`, so keep these results on the host. A nonempty tools context also supplies raw values to description callbacks. Only return text you intend to send to the provider.

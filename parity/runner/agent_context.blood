@@ -49,6 +49,52 @@ priv fn context_generation(config: genai.AgentOptions, streaming: bool) -> genai
     genai.run_agent(execution_model(),execution_history(),config)?
 }
 
+// The fixtures contain a user prompt, assistant calls and tool results.
+priv fn context_messages(execution: genai.ToolExecution) -> std.json.Value fails { genai.Error } {
+    let list: Vec<std.json.Value> = []
+    for msg in execution.messages {
+        let row = std.json.object()
+        if msg.calls.is_empty() && msg.results.is_empty() {
+            row.push("role",.Str("user"))
+            row.push("content",.Str(msg.text.clone()))
+        } else {
+            row.push("role",.Str(if msg.calls.is_empty() { "tool" } else { "assistant" }))
+            let parts: Vec<std.json.Value> = []
+            for call in msg.calls {
+                let part = std.json.object()
+                part.push("type",.Str("tool-call"))
+                part.push("toolCallId",.Str(call.id.clone()))
+                part.push("toolName",.Str(call.name.clone()))
+                part.push("input",call.part()?.get("input") ?? .Null)
+                parts.push(part.finish())
+            }
+            for output in msg.results {
+                let part = std.json.object()
+                part.push("type",.Str("tool-result"))
+                part.push("toolCallId",.Str(output.id.clone()))
+                part.push("toolName",.Str(output.name.clone()))
+                part.push("output",output.output()?)
+                parts.push(part.finish())
+            }
+            row.push("content",.List(parts.items))
+        }
+        list.push(row.finish())
+    }
+    .List(list.items)
+}
+
+priv fn context_hook(call: genai.ToolCall, execution: genai.ToolExecution, output: Option<std.json.Value>)
+    needs { std.sys.Stdio } fails { genai.Error }
+{
+    let info = std.json.object()
+    info.push("callId",.Str(execution.call_id.clone() ?? ""))
+    info.push("toolCall",call.part()?)
+    info.push("messages",context_messages(execution)?)
+    if call.context is .Some(value) { info.push("toolContext",value) }
+    if output is .Some(part) { info.push("toolOutput",part) }
+    completion_event(if output.is_none() { "execution-start" } else { "execution-end" },info.finish())
+}
+
 priv layer ContextHost(move fixture: std.json.Value): genai.Tools needs { std.sys.Stdio } {
     fn validate_context(_name: str, raw: Option<std.json.Value>) -> Result<Option<std.json.Value>,genai.ErrorCause> {
         if !fixture_flag(fixture,"normalize") { return .Ok(raw.clone()) }
@@ -83,14 +129,37 @@ priv layer ContextHost(move fixture: std.json.Value): genai.Tools needs { std.sy
         context_event("approval",call.context,runtime)
         .Some(genai.ApprovalDecision { status: .NotApplicable })
     }
-    fn execute(call: genai.ToolCall) -> str {
-        context_event("execute",call.context)
-        "true"
+    fn on_execution_start(call: genai.ToolCall, execution: genai.ToolExecution) fails { genai.Error } {
+        context_hook(call,execution,.None)?
+        if fixture_flag(fixture,"throwHooks") { fail .ConsumerFailed }
     }
+    fn execution_clock_ms() -> Option<u64> { .Some(100) }
+    fn on_execution_end(call: genai.ToolCall, execution: genai.ToolExecution,
+        outcome: Result<genai.ToolResult,genai.Error>, elapsed: Option<u64>) fails { genai.Error }
+    {
+        assert elapsed == .Some(0)
+        let .Ok(result) = outcome else { assert false; return }
+        context_hook(call,execution,.Some(result.part(call)?))?
+        if fixture_flag(fixture,"throwHooks") { fail .ConsumerFailed }
+    }
+    fn invoke_context(call: genai.ToolCall, execution: genai.ToolExecution, targets: Option<Vec<genai.Tool>>)
+        -> genai.ToolInvocation fails { genai.Error }
+    {
+        assert targets.is_none()
+        context_event("execute",call.context,context_messages(execution)?)
+        if fixture_flag(fixture,"fail") && call.id == "first-id" { fail .InvalidOutput }
+        .Json("true")
+    }
+    fn execution_error(_call: genai.ToolCall, _issue: genai.Error) -> Option<std.json.Value> {
+        let out = std.json.object()
+        out.push("code",.Str("failed"))
+        .Some(out.finish())
+    }
+    fn execute(_call: genai.ToolCall) -> str { assert false; "null" }
 }
 
 priv fn test_agent_context(input: std.json.Value) needs { std.tasks.Tasks, std.sys.Stdio } fails { genai.Error, std.sys.IoError } {
-    let config = genai.AgentOptions { approvals: .Some(genai.AgentApprovals {}), runtime_context: input.get("runtime") ?? .Null,
+    let config = genai.AgentOptions { call_id: .Some("generation-test"), approvals: .Some(genai.AgentApprovals {}), runtime_context: input.get("runtime") ?? .Null,
         tools_context: input.get("contexts") ?? .Null, tool_call_concurrency: .Some(1) }
     let tool = genai.Tool { name: "work", schema: r#"{"type":"object"}"#, dynamic: fixture_flag(input,"dynamic") }
     if fixture_flag(input,"schema") { tool.context_schema = .Some(r#"{"type":"object"}"#) }
