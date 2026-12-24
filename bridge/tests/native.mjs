@@ -77,6 +77,14 @@ const skill={displayTitle:'Title',files:[{path:'SKILL.md',data:'YQ=='},{path:'sa
 const uploaded={id:'file-id',bytes:3,filename:'name.txt'};
 const skillInfo={id:'skill-id',source:'custom',name:'Test',description:'D',display_title:'Title',
   created_at:'2026-01-02T00:00:00Z',updated_at:'2026-01-03T00:00:00Z'};
+const textModels = [
+  ['groq','openai/gpt-oss-20b',chat], ['mistral','mistral-large',chat], ['xai','grok-4',response],
+  ['openai','gpt-4.1-mini',response], ['openai','gpt-5.2',response], ['cohere','command-a',cohere],
+  ['google','gemini-2.5-flash',google], ['anthropic','claude-sonnet-4-5',anthropic],
+  ['gateway','openai/gpt-4.1-mini',gateway],
+];
+const sampled = {...textInput,system:'Be helpful',maxOutputTokens:68,temperature:0.4,
+  topP:0.9,topK:5,presencePenalty:0.1,frequencyPenalty:0.2,stopSequences:['abc','终'],seed:123};
 const fixtures = [
   ['openai','demo','file',file,uploaded,{}],
   ['openai','demo','file',file,{id:'file-id'},{purpose:'batch',expiresAfter:7200}],
@@ -90,14 +98,11 @@ const fixtures = [
   ['openai','demo','batch-status',openaiBatch,job,{}],
   ['openai','demo','batch-cancel',openaiBatch,job,{}],
   ...gatewayCases.map(([op,input,reply])=>['gateway','openai/demo',op,input,reply,{}]),
-  ['groq','demo','text',textInput,chat,{}],
-  ['mistral','demo','text',textInput,chat,{}],
-  ['xai','demo','text',textInput,response,{}],
-  ['openai','gpt-4.1-mini','text',textInput,response,{}],
-  ['cohere','demo','text',textInput,cohere,{}],
-  ['google','gemini-2.5-flash','text',textInput,google,{}],
-  ['anthropic','claude-sonnet-4-5','text',textInput,anthropic,{}],
-  ['gateway','openai/gpt-4.1-mini','text',textInput,gateway,{}],
+  ...textModels.flatMap(([provider,model,reply])=>[
+    [provider,model,'text',textInput,reply,{}],
+    [provider,model,'text',sampled,reply,{}],
+    [provider,model,'text',{...textInput,temperature:0,topP:0,seed:-1,frequencyPenalty:0},reply,{}],
+  ]),
   ['openai','gpt-4.1-mini','text',{system:'Be helpful',maxOutputTokens:23,messages:[
     ...textInput.messages,{role:'assistant',content:'Hello'},{role:'user',content:'Again'}]},response,{}],
   ['openai','gpt-image-1','image',{prompt:'demo'},image,{quality:'high',outputFormat:'png'}],
@@ -137,6 +142,18 @@ async function trace(url,headers,body,method='POST') {
 }
 
 export async function compareNative(cwd,runner) {
+  // The SDK warns when a model intentionally drops an unsupported sampling field.
+  const logging = globalThis.AI_SDK_LOG_WARNINGS;
+  globalThis.AI_SDK_LOG_WARNINGS = false;
+  try {
+    await compareRequests(cwd,runner);
+  } finally {
+    if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
+    else globalThis.AI_SDK_LOG_WARNINGS = logging;
+  }
+}
+
+async function compareRequests(cwd,runner) {
   for (const [provider,model,operation,input,response,settings] of fixtures) {
     const requests = [];
     const api = factories[provider]({apiKey:'synthetic',fetch:async(url,init)=>{

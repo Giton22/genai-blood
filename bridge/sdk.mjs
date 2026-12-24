@@ -71,7 +71,10 @@ export async function execute(request, catalog, signal) {
     case 'capabilities': return capabilities(api,model);
     case 'text': {
       const result = await ai.generateText({...options,model:target('languageModel'),
-        messages:input.messages,system:input.system,maxOutputTokens:input.maxOutputTokens});
+        messages:input.messages,system:input.system,maxOutputTokens:input.maxOutputTokens,
+        temperature:input.temperature,topP:input.topP,topK:input.topK,seed:input.seed,
+        presencePenalty:input.presencePenalty,frequencyPenalty:input.frequencyPenalty,
+        stopSequences:input.stopSequences});
       return {text:result.text, finishReason:result.finishReason, usage:result.totalUsage};
     }
     case 'embed':
