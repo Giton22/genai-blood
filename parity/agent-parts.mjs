@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import {ToolLoopAgent,stepCountIs,dynamicTool,tool} from 'ai';
+import {ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
 import {z} from 'zod';
 import {fixtureModel,ids} from './provider-http.mjs';
 import {stream} from './tool-order.mjs';
 import {claude,events,google,responses} from './replay-agent.mjs';
 import {withRetryClock} from './retry.mjs';
-import {completionGate} from './agent-resume.mjs';
+import {completionGate,resumeSettings} from './agent-resume.mjs';
 
 async function capture(input){
   if(input.retry)return withRetryClock(0,delays=>run(input,delays));
@@ -23,21 +23,28 @@ async function run(input,delays){
     assert.ok(row);
     return new Response(row.body,row);
   });
+  const effects=input.effect?resumeSettings(input).tools.work:null;
   const agent=new ToolLoopAgent({model,toolCallConcurrency:wait?2:1,onError(){},
     maxRetries:input.retry?1:0,streamRetries:input.retry?1:undefined,
     stopWhen:stepCountIs(input.limit??20),
     toolApproval:input.decision?()=>({type:input.decision,reason:'policy'}):undefined,
     tools:{lookup:(input.dynamic?dynamicTool:tool)({
       ...(input.dynamic?{title:'City',metadata:{origin:'host'}}:{}),
-      inputSchema:z.object({city:z.string()}),
-      execute:async (_,{toolCallId})=>{
+      inputSchema:input.invalid?jsonSchema(input.schema,{validate:()=>({success:false,error:new Error('number expected')})}):z.object({city:z.string()}),
+      toModelOutput:effects?.toModelOutput,
+      execute:effects?.execute??(async (_,{toolCallId})=>{
         if(wait)await wait(toolCallId);
         if(toolCallId==='failed')throw 'work failed';
         return toolCallId;
-      },
+      }),
     })}});
   const result=await agent.stream({prompt:'Hi'});
   for await(const part of result.fullStream)trace.push(['part',part]);
+  if(input.effect||input.invalid){
+    for(const step of await result.steps){
+      trace.push(['step',step.content.filter(part=>part.type==='tool-error'||part.type==='tool-result')]);
+    }
+  }
   return trace;
 }
 
@@ -45,6 +52,7 @@ function project([,...trace]){
   const requests=[],parts=[],approvals=new Map(),textIds=new Map();
   for(const [kind,event] of trace){
     if(kind==='post'||kind==='wait'){requests.push(event);continue}
+    if(kind==='step'){parts.push([kind,event]);continue}
     assert.equal(kind,'part');
     if(event.id?.startsWith('aitxt-')&&event.type.startsWith('text-')){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);
@@ -89,6 +97,11 @@ export async function testAgentParts(compare){
       add(['a','b'],{dynamic});
       add(['a'],{dynamic,limit:1});
       add(['failed'],{dynamic});
+      for(const effect of ['mapped','yield-ok','yield-empty','yield-failed'])add([effect],{dynamic,effect});
+      const schema={type:'object',properties:{city:{type:'number'}},required:['city'],additionalProperties:false};
+      for(const retry of [false,true])for(const invalid of [['a'],['a','b']]){
+        add(invalid,{dynamic,invalid:true,schema,retry});
+      }
       add(['slow','fast','third'],{dynamic,releaseAfter:2});
       add(['slow','failed','third'],{dynamic,releaseAfter:2});
     }

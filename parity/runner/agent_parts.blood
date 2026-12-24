@@ -16,6 +16,9 @@ priv layer PartsTools(move decision_mode: str): genai.Tools {
         }
         genai.ApprovalDecision { status, reason:.Some("policy") }
     }
+    fn validation_error(_call: genai.ToolCall, _input: std.json.Value) -> genai.ErrorCause {
+        .Exception { name:"Error", message:"number expected" }
+    }
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
         if call.id == "failed" { fail .InvalidOutput }
         std.json.encode(call.id)
@@ -30,7 +33,10 @@ priv fn run_parts(input: std.json.Value, config: genai.AgentOptions)
     needs { std.sys.Stdio, std.tasks.Tasks, genai.Tools, genai.Middleware } fails { genai.Error }
 {
     provide { PartsObserver, genai.ToolInputObserver, AgentReplayTape(input.clone()) } {
-        let _ = genai.stream_agent(fixture_model(input), [genai.Message { role:.User, text:"Hi" }], config)?
+        let run = genai.stream_agent(fixture_model(input), [genai.Message { role:.User, text:"Hi" }], config)?
+        if input.get_view("effect").is_some() || fixture_flag(input,"invalid") {
+            for step in run.steps { completion_event("step",.List(step.tool_outputs.clone().items)) }
+        }
     }
 }
 
@@ -43,12 +49,13 @@ priv fn test_agent_parts(input: std.json.Value)
         tool.title = .Some("City")
         tool.metadata = std.json.Value.parse(r#"{"origin":"host"}"#) ?? .Null
     }
+    if input.get_view("schema") is .Some(schema) { tool.schema = schema.encode() }
     let options = genai.Options.sdk()
     options.compatible_name = "test"
     options.max_retries = 0
     if fixture_flag(input,"retry") { options.max_retries = 1; options.stream_retries = .Some(1) }
     options.tools = [move tool]
-    let config = genai.AgentOptions { options, max_steps:(input.get("limit") ?? .Null).as_u64() ?? 20 }
+    let config = genai.AgentOptions { options, recover_invalid_tools:true, max_steps:(input.get("limit") ?? .Null).as_u64() ?? 20 }
     let decision = (input.get("decision") ?? .Null).as_str() ?? ""
     if !decision.is_empty() { config.approvals = .Some(genai.AgentApprovals {}) }
     std.sys.Stdio.write_out("[\"parts\"")?
@@ -57,6 +64,8 @@ priv fn test_agent_parts(input: std.json.Value)
         config.tool_call_concurrency = .Some(2)
         provide { Gate(std.sync.Channel.new<bool>(0),std.sync.Channel.new<bool>(0)), OrderedApprovalTools,
             OrderedApprovalPolicy(std.sync.Atomic.new<u64>(remaining)) } { run_parts(input,config)? }
+    } else if input.get_view("effect").is_some() {
+        provide { ResumePolicy(false), genai.DefaultMiddleware } { run_parts(input,config)? }
     } else {
         provide { PartsTools(decision.clone()), genai.DefaultMiddleware } { run_parts(input,config)? }
     }
