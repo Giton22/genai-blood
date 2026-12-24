@@ -1,0 +1,90 @@
+namespace genai
+
+/// Reasoning parts exposed by the SDK, including opaque provider metadata.
+/// The aggregate text remains available separately in Generation.reasoning.
+pub fn Generation.sdk_reasoning(step: Generation) -> Vec<std.json.Value> {
+    let parts: Vec<std.json.Value> = []
+    for item in step.response_text {
+        if item.reasoning_provider.is_none() { continue }
+        let part = std.json.object()
+        part.push("type", .Str("reasoning"))
+        part.push("text", .Str(item.text.clone()))
+        if !item.provider_metadata.is_null() { part.push("providerOptions", item.provider_metadata) }
+        parts.push(part.finish())
+    }
+    parts
+}
+
+priv fn add_reasoning(mut step: Generation, provider: str, text: str, metadata: std.json.Value, after: u64) {
+    let fields = metadata.get("google") ?? .Null
+    let signature = (fields.get("thoughtSignature") ?? .Null).as_str()
+    step.response_text.push(ResponseText { text: text.clone(), after_calls: after,
+        reasoning_provider: .Some(provider.clone()), provider_metadata: metadata.clone(), thought_signature: signature })
+    if !text.is_empty() {
+        let joined = move step.reasoning ?? ""
+        joined.push(text)
+        step.reasoning = .Some(move joined)
+    }
+}
+
+priv fn anthropic_reasoning(key: str, value: std.json.Value) -> std.json.Value {
+    if value.is_null() { return .Null }
+    with_field(.Null, "anthropic", with_field(.Null, key, value))
+}
+
+priv fn write_anthropic_reasoning(mut w: std.json.Writer, item: ResponseText) {
+    if item.reasoning_provider != .Some("anthropic") { return }
+    let fields = item.provider_metadata.get("anthropic") ?? .Null
+    if (fields.get("signature") ?? .Null).as_str() is .Some(signature) {
+        w.begin_object()
+        w.field_str("type", "thinking")
+        w.field_str("thinking", item.text)
+        w.field_str("signature", signature)
+        w.end_object()
+    } else if (fields.get("redactedData") ?? .Null).as_str() is .Some(data) {
+        w.begin_object()
+        w.field_str("type", "redacted_thinking")
+        w.field_str("data", data)
+        w.end_object()
+    }
+}
+
+// Claude moves tools after text within each segment. Signed or redacted
+// blocks delimit segments and must keep their original positions.
+priv fn write_anthropic_exchange(mut w: std.json.Writer, msg: Message) fails { Error } {
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    let count: u64 = 0
+    for i in 0..msg.response_text.len()+1 {
+        let end = msg.calls.len()
+        if i < msg.response_text.len() {
+            let item = msg.response_text[i]
+            if item.reasoning_provider.is_none() {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", item.text)
+                w.end_object()
+                continue
+            }
+            let data = item.provider_metadata.get("anthropic") ?? .Null
+            if item.reasoning_provider != .Some("anthropic") ||
+                (!string_fields(data, ["signature"]) && !string_fields(data, ["redactedData"])) { continue }
+            end = item.after_calls
+        }
+        while count < end {
+            let call = msg.calls[count]
+            w.begin_object()
+            w.field_str("type", "tool_use")
+            w.field_str("id", call.id)
+            w.field_str("name", call.name)
+            ui_json(mut w, "input", call.arguments)?
+            w.end_object()
+            count += 1
+        }
+        if i < msg.response_text.len() { write_anthropic_reasoning(mut w, msg.response_text[i]) }
+    }
+    w.end_array()
+    w.end_object()
+}

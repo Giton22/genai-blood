@@ -42,6 +42,12 @@ With `Options.sdk()`, `AgentUI` and the SSE mode of `UIObserver` stream tool inp
 
 Custom observers can opt into `model_parts()` and implement `on_model_part(part: std.json.Value)` to receive step starts, SDK text and tool input parts in place of text callbacks and `Delta` / `Arguments` events. Implement `on_model_start()` and `on_model_finish(generation, started_step)` for the outer boundaries. Existing observers retain their original callbacks by default.
 
+### Provider reasoning summaries
+
+With `Options.sdk()`, Anthropic and Gemini summaries are available in `step.reasoning`. The answer in `step.text` excludes these summaries. Use `step.sdk_reasoning()` for SDK parts with provider options, including signatures and opaque redacted blocks. Agent history preserves their positions across tool calls. Keep the complete history on the server and treat provider metadata as sensitive.
+
+The UI sends reasoning events by default. Implement `fn send_reasoning() -> bool { false }` in your `UISink` to omit them while retaining the model history. A custom observer can receive the incremental V4 events via `on_reasoning`. An observer with `model_parts()` enabled receives them via `on_model_part`. The plain low-memory stream forwards the events without collecting the summaries.
+
 ### Anthropic streaming tools
 
 With `Options.sdk()`, streamed Anthropic tools request eager input by default. Set `options.anthropic_tool_streaming = .Some(false)` to disable it. The individual tool's `provider_options.anthropic.eagerInputStreaming` overrides that setting. The original `Options {}` defaults remain unchanged.

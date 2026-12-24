@@ -24,7 +24,8 @@ pub service Observer {
     fn on_model_finish(_generation: Generation, _started_step: bool) fails { Error } {}
     fn on_text_start() fails { Error } {}
     fn on_text_end() fails { Error } {}
-    /// V4 reasoning parts from an explicitly configured extraction transform.
+    /// V4 reasoning parts from provider summaries in SDK mode or a configured
+    /// extraction transform. Model-part observers get SDK summaries directly.
     fn on_reasoning(_part: std.json.Value) fails { Error } {}
     fn on_source(_source: std.json.Value) fails { Error } {}
     /// Called only when stream_retries is configured, before an explicit
@@ -68,6 +69,9 @@ pub struct Stream {
     priv provider_id: str = "0",
     priv response_phase: Option<str> = .None,
     priv google: GoogleStream = GoogleStream {},
+    priv ready: Vec<DeferredPart> = [],
+    priv anthropic_thinking: Option<u64> = .None,
+    priv reasoning: StreamReasoning = StreamReasoning {},
     priv text_offset: u64 = 0,
     priv text_id: str = "",
     priv source_keys: Set<str>,
@@ -179,6 +183,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             if stream.sdk {
                 if next_stream_delay(mut retry, mut terminal, stream, options) is .Some(ms) {
                     stream.close_text()?
+                    stream.reason_end(.Null)?
                     started_step = stream.started_step
                     if stream.parts {
                         ids = move stream.used_ids
@@ -226,6 +231,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         // and Responses only close it on the provider's end frame or replay.
         let close = !stream.sdk || stream.result.stream_error.is_none() || format == .Chat || format == .Gemini
         if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini)) { stream.close_text()? }
+        if close && format == .Gemini { stream.reason_end(.Null)? }
         if !stream.extracted_reasoning.is_empty() {
             stream.result.reasoning = .Some(move stream.extracted_reasoning)
             stream.extracted_reasoning = ""
@@ -310,11 +316,12 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         stream.begin_step()?
         if stream.parts { Observer.on_model_part(anthropic_message_start(stream.result))? }
     }
-    if stream.sdk && stream.format == .Gemini && (!stream.google.ready.is_empty() || !stream.pending.is_empty() || !stream.google.active.is_empty()) {
+    if stream.sdk && (!stream.ready.is_empty() ||
+        (stream.format == .Gemini && (!stream.pending.is_empty() || !stream.google.active.is_empty()))) {
         stream.emitted = true
         stream.begin_step()?
-        let ready = move stream.google.ready
-        stream.google.ready = []
+        let ready = move stream.ready
+        stream.ready = []
         stream.deliver(move ready)?
     }
     // Chat adapters emit text before tool input within a single frame.
@@ -367,7 +374,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
 priv enum TextBoundary { None, Start, End }
 
 priv enum DeferredPart {
-    GoogleText { text: str, signature: Option<str> }, GoogleEnd,
+    ReasonStart { id: str, metadata: std.json.Value },
+    ReasonDelta { text: str, metadata: std.json.Value },
+    ReasonEnd { metadata: std.json.Value },
+    GoogleText { text: str, signature: Option<str>, thought: bool }, GoogleEnd,
     InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str> }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
 }
@@ -382,8 +392,28 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
     for part in move parts {
         if Observer.cancelled() { fail .Cancelled }
         match move part {
-            .GoogleEnd => stream.close_text()?,
-            .GoogleText { text, signature } => {
+            .ReasonStart { id, metadata } => stream.reason_start(id, metadata)?,
+            .ReasonDelta { text, metadata } => stream.reason_delta(text, metadata)?,
+            .ReasonEnd(metadata) => stream.reason_end(metadata)?,
+            .GoogleEnd => {
+                stream.close_text()?
+                stream.reason_end(.Null)?
+            },
+            .GoogleText { text, signature, thought } => {
+                if thought && !(text.is_empty() && stream.text_open) {
+                    stream.close_text()?
+                    let metadata = google_signature_metadata(signature)
+                    if text.is_empty() { stream.reason_end(.Null)? }
+                    if !stream.reasoning.open {
+                        let id = "${stream.google.next_text}"
+                        stream.google.next_text += 1
+                        stream.reason_start(id, metadata)?
+                    }
+                    stream.reason_delta(text, metadata)?
+                    if text.is_empty() { stream.reason_end(.Null)? }
+                    continue
+                }
+                stream.reason_end(.Null)?
                 let fresh = !stream.text_open
                 if fresh {
                     stream.provider_id = "${stream.google.next_text}"
@@ -437,6 +467,8 @@ priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error }
         let ends = stream.result.text_block_ends.len()
         if size > 0 && (ends == 0 || stream.result.text_block_ends[ends-1] < size) {
             stream.result.text_block_ends.push(size)
+            stream.result.response_text.push(ResponseText { after_calls: stream.closed_inputs,
+                text: stream.result.text[stream.text_offset..size].clone() })
         }
     }
     if stream.pipeline.stages.is_empty() { stream.end_output()? }
@@ -490,19 +522,25 @@ priv fn Stream.transformed(mut stream: Stream, move part: std.json.Value) needs 
 // a fresh ID for each collision across both retries and subsequent steps.
 priv fn Stream.start_output(mut stream: Stream) needs { Observer } fails { Error } {
     if !stream.parts { return Observer.on_text_start()? }
-    let id = stream.provider_id.clone()
-    if stream.used_ids.contains(id) {
+    let original = stream.provider_id.clone()
+    let id = stream.reserve_id("text", original)?
+    stream.text_id = move id
+    stream.emit_part(text_edge(stream, "text-start"))?
+}
+
+priv fn Stream.reserve_id(mut stream: Stream, kind: str, original: str) -> str needs { Observer } fails { Error } {
+    let id = original.clone()
+    if stream.used_ids.contains("$kind/$id") {
         let base = Observer.new_part_id(stream.used_ids.len())?
         id = base.clone()
         let suffix: u64 = 0
-        while stream.used_ids.contains(id) {
+        while stream.used_ids.contains("$kind/$id") {
             suffix += 1
             id = "$base-$suffix"
         }
     }
-    stream.used_ids.insert(id.clone())
-    stream.text_id = move id
-    stream.emit_part(text_edge(stream, "text-start"))?
+    stream.used_ids.insert("$kind/$id")
+    id
 }
 
 priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
@@ -567,4 +605,54 @@ priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error }
         if stream.parts { Observer.on_model_part(with_field(.Null, "type", .Str("start-step")))? }
         stream.started_step = true
     }
+}
+
+priv fn queue_part(mut stream: Stream, move part: DeferredPart) {
+    if stream.replayable && (!stream.pending.is_empty() || !stream.google.active.is_empty()) { stream.deferred.push(move part) }
+    else { stream.ready.push(move part) }
+}
+
+priv struct StreamReasoning {
+    open: bool = false,
+    id: str = "",
+    text: str = "",
+    metadata: std.json.Value = .Null,
+}
+
+priv fn Stream.reason_event(mut stream: Stream, kind: str, text: str, metadata: std.json.Value)
+    needs { Observer } fails { Error }
+{
+    let part = v4_boundary(kind, stream.reasoning.id)
+    if !metadata.is_null() {
+        stream.reasoning.metadata = metadata.clone()
+        part = with_field(part, "providerMetadata", metadata)
+    }
+    if kind == "reasoning-delta" {
+        if stream.retain_text { stream.reasoning.text.push(text) }
+        part = with_field(part, if stream.parts { "text" } else { "delta" }, .Str(text.clone()))
+    }
+    if stream.parts { stream.emit_part(move part)? }
+    else { Observer.on_reasoning(part)? }
+}
+
+priv fn Stream.reason_start(mut stream: Stream, id: str, metadata: std.json.Value) needs { Observer } fails { Error } {
+    let key = if stream.parts { stream.reserve_id("reasoning", id)? } else { id.clone() }
+    stream.reasoning = StreamReasoning { open: true, id: move key }
+    stream.reason_event("reasoning-start", "", metadata)?
+}
+
+priv fn Stream.reason_delta(mut stream: Stream, text: str, metadata: std.json.Value) needs { Observer } fails { Error } {
+    stream.reason_event("reasoning-delta", text, metadata)?
+}
+
+priv fn Stream.reason_end(mut stream: Stream, metadata: std.json.Value) needs { Observer } fails { Error } {
+    if !stream.reasoning.open { return }
+    stream.reason_event("reasoning-end", "", metadata)?
+    if stream.retain_text {
+        let provider = match stream.format {
+            .Gemini => "google", .Anthropic => "anthropic", _ => "openai",
+        }
+        add_reasoning(mut stream.result, provider, stream.reasoning.text, stream.reasoning.metadata, stream.closed_inputs)
+    }
+    stream.reasoning = StreamReasoning {}
 }

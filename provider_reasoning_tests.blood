@@ -1,0 +1,50 @@
+namespace genai
+
+test "SDK reasoning history stays scoped to the originating provider" {
+    let source = Response { status: 200, body: r#"{"content":[{"type":"thinking","thinking":"note","signature":"original"},{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"answer"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"# }
+    let step = parse_adapter_result(.Anthropic, source, true, "", true)?
+    assert step.reasoning == .Some("note") && step.text == "answer"
+    assert step.sdk_reasoning().len() == 2
+    let message = Message { role: .Assistant, text: step.text.clone(), response_text: step.response_text.clone() }
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" }
+    let original = prepare(model, [message.clone()], Options.sdk())?
+    assert original.body.contains("original") && original.body.contains("opaque")
+    let others: Vec<Provider> = [.Gemini, .Responses, .OpenAI]
+    for provider in move others {
+        let other = Model { provider: move provider, id: "demo", api_key: "test" }
+        let request = prepare(other, [message.clone()], Options.sdk())?
+        assert request.body.contains("answer")
+        assert !request.body.contains("note") && !request.body.contains("opaque") && !request.body.contains("original")
+    }
+    message.text = "edited"
+    let edited = prepare(model, [message.clone()], Options.sdk())?
+    assert edited.body.contains("edited") && !edited.body.contains("opaque")
+    let legacy = parse(.Anthropic, source)?
+    assert legacy.reasoning.is_none() && legacy.sdk_reasoning().is_empty() && legacy.text == "answer"
+}
+
+priv layer SummaryStream: StreamTransport needs { Observer } {
+    fn send(_req: Request, mut stream: Stream) fails { Error } {
+        let body = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"note","thought":true},{"text":"answer"}]},"finishReason":"STOP"}]}"#
+        stream.feed("data: $body\n\n")?
+    }
+}
+
+priv layer SummaryObserver: Observer {
+    fn on_event(event: Event) {
+        if event is .Delta(text) { assert text == "answer" }
+    }
+    fn on_reasoning(part: std.json.Value) {
+        if json_text(part, "type") == "reasoning-delta" { assert json_text(part, "delta") == "note" }
+    }
+}
+
+test "low memory observer separates provider summaries without retaining text" {
+    provide { SummaryStream, SummaryObserver } {
+        let model = Model { provider: .Gemini, id: "gemini-2.5-flash", api_key: "test" }
+        let step = stream_text_low_memory(model, history(), Options.sdk())?
+        assert step.reasoning.is_none() && step.response_text.is_empty() && step.text.is_empty()
+        let full = stream_text(model, history(), Options.sdk())?
+        assert full.reasoning == .Some("note") && full.text == "answer"
+    }
+}

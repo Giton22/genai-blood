@@ -4,7 +4,7 @@ import {z} from 'zod';
 import {fixtureModel,ids} from './provider-http.mjs';
 import {withRetryClock} from './retry.mjs';
 
-async function run(input) {
+export async function run(input) {
   return withRetryClock(0,async delays => {
     const trace = ['agent'];
     const counters = {first:0,second:0};
@@ -32,7 +32,7 @@ async function run(input) {
     if(input.buffered) {
       const result=await agent.generate({prompt:'Hi'});
       for(const step of result.steps) {
-        trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage]);
+        recordStep(trace,step,input);
         for(const call of step.toolCalls) trace.push(['call',call]);
         for(const output of step.toolResults) trace.push(['output',output]);
       }
@@ -40,7 +40,7 @@ async function run(input) {
       return trace;
     }
     const result = await agent.stream({prompt:'Hi'});
-    for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r'})) trace.push(['ui',part]);
+    for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r',sendReasoning:input.sendReasoning})) trace.push(['ui',part]);
     trace.push(['done',null]);
     let steps;
     try { steps = await result.steps; }
@@ -48,15 +48,20 @@ async function run(input) {
       trace.push(['no-output',{name:error.name,message:error.message}]);
       return trace;
     }
-    for (const step of steps) trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage]);
+    for (const step of steps) recordStep(trace,step,input);
     trace.push(['total',await result.totalUsage]);
     return trace;
   });
 }
 
+function recordStep(trace,step,input) {
+  trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage]);
+  if(input.inspectReasoning) trace.push(['reasoning',step.reasoning],['reasoningText',step.reasoningText??null]);
+}
+
 // Preserve all wire fields and the order within each stream. Only freshly
 // generated IDs are compared by identity rather than literal random bytes.
-function project([, ...trace]) {
+export function project([, ...trace]) {
   const aliases = new Map();
   for (const [type,event] of trace) {
     if (type !== 'ui' || !event.id?.startsWith('aitxt-')) continue;
@@ -171,10 +176,10 @@ export async function testReplayUI(compare) {
   await compare('replay-ui',cases,ui,project);
 }
 
-const events = frames=>({status:200,headers:{'content-type':'text/event-stream'},
+export const events = frames=>({status:200,headers:{'content-type':'text/event-stream'},
   body:frames.map(frame=>'data: '+JSON.stringify(frame)+'\n\n').join('')});
 
-function claude(blocks,{input=3,usage={},output=4,delta={},stop}={}) {
+export function claude(blocks,{input=3,usage={},output=4,delta={},stop}={}) {
   const frames=[{type:'message_start',message:{id:'m1',type:'message',role:'assistant',content:[],model:ids.anthropic,
     stop_reason:null,stop_sequence:null,usage:{input_tokens:input,output_tokens:1,...usage}}}];
   for (const [index,block] of blocks.entries()) {
@@ -243,7 +248,7 @@ export async function testProviderAgents(compare) {
   await compare('replay-agent',cases,run,project);
 }
 
-function responses(blocks,{usage={input_tokens:3,output_tokens:2,total_tokens:5},incomplete,phase}={}) {
+export function responses(blocks,{usage={input_tokens:3,output_tokens:2,total_tokens:5},incomplete,phase}={}) {
   const frames=[];
   for(const [output_index,block] of blocks.entries()) {
     const text=typeof block==='string';
@@ -329,7 +334,7 @@ export async function testFinishGuards(compare) {
   await compare('replay-agent',cases,run,project);
 }
 
-function buffered(provider,blocks,reason) {
+export function buffered(provider,blocks,reason) {
   const calls=blocks.filter(block=>typeof block!=='string');
   const text=blocks.filter(block=>typeof block==='string').join('');
   const args={city:'Rome'};
@@ -374,7 +379,7 @@ export async function testBufferedAgents(compare) {
   await compare('replay-agent',cases,run,project);
 }
 
-function google(parts,reason='STOP',usage={promptTokenCount:2,candidatesTokenCount:1,totalTokenCount:3},split=false) {
+export function google(parts,reason='STOP',usage={promptTokenCount:2,candidatesTokenCount:1,totalTokenCount:3},split=false) {
   const frames=(split?parts.map(part=>[part]):[parts]).map(group=>({candidates:[{index:0,content:{role:'model',parts:group}}]}));
   frames.at(-1).candidates[0].finishReason=reason;
   frames.at(-1).usageMetadata=usage;
