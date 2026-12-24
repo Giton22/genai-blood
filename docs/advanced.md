@@ -317,6 +317,14 @@ fn to_model_output(_call: genai.ToolCall, _output: std.json.Value) -> Option<std
 
 `to_model_output` runs only on success. Return a supported SDK tool output object or `.None` for the default conversion. The UI and step outputs retain the original value. This hook cannot hide private data from the UI.
 
+### Streaming tool results
+
+Implement `open_output`, `read_output` and `close_output` on your `Tools` layer for iterable results. See the [native example](../tool_progress_tests.blood). Return `.None` from `open_output` for one-shot execution. A bound caller gets its permitted targets in the second parameter. Use a distinct handle for each open execution.
+
+Each `.Some(value)` returned by `read_output` produces a preliminary update through `Observer.on_preliminary_tool_result` and the agent UI. Return `.None` to finish. The last value becomes the final result and is the only one passed to `to_model_output`. An empty stream sets `ToolResult.output_absent` and omits the output in the step record. It uses JSON null for the UI, the mapping hook and the default provider message. A read failure discards the provisional result. The SDK calls `close_output` once per open handle, including on cancellation or sink failure.
+
+Buffered calls and `ToolSession.run` drain the iterator without delivering updates. In streaming mode parallel workers enqueue updates on a bounded channel. A single coordinator writes to the UI in arrival order and retains model history in call order. Cancellation is cooperative between reads. An active host call must arrange its own interruption if it can block indefinitely.
+
 ### Files in tool results
 
 A tool can send multiple text and file parts back to the model. For example, return this JSON value from `to_model_output` after replacing the sample bytes with a real image.

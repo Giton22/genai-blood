@@ -35,6 +35,7 @@ function agent(model,fixture) {
     }
   };
   return new ToolLoopAgent({model,tools:{work},maxOutputTokens:1024,maxRetries:0,
+    toolCallConcurrency:fixture.parallel?2:1,
     repairToolCall:fixture.repair ? repairToolCall : undefined});
 }
 
@@ -79,7 +80,7 @@ export async function testExecution(compareAsync,cwd,runner) {
   await compareAsync('execution',cases,capture);
   const iterable=[];
   for(const style of styles) for(const output of generators) for(const parallel of [false,true]) {
-    for(const id of ['success','fail']) iterable.push({...style,...output,parallel,first:reply([id])});
+    for(const ids of [['success'],['fail'],['success','fail']]) iterable.push({...style,...output,parallel,first:reply(ids)});
   }
   await compareAsync('execution',iterable,capture);
   const invalidCases = [];
@@ -103,17 +104,20 @@ export async function testExecution(compareAsync,cwd,runner) {
   for (const output of generators) for (const id of ['success','fail']) {
     streamed.push({id,toolName:'work',input:'{"x":42}',output});
   }
-  for (const style of styles) for (const redact of [false,true]) for (const {id,toolName,input,repair,output} of streamed) {
+  for (const output of generators) for(const parallel of [true,false]) {
+    streamed.push({ids:['success','fail'],toolName:'work',input:'{"x":42}',output,parallel});
+  }
+  for (const style of styles) for (const redact of [false,true]) for (const {id,ids=[id],toolName,input,repair,output,parallel} of streamed) {
     const source=output??{...outputs[3],error:errors.at(-1)};
-    const fixture = repair ? {...style,redact,repair} : {...style,redact,...source};
-    const delta = {index:0,...call(id),function:{name:toolName,arguments:input}};
-    const first = {choices:[{delta:{tool_calls:[delta]},finish_reason:'tool_calls'}]};
+    const fixture = repair ? {...style,redact,repair} : {...style,redact,...source,parallel};
+    const tool_calls=ids.map((key,index)=>({index,...call(key),function:{name:toolName,arguments:input}}));
+    const first = {choices:[{delta:{tool_calls},finish_reason:'tool_calls'}]};
     const frames = execFileSync(runner,['execution-ui',JSON.stringify({...fixture,first})],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);
     assert.equal(frames.pop(),'data: [DONE]');
     const actual = frames.map(frame=>JSON.parse(frame.slice(6)));
     let step = 0;
     const model = new MockLanguageModelV4({doStream:async()=>{
-      const parts = step++===0 ? [{type:'tool-call',toolName,toolCallId:id,input}] :
+      const parts = step++===0 ? ids.map(toolCallId=>({type:'tool-call',toolName,toolCallId,input})) :
         [{type:'text-start',id:'t0'},{type:'text-delta',id:'t0',delta:'Done'},{type:'text-end',id:'t0'}];
       parts.push({type:'finish',finishReason:step===1 ? {unified:'tool-calls',raw:'tool_calls'}:{unified:'stop',raw:'stop'},
         usage:{inputTokens:{},outputTokens:{}}});
@@ -122,7 +126,15 @@ export async function testExecution(compareAsync,cwd,runner) {
     const result = await agent(model,fixture).stream({prompt:'hello'});
     const expected = [];
     for await (const chunk of result.toUIMessageStream({generateMessageId:()=> 'msg',redactToolErrors:redact})) expected.push(chunk);
-    assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),JSON.stringify(fixture));
+    const ordered=frames=>{
+      if(!parallel) return frames;
+      // The scheduler can interleave independent calls. Preserve each call's
+      // complete sequence and require all outputs to precede finish-step.
+      const outputs=frames.filter(frame=>frame.type.startsWith('tool-output-'));
+      outputs.sort((a,b)=>a.toolCallId.localeCompare(b.toolCallId));
+      return frames.map(frame=>frame.type.startsWith('tool-output-')?outputs.shift():frame);
+    };
+    assert.deepEqual(ordered(actual),ordered(JSON.parse(JSON.stringify(expected))),JSON.stringify(fixture));
   }
   console.log('Tool execution UI',styles.length*2*streamed.length,'matched');
 }

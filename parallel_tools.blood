@@ -1,0 +1,54 @@
+namespace genai
+
+// Only the coordinator writes to the observer and UI. The returned results
+// stay in call order independently of progress and completion order.
+priv enum ToolDelivery {
+    Preliminary { part: std.json.Value },
+    Final { output: ToolResult },
+}
+
+priv layer QueueProgress(queue: view std.sync.Channel<ToolDelivery>): ToolProgress {
+    fn emit(part: std.json.Value) fails { Error } {
+        if queue.send(.Preliminary(part.clone())).is_err() { fail .Cancelled }
+    }
+}
+
+priv fn queued_tool(queue: std.sync.Channel<ToolDelivery>, call: ToolCall, bindings: Vec<BoundCaller>)
+    -> ToolResult needs { Tools } fails { Error }
+{
+    let output = provide { QueueProgress(queue) } { invoke_bound(call, bindings)? }
+    if queue.send(.Final(output.clone())).is_err() { fail .Cancelled }
+    output
+}
+
+priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, redact: bool)
+    needs { Middleware, AgentDriver } fails { Error }
+{
+    loop {
+        let next = queue.recv() catch { std.sync.ChannelClosed { .. } => return }
+        check_cancel()?
+        match next {
+            .Preliminary(part) => AgentDriver.progress(part)?,
+            .Final(output) => AgentDriver.result(output, redact)?,
+        }
+    }
+}
+
+priv fn parallel_tool_outputs(calls: Vec<ToolCall>, bindings: Vec<BoundCaller>, redact: bool)
+    -> Vec<Result<ToolResult, Error>> needs { Tools, Middleware, AgentDriver, std.tasks.Tasks }
+{
+    let queue = std.sync.Channel.new<ToolDelivery>(1)
+    defer std.sync.Channel.release(move queue)
+    scope {
+        let workers = fork {
+            let outcomes = std.tasks.par_map(calls.view_of()) { call => try queued_tool(queue, call, bindings) }
+            std.sync.Channel.close(queue)
+            outcomes
+        }
+        let delivered = try drain_tools(queue, redact)
+        std.sync.Channel.close(queue)
+        let results = std.tasks.Task.join_ok(move workers)
+        if delivered is .Err(err) { return [.Err(err.clone())] }
+        results
+    }
+}

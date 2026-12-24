@@ -67,7 +67,7 @@ priv fn check_cancel() needs { Middleware, AgentDriver } fails { Error } {
 }
 
 priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, search: Option<ToolSearch>, bindings: Vec<BoundCaller>,
-    descriptions: ToolDescriptions) -> Vec<ToolResult>
+    descriptions: ToolDescriptions, redact: bool) -> Vec<ToolResult>
     needs { Tools, std.tasks.Tasks, Middleware, AgentDriver } fails { Error }
 {
     let results: Vec<ToolResult> = []
@@ -78,7 +78,11 @@ priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, s
     }
     if parallel && !has_search && calls.len() > 1 {
         for _ in calls { trace_event("executeTool", .Start, .None) }
-        let outcomes: Vec<Result<ToolResult, Error>> = std.tasks.par_map(calls.view_of()) { call => try buffered_tool(call, bindings) }
+        let outcomes = if AgentDriver.operation() == "streamText" {
+            parallel_tool_outputs(calls, bindings, redact)
+        } else {
+            std.tasks.par_map(calls.view_of()) { call => try buffered_tool(call, bindings) }
+        }
         for _ in calls { trace_event("executeTool", .Finish, .None) }
         for outcome in move outcomes {
             match move outcome {
@@ -91,11 +95,15 @@ priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, s
             check_cancel()?
             if search is .Some(s) {
                 if call.name == s.name {
-                    results.push(discover(call, active, s, descriptions)?)
+                    let result = discover(call, active, s, descriptions)?
+                    AgentDriver.result(result, redact)?
+                    results.push(move result)
                     continue
                 }
             }
-            results.push(traced_tool(call, bindings)?)
+            let result = traced_tool(call, bindings)?
+            AgentDriver.result(result, redact)?
+            results.push(move result)
         }
     }
     results
@@ -112,8 +120,8 @@ priv service AgentDriver {
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>) -> Generation fails { Error }
     fn inputs(_calls: Vec<ToolCall>, _events: Vec<ApprovalEvent>, _redact: bool, _following: Vec<AfterInput>) fails { Error } {}
     fn progress(_part: std.json.Value) fails { Error } {}
-    fn resolved(_results: Vec<ToolResult>, _redact: bool) fails { Error } {}
-    fn outputs(_results: Vec<ToolResult>, _redact: bool) fails { Error } {}
+    fn result(_output: ToolResult, _redact: bool) fails { Error } {}
+    fn finish_tools() fails { Error } {}
     fn cancelled() -> bool { false }
 }
 
@@ -230,13 +238,13 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             (step.interrupted || !(step.finish is .ToolCalls | .Stop)) {
             // A proposed input is visible, but a truncated or rejected
             // model call cannot authorize an execution or a continuation.
-            AgentDriver.outputs([], config.redact_tool_errors)?
+            AgentDriver.finish_tools()?
             run.steps.push(move step)
             run.pending.clear()
             return run
         }
         if !calls.is_empty() {
-            let executed = execute_batch(batch.execute, config.parallel, tools.eligible, config.search, tools.bindings, options.descriptions)?
+            let executed = execute_batch(batch.execute, config.parallel, tools.eligible, config.search, tools.bindings, options.descriptions, config.redact_tool_errors)?
             // A successful search survives a later Middleware.prepare that
             // prunes history. This step's execution bindings stay unchanged.
             if config.search.is_some() {
@@ -244,7 +252,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             }
             let results = ordered_results(calls, executed, batch.synthetic)
             step.tool_outputs = tool_output_parts(calls, results)?
-            AgentDriver.outputs(results, config.redact_tool_errors)?
+            AgentDriver.finish_tools()?
             if !results.is_empty() { run.history.push(Message { role: .User, results }) }
         }
         run.steps.push(move step)

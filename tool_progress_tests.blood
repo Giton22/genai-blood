@@ -1,0 +1,98 @@
+namespace genai
+
+priv shareable service OutputAudit {
+    fn open()
+    fn close()
+    fn live() -> u64
+    fn delivered()
+    fn count() -> u64
+}
+
+priv layer OutputCounters(move handles: std.sync.Atomic<u64>, move events: std.sync.Atomic<u64>): OutputAudit {
+    fn open() { let _ = handles.fetch_add(1, .AcqRel) }
+    fn close() { let _ = handles.fetch_sub(1, .AcqRel) }
+    fn live() -> u64 { handles.load(.Acquire) }
+    fn delivered() { let _ = events.fetch_add(1, .AcqRel) }
+    fn count() -> u64 { events.load(.Acquire) }
+}
+
+priv layer ProgressTools: Tools needs { OutputAudit } {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+    fn open_output(call: ToolCall, targets: Option<Vec<Tool>>) -> Option<str> {
+        assert targets.is_none()
+        OutputAudit.open()
+        .Some(call.id.clone())
+    }
+    fn read_output(call: ToolCall, handle: str, index: u64) -> Option<std.json.Value> fails { Error } {
+        assert handle == call.id
+        if index == 0 { return .Some(.Str("working")) }
+        if handle == "error" { fail .Timeout }
+        if handle == "cancel" { fail .Cancelled }
+        if index == 1 { return .Some(.Str("done-$handle")) }
+        .None
+    }
+    fn close_output(call: ToolCall, handle: str) {
+        assert handle == call.id
+        OutputAudit.close()
+    }
+    fn execution_error(_call: ToolCall, error: Error) -> Option<std.json.Value> {
+        assert error == .Timeout
+        .Some(.Str("timeout"))
+    }
+    fn to_model_output(_call: ToolCall, output: std.json.Value) -> Option<std.json.Value> {
+        assert (output.as_str() ?? "").starts_with("done-")
+        .None
+    }
+}
+
+priv layer ProgressDriver(move disconnect: bool): AgentDriver needs { OutputAudit } {
+    fn operation() -> str { "streamText" }
+    fn generate(_model: Model, _history: Vec<Message>, _options: Options, mut _ids: Set<str>) -> Generation fails { Error } {
+        fail .InvalidOutput
+    }
+    fn progress(part: std.json.Value) fails { Error } {
+        assert json_flag(part, "preliminary") && json_text(part, "type") == "tool-result"
+        assert json_text(part, "title") == "Lookup"
+        assert json_text(part, "toolName") == "work"
+        OutputAudit.delivered()
+        if disconnect { fail .ConsumerFailed }
+    }
+}
+
+priv fn progress_calls() -> Vec<ToolCall> {
+    let calls: Vec<ToolCall> = []
+    for id in ["first","error","last"] {
+        calls.push(ToolCall { id: id.clone(), title: .Some("Lookup"), name: "work", arguments: "{}" })
+    }
+    calls
+}
+
+test "tool streams release every handle and discard partial output on errors" {
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)),
+        ProgressTools, DefaultMiddleware, std.tasks.PoolTasks, ProgressDriver(false) } {
+        for parallel in [false,true] {
+            let before = OutputAudit.count()
+            let outputs = execute_batch(progress_calls(), parallel, [], .None, [], ToolDescriptions {}, false)?
+            assert outputs.len() == 3 && OutputAudit.live() == 0
+            assert OutputAudit.count() == before + 5
+            assert outputs[0].value()?.as_str() == .Some("done-first")
+            assert outputs[1].kind == .ErrorText && outputs[1].value()?.as_str() == .Some("timeout")
+            assert outputs[2].value()?.as_str() == .Some("done-last")
+        }
+        let cancel = ToolCall { id: "cancel", name: "work", arguments: "{}" }
+        assert (try invoke(cancel)).err() == .Some(Error.Cancelled)
+        assert OutputAudit.live() == 0
+    }
+}
+
+test "tool sink failure wakes queued senders and releases active handles" {
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)),
+        ProgressTools, DefaultMiddleware, std.tasks.PoolTasks, ProgressDriver(true) } {
+        for parallel in [false,true] {
+            let before = OutputAudit.count()
+            let outcome = try execute_batch(progress_calls(), parallel, [], .None, [], ToolDescriptions {}, false)
+            assert outcome.err() == .Some(Error.ConsumerFailed)
+            assert OutputAudit.live() == 0 && OutputAudit.count() == before + 1
+        }
+    }
+}
