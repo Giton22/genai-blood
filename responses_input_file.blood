@@ -1,0 +1,75 @@
+namespace genai
+
+priv fn response_video_file(part: std.json.Value, data: std.json.Value, source: str) -> std.json.Value fails { SDKError } {
+    let client = json_text(content_options(part,"openai"),"execution") == "client"
+    let id = ""
+    if source == "reference" { id = resolve_provider_reference("openai",data.get("reference") ?? .Null)? }
+    else if source == "url" {
+        fail SDKError.unsupported_functionality("video file parts with URLs",
+            .Some("OpenAI video understanding does not accept remote video URLs. Upload the video with the Files API for server execution or pass a client video ID reference for client execution."))
+    } else if json_text(data,"data").starts_with("file-") {
+        if client {
+            fail SDKError.unsupported_functionality("client video reference with file ID string",
+                .Some("Use a provider reference for client video execution."))
+        }
+        id = json_text(data,"data")
+    } else {
+        fail SDKError.unsupported_functionality("inline video file data",
+            .Some("OpenAI video understanding requires an uploaded Files API reference (server execution) or a client video ID reference (client execution), not inline video data."))
+    }
+    let block = compatible_block("input_video_reference","execution",.Str(if client { "client" } else { "server" }))
+    with_field(block,if client { "video_id" } else { "file_id" },.Str(id))
+}
+
+priv fn response_audio_mime(media: str) -> str fails { SDKError } {
+    match media.split(";")[0].trim().lower() {
+        "audio/wav" | "audio/wave" | "audio/x-wav" => "audio/wav",
+        "audio/mpeg" | "audio/mp3" => "audio/mpeg",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "audio/mp4",
+        "audio/webm" => "audio/webm",
+        "audio/ogg" => "audio/ogg",
+        "audio/pcm" => "audio/pcm",
+        _ => fail SDKError.unsupported_functionality("audio file part media type $media",
+            .Some("OpenAI Responses API audio understanding supports audio/wav, audio/mpeg, audio/mp4, audio/webm, audio/ogg, and audio/pcm.")),
+    }
+}
+
+priv fn response_audio_file(part: std.json.Value, data: std.json.Value, source: str) -> std.json.Value fails { Error, SDKError } {
+    if source == "url" {
+        fail SDKError.unsupported_functionality("audio file parts with remote URLs",
+            .Some("OpenAI Responses API audio understanding does not accept remote audio URLs. Pass inline audio data or an uploaded Files API reference instead."))
+    }
+    let raw = json_text(data,"data")
+    let reference = source == "reference" || raw.starts_with("file-")
+    let format = content_options(part,"openai").get("audioFormat") ?? .Null
+    let requested = json_text(format,"type")
+    let media = json_text(part,"mediaType")
+    if !full_media(media) {
+        if reference { media = "" }
+        else { media = if requested.is_empty() { compatible_media(part)? } else { requested.clone() } }
+    }
+    let mime = if media.is_empty() { "" } else { response_audio_mime(media)? }
+    if !requested.is_empty() && !mime.is_empty() && requested != mime {
+        fail SDKError.unsupported_functionality("conflicting audio media type and audioFormat",
+            .Some("Audio media type \"$mime\" conflicts with audioFormat type \"$requested\"."))
+    }
+    if mime == "audio/pcm" && requested != "audio/pcm" {
+        fail SDKError.unsupported_functionality("audio/pcm without sampleRate",
+            .Some(r#"Raw PCM audio requires providerOptions.openai.audioFormat with type "audio/pcm" and an integer sampleRate between 8000 and 48000 Hz."#))
+    }
+    let block = if reference {
+        let id = if source == "reference" { resolve_provider_reference("openai",data.get("reference") ?? .Null)? } else { raw.clone() }
+        compatible_block("input_audio","file_id",.Str(id))
+    } else { compatible_block("input_audio","audio_url",.Str("data:$mime;base64,$raw")) }
+    if !requested.is_empty() {
+        let mapped = with_field(.Null,"type",.Str(requested.clone()))
+        if requested == "audio/pcm" {
+            let rate = format.get("sampleRate") ?? .Null
+            let n = rate.as_u64() ?? 0
+            if n < 8000 || n > 48000 { fail .InvalidInput("sampleRate") }
+            mapped = with_field(mapped,"sample_rate",rate)
+        }
+        block = with_field(block,"format",mapped)
+    }
+    block
+}

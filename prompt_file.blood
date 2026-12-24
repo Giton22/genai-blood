@@ -1,0 +1,169 @@
+namespace genai
+
+/// A provider-specific file block prepared from a user prompt. The position
+/// counts both text and files, preserving interleaved multipart history.
+pub struct PromptAttachment {
+    pub position: u64,
+    priv provider: str,
+    priv block: std.json.Value,
+    priv betas: Vec<str> = [],
+}
+
+priv fn file_detail(part: std.json.Value, block: std.json.Value) -> std.json.Value {
+    let opts = content_options(part,"openai")
+    let detail = opts.get("imageDetail") ?? .Null
+    if detail.is_null() { return block.clone() }
+    with_field(block,"detail",detail)
+}
+
+priv fn chat_file(part: std.json.Value, index: u64) -> std.json.Value fails { Error, SDKError } {
+    let data = part.get("data") ?? .Null
+    let source = json_text(data,"type")
+    let top = json_text(part,"mediaType").split("/")[0]
+    if source == "reference" { return compatible_content_part(part,"openai")? }
+    if source == "text" { fail SDKError.unsupported_functionality("text file parts") }
+    if top == "image" {
+        let block = compatible_content_part(part,"openai")?
+        return with_field(block,"image_url",file_detail(part,block.get("image_url") ?? .Null))
+    }
+    if top == "audio" {
+        if source != "url" {
+            let mime = compatible_media(part)?
+            if mime != "audio/mp3" && mime != "audio/mpeg" && mime != "audio/wav" {
+                fail SDKError.unsupported_functionality("audio content parts with media type $mime")
+            }
+        }
+        return compatible_content_part(part,"openai")?
+    }
+    let mime = compatible_media(part)?
+    if mime != "application/pdf" { fail SDKError.unsupported_functionality("file part media type $mime") }
+    if part.get_view("filename").is_some() { return compatible_content_part(part,"openai")? }
+    compatible_content_part(with_field(part,"filename",.Str("part-$index.pdf")),"openai")?
+}
+
+priv fn response_file(model_id: str, part: std.json.Value, index: u64) -> std.json.Value fails { Error, SDKError } {
+    let data = part.get("data") ?? .Null
+    let source = json_text(data,"type")
+    let top = json_text(part,"mediaType").split("/")[0]
+    if top == "video" || top == "audio" {
+        if model_id == "gpt-6.3-astra" || model_id.starts_with("gpt-6.3-astra-") {
+            if source == "text" { fail SDKError.unsupported_functionality("text file parts") }
+            if top == "video" { return response_video_file(part,data,source)? }
+            return response_audio_file(part,data,source)?
+        }
+        let label = if top == "audio" { "Audio" } else { "Video" }
+        fail SDKError.unsupported_functionality("$top understanding",
+            .Some("$label understanding is only supported by gpt-6.3-astra in the Responses API."))
+    }
+    if source == "text" { fail SDKError.unsupported_functionality("text file parts") }
+    let image = top == "image"
+    let kind = if image { "input_image" } else { "input_file" }
+    let block = with_field(.Null,"type",.Str(kind))
+    if source == "reference" {
+        let id = resolve_provider_reference("openai",data.get("reference") ?? .Null)?
+        block = with_field(block,"file_id",.Str(id))
+    } else if source == "url" {
+        block = with_field(block,if image { "image_url" } else { "file_url" },.Str(json_text(data,"url")))
+    } else {
+        let raw = json_text(data,"data")
+        let mime = compatible_media(part)?
+        if !image && mime != "application/pdf" { fail SDKError.unsupported_functionality("file part media type $mime") }
+        if raw.starts_with("file-") { block = with_field(block,"file_id",.Str(raw)) }
+        else {
+            if !image { block = with_field(block,"filename",part.get("filename") ?? .Str("part-$index.pdf")) }
+            block = with_field(block,if image { "image_url" } else { "file_data" },.Str("data:$mime;base64,$raw"))
+        }
+    }
+    if image { return file_detail(part,block) }
+    block
+}
+
+priv fn claude_file(part: std.json.Value, mut state: ToolEncoding) -> std.json.Value fails { Error, SDKError } {
+    let data = part.get("data") ?? .Null
+    let source = json_text(data,"type")
+    let media = json_text(part,"mediaType")
+    let opts = content_options(part,"anthropic")
+    let image = media.split("/")[0] == "image" && source != "text"
+    let block = std.json.Value.Null
+    if source == "reference" {
+        let id = resolve_provider_reference("anthropic",data.get("reference") ?? .Null)?
+        if json_flag(opts,"containerUpload") {
+            tool_beta(mut state,"files-api-2025-04-14")
+            return compatible_block("container_upload","file_id",.Str(id))
+        }
+    }
+    if source == "text" || (media == "text/plain" && source == "data") {
+        let text = if source == "text" { json_text(data,"text") } else { decoded_text(decode_base64(json_text(data,"data"))?) }
+        let value = compatible_block("text","media_type",.Str("text/plain"))
+        block = compatible_block("document","source",with_field(value,"data",.Str(text)))
+    } else {
+        if source != "reference" {
+            let mime = if source == "url" { media.clone() } else { compatible_media(part)? }
+            if mime == "application/pdf" { tool_beta(mut state,"pdfs-2024-09-25") }
+            else if !image && mime != "text/plain" { fail SDKError.unsupported_functionality("media type: $media") }
+        }
+        let .Some(value) = anthropic_content(part,mut state)? else { fail SDKError.unsupported_functionality("media type: $media") }
+        block = value.clone()
+    }
+    if !image && source != "reference" {
+        let title = opts.get("title") ?? part.get("filename") ?? .Null
+        if !title.is_null() { block = with_field(block,"title",title) }
+        let context = json_text(opts,"context")
+        if !context.is_empty() { block = with_field(block,"context",.Str(context)) }
+        if json_flag(opts.get("citations") ?? .Null,"enabled") {
+            block = with_field(block,"citations",with_field(.Null,"enabled",.Bool(true)))
+        }
+    }
+    let cache = opts.get("cacheControl") ?? opts.get("cache_control") ?? .Null
+    if !cache.is_null() { block = with_field(block,"cache_control",cache) }
+    block
+}
+
+priv fn google_prompt_file(part: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+    let data = part.get("data") ?? .Null
+    let source = json_text(data,"type")
+    let media = json_text(part,"mediaType")
+    let file = std.json.object()
+    if source == "text" {
+        file.push("mimeType",.Str(if full_media(media) { media.clone() } else { "text/plain" }))
+        file.push("data",.Str(std.enc.base64_str(json_text(data,"text"),.Standard)))
+    } else {
+        if source != "data" && !full_media(media) {
+            fail SDKError.unsupported_functionality("file of media type \"$media\" must specify subtype since it is not passed as inline bytes")
+        }
+        file.push("mimeType",.Str(compatible_media(part)?))
+        if source == "data" { file.push("data",.Str(json_text(data,"data"))) }
+        else {
+            let uri = if source == "url" { json_text(data,"url") }
+                else { resolve_provider_reference("google",data.get("reference") ?? .Null)? }
+            file.push("fileUri",.Str(uri))
+        }
+    }
+    let inline = source == "text" || source == "data"
+    let block = with_field(.Null,if inline { "inlineData" } else { "fileData" },file.finish())
+    let opts = content_options(part,"google")
+    overlay(block,project_fields(opts,["mediaResolution","mediaProcessing","documentMetadata",
+        "spreadsheetMetadata","audioMetadata","videoMetadata","imageMetadata"]))
+}
+
+priv fn prepare_attachment(model: Model, config: Options, part: std.json.Value, index: u64)
+    -> PromptAttachment fails { Error, SDKError }
+{
+    let state = ToolEncoding {}
+    let block = match model.provider {
+        .OpenAI => chat_file(part,index)?,
+        .Responses => response_file(model.id,part,index)?,
+        .Anthropic => claude_file(part,mut state)?,
+        .Gemini => google_prompt_file(part)?,
+        .Compatible { .. } => overlay(compatible_content_part(part,config.compatible_name)?,content_options(part,"openaiCompatible")),
+        .Custom { .. } => fail .Unsupported("custom prompt file"),
+    }
+    PromptAttachment { position: index, provider: attachment_provider(model,config), block, betas: state.betas }
+}
+
+priv fn attachment_provider(model: Model, options: Options) -> str {
+    match model.provider {
+        .OpenAI => "openai.chat", .Responses => "openai.responses/${model.id}", .Gemini => "google.generative-ai",
+        .Anthropic => "anthropic.messages", .Compatible(base) => "compatible.${options.compatible_name}/$base", .Custom { .. } => "custom",
+    }
+}

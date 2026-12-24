@@ -29,7 +29,18 @@ let reply = genai.generate_text_prompt(model,input)?
 
 To reuse the conversation with another native API, pass `genai.prepare_prompt(model,input)?`'s `messages` and `options` together. Preparation preserves separate instruction blocks and handles provider-specific message grouping. Pass `move options` as the third argument to carry your settings into that result. Prepare again if you change providers.
 
-Use an application-owned outer object. Copy only `messages` from untrusted client input. The host can explicitly allow leading system messages with `allow_system_in_messages`. The conversion handles text parts, inline images and completed local tool exchanges. Remote attachments, provider-executed tools and non-leading system turns remain unsupported on this path.
+Use an application-owned outer object. Copy only `messages` from untrusted client input. The host can explicitly allow leading system messages with `allow_system_in_messages`. The conversion handles text parts, [file attachments](#prompt-files) and completed local tool exchanges. Provider-executed tools and non-leading system turns remain unsupported on this path.
+
+### Prompt files
+
+In user content, mix text with `file` parts. Each file has a `mediaType`, optional `filename` and `data`. Supply base64, a data URL, a web URL or a tagged value such as `{"type":"text","text":"Hello"}` or `{"type":"reference","reference":{"openai":"file-123","anthropic":"doc-1"}}`. Only the selected provider's file ID is sent. Keep the outer input and callbacks private because they can contain IDs for other providers.
+
+```blood
+let input = std.json.Value.parse(r#"{"prompt":[{"role":"user","content":[{"type":"text","text":"Summarize this document."},{"type":"file","mediaType":"application/pdf","data":{"type":"reference","reference":{"openai":"file-123"}}}]}]}"#)?
+let reply = genai.generate_text_prompt(model,input)?
+```
+
+Files are prepared for the selected adapter. Use the original prompt when switching providers. Supported media vary by adapter. For example, OpenAI Chat accepts inline PDFs, Responses accepts PDF URLs, and Anthropic uses document blocks with optional titles, context and citations. Prompt conversion itself never fetches a URL.
 
 ## Streaming with SDK retry defaults
 
@@ -258,7 +269,7 @@ let input = std.json.Value.parse(r#"{"instructions":"Choose cat or dog","message
 let answer = genai.generate_object_prompt(model,input,genai.Output.choice(["cat","dog"]))?
 ```
 
-Build the outer input in trusted application code. For client-supplied history, copy only the messages. System messages inside history require an explicit fifth argument of `true` after the options and must precede the conversation. A flag inside the JSON cannot grant that permission. The native adapters accept inline images and completed local tool exchanges. They do not download remote prompt files. An incomplete tool exchange raises `AI_MissingToolResultsError` before the provider request.
+Build the outer input in trusted application code. For client-supplied history, copy only the messages. System messages inside history require an explicit fifth argument of `true` after the options and must precede the conversation. A flag inside the JSON cannot grant that permission. The native adapters accept [file attachments](#prompt-files) and completed local tool exchanges. They do not download remote prompt files. An incomplete tool exchange raises `AI_MissingToolResultsError` before the provider request.
 
 For streaming, provide your `Observer` layer and `genai.StreamCurl` in place of `genai.Curl`, then call `genai.stream_object(model,prompt,spec)?`. A changed snapshot produces `Event.Partial` before `Event.Delta`. For arrays, the text represents the projected list and `on_element` receives each new validated item. Fail an observer callback with `Error.Cancelled` to stop delivery. Implement `object_clock_ms()` with a monotonic millisecond clock to include `msToFirstChunk` in the step event.
 

@@ -1,33 +1,40 @@
 namespace genai
 
-// Convert inline user files to the SDK's tagged data shape without fetching
-// URLs. The data URL's media type and recognized image bytes take precedence.
-priv fn prompt_file(part: std.json.Value) -> std.json.Value fails { Error } {
+// Normalize both the old image form and V4 data, text and provider IDs.
+priv fn prompt_file(part: std.json.Value) -> std.json.Value fails { Error, SDKError } {
     let image = json_text(part,"type") == "image"
     let raw = part.get(if image { "image" } else { "data" }) ?? .Null
     let media = json_text(part,"mediaType")
     if image && media.is_empty() { media = "image" }
-    let encoded = raw.as_str() ?? json_text(raw,"data")
-    if json_text(raw,"type") == "url" {
-        encoded = json_text(raw,"url")
-        if !encoded.starts_with("data:") { fail .Unsupported("remote prompt file") }
+    let kind = json_text(raw,"type")
+    let data = std.json.Value.Null
+    if kind == "text" || kind == "reference" {
+        data = file_data(raw,false,true)?
+    } else if raw.is_object() && kind != "data" && kind != "url" && string_record(raw) {
+        data = compatible_block("reference","reference",raw)
+    } else {
+        let encoded = raw.as_str() ?? json_text(raw,if kind == "url" { "url" } else { "data" })
+        if kind == "data" && encoded.starts_with("data:") {
+            fail SDKError.invalid_data_content(.Str(encoded),
+                .Some(r#"Data URLs are not valid inline data. Pass them as { type: "url", url } instead."#))
+        }
+        let url = kind == "url" || (kind != "data" && (encoded.starts_with("https:") ||
+            encoded.starts_with("http:") || encoded.starts_with("data:")))
+        if !url && encoded.is_empty() { fail SDKError.invalid_data_content(raw) }
+        if url && !encoded.starts_with("data:") {
+            if !(encoded.starts_with("https://") || encoded.starts_with("http://")) ||
+                encoded.split("/")[2].is_empty() || encoded.split("/")[2].contains("@") ||
+                encoded.contains("\\") || !is_visible(encoded) { fail SDKError.invalid_data_content(.Str(encoded)) }
+        }
+        data = if url { compatible_block("url","url",.Str(encoded)) }
+            else { compatible_block("data","data",.Str(encoded)) }
     }
-    if encoded.starts_with("data:") {
-        let segments = encoded.split(",")
-        if segments.len() != 2 || !segments[0].ends_with(";base64") { fail .InvalidInput("data URL") }
-        let mime = segments[0].split(";")[0]
-        if mime.len() > 5 { media = mime[5..mime.len()].clone() }
-        encoded = segments[1].clone()
-    }
-    if encoded.is_empty() || encoded.starts_with("https:") || encoded.starts_with("http:") {
-        fail .Unsupported("non-inline prompt file")
-    }
-    media = sniff_media(encoded,"image")? ?? media
-    let data = with_field(with_field(.Null,"type",.Str("data")),"data",.Str(encoded))
     let file = project_fields(part,["filename","providerOptions"])
     file = with_field(file,"type",.Str("file"))
     file = with_field(file,"mediaType",.Str(media))
-    with_field(file,"data",data)
+    file = with_field(file,"data",data)
+    if json_text(data,"data").starts_with("file-") { return file }
+    normalized_file(file,"")?
 }
 
 priv fn system_turn(instruction: std.json.Value) -> std.json.Value fails { Error } {
@@ -37,7 +44,7 @@ priv fn system_turn(instruction: std.json.Value) -> std.json.Value fails { Error
     with_field(item,"role",.Str("system"))
 }
 
-priv fn prompt_parts(role: str, content: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+priv fn prompt_parts(role: str, content: std.json.Value) -> Vec<std.json.Value> fails { Error, SDKError } {
     let parts: Vec<std.json.Value> = []
     if content.is_str() && role != "tool" {
         return [with_field(with_field(.Null,"type",.Str("text")),"text",content)]
