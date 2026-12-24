@@ -44,7 +44,7 @@ async function run(input,delays){
     return new Response(row.body,row);
   });
   const effects=input.effect?resumeSettings(input).tools.work:null;
-  const agent=new ToolLoopAgent({model,toolCallConcurrency:wait?2:1,onError(){},
+  const agent=new ToolLoopAgent({model,include:input.include,toolCallConcurrency:wait?2:1,onError(){},
     maxRetries:input.retry?1:0,streamRetries:input.retry?1:undefined,
     stopWhen:stepCountIs(input.limit??20),
     toolApproval:input.decision?()=>({type:input.decision,reason:'policy'}):undefined,
@@ -60,14 +60,17 @@ async function run(input,delays){
     })}});
   if(input.buffered){
     const result=await agent.generate({prompt:'Hi'});
-    for(const {response:{messages,...response},providerMetadata} of result.steps){
-      trace.push(['metadata',{response,providerMetadata}]);
+    for(const {request,response:{messages,...response},providerMetadata} of result.steps){
+      trace.push(['metadata',{request,response,providerMetadata}]);
     }
     for(const step of result.steps)trace.push(['timing',step.performance]);
     return trace;
   }
   const result=await agent.stream({prompt:'Hi'});
   for await(const part of result.fullStream)trace.push(['part',part]);
+  if(input.include){
+    for(const step of await result.steps)trace.push(['request',step.request]);
+  }
   if(input.ticks){
     for(const step of await result.steps)trace.push(['timing',step.performance]);
   }
@@ -83,7 +86,7 @@ function project([,...trace]){
   const requests=[],parts=[],approvals=new Map(),textIds=new Map(),responseIds=new Set();
   for(const [kind,event] of trace){
     if(kind==='post'||kind==='wait'){requests.push(event);continue}
-    if(kind==='step'||kind==='timing'){parts.push([kind,event]);continue}
+    if(kind==='step'||kind==='timing'||kind==='request'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&event.type.startsWith('text-')){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);
@@ -297,6 +300,29 @@ export async function testBufferedMetadata(compare){
       for(const responseId of ['reply',undefined])add({responseId,modelVersion:'remote'});
     }else{
       for(const stop_sequence of [null,'end'])add({id:'reply',model:'remote',stop_sequence});
+    }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testAgentInclude(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    for(const isBuffered of [false,true]){
+      const reply=isBuffered?buffered:stream;
+      const call=id=>({id,args:['{"city":"Rome"}']});
+      const failure={status:503,statusText:'Failure',headers:{'content-type':'text/plain'},body:'failure'};
+      for(const requestBody of [false,true])for(const responseBody of [false,true]){
+        const include={requestBody,responseBody};
+        const add=(blocks,extra={})=>cases.push({provider,id,buffered:isBuffered,include,...extra,
+          first:{attempts:[...(extra.retry?[failure]:[]),reply(provider,blocks)]},
+          second:{attempts:[reply(provider,['ok'])]}});
+        add(['ok']);
+        add([call('a')]);
+        add([call('a'),call('failed')],{dynamic:true});
+        add([call('a')],{retry:true});
+        add([call('a')],{decision:'denied'});
+      }
     }
   }
   await compare('agent-parts',cases,capture,project);
