@@ -2,7 +2,7 @@ import {withFrameClock} from './response-grace.mjs';
 import assert from 'node:assert/strict';
 import {ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
 import {z} from 'zod';
-import {fixtureModel,ids} from './provider-http.mjs';
+import {betaHeader,fixtureModel,ids} from './provider-http.mjs';
 import {stream} from './tool-order.mjs';
 import {buffered,claude,events,google,responses} from './replay-agent.mjs';
 import {withRetryClock} from './retry.mjs';
@@ -50,7 +50,7 @@ async function run(input,delays,source){
   let index=0;
   const model=fixtureModel(input.provider,input.id,async(url,init)=>{
     for(const ms of delays.splice(0))trace.push(['wait',ms]);
-    trace.push(['post',{url:String(url),body:JSON.parse(init.body)}]);
+    trace.push(['post',{url:String(url),body:JSON.parse(init.body),...betaHeader(input,init)}]);
     const row=[...input.first.attempts,...input.second.attempts][index++];
     assert.ok(row);
     return new Response(row.frames?source(row.frames,trace):row.body,row);
@@ -836,4 +836,23 @@ export async function testResponsesFailures(compare){
     }
   }
   await compare('agent-parts',cases,capture,project);
+}
+
+// An unreadable event is reported, but the rest of the response still counts.
+export async function testRecoveredStreams(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    const a={id:'a',args:['{"city":"Rome"}']},b={id:'b',args:['{"city":','"Oslo"}']};
+    for(const blocks of [['ok'],[a],['before',a],[a,b,'after']]){
+      const events=stream(provider,blocks).body.trim().split('\n\n');
+      // Reading stops at the final event, except in Chat streams.
+      const last=['chat','compatible'].includes(provider)?events.length:events.length-1;
+      for(const bad of ['data: {bad','data: {"type":5}'])for(let i=0;i<=last;i++){
+        const first={...stream(provider,blocks),body:[...events.slice(0,i),bad,...events.slice(i)].join('\n\n')+'\n\n'};
+        for(const retry of [false,true])cases.push({provider,id,retry,inspectContent:true,
+          first:{attempts:retry?[first,stream(provider,['ok'])]:[first]},second:{attempts:[stream(provider,['ok'])]}});
+      }
+    }
+  }
+  for(let i=0;i<cases.length;i+=40)await compare('agent-parts',cases.slice(i,i+40),capture,project);
 }

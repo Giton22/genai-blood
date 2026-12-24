@@ -499,6 +499,20 @@ priv fn anthropic_message_start(result: Generation) -> std.json.Value {
     with_field(part, "providerMetadata", with_field(.Null, "anthropic", details.finish()))
 }
 
+// UI chunks describe a declared tool by its declaration rather than the call.
+priv fn shown_result(stream: Stream, result: ProviderResult) -> ProviderResult {
+    let shown = result.clone()
+    if stream.agent_start.is_none() {
+        for tool in stream.input_tools { if tool.name == result.name { shown.dynamic = tool.dynamic } }
+    }
+    shown
+}
+
+priv fn has_open_input(stream: Stream, index: u64) -> bool {
+    for entry in stream.pending { if !entry.resumed && entry.index == index { return true } }
+    false
+}
+
 priv fn pending_call_by_id(stream: Stream, id: str) -> Option<ToolCall> {
     for call in stream.result.calls {
         if call.id == id { return .Some(call.clone()) }
@@ -509,9 +523,10 @@ priv fn pending_call_by_id(stream: Stream, id: str) -> Option<ToolCall> {
     .None
 }
 
-priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block: std.json.Cursor) fails { std.json.Bad } {
+priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block: std.json.Cursor) fails { std.json.Bad, Error } {
     let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
     let after = stream.result.calls.len() + stream.pending.len()
+    let call = pending_call_by_id(stream, json_text(value, "tool_use_id"))
     let output: Option<ProviderResult> = .None
     match block_type {
         "web_search_tool_result" => output = .Some(anthropic_web_search_result(value, after)),
@@ -522,16 +537,24 @@ priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block
         "code_execution_tool_result" => output = anthropic_code_execution_result(value, after),
         "bash_code_execution_tool_result" | "text_editor_code_execution_tool_result" =>
             output = anthropic_code_shell_result(value, after),
+        "tool_search_tool_result" => output = .Some(anthropic_tool_search_result(value, call, after)),
+        "advisor_tool_result" => output = .Some(anthropic_advisor_result(value, after)),
+        "mcp_tool_result" => {
+            output = anthropic_mcp_result(value, call, after)
+            if output.is_none() { fail .InvalidResponse }
+        },
         _ => {},
     }
     let .Some(result) = output else { return }
-    let call = pending_call_by_id(stream, result.id)
-    emit_provider_part(mut stream, anthropic_provider_stream_part(result, call))
+    emit_provider_part(mut stream, anthropic_provider_stream_part(shown_result(stream, result), call))
     stream.result.provider_results.push(result)
     if block_type != "web_search_tool_result" { return }
     for source in anthropic_web_search_sources(value) {
         stream.has_web_search_sources = true
         stream.result.sources.push(source.clone())
+        // Several results can arrive in one message_start event.
+        stream.sources_queued = true
+        queue_part(mut stream, .Source(stream.result.sources.len()-1))
     }
 }
 
@@ -558,7 +581,9 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 let index: u64 = 0
                 let blocks = content
                 while blocks.next_elem()? is .Some(part) {
-                    if part.field("type")?.as_str()? == "tool_use" {
+                    let kind = part.field("type")?.as_str()?
+                    if kind != "tool_use" { stream.anthropic_result_start(kind, part)? }
+                    else {
                         let id = part.field("id")?.as_str()?
                         let name = part.field("name")?.as_str()?
                         let args = if part.opt_field("input")? is .Some(value) {
@@ -573,7 +598,8 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                         let call = ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() }
                         call.provider_metadata = anthropic_caller(part)?
                         stream.pending.push(PendingCall { index, call, resumed: true })
-                        stream.fragments.push(Fragment { index, delta: args, id, name, complete: true })
+                        queue_part(mut stream, .Arguments(Fragment { index, delta: args, id, name, complete: true }))
+                        queue_part(mut stream, .InputEnd)
                     }
                     index += 1
                 }
@@ -607,6 +633,17 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.response_provider_start(start.call)
             }
         }
+        if stream.sdk && block_type == "mcp_tool_use" {
+            let call = anthropic_mcp_call(std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?)
+            // The call is complete, so later deltas and stops for its index are ignored.
+            stream.pending.push(PendingCall { index: root.field("index")?.as_u64()?, call, resumed: true })
+            stream.saw_output = true
+            queue_part(mut stream, .InputEnd)
+        }
+        if stream.sdk && block_type == "fallback" {
+            let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
+            queue_part(mut stream, .Custom(anthropic_custom_block(value, stream.result.calls.len() + stream.pending.len())))
+        }
         if block_type == "tool_use" {
             let index = root.field("index")?.as_u64()?
             if stream.output_tool.is_some() {
@@ -625,6 +662,20 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             }
         }
         if stream.sdk { stream.emitted = true }
+        if stream.sdk && block_type == "compaction" {
+            let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
+            restart_provider_text(mut stream)
+            stream.annotations = []
+            stream.end_annotations = []
+            stream.anthropic_text = root.opt_u64("index")?
+            stream.next_metadata = anthropic_compaction_metadata(value)
+            stream.boundary = .Start
+            if stream.parts {
+                let index = root.field("index")?.as_u64()?
+                stream.provider_id = "$index"
+            }
+            return if (value.get("signature") ?? .Null).is_null() { "" } else { json_text(value, "content") }
+        }
         if block.field("type")?.as_str()? == "text" {
             if stream.output_tool.is_some() {
                 stream.held_text.push(block.str_or("text", "")?)
@@ -635,6 +686,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 restart_provider_text(mut stream)
                 stream.annotations = []
                 stream.end_annotations = []
+                stream.next_metadata = .Null
                 stream.anthropic_text = root.opt_u64("index")?
             } else {
                 restart_provider_text(mut stream)
@@ -719,8 +771,9 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 fragment(mut stream, index, "", "", text)
                 break
             }
-            if !provider { fragment(mut stream, index, "", "", raw) }
+            if !provider && (!stream.sdk || has_open_input(stream, index)) { fragment(mut stream, index, "", "", raw) }
         }
+        if stream.sdk && delta.field("type")?.as_str()? == "compaction_delta" { return delta.opt_str("content")? ?? "" }
         if delta.field("type")?.as_str()? == "text_delta" {
             if stream.output_tool.is_none() { return delta.field("text")?.as_str()? }
             stream.held_text.push(delta.field("text")?.as_str()?)

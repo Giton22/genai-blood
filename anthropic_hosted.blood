@@ -1,0 +1,154 @@
+namespace genai
+
+// Claude tool search, advisor, MCP, compaction and model fallback blocks.
+
+priv fn is_tool_search(name: str) -> bool {
+    name == "tool_search_tool_regex" || name == "tool_search_tool_bm25"
+}
+
+priv fn anthropic_tool_error(kind: str, content: std.json.Value) -> std.json.Value {
+    let out = with_field(.Null, "type", .Str(kind.clone()))
+    copy_json_as(mut out, content, "error_code", "errorCode")
+    out
+}
+
+// A result without a call in this response is attributed to the regex search.
+priv fn anthropic_tool_search_result(block: std.json.Value, call: Option<ToolCall>, after_calls: u64) -> ProviderResult {
+    let content = block.get("content") ?? .Null
+    let name = "tool_search_tool_regex"
+    if call is .Some(found) { if is_tool_search(found.name) { name = found.name.clone() } }
+    let result = ProviderResult { after_calls, id: json_text(block, "tool_use_id"), name }
+    if json_text(content, "type") != "tool_search_tool_search_result" {
+        result.is_error = true
+        result.value = anthropic_tool_error("tool_search_tool_result_error", content)
+        return result
+    }
+    let references = content.get("tool_references") ?? .Null
+    let rows: Vec<std.json.Value> = []
+    for i in 0..references.len() {
+        let row = references.at(i) ?? .Null
+        let entry = project_fields(row, ["type"])
+        copy_json_as(mut entry, row, "tool_name", "toolName")
+        rows.push(entry)
+    }
+    result.value = .List(rows.items)
+    result
+}
+
+priv fn anthropic_advisor_result(block: std.json.Value, after_calls: u64) -> ProviderResult {
+    let content = block.get("content") ?? .Null
+    let result = ProviderResult { after_calls, id: json_text(block, "tool_use_id"), name: "advisor" }
+    let kind = json_text(content, "type")
+    if kind != "advisor_result" && kind != "advisor_redacted_result" {
+        result.is_error = true
+        result.value = anthropic_tool_error("advisor_tool_result_error", content)
+        return result
+    }
+    let value = with_field(.Null, "type", .Str(kind.clone()))
+    if kind == "advisor_result" { copy_json_field(mut value, content, "text") }
+    else { copy_json_as(mut value, content, "encrypted_content", "encryptedContent") }
+    if !(content.get("stop_reason") ?? .Null).is_null() { copy_json_as(mut value, content, "stop_reason", "stopReason") }
+    result.value = value
+    result
+}
+
+priv fn anthropic_mcp_call(block: std.json.Value) -> ToolCall {
+    let detail = with_field(.Null, "type", .Str("mcp-tool-use"))
+    copy_json_as(mut detail, block, "server_name", "serverName")
+    ToolCall { id: json_text(block, "id"), name: json_text(block, "name"),
+        arguments: (block.get("input") ?? .Null).encode(), provider_executed: true, dynamic: true, input_streamed: false,
+        provider_metadata: with_field(.Null, "anthropic", detail) }
+}
+
+// The result takes its tool name and server from the call before it.
+priv fn anthropic_mcp_result(block: std.json.Value, call: Option<ToolCall>, after_calls: u64) -> Option<ProviderResult> {
+    let .Some(found) = call else { return .None }
+    let content = block.get("content") ?? .Null
+    if content.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..content.len() {
+            let row = content.at(i) ?? .Null
+            rows.push(if row.is_object() { project_fields(row, ["type", "text", "citations"]) } else { row })
+        }
+        content = .List(rows.items)
+    }
+    .Some(ProviderResult { after_calls, id: found.id.clone(), name: found.name.clone(),
+        is_error: json_flag(block, "is_error"), dynamic: true, value: content, provider_metadata: found.provider_metadata.clone() })
+}
+
+priv fn anthropic_compaction_metadata(block: std.json.Value) -> std.json.Value {
+    let detail = with_field(.Null, "type", .Str("compaction"))
+    if !(block.get("signature") ?? .Null).is_null() { copy_json_field(mut detail, block, "signature") }
+    with_field(.Null, "anthropic", detail)
+}
+
+/// Blocks that carry provider data but no text, reasoning or tool activity.
+priv fn anthropic_custom_block(block: std.json.Value, after_calls: u64) -> ResponseText {
+    let kind = json_text(block, "type")
+    let detail = std.json.Value.Null
+    if kind == "container_upload" { copy_json_as(mut detail, block, "file_id", "fileId") }
+    else {
+        detail = with_field(detail, "type", .Str(kind.clone()))
+        for key in ["from", "to"] { detail = with_field(detail, key, project_fields(block.get(key) ?? .Null, ["model"])) }
+    }
+    ResponseText { custom_kind: .Some("anthropic.$kind"), after_calls, text: "",
+        provider_metadata: with_field(.Null, "anthropic", detail) }
+}
+
+priv fn anthropic_fallback_valid(fields: std.json.Value) -> bool {
+    json_text(fields, "type") == "fallback" && string_fields(fields.get("from") ?? .Null, ["model"]) &&
+        string_fields(fields.get("to") ?? .Null, ["model"])
+}
+
+// History blocks for text and custom parts. Reasoning is written separately.
+priv fn anthropic_content_block(item: ResponseText) -> Option<std.json.Value> {
+    let fields = item.provider_metadata.get("anthropic") ?? .Null
+    if item.custom_kind is .Some(kind) {
+        if kind != "anthropic.fallback" || !anthropic_fallback_valid(fields) { return .None }
+        let block = with_field(.Null, "type", .Str("fallback"))
+        for key in ["from", "to"] { block = with_field(block, key, project_fields(fields.get(key) ?? .Null, ["model"])) }
+        return .Some(block)
+    }
+    if item.text.is_empty() { return .None }
+    if json_text(fields, "type") != "compaction" { return .Some(anthropic_text_block(item)) }
+    let block = with_field(.Null, "type", .Str("compaction"))
+    block = with_field(block, "content", .Str(item.text.clone()))
+    if (fields.get("signature") ?? .Null).is_str() { copy_json_field(mut block, fields, "signature") }
+    .Some(block)
+}
+
+// Beta flags and warnings for resent blocks, in content order.
+priv fn anthropic_history_notes(message: Message, mut state: ToolEncoding) {
+    if message.role != .Assistant { return }
+    let items: Vec<ResponseText> = []
+    if !message.response_text.is_empty() && current_response_items(message) { items = message.response_text.clone() }
+    let cursor: u64 = 0
+    for i in 0..message.calls.len()+1 {
+        for result in message.provider_results {
+            let fields = result.provider_metadata.get("anthropic") ?? .Null
+            if result.after_calls != i || json_text(fields, "type") != "mcp-tool-use" { continue }
+            // The SDK also warns about the MCP results that it does send.
+            let kind = if result.value.is_str() && !result.is_error { "output type text " } else { "" }
+            state.warnings.push(compatible_block("other", "message",
+                .Str("provider executed tool result ${kind}for tool ${result.name} is not supported")))
+        }
+        while cursor < items.len() && items[cursor].after_calls == i {
+            anthropic_item_notes(items[cursor], mut state)
+            cursor += 1
+        }
+    }
+}
+
+priv fn anthropic_item_notes(item: ResponseText, mut state: ToolEncoding) {
+    let fields = item.provider_metadata.get("anthropic") ?? .Null
+    if item.custom_kind == .Some("anthropic.fallback") {
+        if anthropic_fallback_valid(fields) { return tool_beta(mut state, "server-side-fallback-2026-06-01") }
+        state.warnings.push(compatible_block("other", "message",
+            .Str("anthropic fallback metadata must include from.model and to.model")))
+    } else if item.reasoning_provider.is_some() {
+        if anthropic_reasoning_block(item).is_some() { return }
+        state.warnings.push(compatible_block("other", "message", .Str("unsupported reasoning metadata")))
+    } else if !item.text.is_empty() && json_text(fields, "type") == "compaction" && (fields.get("signature") ?? .Null).is_str() {
+        tool_beta(mut state, "compact-2026-09-04")
+    }
+}

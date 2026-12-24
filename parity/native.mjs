@@ -486,6 +486,7 @@ await (await import('./replay-agent.mjs')).testReplayAgent(compareAsync);
 await (await import('./tool-order.mjs')).testToolOrder(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentParts(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentPartErrors(compareAsync);
+await (await import('./agent-parts.mjs')).testRecoveredStreams(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentMetadata(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentTimings(compareAsync);
 await (await import('./agent-parts.mjs')).testBufferedPerformance(compareAsync);

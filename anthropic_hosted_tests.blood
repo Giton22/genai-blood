@@ -1,0 +1,73 @@
+namespace genai
+
+priv fn hosted_step(content: str) -> Generation fails { Error } {
+    let body = r#"{"id":"msg","model":"claude-test","type":"message","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1},"content":["#
+    parse_adapter_result(.Anthropic, Response { status: 200, body: "$body$content]}" }, true, "", true)?
+}
+
+priv fn hosted_request(step: Generation) -> Request fails { Error } {
+    let turn = Message { role: .Assistant, text: step.text.clone(), response_text: step.response_text.clone(),
+        calls: step.calls.clone(), provider_results: step.provider_results.clone() }
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let history: Vec<Message> = [Message { role: .User, text: "Ask" }, turn, Message { role: .User, text: "Next" }]
+    prepare(model, history, Options.sdk())?
+}
+
+priv fn hosted_types(request: Request) -> Vec<str> fails { std.json.Bad } {
+    let body = std.json.Value.parse(request.body)?
+    let content = ((body.get("messages") ?? .Null).at(1) ?? .Null).get("content") ?? .Null
+    let types: Vec<str> = []
+    for i in 0..content.len() { types.push(json_text(content.at(i) ?? .Null, "type")) }
+    types
+}
+
+test "Claude tool search, advisor and MCP results return in the next request" {
+    let step = hosted_step(r#"
+      {"type":"server_tool_use","id":"ts","name":"tool_search_tool_bm25","input":{"query":"x"}},
+      {"type":"tool_search_tool_result","tool_use_id":"ts","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"lookup"}]}},
+      {"type":"server_tool_use","id":"ad","name":"advisor","input":{}},
+      {"type":"advisor_tool_result","tool_use_id":"ad","content":{"type":"advisor_result","text":"Go","stop_reason":null}},
+      {"type":"mcp_tool_use","id":"m1","name":"echo","server_name":"tools","input":{"a":1}},
+      {"type":"mcp_tool_result","tool_use_id":"m1","is_error":true,"content":[{"type":"text","text":"bad","extra":1}]},
+      {"type":"mcp_tool_use","id":"m2","name":"echo","server_name":"tools","input":{}},
+      {"type":"mcp_tool_result","tool_use_id":"m2","is_error":false,"content":"plain"}"#)?
+    let results = step.provider_results
+    assert results.map { result => result.name.clone() } == ["tool_search_tool_bm25", "advisor", "echo", "echo"]
+    assert results[0].value.encode() == r#"[{"type":"tool_reference","toolName":"lookup"}]"#
+    assert results[1].value.encode() == r#"{"type":"advisor_result","text":"Go"}"#
+    assert results[2].is_error && results[2].dynamic && results[2].value.encode() == r#"[{"type":"text","text":"bad"}]"#
+    assert step.calls[2].dynamic && !step.calls[2].input_streamed
+    let request = hosted_request(step)?
+    // The SDK does not resend a plain text MCP result.
+    assert hosted_types(request)? == ["server_tool_use", "tool_search_tool_result", "server_tool_use",
+        "advisor_tool_result", "mcp_tool_use", "mcp_tool_result", "mcp_tool_use"]
+    assert request.sdk_warnings.len() == 2
+}
+
+test "a Claude MCP result must follow its call" {
+    let outcome = try hosted_step(r#"{"type":"mcp_tool_result","tool_use_id":"m1","is_error":false,"content":"x"}"#)
+    assert outcome is .Err(.InvalidResponse)
+}
+
+test "Claude compactions and model fallbacks return with their beta flags" {
+    let step = hosted_step(r#"{"type":"compaction","content":"Summary","signature":"sig"},
+      {"type":"compaction","content":null},
+      {"type":"fallback","from":{"model":"a","extra":1},"to":{"model":"b"}},
+      {"type":"container_upload","file_id":"f1"},{"type":"text","text":" after"}"#)?
+    assert step.text == "Summary after" && step.response_text.len() == 4
+    assert step.response_text[1].custom_kind == .Some("anthropic.fallback")
+    assert step.response_text[2].custom_kind == .Some("anthropic.container_upload")
+    let request = hosted_request(step)?
+    assert hosted_types(request)? == ["compaction", "fallback", "text"]
+    assert request.headers.contains("anthropic-beta: compact-2026-09-04,server-side-fallback-2026-06-01")
+}
+
+test "a custom prompt part is sent only to its provider" {
+    let source = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[
+      {"type":"custom","kind":"anthropic.fallback","providerOptions":{"anthropic":{"type":"fallback","from":{"model":"a"}}}},
+      {"type":"text","text":"done"}]},{"role":"user","content":"more"}]}"#)?
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let prepared = prepare_prompt(model, source, Options.sdk())?
+    let request = prepare(model, prepared.messages, prepared.options)?
+    assert hosted_types(request)? == ["text"] && request.sdk_warnings.len() == 1
+}

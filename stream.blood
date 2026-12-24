@@ -106,9 +106,14 @@ pub struct Stream {
     priv end_annotations: Vec<std.json.Value> = [],
     priv fallback_sources: Vec<std.json.Value> = [],
     priv has_web_search_sources: bool = false,
+    /// Sources of the current event were queued between its other parts.
+    priv sources_queued: bool = false,
     priv has_file_search_results: bool = false,
     priv anthropic_documents: Vec<AnthropicDocument> = [],
     priv anthropic_text: Option<u64> = .None,
+    /// Provider data for the text block being opened, then for the open block.
+    priv next_metadata: std.json.Value = .Null,
+    priv text_metadata: std.json.Value = .Null,
     priv retrieved_file_ids: Set<str>,
     priv google: GoogleStream = GoogleStream {},
     priv ready: Vec<DeferredPart> = [],
@@ -377,10 +382,15 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
         }
         if stream.sdk { stream.result.step_started = stream.started_step }
-        let incomplete = stream.result.interrupted || stream.result.stream_error.is_some() || stream.response_failed
+        // Responses treat any unreadable event as a failed response. Chat needs a later finish reason.
+        stream.result.stream_recovered = stream.sdk && failure.is_none() && stream.invalid_frame && format != .Responses &&
+            (if format == .Chat { stream.result.finish_reason.is_some() } else { stream.done })
+        let incomplete = stream.result.interrupted || stream.response_failed ||
+            (stream.result.stream_error.is_some() && !stream.result.stream_recovered)
         // A terminal error or EOF can follow completed tool inputs. Expose
         // proposals to agent observers without authorizing execution.
         let proposals = (previews.agent_parts || (previews.agent && stream.sdk)) && (stream.result.interrupted || missing_finish ||
+            (stream.invalid_frame && failure.is_none()) ||
             (stream.result.stream_error is .Some(issue) && issue.kind == .Some(.StreamProvider)))
         if incomplete && !proposals { stream.pending.clear() }
         if stream.sdk && format == .Responses {
@@ -546,6 +556,7 @@ priv fn Stream.invalid_event(mut stream: Stream, move issue: SDKError) needs { O
     report_stream_error(mut stream,issue)?
     stream.result.stream_error = .Some(issue)
     stream.result.finish = .Error
+    if stream.sdk && stream.format == .Chat { stream.result.finish_reason = .None }
     stream.emitted = true
 }
 
@@ -679,8 +690,11 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         } else { [] }
         if defer_parts {
             stream.deferred.push(.Boundary { boundary: stream.boundary, id: stream.provider_id.clone(),
-                phase: stream.response_phase.clone(), annotations })
-        } else { stream.text_boundary(stream.boundary)? }
+                phase: stream.response_phase.clone(), annotations, metadata: stream.next_metadata.clone() })
+        } else {
+            if stream.boundary == .Start { stream.text_metadata = stream.next_metadata.clone() }
+            stream.text_boundary(stream.boundary)?
+        }
     }
     if !stream.sdk {
         for i in first_source..stream.result.sources.len() {
@@ -699,7 +713,8 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     }
     stream.fragments.clear()
     // Chat citations follow any tool inputs from the same frame.
-    if stream.sdk && stream.format != .Gemini {
+    let queued = std.mem.take(mut stream.sources_queued)
+    if stream.sdk && stream.format != .Gemini && !queued {
         for i in first_source..stream.result.sources.len() {
             stream.emitted = true
             if defer_parts { stream.deferred.push(.Source(i)) }
@@ -726,7 +741,7 @@ priv enum DeferredPart {
     ReasonEnd { metadata: std.json.Value },
     ChatSegment { text: str, reasoning: bool },
     GoogleText { text: str, signature: Option<str>, thought: bool }, GoogleEnd,
-    InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str>, annotations: Vec<std.json.Value> }, Source { index: u64 },
+    InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str>, annotations: Vec<std.json.Value>, metadata: std.json.Value }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
 }
 
@@ -818,7 +833,8 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                 if fresh && empty { stream.close_text()? }
             },
             .InputEnd => stream.closed_inputs += 1,
-            .Boundary { boundary, id, phase, annotations } => {
+            .Boundary { boundary, id, phase, annotations, metadata } => {
+                if boundary == .Start { stream.text_metadata = move metadata }
                 stream.provider_id = move id
                 stream.response_phase = move phase
                 stream.end_annotations = move annotations
@@ -894,12 +910,13 @@ priv fn Stream.remember_text(mut stream: Stream) {
         let size = stream.result.text.len()
         let ends = stream.result.text_block_ends.len()
         let fresh = size > 0 && (ends == 0 || stream.result.text_block_ends[ends-1] < size)
-        if fresh || !stream.end_annotations.is_empty() {
+        if fresh || !stream.end_annotations.is_empty() || !stream.text_metadata.is_null() {
             if fresh { stream.result.text_block_ends.push(size) }
             let start = stream.text_offset
             let text: str = if size > start { stream.result.text[start..size].clone() } else { "" }
             stream.result.response_text.push(ResponseText { after_calls: stream.closed_inputs,
-                provider_metadata: anthropic_text_metadata(stream.end_annotations),
+                provider_metadata: if stream.end_annotations.is_empty() { stream.text_metadata.clone() }
+                    else { anthropic_text_metadata(stream.end_annotations) },
                 citations: anthropic_mapped_citations(stream.end_annotations, stream.anthropic_documents),
                 text })
         }
@@ -1016,6 +1033,9 @@ priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
             let citations = anthropic_mapped_citations(stream.end_annotations, stream.anthropic_documents)
             let part = with_field(edge, "citations", .List(citations.items))
             return with_field(part, "providerMetadata", anthropic_text_metadata(stream.end_annotations))
+        }
+        if kind == "text-start" && !stream.text_metadata.is_null() {
+            return with_field(edge, "providerMetadata", stream.text_metadata)
         }
         return edge
     }

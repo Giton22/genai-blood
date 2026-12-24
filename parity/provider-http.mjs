@@ -118,3 +118,9 @@ export async function testProviderResponses(compareAsync){
     await compareAsync('provider-http',cases,generate);
   }
 }
+
+// Provider beta flags are compared when a fixture asks for them.
+export function betaHeader(input,init){
+  if(!(input.first??input).betas)return {};
+  return {betas:new Headers(init.headers).get('anthropic-beta')??''};
+}

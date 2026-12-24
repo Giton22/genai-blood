@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {ToolLoopAgent, streamText, tool, jsonSchema} from 'ai';
 import {z} from 'zod';
-import {fixtureModel,ids} from './provider-http.mjs';
+import {betaHeader,fixtureModel,ids} from './provider-http.mjs';
 import {completionGate} from './agent-resume.mjs';
 import {withRetryClock} from './retry.mjs';
 
@@ -14,7 +14,7 @@ export async function run(input) {
       const step = body.messages?.some(m=>m.role==='tool'||m.content?.some?.(c=>c.type==='tool_result')) ||
         body.input?.some?.(i=>i.type==='function_call_output') || body.contents?.some(m=>m.parts.some(p=>p.functionResponse))?'second':'first';
       for (const ms of delays.splice(0)) trace.push(['wait',ms]);
-      trace.push(['post',{url,body}]);
+      trace.push(['post',{url,body,...betaHeader(input,init)}]);
       const row = input[step].attempts[counters[step]++];
       assert.ok(row,'extra attempt in '+step);
       return new Response(row.body,row);

@@ -4,6 +4,7 @@ import {localApprovalCases,concurrentApprovals} from './prompt-approval.mjs';
 import {outputModel} from './output-wire.mjs';
 import {promptCases} from './objects.mjs';
 import {claude,google,responses} from './replay-agent.mjs';
+import {betaHeader} from './provider-http.mjs';
 
 function reply(key,id,stream){
   const text='ok';
@@ -26,7 +27,7 @@ async function capture(input){
   const {source,mode,attempts,trusted}=input;
   const trace=['prompt'];
   const model=outputModel(input,async(url,init)=>{
-    trace.push(['post',{url:String(url),body:JSON.parse(init.body)}]);
+    trace.push(['post',{url:String(url),body:JSON.parse(init.body),...betaHeader(input,init)}]);
     return new Response(attempts[0].body,attempts[0]);
   });
   const config={model,include:{requestMessages:true},maxRetries:0,allowSystemInMessages:trusted,onError:()=>{}};
@@ -117,6 +118,31 @@ function providerCases(key){
   return rows;
 }
 
+// Custom parts and compacted text reach only the provider that made them.
+function customCases(){
+  const text=(text,anthropic)=>({type:'text',text,...(anthropic&&{providerOptions:{anthropic}})});
+  const custom=(kind,providerOptions)=>({type:'custom',kind,providerOptions});
+  const models={from:{model:'a',extra:1},to:{model:'b'}};
+  const fallback=custom('anthropic.fallback',{anthropic:{type:'fallback',...models}});
+  const signed=text('Summary',{type:'compaction',signature:'sig'});
+  const call={type:'tool-call',toolCallId:'b',toolName:'weather',input:{city:'Rome'}};
+  const answer={role:'tool',content:[{type:'tool-result',toolCallId:'b',toolName:'weather',output:{type:'json',value:{c:1}}}]};
+  const source=(content,...tail)=>({messages:[{role:'user',content:'hi'},{role:'assistant',content},
+    ...tail,{role:'user',content:'again'}]});
+  return [
+    source([fallback,text('after')]),source([text('before'),fallback]),source([text('before'),fallback,call],answer),
+    source([fallback]),source([text('a'),custom('anthropic.fallback',{anthropic:models}),text('b')]),
+    source([text('a'),custom('anthropic.fallback')]),source([text('a'),custom('anthropic.container_upload',{anthropic:{fileId:'f'}})]),
+    source([text('a'),custom('other.kind',{other:{x:1}}),text('b')]),
+    source([text('a'),custom('openai.compaction',{openai:{type:'compaction',itemId:'c1',encryptedContent:'enc'}})]),
+    source([custom('openai.compaction',{openai:{type:'compaction',itemId:'c1'}}),text('b')]),
+    source([signed]),source([signed,text('after')]),source([signed,call],answer),
+    source([text(' Summary ',{type:'compaction'}),fallback,text('b')]),
+    source([text('Summary',{type:'compaction',signature:null})]),
+    source([text('',{type:'compaction',signature:'sig'}),text('b')]),
+  ];
+}
+
 function approvalCases(){
   const user={role:'user',content:'hi'};
   const call={type:'tool-call',toolName:'weather',toolCallId:'r',input:{city:'Rome'},providerExecuted:true};
@@ -200,6 +226,8 @@ export async function testModelPrompts(compare){
       else {
         cases.push(...promptCases(base));
         cases.push(...providerCases(key).map(source=>({...base,source})));
+        cases.push(...customCases().map(source=>({...base,source,betas:true})));
+        if(key==='responses')cases.push(...customCases().map(source=>({...base,source,unstored:true})));
         cases.push(...approvalCases().map(source=>({...base,source})));
         if(key==='responses')cases.push(...approvalCases().map(source=>({...base,source,unstored:true})));
       }

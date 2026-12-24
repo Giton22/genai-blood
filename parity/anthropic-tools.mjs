@@ -36,6 +36,12 @@ function frames(content,{stop='end_turn',error=null,omitStart=false,omitEnd=fals
       if(deltas&&!omitDelta)for(const delta of deltas)out.push({type:'content_block_delta',index,
         delta:{type:'input_json_delta',partial_json:delta}});
       if(!omitStops)out.push({type:'content_block_stop',index});
+    } else if(block.type==='compaction'){
+      const {content:summary,__startContent=null,__deltas=[summary],...start}=block;
+      out.push({type:'content_block_start',index,content_block:{...start,content:__startContent}});
+      if(!omitDelta)for(const delta of __deltas)out.push({type:'content_block_delta',index,
+        delta:{type:'compaction_delta',content:delta}});
+      if(!omitStops)out.push({type:'content_block_stop',index});
     } else if(block.type==='tool_use'){
       out.push({type:'content_block_start',index,content_block:{...block,input:{}}});
       const input=JSON.stringify(block.input??{});
@@ -44,6 +50,8 @@ function frames(content,{stop='end_turn',error=null,omitStart=false,omitEnd=fals
       if(!omitStops)out.push({type:'content_block_stop',index});
     } else {
       out.push({type:'content_block_start',index,content_block:block});
+      if(block.type==='thinking'&&block.__signed)out.push({type:'content_block_delta',index,
+        delta:{type:'signature_delta',signature:block.signature}});
       if(!omitStops)out.push({type:'content_block_stop',index});
     }
     index++;
@@ -77,8 +85,8 @@ const webCitation=(over={})=>({type:'web_search_result_location',cited_text:'web
   url:'https://example.test/cited',title:null,encrypted_index:'idx',...over});
 
 const rows=[];
-function add({content,streams,stop,secondContent,extra={}}){
-  const reply=body(content,{stop});
+function add({content,streams,stop,secondContent,extra={},streamOnly}){
+  const reply=streamOnly?null:body(content,{stop});
   const list=(streams??[{content,stop}]).map(({content:items,stop:finish,options={}})=>
     events(frames(items,{stop:finish,...options})));
   rows.push({reply,streams:list,secondContent,extra});
@@ -413,12 +421,113 @@ add({content:[
   {content:[webCall(),searchResult([webResult()])],options:{omitEnd:true}},
 ],secondContent:[{type:'text',text:'ok'}]});
 
+// Tool search, advisor and MCP calls, with and without a follow-up request.
+const local={type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}};
+const findCall=(over={})=>({type:'server_tool_use',id:'ts_1',name:'tool_search_tool_regex',
+  input:{pattern:'weather',limit:2},...over});
+const findResult=(content,over={})=>({type:'tool_search_tool_result',tool_use_id:'ts_1',content,...over});
+const found=(...names)=>({type:'tool_search_tool_search_result',
+  tool_references:names.map(tool_name=>({type:'tool_reference',tool_name}))});
+const adviceCall=(over={})=>({type:'server_tool_use',id:'ad_1',name:'advisor',input:{},...over});
+const adviceResult=(content,over={})=>({type:'advisor_tool_result',tool_use_id:'ad_1',content,...over});
+const mcpCall=(over={})=>({type:'mcp_tool_use',id:'mcp_1',name:'echo',server_name:'tools',
+  input:{message:'hi'},...over});
+const mcpResult=(content,over={})=>({type:'mcp_tool_result',tool_use_id:'mcp_1',is_error:false,content,...over});
+const compaction=(content,over={})=>({type:'compaction',content,...over});
+const fallback=(over={})=>({type:'fallback',from:{model:'claude-a',extra:1},to:{model:'claude-b'},...over});
+const direct={caller:{type:'direct'}};
+const nested={caller:{type:'code_execution_20250825',tool_id:'ce_1'}};
+for(const [call,result] of [
+  [findCall(),findResult(found('lookup','other'))],
+  [findCall({name:'tool_search_tool_bm25',input:{query:'weather'}}),findResult(found())],
+  [findCall(direct),findResult({type:'tool_search_tool_result_error',error_code:'unavailable'})],
+  [findCall(nested),findResult(found('lookup'),{caller:{type:'direct'}})],
+  [adviceCall(),adviceResult({type:'advisor_result',text:'Use Rome',stop_reason:'end_turn'})],
+  [adviceCall(direct),adviceResult({type:'advisor_result',text:'',stop_reason:null})],
+  [adviceCall(),adviceResult({type:'advisor_redacted_result',encrypted_content:'enc',stop_reason:'max_tokens'})],
+  [adviceCall(),adviceResult({type:'advisor_redacted_result',encrypted_content:'enc'})],
+  [adviceCall(),adviceResult({type:'advisor_tool_result_error',error_code:'overloaded'})],
+  [mcpCall(),mcpResult([{type:'text',text:'hi'}])],
+  [mcpCall({input:{}}),mcpResult('plain')],
+  [mcpCall({name:'lookup',input:{city:'Rome'}}),mcpResult(['a',{type:'text',text:'b',citations:null}])],
+  [mcpCall(),mcpResult('broken',{is_error:true})],
+  [mcpCall({server_name:''}),mcpResult([])],
+  [mcpCall({input:null}),mcpResult([{type:'text',text:'x',citations:[{a:1}]}])],
+  [mcpCall({input:[1]}),mcpResult('list')],
+  [mcpCall({input:'text'}),mcpResult('text')],
+  [mcpCall({input:{city:1},name:'lookup'}),mcpResult('invalid')],
+]){
+  add({content:[call,result]});
+  add({content:[{type:'text',text:'before'},call,result,{type:'text',text:'after'}]});
+  add({content:[call,result,local],secondContent:[{type:'text',text:'ok'}]});
+  add({content:[local,call,result],secondContent:[{type:'text',text:'ok'}]});
+}
+// Streamed search input ignores the start block; advisor input starts as an object.
+for(const deltas of [[],['{"pattern":"x"}'],['{"pat','tern":"x"}'],['']])add({
+  content:[findCall(),findResult(found('lookup'))],streams:[findCall({__inline:true,__deltas:deltas}),
+    findCall({__deltas:deltas}),findCall({__missing:true,__deltas:deltas})].map(call=>(
+    {content:[call,findResult(found('lookup')),local]})),secondContent:[{type:'text',text:'ok'}]});
+for(const deltas of [[],['{}'],['']])add({content:[adviceCall(),adviceResult({type:'advisor_result',text:'A'})],
+  streams:[{content:[adviceCall({__deltas:deltas}),adviceResult({type:'advisor_result',text:'A'})]}]});
+// Streamed results can arrive without a call. A buffered response is rejected.
+add({content:[findResult(found('lookup'))],streamOnly:true});
+add({content:[adviceResult({type:'advisor_result',text:'A'})],streamOnly:true});
+add({content:[mcpCall(),mcpCall({id:'mcp_2',name:'other',server_name:'second'}),
+  mcpResult('two',{tool_use_id:'mcp_2'}),mcpResult('one'),local],secondContent:[{type:'text',text:'ok'}]});
+add({content:[findCall(),findCall({id:'ts_2',name:'tool_search_tool_bm25'}),
+  findResult(found('b'),{tool_use_id:'ts_2'}),findResult(found('a')),local],secondContent:[{type:'text',text:'ok'}]});
+// Calls that a later response answers, and unknown server tools.
+for(const call of [mcpCall(),findCall(),adviceCall(),{type:'server_tool_use',id:'x',name:'future',input:{}}]){
+  add({content:[call]});
+  add({content:[call,local],secondContent:[{type:'text',text:'ok'}]});
+  add({content:[{type:'text',text:'wait'},call],stop:'pause_turn'});
+}
+// Compacted context is text; model fallback and uploads are custom parts.
+for(const block of [
+  compaction('Summary'),compaction('Summary',{signature:'sig'}),compaction(''),compaction(null),
+  compaction('',{signature:'sig'}),compaction('S',{signature:null}),fallback(),
+]){
+  add({content:[block]});
+  add({content:[block,{type:'text',text:'after'}]});
+  add({content:[{type:'thinking',thinking:'plan',signature:'s'},block,{type:'text',text:'after'},local],
+    secondContent:[{type:'text',text:'ok'}]});
+  add({content:[{type:'thinking',thinking:'plan',signature:'s',__signed:true},block,local],
+    secondContent:[{type:'text',text:'ok'}]});
+  add({content:[{type:'text',text:'before'},local,block],secondContent:[{type:'text',text:'ok'}]});
+  add({content:[findCall(),findResult(found('lookup')),block,local],secondContent:[{type:'text',text:'ok'}]});
+}
+add({content:[compaction('Summary',{signature:'sig'})],streams:[
+  {content:[compaction('',{signature:'sig',__startContent:'Whole',__deltas:[]})]},
+  {content:[compaction('',{signature:'sig',__startContent:'Start',__deltas:[' and',null,' more']})]},
+  {content:[compaction('',{__startContent:'Ignored',__deltas:['Kept']})]},
+  {content:[compaction('',{__startContent:'Ignored',__deltas:[]}),local]},
+],secondContent:[{type:'text',text:'ok'}]});
+add({content:[{type:'container_upload',file_id:'file_1'}]});
+add({content:[{type:'text',text:'made'},{type:'container_upload',file_id:'file_1'},local],
+  secondContent:[{type:'text',text:'ok'}]});
+// A continued message can open with results and calls.
+for(const opening of [
+  [searchResult([webResult()]),fetchResult(fetchContent())],
+  [codeResult(codeOut()),{...local,caller:{type:'code_execution_20250825',tool_id:'ce_1'}}],
+  [findResult(found('lookup')),adviceResult({type:'advisor_result',text:'A'}),local],
+  [local,bashResult(bashOut()),editorResult(viewOut())],
+]){
+  const all=frames([{type:'text',text:'after'}]);
+  all[0].message.content=opening;
+  rows.push({reply:body([{type:'text',text:'after'}]),streams:[events(all)],extra:{}});
+}
+
 // Cut or fail the stream after every event.
 for(const content of [
   [{type:'text',text:'before'},webCall(),searchResult([webResult()]),{type:'text',text:'after'}],
   [codeCall(),codeResult(codeOut()),{type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}}],
   [{type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}},bashCall(),bashResult(bashOut())],
   [fetchCall(),fetchResult(fetchContent()),editorCall(),editorResult(viewOut())],
+  [mcpCall(),mcpResult('one'),local],
+  [local,mcpCall(),mcpResult('one'),{type:'text',text:'after'}],
+  [findCall(),findResult(found('lookup')),adviceCall(),adviceResult({type:'advisor_result',text:'A'})],
+  [compaction('Summary',{signature:'sig'}),{type:'text',text:'after'},local],
+  [fallback(),local,compaction('Summary')],
 ]){
   const all=frames(content);
   const cuts=[];
@@ -471,14 +580,16 @@ async function check(compare,provider,rows,defaultSecond){
   for(const {reply,streams,secondContent,extra} of rows){
     const secondBuffered=secondContent?body(secondContent):okBody;
     const secondStream=secondContent?events(frames(secondContent)):defaultSecond;
-    for(const responseBody of [true,false]){
-      full.push({...base,...extra,buffered:true,include:{responseBody},first:{attempts:[reply]},
-        second:{attempts:[secondBuffered]}});
+    const betas=true;
+    if(reply)for(const responseBody of [true,false]){
+      full.push({...base,...extra,buffered:true,include:{responseBody},first:{attempts:[reply],betas},
+        second:{attempts:[secondBuffered],betas}});
     }
     for(const stream of streams)for(const retry of [false,true]){
-      const failed=stream.body.includes('"type":"error"');
+      // Streams have no container upload block, so the SDK rejects the event.
+      const failed=/"type":"(error|container_upload)"/.test(stream.body);
       const attempts=retry&&failed?[stream,secondStream]:[stream];
-      const item={...base,...extra,first:{attempts},second:{attempts:[secondStream]}};
+      const item={...base,...extra,first:{attempts,betas},second:{attempts:[secondStream],betas}};
       for(const rawChunks of [false,true])full.push({...item,retry,include:{rawChunks}});
       for(const sendSources of [false,true])ui.push({...item,noReplay:!retry,sendSources});
     }
