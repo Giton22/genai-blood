@@ -1,7 +1,197 @@
 namespace genai
 
-priv fn openai_chat_settings(mut _request: Request, _model: Model, options: Options, _streaming: bool) fails { Error } {
-    no_provider_settings(options, "openai")?
+// One OpenAI request after the SDK's option, model and reasoning rules.
+priv struct OpenAICall {
+    settings: std.json.Value,
+    /// Body fields other than the input, tools and stream flag.
+    body: std.json.Value = .Null,
+    /// Warnings in SDK order: before the messages, then between messages and tools.
+    before: Vec<std.json.Value> = [],
+    after: Vec<std.json.Value> = [],
+    system_mode: str = "system",
+}
+
+priv fn uses_openai_settings(model: Model, options: Options) -> bool {
+    model.provider is .OpenAI && (options.sdk_defaults || options.reasoning.is_some() || !options.provider_settings.is_null())
+}
+
+priv fn openai_chat_option_shape() -> str { r#"{"obj":{
+  "logitBias?":{"numbered":"num"},"logprobs?":{"or":["bool","num"]},"parallelToolCalls?":"bool","user?":"str",
+  "reasoningEffort?":{"in":["none","minimal","low","medium","high","xhigh","max"]},"maxCompletionTokens?":"num","store?":"bool",
+  "metadata?":{"labels":[64,512]},"prediction?":"record","serviceTier?":{"in":["auto","flex","priority","fast","ultrafast","default"]},
+  "strictJsonSchema?":"bool","textVerbosity?":{"in":["low","medium","high"]},"promptCacheKey?":"str",
+  "promptCacheOptions?":{"obj":{"mode?":{"in":["implicit","explicit"]},"ttl?":{"in":["30m"]}}},
+  "promptCacheRetention?":{"in":["in_memory","24h"]},"safetyIdentifier?":"str","systemMessageMode?":{"in":["system","developer","remove"]},
+  "forceReasoning?":"bool"
+}}"# }
+
+// The effort named by the provider option, or the nearest one to Options.reasoning.
+priv fn openai_effort(settings: std.json.Value, options: Options, efforts: Vec<str>, mut warnings: Vec<std.json.Value>) -> Option<str> {
+    if (settings.get("reasoningEffort") ?? .Null).as_str() is .Some(effort) { return .Some(effort.clone()) }
+    let .Some(level) = custom_reasoning(options) else { return .None }
+    let choice = reasoning_effort(level, efforts)
+    if choice.warning is .Some(warning) { warnings.push(warning.clone()) }
+    .Some(choice.effort)
+}
+
+priv fn openai_system_mode(settings: std.json.Value, reasons: bool) -> str {
+    let given = json_text(settings, "systemMessageMode")
+    if !given.is_empty() { return given }
+    if reasons { "developer" } else { "system" }
+}
+
+priv fn openai_message_warning(message: str) -> std.json.Value { compatible_block("other", "message", .Str(message.clone())) }
+
+// Removes sampling settings that a reasoning model rejects.
+priv fn drop_sampling(mut body: std.json.Value, mut warnings: Vec<std.json.Value>) {
+    for (field, feature) in [("temperature", "temperature"), ("top_p", "topP")] {
+        if body.get_view(field).is_none() { continue }
+        body = without_fields(body, [field.clone()])
+        warnings.push(sdk_warning("unsupported", feature, "$feature is not supported for reasoning models"))
+    }
+}
+
+priv fn drop_cache_retention(mut body: std.json.Value, rules: OpenAIModel, mut warnings: Vec<std.json.Value>) {
+    if rules.cache_retention || (body.get("prompt_cache_retention") ?? .Null).is_null() { return }
+    body = without_fields(body, ["prompt_cache_retention"])
+    warnings.push(sdk_warning("unsupported", "promptCacheRetention",
+        "promptCacheRetention is not supported by GPT-6 and later models; use promptCacheOptions instead"))
+}
+
+priv fn check_service_tier(mut body: std.json.Value, rules: OpenAIModel, mut warnings: Vec<std.json.Value>) {
+    let tier = json_text(body, "service_tier")
+    let details = if tier == "flex" && !rules.flex {
+        "flex processing is only available for o3, o4-mini, and gpt-5 models"
+    } else if (tier == "priority" || tier == "fast") && !rules.priority {
+        "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+    } else { return }
+    body = without_fields(body, ["service_tier"])
+    warnings.push(sdk_warning("unsupported", "serviceTier", details))
+}
+
+// The JSON answer format of the request, with its schema prepared for OpenAI.
+priv fn openai_answer_format(options: Options, settings: std.json.Value, mut warnings: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let strict = (settings.get("strictJsonSchema") ?? .Null).as_bool() ?? options.strict_json_schema
+    let schema: std.json.Value = .Null
+    let name = "result"
+    let description: Option<str> = .None
+    if options.output is .Some(spec) {
+        if spec.mode == .Text { return .Null }
+        schema = spec.response_format().get("schema") ?? .Null
+        name = spec.name.clone() ?? "response"
+        description = spec.description.clone()
+    } else if options.output_schema.is_empty() { return .Null }
+    else { schema = parse_schema(options.output_schema)? }
+    if schema.is_null() { return with_field(.Null, "type", .Str("json_object")) }
+    let format = std.json.object()
+    format.push("type", .Str("json_schema"))
+    format.push("schema", openai_schema(schema, mut warnings)?)
+    format.push("strict", .Bool(strict))
+    format.push("name", .Str(name))
+    if description is .Some(text) { format.push("description", .Str(text.clone())) }
+    format.finish()
+}
+
+priv fn openai_schema(schema: std.json.Value, mut warnings: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let state = ToolEncoding {}
+    let normalized = openai_response_schema(schema, mut state)?
+    for warning in move state.warnings { warnings.push(move warning) }
+    normalized
+}
+
+priv fn openai_chat_call(model: Model, options: Options) -> OpenAICall fails { Error } {
+    let rules = openai_model(model.id)
+    let given = request_settings(options, "openai")
+    let settings = checked_settings(options, "openai", openai_chat_option_shape())?
+    let before: Vec<std.json.Value> = []
+    let after: Vec<std.json.Value> = []
+    // Some models reject function tools while reasoning, even without an effort.
+    let silent = !rules.chat_tools && settings.get_view("reasoningEffort").is_none() && !options.tools.is_empty()
+    if silent && !effort_names(rules.efforts).contains("none") {
+        fail .Unsupported("function tools with ${model.id} in the Chat Completions API; use the Responses API instead")
+    }
+    let effort: Option<str> = .Some("none")
+    if !silent { effort = openai_effort(settings, options, effort_names(if rules.reasons { rules.efforts } else { 127 }, !rules.reasons), mut before) }
+    else if custom_reasoning(options) is .Some(level) && level != "none" {
+        before.push(sdk_warning("compatibility", "reasoning",
+            "${model.id} does not support function tools with reasoning in the Chat Completions API. reasoning effort set to \"none\". Use the Responses API to combine reasoning with function tools."))
+    }
+    let reasons = (settings.get("forceReasoning") ?? .Null).as_bool() ?? rules.reasons
+    if options.top_k.is_some() { before.push(sdk_warning("unsupported", "topK", "")) }
+    if !(given.get("reasoningSummary") ?? .Null).is_null() {
+        before.push(sdk_warning("unsupported", "reasoningSummary",
+            "reasoningSummary is only supported by the Responses API, not the Chat Completions API"))
+    }
+
+    let body = std.json.object().finish()
+    for (name, field) in [("logitBias", "logit_bias"), ("user", "user"), ("parallelToolCalls", "parallel_tool_calls"),
+        ("textVerbosity", "verbosity"), ("maxCompletionTokens", "max_completion_tokens"), ("store", "store"), ("metadata", "metadata"),
+        ("prediction", "prediction"), ("serviceTier", "service_tier"), ("promptCacheKey", "prompt_cache_key"),
+        ("promptCacheOptions", "prompt_cache_options"), ("promptCacheRetention", "prompt_cache_retention"),
+        ("safetyIdentifier", "safety_identifier")] { mapped_field(mut body, settings, name, field) }
+    if options.provider_options is .OpenAI(store) && body.get_view("store").is_none() { body = with_field(body, "store", .Bool(store)) }
+    let logprobs = settings.get("logprobs") ?? .Null
+    if logprobs.as_bool() == .Some(true) || logprobs.as_f64().is_some() {
+        body = with_field(body, "logprobs", .Bool(true))
+        body = with_field(body, "top_logprobs", if logprobs.is_bool() { json_number(0.0) } else { logprobs })
+    }
+    if options.max_tokens > 0 { body = with_field(body, "max_tokens", json_number(options.max_tokens.to_f64())) }
+    for (value, field) in [(options.temperature, "temperature"), (options.top_p, "top_p"),
+        (options.frequency_penalty, "frequency_penalty"), (options.presence_penalty, "presence_penalty")] {
+        if value is .Some(number) { body = with_field(body, field, json_number(number)) }
+    }
+    if options.seed is .Some(seed) { body = with_field(body, "seed", json_number(seed.to_f64())) }
+    if !options.stop_sequences.is_empty() {
+        let stops: Vec<std.json.Value> = []
+        for text in options.stop_sequences { stops.push(.Str(text.clone())) }
+        body = with_field(body, "stop", .List(stops.items))
+    }
+    if effort is .Some(name) { body = with_field(body, "reasoning_effort", .Str(name.clone())) }
+    let format = openai_answer_format(options, settings, mut after)?
+    if !format.is_null() {
+        if json_text(format, "type") == "json_schema" {
+            format = with_field(with_field(.Null, "type", .Str("json_schema")), "json_schema", without_fields(format, ["type"]))
+        }
+        body = with_field(body, "response_format", format)
+    }
+
+    drop_cache_retention(mut body, rules, mut after)
+    if reasons {
+        if effort != .Some("none") || !rules.samples_at_none {
+            drop_sampling(mut body, mut after)
+            if body.get_view("logprobs").is_some() {
+                body = without_fields(body, ["logprobs"])
+                after.push(openai_message_warning("logprobs is not supported for reasoning models"))
+            }
+        }
+        for (field, feature) in [("frequency_penalty", "frequencyPenalty"), ("presence_penalty", "presencePenalty")] {
+            if body.get_view(field).is_none() { continue }
+            body = without_fields(body, [field.clone()])
+            after.push(sdk_warning("unsupported", feature, "$feature is not supported for reasoning models"))
+        }
+        for (field, name) in [("logit_bias", "logitBias"), ("top_logprobs", "topLogprobs")] {
+            if body.get_view(field).is_none() { continue }
+            body = without_fields(body, [field.clone()])
+            after.push(openai_message_warning("$name is not supported for reasoning models"))
+        }
+        if (try body.get("max_tokens")).ok() is .Some(limit) {
+            body = without_fields(body, ["max_tokens"])
+            if body.get_view("max_completion_tokens").is_none() { body = with_field(body, "max_completion_tokens", limit) }
+        }
+    } else if !rules.chat_temperature && body.get_view("temperature").is_some() {
+        body = without_fields(body, ["temperature"])
+        after.push(sdk_warning("unsupported", "temperature",
+            "temperature is not supported for the search preview models and has been removed."))
+    }
+    check_service_tier(mut body, rules, mut after)
+    OpenAICall { settings, body, before, after, system_mode: openai_system_mode(settings, reasons || rules.reasons) }
+}
+
+// Writes instructions with the role the model expects, or leaves them out.
+priv fn write_system_mode(mut w: std.json.Writer, options: Options, mode: str, mut state: ToolEncoding) {
+    if mode != "remove" { return write_system_turns(mut w, options, mode) }
+    let count = options.system_blocks.len() + (if options.system.is_empty() { 0 } else { 1 })
+    for _ in 0..count { state.warnings.push(openai_message_warning("system messages are removed for this model")) }
 }
 
 priv fn openai_responses_settings(mut _request: Request, _model: Model, options: Options, _streaming: bool) fails { Error } {

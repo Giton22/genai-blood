@@ -110,7 +110,7 @@ OpenAI Responses uses stored item references by default. With `options.provider_
 
 The UI sends reasoning events by default. Implement `fn send_reasoning() -> bool { false }` in your `UISink` to omit them while retaining the model history. A custom observer can receive the incremental V4 events via `on_reasoning`. An observer with `model_parts()` enabled receives them via `on_model_part`. The plain low-memory stream forwards the events without collecting the summaries.
 
-### Claude request settings
+### Provider request settings
 
 Set `Options.provider_settings` to the SDK's `providerOptions` object, and `Options.reasoning` to one of its reasoning levels. Settings for other providers in the object are ignored.
 
@@ -120,9 +120,9 @@ options.reasoning = .Some("high")
 options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"serviceTier":"standard_only"}}"#)?
 ```
 
-Blood applies the SDK's rules for the chosen Claude model. It checks option values before sending, picks the thinking mode, effort and token limit, and adds the beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
+OpenAI Chat reads the `openai` key. Blood applies the SDK's rules for the chosen model. It checks option values before sending, picks the thinking mode or effort and the token limit, and adds Claude's beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
 
-Set `includePings` to `true` to receive `ping` parts from streams through `Observer.on_model_part`. UI streams leave them out, as the SDK does.
+For Claude, set `includePings` to `true` to receive `ping` parts from streams through `Observer.on_model_part`. UI streams leave them out, as the SDK does.
 
 ### Anthropic streaming tools
 
