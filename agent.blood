@@ -1,0 +1,106 @@
+namespace genai
+
+pub struct AgentOptions {
+    pub max_steps: u64 = 20,
+    pub parallel: bool = false,
+    pub stop_on_tool: Option<str> = .None,
+    pub options: Options = Options {},
+}
+
+pub struct AgentRun {
+    pub history: Vec<Message>,
+    pub steps: Vec<Generation> = [],
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub stop: AgentStop = .Complete,
+}
+
+@derive(Copy, Eq)
+pub enum AgentStop { Complete, StepLimit, Tool }
+
+@derive(Copy)
+pub struct StepInfo {
+    pub step: u64,
+    pub finish: Finish,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub calls: u64,
+}
+
+/// Prepare each step and observe usage without logging prompts or credentials.
+pub service Middleware {
+    fn prepare(_step: u64, mut _history: Vec<Message>, mut _options: Options) fails { Error } {}
+    fn observe(_info: StepInfo) {}
+    fn cancelled() -> bool { false }
+    fn stop(_info: StepInfo) -> bool { false }
+}
+
+pub layer DefaultMiddleware: Middleware {}
+
+priv fn check_cancel() needs { Middleware } fails { Error } {
+    if Middleware.cancelled() { fail .Cancelled }
+}
+
+priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool) -> Vec<ToolResult>
+    needs { Tools, std.tasks.Tasks, Middleware } fails { Error }
+{
+    let results: Vec<ToolResult> = []
+    check_cancel()?
+    if parallel && calls.len() > 1 {
+        let outcomes: Vec<Result<ToolResult, Error>> = std.tasks.par_map(calls.view_of()) { call => try invoke(call) }
+        for outcome in move outcomes {
+            match move outcome {
+                .Ok(value) => results.push(move value),
+                .Err(err) => fail err,
+            }
+        }
+    } else {
+        for call in calls {
+            check_cancel()?
+            results.push(invoke(call)?)
+        }
+    }
+    results
+}
+
+pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
+    needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    if config.max_steps == 0 { fail .InvalidInput("max_steps") }
+    let session = ToolSession.new()
+    let run = AgentRun { history: history.clone() }
+    for i in 0..config.max_steps {
+        check_cancel()?
+        let options = config.options.clone()
+        Middleware.prepare(i, mut run.history, mut options)?
+        check_cancel()?
+        let step = chat(model, run.history, options)?
+        let info = StepInfo {
+            step: i, finish: step.finish, input_tokens: step.input_tokens,
+            output_tokens: step.output_tokens, calls: step.calls.len(),
+        }
+        run.input_tokens += step.input_tokens ?? 0
+        run.output_tokens += step.output_tokens ?? 0
+        Middleware.observe(info)
+        check_cancel()?
+        let calls = session.authorize(options.tools, step.calls)?
+        step.calls = calls.clone()
+        run.history.push(Message { role: .Assistant, text: step.text.clone(), calls: calls.clone() })
+        run.steps.push(move step)
+        if calls.is_empty() { return run }
+        let results = execute_batch(calls, config.parallel)?
+        run.history.push(Message { role: .User, results })
+        if Middleware.stop(info) {
+            run.stop = .Tool
+            return run
+        }
+        for call in calls {
+            if config.stop_on_tool == .Some(call.name.clone()) {
+                run.stop = .Tool
+                return run
+            }
+        }
+    }
+    run.stop = .StepLimit
+    run
+}

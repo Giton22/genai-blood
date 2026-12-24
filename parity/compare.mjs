@@ -1,3 +1,4 @@
+import { testAgent } from './agent.mjs';
 import { testUI } from './ui.mjs';
 import { testStream } from './stream.mjs';
 import assert from 'node:assert/strict';
@@ -76,3 +77,4 @@ for (const test of fixtures.cases) {
 
 await testStream(cwd, runner);
 await testUI(cwd, runner);
+await testAgent(cwd, runner);

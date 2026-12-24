@@ -1,0 +1,50 @@
+namespace genai
+
+priv layer TwoSteps: Transport {
+    fn post(req: Request) -> Response {
+        if req.body.contains("tool_call_id") {
+            assert req.body.contains("sunny")
+            return Response { status: 200, body: r#"{"choices":[{"message":{"content":"Nice day"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"# }
+        }
+        Response { status: 200, body: r#"{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}},{"id":"b","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"# }
+    }
+}
+
+priv layer InspectSteps: Middleware {
+    fn prepare(step: u64, mut messages: Vec<Message>, mut options: Options) {
+        if step == 1 { assert messages[messages.len() - 1].results[0].id == "a" }
+        options.max_tokens = 20
+    }
+    fn observe(info: StepInfo) {
+        if info.step == 0 { assert info.calls == 2 }
+    }
+}
+
+test "agent preserves tool order, tracks usage, honors step and tool limits" {
+    provide { TwoSteps, Lookup, InspectSteps, std.tasks.PoolTasks } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let cfg = AgentOptions { options: Options { tools: [lookup_tool()] }, parallel: true }
+        let run = run_agent(model, history(), cfg)?
+        assert run.steps.len() == 2
+        assert run.input_tokens == 7
+        assert run.output_tokens == 3
+        assert run.steps[1].text == "Nice day"
+        assert run.stop == .Complete
+        cfg.max_steps = 1
+        assert run_agent(model, history(), cfg)?.stop == .StepLimit
+        cfg.stop_on_tool = .Some("lookup")
+        assert run_agent(model, history(), cfg)?.stop == .Tool
+    }
+}
+
+priv layer Halt: Middleware {
+    fn cancelled() -> bool { true }
+}
+
+test "agent honors cancellation before requests" {
+    provide { TwoSteps, Lookup, Halt, std.tasks.PoolTasks } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let outcome = try run_agent(model, history(), AgentOptions {})
+        assert outcome.err() == .Some(Error.Cancelled)
+    }
+}
