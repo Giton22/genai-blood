@@ -2,6 +2,11 @@ namespace genai
 
 // SDK stream chunks retain extension fields, except for nested citations
 // and running tool acknowledgements which use closed object schemas.
+priv fn normalize_provider_metadata(value: std.json.Value, key: str) -> std.json.Value {
+    let .Some(meta) = value.get_view(key) else { return value.clone() }
+    with_field(value, key, ui_strip_proto(meta.to_owned()))
+}
+
 priv fn project_citations(value: std.json.Value) -> std.json.Value {
     let .Some(citations) = value.get_view("citations") else { return value.clone() }
     let items: Vec<std.json.Value> = []
@@ -12,7 +17,8 @@ priv fn project_citations(value: std.json.Value) -> std.json.Value {
             ["type","sourceType","id","url","title","providerMetadata"]
         } else { ["type","sourceType","id","mediaType","title","filename","providerMetadata"] }
         let item = project_fields(citation,["startIndex","endIndex","citedText"])
-        items.push(with_field(item,"source",project_fields(source,fields)))
+        let source_out = normalize_provider_metadata(project_fields(source,fields), "providerMetadata")
+        items.push(with_field(item,"source",source_out))
     }
     with_field(value,"citations",.List(items.items))
 }
@@ -22,20 +28,60 @@ priv fn project_running_results(value: std.json.Value) -> std.json.Value {
     let items: Vec<std.json.Value> = []
     for i in 0..results.len() {
         let result = results.at(i) ?? .Null
-        let item = project_fields(result,["type","toolName","toolCallId","providerOptions"])
+        let item = normalize_provider_metadata(project_fields(result,["type","toolName","toolCallId","providerOptions"]), "providerOptions")
         let output = result.get("output") ?? .Null
         items.push(with_field(item,"output",project_fields(output,["type","value"])))
     }
     with_field(value,"runningToolResults",.List(items.items))
 }
 
+priv fn normalize_chunk_field(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(field) {
+        return with_field(value, key, ui_strip_proto(field.to_owned()))
+    }
+    value.clone()
+}
+
+priv fn normalize_chunk_metadata(value: std.json.Value, kind: str) -> std.json.Value {
+    let out = value.clone()
+    match kind {
+        "text-start" | "text-delta" | "text-end" | "reasoning-start" | "reasoning-delta" |
+        "reasoning-end" | "custom" | "source-url" | "source-document" | "file" | "reasoning-file" |
+        "tool-approval-response" => normalize_chunk_field(out, "providerMetadata"),
+        "tool-input-start" | "tool-input-available" | "tool-input-error" |
+        "tool-output-available" | "tool-output-error" => {
+            let next = normalize_chunk_field(out, "providerMetadata")
+            normalize_chunk_field(next, "toolMetadata")
+        },
+        _ => out,
+    }
+}
+
+priv fn normalize_steering_parts(value: std.json.Value) -> std.json.Value {
+    let .Some(parts) = value.get_view("parts") else { return value.clone() }
+    if !parts.is_array() { return value.clone() }
+    let items: Vec<std.json.Value> = []
+    for i in 0..parts.len() {
+        let part = parts.at(i) ?? .Null
+        let next = normalize_chunk_field(part, "providerMetadata")
+        if json_text(part, "type") == "file" && next.get_view("providerReference") is .Some(reference) {
+            items.push(with_field(next, "providerReference", ui_normalize_string_record(reference.to_owned())))
+        } else {
+            items.push(next)
+        }
+    }
+    with_field(value, "parts", .List(items.items))
+}
+
 pub fn parse_ui_chunk(value: std.json.Value) -> std.json.Value fails { SDKError } {
     if !validate_ui_chunk(value) {
         fail SDKError.type_validation(value, .Exception { name: "Error", message: "Invalid UI message chunk" })
     }
-    match json_text(value,"type") {
-        "text-end" => project_citations(value),
+    let kind = json_text(value, "type")
+    match kind {
+        "text-end" => normalize_chunk_metadata(project_citations(value), kind),
         "finish-step" => project_running_results(value),
-        _ => value.clone(),
+        "steering-message" => normalize_steering_parts(value),
+        _ => normalize_chunk_metadata(value, kind),
     }
 }

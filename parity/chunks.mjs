@@ -38,8 +38,18 @@ export async function testChunks(compareAsync) {
   for(const runningToolResults of [[running],[{}],[running,null],[{...running,output:{type:'json',value:1}}]]) {
     cases.push({type:'finish-step',runningToolResults});
   }
+  cases.push(
+    JSON.parse('{"type":"tool-input-start","toolCallId":"c","toolName":"run","toolMetadata":{"__proto__":1,"a":2},"providerMetadata":{"__proto__":{"x":1},"a":{"b":1}}}'),
+    JSON.parse('{"type":"text-end","id":"a","providerMetadata":{"__proto__":{"x":1},"a":{"b":1}},"citations":[{"source":{"type":"source","sourceType":"url","id":"s","url":"u","providerMetadata":{"__proto__":{"a":1},"a":{"b":1}},"extra":2},"extra":3}]}'),
+    JSON.parse('{"type":"finish-step","runningToolResults":[{"type":"tool-result","toolCallId":"c","toolName":"run","output":{"type":"text","value":"v","extra":1},"providerOptions":{"__proto__":{"a":1},"a":{"b":1}},"extra":2}],"lateToolCallIds":["c"],"extra":3}'),
+    JSON.parse('{"type":"steering-message","id":"s","parts":[{"type":"file","url":"u","mediaType":"m","providerReference":{"__proto__":"x","a":"b"},"providerMetadata":{"__proto__":{"a":1},"a":{"b":1}},"extra":2},{"type":"text","text":"Hi","providerMetadata":{"__proto__":{"a":1},"a":{"b":1}},"extra":3}],"extra":4}'),
+    {type:'tool-output-available',toolCallId:'c',output:1,toolMetadata:{a:{b:1}},providerMetadata:{a:{b:1}}},
+  );
   for(const sdk of [ai,ui]) {
     const schema=sdk.uiMessageChunkSchema();
     await compareAsync('chunk-valid',cases,async chunk=>(await schema.validate(chunk)).success);
+    const parsed=[];
+    for(const chunk of cases) if((await schema.validate(chunk)).success) parsed.push(chunk);
+    await compareAsync('chunk-parse',parsed,async chunk=>(await schema.validate(chunk)).value);
   }
 }

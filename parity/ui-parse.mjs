@@ -51,6 +51,15 @@ export async function testMessages(compareAsync) {
   for(const inputSchemaInput of [null,payload,{name:'Hi'},{name:'Changed'}]) {
     normalized.push([true,message({...base,state:'approval-responded',approval:{...granted,inputSchemaInput}})]);
   }
+  for(const text of [
+    '[{"id":"m","role":"assistant","parts":[{"type":"text","text":"Hi","providerMetadata":{"__proto__":{"x":1},"a":{"b":1}}}],"extra":1}]',
+    '[{"id":"m","role":"assistant","metadata":{"name":"Hi"},"parts":[{"type":"text","text":"Hi","providerMetadata":{"__proto__":{"x":1},"a":{"b":1}}}]}]',
+    '[{"id":"m","role":"assistant","parts":[{"type":"file","url":"u","mediaType":"m","providerReference":{"__proto__":"x","a":"b"},"providerMetadata":{"__proto__":{"a":1},"a":{"b":1}}}]}]',
+    '[{"id":"m","role":"assistant","metadata":{"name":"Hi"},"parts":[{"type":"text","text":"Hi","citations":[{"source":{"type":"source","sourceType":"url","id":"s","url":"u","providerMetadata":{"__proto__":{"a":1},"a":{"b":1}},"extra":2},"extra":3}]}]}]',
+    '[{"id":"m","role":"assistant","parts":[{"type":"tool-run","toolCallId":"c","state":"output-available","input":{"name":"Hi"},"output":true,"toolMetadata":{"__proto__":1,"a":2},"callProviderMetadata":{"__proto__":{"x":1},"x":{"a":1}}}]}]',
+    '[{"id":"m","role":"assistant","metadata":{"name":"Hi"},"parts":[{"type":"tool-run","toolCallId":"c","state":"output-available","input":{"name":"Hi"},"output":true,"toolMetadata":{"__proto__":1,"a":2},"callProviderMetadata":{"__proto__":{"x":1},"x":{"a":1}}}]}]',
+  ]) normalized.push([false,JSON.parse(text)]);
+  normalized.push([true,JSON.parse('[{"id":"m","role":"assistant","metadata":{"name":"Hi"},"parts":[{"type":"text","text":"Hi","providerMetadata":{"__proto__":{"x":1},"a":{"b":1}}},{"type":"file","url":"u","mediaType":"m","providerReference":{"__proto__":"x","a":"b"}}]}]')]);
   const shape=z.object({name:z.string()});
   const options={metadataSchema:shape,dataSchemas:{test:shape},tools:{run:{inputSchema:shape,outputSchema:z.boolean()}}};
   for(const sdk of [ai,ui]) {
