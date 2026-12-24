@@ -1,0 +1,198 @@
+namespace genai
+
+// The final row is the root. All child indices refer to earlier rows.
+// The common path validates without building paths or diagnostics. On
+// failure, repeat with collection enabled to report each union branch.
+priv fn stream_schema(provider: Provider) -> std.json.Value fails { Error } {
+    let source = match provider {
+        .OpenAI => chat_stream_schema(),
+        .Responses => responses_stream_schema(),
+        .Compatible { .. } => compatible_stream_schema(),
+        .Anthropic => anthropic_stream_schema(),
+        .Gemini => gemini_stream_schema(),
+        .Custom { .. } => return .Null,
+    }
+    std.json.Value.parse(source) catch { _ => fail .InvalidResponse }
+}
+
+priv struct WireIssues {
+    collect: bool = false,
+    path: Vec<std.json.Value> = [],
+    items: Vec<std.json.Value> = [],
+}
+
+priv fn WireIssues.add(mut out: WireIssues, move issue: std.json.Value, message: str) {
+    issue = with_field(issue,"path",.List(out.path.clone().items))
+    out.items.push(with_field(issue,"message",.Str(message.clone())))
+}
+
+priv fn wire_kind(value: std.json.Value, missing: bool) -> str {
+    if missing { return "undefined" }
+    match value {
+        .Str(_) => "string", .Bool(_) => "boolean", .Number(_) => "number",
+        .Null => "null", .List(_) => "array", .Object { .. } => "object",
+    }
+}
+
+priv fn WireIssues.wrong(mut out: WireIssues, expected: str, actual: str, tagged: bool = false) -> bool {
+    if out.collect {
+        let issue = std.json.object()
+        if tagged { issue.push("code",.Str("invalid_type")) }
+        issue.push("expected",.Str(expected.clone()))
+        if !tagged { issue.push("code",.Str("invalid_type")) }
+        out.add(issue.finish(),"Invalid input: expected $expected, received $actual")
+    }
+    false
+}
+
+priv fn wire_contains(items: std.json.Value, value: std.json.Value) -> bool {
+    if items is .List(values) {
+        for i in 0..values.len() { if values[i] == value { return true } }
+    }
+    false
+}
+
+priv fn wire_field(nodes: std.json.Value, index: u64, value: std.json.Value, key: str, mut out: WireIssues) -> bool {
+    if out.collect { out.path.push(.Str(key.clone())) }
+    let valid = if value.get_view(key) is .Some(field) { check_wire(nodes,index,field,false,mut out) }
+        else { check_wire(nodes,index,.Null,true,mut out) }
+    if out.collect { assert (try out.path.pop()).is_ok() }
+    valid
+}
+
+priv fn check_wire(nodes: std.json.Value, index: u64, value: std.json.Value, missing: bool, mut out: WireIssues) -> bool {
+    let .Some(node) = nodes.at_view(index) else { return false }
+    let kind = (node.at(0) ?? .Null).as_str() ?? ""
+    let actual = wire_kind(value,missing)
+    if kind == "any" { return true }
+    let .Some(arg) = node.at_view(1) else { return actual == kind || out.wrong(kind,actual) }
+    if kind == "optional" || kind == "nullable" {
+        if (kind == "optional" && missing) || (kind == "nullable" && !missing && value.is_null()) { return true }
+        return check_wire(nodes,arg.as_u64() ?? 0,value,missing,mut out)
+    }
+    if kind == "values" {
+        if !missing && wire_contains(arg,value) { return true }
+        if out.collect {
+            let options: Vec<str> = []
+            for i in 0..arg.len() { options.push((arg.at(i) ?? .Null).encode()) }
+            let issue = with_field(.Null,"code",.Str("invalid_value"))
+            issue = with_field(issue,"values",arg)
+            let message = if options.len() == 1 { "Invalid input: expected ${options[0]}" }
+                else { "Invalid option: expected one of ${std.text.join(options,"|")}" }
+            out.add(move issue,message)
+        }
+        return false
+    }
+    if kind == "union" {
+        let branches: Vec<std.json.Value> = []
+        for i in 0..arg.len() {
+            let child = (arg.at(i) ?? .Null).as_u64() ?? 0
+            let branch = WireIssues { collect: out.collect }
+            if check_wire(nodes,child,value,missing,mut branch) { return true }
+            if out.collect { branches.push(.List(branch.items.items)) }
+        }
+        if out.collect {
+            let issue = with_field(.Null,"code",.Str("invalid_union"))
+            out.add(with_field(issue,"errors",.List(branches.items)),"Invalid input")
+        }
+        return false
+    }
+    if kind == "both" {
+        let left = check_wire(nodes,(arg.at(0) ?? .Null).as_u64() ?? 0,value,missing,mut out)
+        let right = check_wire(nodes,(arg.at(1) ?? .Null).as_u64() ?? 0,value,missing,mut out)
+        return left && right
+    }
+    if kind == "array" {
+        let .List(items) = value else { return out.wrong("array",actual) }
+        let valid = true
+        for i in 0..items.len() {
+            if out.collect { out.path.push(.Number(std.json.Number { text: "$i" })) }
+            if !check_wire(nodes,arg.as_u64() ?? 0,items[i],false,mut out) {
+                if !out.collect { return false }
+                valid = false
+            }
+            if out.collect { assert (try out.path.pop()).is_ok() }
+        }
+        return valid
+    }
+    if !value.is_object() { return out.wrong("object",actual,kind == "tag") }
+    if kind == "tag" {
+        if (arg.get(json_text(value,"type")) ?? .Null).as_u64() is .Some(child) {
+            return check_wire(nodes,child,value,false,mut out)
+        }
+        if out.collect {
+            let issue = std.json.object()
+            issue.push("code",.Str("invalid_union"))
+            let empty: Vec<std.json.Value> = []
+            issue.push("errors",.List(empty.items))
+            issue.push("note",.Str("No matching discriminator"))
+            issue.push("discriminator",.Str("type"))
+            out.path.push(.Str("type"))
+            out.add(issue.finish(),"Invalid input")
+            assert (try out.path.pop()).is_ok()
+        }
+        return false
+    }
+    if kind == "fallback" {
+        let name = value.get("type") ?? .Null
+        if !name.is_str() {
+            if out.collect {
+                out.path.push(.Str("type"))
+                let _ = out.wrong("string",wire_kind(name,value.get_view("type").is_none()))
+                assert (try out.path.pop()).is_ok()
+            }
+            return false
+        }
+        if !wire_contains(arg,name) { return true }
+        if name == .Str("response.output_item.added") || name == .Str("response.output_item.done") {
+            let item = (value.get("item") ?? .Null).get("type") ?? .Null
+            if item.is_str() && !wire_contains(node.at(2) ?? .Null,item) { return true }
+        }
+        if out.collect { out.add(with_field(.Null,"code",.Str("custom")),"Known response chunk failed schema validation") }
+        return false
+    }
+    let valid = true
+    if kind == "record" {
+        if value is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                if !wire_field(nodes,arg.as_u64() ?? 0,value,keys[i],mut out) {
+                    if !out.collect { return false }
+                    valid = false
+                }
+            }
+        }
+    } else if arg is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !wire_field(nodes,values[i].as_u64() ?? 0,value,keys[i],mut out) {
+                if !out.collect { return false }
+                valid = false
+            }
+        }
+    }
+    valid
+}
+
+priv fn invalid_wire(nodes: std.json.Value, value: std.json.Value) -> Option<SDKError> {
+    let out = WireIssues {}
+    if nodes.is_null() || check_wire(nodes,nodes.len()-1,value,false,mut out) { return .None }
+    out.collect = true
+    let _ = check_wire(nodes,nodes.len()-1,value,false,mut out)
+    let issues = std.json.Value.List(out.items.items).encode()
+    let message = std.json.format_pretty(issues) ?? issues.clone()
+    let fields = with_field(.Null,"name",.Str("ZodError"))
+    fields = with_field(fields,"message",.Str(message.clone()))
+    .Some(SDKError.type_validation(value,.Custom { name:"ZodError",message,fields }))
+}
+
+priv fn wire_error(stream: Stream, value: std.json.Value, issue: SDKError) -> SDKError {
+    if stream.format != .Responses || !(value.get("choices") ?? .Null).is_array() ||
+        (value.get("type") ?? .Null).is_str() { return issue.clone() }
+    let fields = std.json.object()
+    fields.push("url",.Str(stream.response_url.clone()))
+    fields.push("requestBodyValues",without_fields(std.json.Value.parse(stream.response_body) ?? .Null,["stream"]))
+    fields.push("responseHeaders",stream.result.response_headers)
+    fields.push("responseBody",.Str(value.encode()))
+    fields.push("data",value)
+    fields.push("isRetryable",.Bool(false))
+    SDKError.api_call("Received a Chat Completions stream while using the OpenAI Responses API. The default OpenAI provider model uses the Responses API. If your custom baseURL targets a Chat Completions-compatible endpoint, use openai.chat('model-id') or createOpenAI(...).chat('model-id') instead. You can also use @ai-sdk/openai-compatible for OpenAI-compatible providers.",fields.finish(),.Sdk(issue.clone()))
+}

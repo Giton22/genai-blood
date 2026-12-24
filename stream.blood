@@ -77,6 +77,10 @@ priv fn wire(provider: Provider) -> Wire fails { Error } {
 
 pub struct Stream {
     priv format: Wire,
+    priv event_schema: std.json.Value = .Null,
+    priv invalid_frame: bool = false,
+    priv response_url: str = "",
+    priv response_body: str = "",
     priv parts: bool = false,
     priv timing: ModelTiming = ModelTiming {},
     priv agent_start: Option<std.json.Value> = .None,
@@ -196,6 +200,13 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let stream = new_stream(format)
         stream.retain_text = collect
         stream.sdk = request.capture_headers
+        if stream.sdk {
+            stream.event_schema = stream_schema(model.provider)?
+            if model.provider is .Responses {
+                stream.response_url = request.url.clone()
+                stream.response_body = request.body.clone()
+            }
+        }
         stream.summary.stored = options.provider_options is .OpenAI(true)
         stream.parts = parts
         stream.raw_chunks = parts && options.include.raw_chunks
@@ -253,7 +264,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         }
         if failure is .Some(issue) {
             let terminal = issue.clone()
-            if terminal.kind == .Some(.StreamProvider) || terminal.kind == .Some(.JsonParse) || missing_finish {
+            if terminal.kind == .Some(.StreamProvider) || stream.invalid_frame || missing_finish {
                 stream.begin_step()?
             }
             if stream.sdk {
@@ -442,6 +453,23 @@ pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { E
     }
 }
 
+priv fn Stream.invalid_event(mut stream: Stream, move issue: SDKError) needs { Observer } fails { Error } {
+    if stream.sdk && stream.format == .Anthropic && !stream.emitted && !stream.message_started {
+        stream.result.stream_error = .Some(SDKError { name: "Error", message: "Expected a normalized Anthropic stream error" })
+        fail .StreamFailed
+    }
+    stream.invalid_frame = true
+    if stream.replayable {
+        stream.result.stream_error = .Some(move issue)
+        fail .StreamFailed
+    }
+    stream.begin_step()?
+    report_stream_error(mut stream,issue)?
+    stream.result.stream_error = .Some(issue)
+    stream.result.finish = .Error
+    stream.emitted = true
+}
+
 priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fails { Error } {
     if Observer.cancelled() { fail .Cancelled }
     if stream.output_progress.started_at is .Some(before) && stream.result.ms_to_first_chunk.is_none() {
@@ -453,9 +481,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         stream.done = true
         return
     }
+    let parsed: Result<std.json.Value,SDKError> = if stream.sdk || stream.raw_chunks { try parse_json(data) } else { .Ok(std.json.Value.Null) }
     if stream.raw_chunks {
         let part = with_field(.Null,"type",.Str("raw"))
-        if (try parse_json(data)) is .Ok(value) { part = with_field(part,"rawValue",value) }
+        if parsed is .Ok(value) { part = with_field(part,"rawValue",value) }
         // A provider can reject an attempt before returning a stream.
         // Discard its metadata and error frames along with that attempt.
         if stream.check_early_error && !stream.emitted && !stream.message_started {
@@ -465,6 +494,16 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             if stream.replayable && (!stream.pending.is_empty() || pending_google_input(stream.google)) {
                 stream.deferred.push(.Raw(move part))
             } else { stream.emit_part(move part)? }
+        }
+    }
+    if stream.sdk {
+        match parsed {
+            .Err(issue) => return stream.invalid_event(issue.clone())?,
+            .Ok(value) => {
+                if invalid_wire(stream.event_schema,value) is .Some(issue) {
+                    return stream.invalid_event(wire_error(stream,value,issue))?
+                }
+            },
         }
     }
     let first_source = stream.result.sources.len()
@@ -487,20 +526,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
                 issue.details = .Null
                 issue.message = if issue.kind == .Some(.JsonParse) { "Malformed JSON in stream." } else { "Unexpected stream response." }
             }
-            if stream.sdk && stream.format == .Anthropic && !stream.emitted && !stream.message_started {
-                stream.result.stream_error = .Some(SDKError { name: "Error", message: "Expected a normalized Anthropic stream error" })
-                fail .StreamFailed
-            }
-            if stream.replayable {
-                stream.result.stream_error = .Some(move issue)
-                fail .StreamFailed
-            }
-            stream.begin_step()?
-            report_stream_error(mut stream,issue)?
-            stream.result.stream_error = .Some(issue)
-            stream.result.finish = .Error
-            stream.emitted = true
-            return
+            return stream.invalid_event(move issue)?
         },
         _ => ?,
     }
@@ -645,11 +671,10 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
     }
 }
 
-// A new provider block after a malformed event starts a new part. Preserve
-// the previous block without inventing a text-end or reusing its public ID.
-priv fn restart_text_after_error(mut stream: Stream) {
-    if stream.agent_start.is_some() && stream.text_open && stream.result.stream_error.is_some() &&
-        stream.pipeline.stages.is_empty() {
+// An explicit start opens a new provider block even if the previous end
+// never arrived. Keep its text without synthesizing an extra end event.
+priv fn restart_provider_text(mut stream: Stream) {
+    if stream.agent_start.is_some() && stream.text_open && stream.pipeline.stages.is_empty() {
         stream.remember_text()
         stream.text_open = false
     }

@@ -486,3 +486,48 @@ export async function testMalformedEvents(compare){
   }
   await compare('agent-parts',cases,capture,project);
 }
+
+export async function testEventShapes(compare){
+  for(const [provider,id] of Object.entries(ids)){
+    const cases=[];
+    const partial=provider==='responses'?responses(['seen']).slice(0,2):
+      provider==='anthropic'?claude(['seen']).slice(0,3):
+      provider==='gemini'?[{candidates:[{index:0,content:{role:'model',parts:[{text:'seen'}]}}]}]:
+        [{choices:[{index:0,delta:{content:'seen'}}]}];
+    const ok=stream(provider,['ok']);
+    const frames=[null,[],42,'wrong',false,{}, {error:{}},{error:'broken'},
+      {type:'response.in_progress'},{type:'response.unknown'},
+      {choices:[{index:0,delta:{content:'hello'}}]},
+      ...({
+        chat:[{choices:null},{choices:[{}]},{choices:[{index:0,delta:{role:'tool'}}]},
+          {choices:[{index:0,delta:{content:22,tool_calls:[{function:{name:33}}]}}]},
+          {error:{message:3,code:false}},{choices:[],usage:{total_tokens:false}}],
+        compatible:[{choices:2},{choices:[{delta:[]}]},{choices:[{index:0,delta:{content:false}}]},
+          {choices:[{index:0,delta:{tool_calls:[{function:null}]}}]}],
+        responses:[{choices:[],type:12},{type:'response.created',response:{id:null,created_at:'s'}},
+          {type:'response.output_text.delta',delta:3},{type:'response.completed',response:{usage:{input_tokens:false}}},
+          {type:'response.output_item.added',output_index:0,item:{type:'message'}},
+          {type:'response.output_item.done',output_index:0,item:{type:'function_call',name:'lookup'}},
+          {type:'response.output_item.added',output_index:0,item:{type:'future_tool'}},
+          {type:'error',sequence_number:0,error:{message:false}}],
+        gemini:[{candidates:1},{candidates:[{content:{parts:[{text:3}]}}]},
+          {candidates:[{finishReason:false}]},{error:{code:'broken',message:5}}],
+        anthropic:[{type:'content_block_start',index:0,content_block:{}},
+          {type:'content_block_delta',index:'0',delta:{type:'text_delta',text:4}},
+          {type:'message_delta',delta:{}},{type:'error',error:{message:'failure'}}],
+      })[provider]];
+    for(const frame of frames){
+      for(const prefix of [[],partial]){
+        const row=events([...prefix,frame]);
+        for(const rawChunks of [false,true]){
+          const add=(attempts,retry=false)=>cases.push({provider,id,include:{rawChunks},retry,first:{attempts},second:{attempts:[]}});
+          add([row]);
+          add([row,ok],true);
+          add([row,row],true);
+          add([{...row,body:row.body+ok.body}]);
+        }
+      }
+    }
+    for(let i=0;i<cases.length;i+=96)await compare('agent-parts',cases.slice(i,i+96),capture,project);
+  }
+}
