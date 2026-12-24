@@ -143,7 +143,7 @@ async function testBinary(cwd,runner) {
 }
 
 async function testCheckedRetries(cwd,runner) {
-  for (const mode of ['success','denied','exhausted']) {
+  for (const streaming of [false,true]) for (const mode of ['success','denied','exhausted']) {
     const attempts = [];
     const server = createServer(async (req,res)=>{
       const body = [];
@@ -153,16 +153,20 @@ async function testCheckedRetries(cwd,runner) {
       res.setHeader('X-Sequence',String(attempts.length));
       res.setHeader('X-Joined',['a','b']);
       if (mode === 'denied') res.writeHead(401,'Rejected').end('plain failure');
-      else if (mode === 'exhausted' || attempts.length < 3) {
+      else if (streaming && mode==='success' && attempts.length===2) {
+        res.writeHead(200,{...headers,'Retry-After-Ms':'1','Retry-After':'50'})
+          .end('data: {"error":{"message":"Busy","code":503}}\n\n');
+      } else if (mode === 'exhausted' || attempts.length < 3) {
         res.writeHead(429,'Busy',{'Retry-After-Ms':'1','Retry-After':'50'})
           .end(JSON.stringify({error:{message:'wait'}}));
-      } else res.end(JSON.stringify({choices:[{message:{content:'ok'},finish_reason:'stop'}]}));
+      } else if (streaming) res.writeHead(200,headers).end(frame('ok','stop')+'data: [DONE]\n\n');
+      else res.end(JSON.stringify({choices:[{message:{content:'ok'},finish_reason:'stop'}]}));
     });
     server.listen(0,'127.0.0.1');
     await once(server,'listening');
     try {
       const base = 'http://127.0.0.1:'+server.address().port+'/v1';
-      const child = spawn(runner,[base,'checked-'+mode],{cwd,timeout:5000,windowsHide:true,
+      const child = spawn(runner,[base,(streaming?'sdk-stream-':'checked-')+mode],{cwd,timeout:5000,windowsHide:true,
         env:{...process.env,NO_PROXY:'127.0.0.1',no_proxy:'127.0.0.1'}});
       let stdout='',stderr='';
       child.stdout.setEncoding('utf8').on('data',data=>{stdout+=data});
@@ -171,7 +175,7 @@ async function testCheckedRetries(cwd,runner) {
       assert.equal(code,0,mode+' '+stderr);
       const result = JSON.parse(stdout);
       assert.equal(attempts.length,mode==='denied'?1:3);
-      for (const body of attempts) assert.deepEqual(body,{model:modelId,messages:[{role:'user',content:prompt}]});
+      for (const body of attempts) assert.deepEqual(body,{model:modelId,messages:[{role:'user',content:prompt}],...(streaming?{stream:true}:{})});
       assert.ok(!stdout.includes('synthetic'));
       if (mode==='success') assert.equal(result[0],'ok');
       else if (mode==='denied') {
@@ -186,7 +190,7 @@ async function testCheckedRetries(cwd,runner) {
       assert.equal(fields['x-joined'],'a, b');
       assert.equal(fields['x-sequence'],String(attempts.length));
       assert.ok(!('x-provisional' in fields));
-      console.log('Checked curl',mode,'passed, attempts',attempts.length);
+      console.log(streaming?'SDK stream curl':'Checked curl',mode,'passed, attempts',attempts.length);
     } finally { server.closeAllConnections();server.close(); }
   }
 }

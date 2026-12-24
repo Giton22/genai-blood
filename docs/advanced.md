@@ -18,6 +18,12 @@ The original `generate_text` and `Options {}` retain their 1024-token limit and 
 
 The first retry waits two seconds and the next waits four unless a usable retry header overrides the delay. `Retry-After-Ms` takes precedence over `Retry-After`. The latter accepts seconds or an HTTP date. Inspect `SDKError.fields()` for the serialized error or `SDKError.json()` for detailed attempt messages. The error can include prompts, tool data, response headers, URLs and response bodies. Review or redact it before logging.
 
+## Streaming with SDK retry defaults
+
+Pass `Options.sdk()` to `stream_text` or `stream_text_low_memory` to share one retry limit across HTTP failures and retryable provider errors before output. With the default limit, an HTTP 429 followed by a retryable Gemini error leaves one final attempt. Once the stream starts delivering text or tool input, automatic retries stop. Inspect `Generation.stream_error` before using the result. The observer receives terminal provider errors via `on_stream_error`. Cancellation and local failures can still raise `genai.Error`.
+
+`StreamCurl` reads response headers and rejected response bodies. A custom `StreamTransport` can call `stream.begin(response)?` before `stream.feed(bytes)?`. Supply the body on non-2xx responses, and implement the same clock and pause methods as for buffered requests. The synchronous observer reports retries via `Event.Retry`. Explicit replay after output via the SDK's `streamRetries` or `onError` retry decision is still unsupported.
+
 ## UI streams
 
 For a chat POST, decode the body with `genai.ui_messages(body)?`. It accepts a nonempty array under `messages`, requires IDs and joins text parts in each user or assistant message. It skips reasoning, step markers and custom data, rejects unsupported parts including tool history, and rejects system messages. Supply system instructions on the server. Keep authoritative tool history in the application.

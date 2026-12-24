@@ -14,6 +14,9 @@ pub layer StreamCurl: StreamTransport needs { std.sys.Process, std.sys.Clock, Ob
         }
     }
 
+    fn wall_ms() -> i64 { std.sys.Clock.wall().ns / 1000000 }
+    fn offset_seconds() -> i64 { std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0 }
+
     fn pause(ms: u64) {
         let remaining = ms
         while remaining > 0 && !Observer.cancelled() {
@@ -101,7 +104,8 @@ priv fn Headers.consume(mut headers: Headers, chunk: [u8]) -> u64 fails { Error 
 priv fn pump(mut child: std.sys.PipeChild, t: Timeouts, mut stream: Stream)
     needs { std.sys.Process, std.sys.Clock, Observer } fails { Error, std.sys.IoError }
 {
-    let headers = Headers.new(false)
+    let headers = Headers.new(stream.sdk)
+    let rejected = std.bytes.Bytes.new()
     let bytes = std.bytes.Bytes.new()
     let started = std.sys.Clock.now()
     let last = started
@@ -116,13 +120,25 @@ priv fn pump(mut child: std.sys.PipeChild, t: Timeouts, mut stream: Stream)
             std.sys.IoError { kind, .. } if kind == .TimedOut => continue,
             _ => ?,
         }
-        if count == 0 { return }
+        if count == 0 {
+            if headers.complete && stream.sdk && (headers.status < 200 || headers.status >= 300) {
+                stream.begin(Response { status: headers.status, status_text: headers.reason.clone(),
+                    headers: headers.json(), body: rejected.to_str() ?? "" })?
+            }
+            return
+        }
         let chunk = bytes.view_of()
         let offset = headers.consume(chunk)?
-        if headers.complete { check_status(headers.status)? }
+        if headers.complete && offset > 0 {
+            if !stream.sdk { check_status(headers.status)? }
+            else if headers.status >= 200 && headers.status < 300 { stream.result.response_headers = headers.json() }
+        }
         if offset < count {
             last = std.sys.Clock.now()
-            stream.feed(chunk[offset..count])?
+            if headers.status < 200 || headers.status >= 300 {
+                if count - offset > 16777216 - rejected.len() { fail .InvalidResponse }
+                rejected.push_bytes(chunk[offset..count])
+            } else { stream.feed(chunk[offset..count])? }
         }
     }
 }

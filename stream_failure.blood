@@ -1,0 +1,150 @@
+namespace genai
+
+/// Supply the HTTP response before feeding SSE bytes. For a rejected
+/// request, include the error body and propagate the returned HTTP error.
+pub fn Stream.begin(mut stream: Stream, response: Response) fails { Error } {
+    stream.result.response_headers = response.headers.clone()
+    if response.status < 200 || response.status >= 300 {
+        stream.rejected = .Some(response.clone())
+        fail .Http(response.status)
+    }
+}
+
+// HTTP errors belong to one model call. An in-band error starts a new
+// model call with a fresh error history but the same step retry budget.
+priv fn stream_retry(mut retry: RetryState, mut issue: SDKError, stream: Stream)
+    -> Option<u64> needs { StreamTransport }
+{
+    if stream.emitted || stream.continued { return .None }
+    let now = StreamTransport.wall_ms()
+    let zone = StreamTransport.offset_seconds()
+    let delay: f64 = 0.0
+    if issue.kind == .Some(.StreamProvider) {
+        if retry.errors.len() >= retry.max_retries || !json_flag(issue.details, "isRetryable") { return .None }
+        delay = retry_delay_at(stream.result.response_headers, retry.delay_ms, now, zone)
+        retry.delay_ms = std.num.min(retry.delay_ms, 4611686018427387903) * 2
+        retry.max_retries -= retry.errors.len() + 1
+        retry.errors.clear()
+    } else {
+        delay = retry.failed_at(issue, now, zone) catch {
+            SDKError { name, kind, message, details } => {
+                issue = SDKError { name, kind, message, details }
+                return .None
+            },
+        }
+    }
+    .Some(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+}
+
+priv fn stream_failure(provider: Provider, request: Request, stream: Stream, err: Error) -> Option<SDKError> {
+    match err {
+        .Http(status) => .Some(http_failure(provider, request, stream.rejected ?? Response { status, body: "" })),
+        .TransportFailed(_) => {
+            let fields = with_field(request_fields(request), "isRetryable", .Bool(retryable(err) && stream.received == 0))
+            .Some(SDKError.api_call("Cannot connect to API: transport failed", fields))
+        },
+        .StreamFailed => frame_failure(provider, request, stream),
+        _ => .None,
+    }
+}
+
+priv fn google_stream_status(kind: str) -> u64 {
+    match kind {
+        "CANCELLED" => 499, "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => 400,
+        "DEADLINE_EXCEEDED" => 504, "NOT_FOUND" => 404, "ALREADY_EXISTS" | "ABORTED" => 409,
+        "PERMISSION_DENIED" => 403, "UNAUTHENTICATED" => 401, "RESOURCE_EXHAUSTED" => 429,
+        "UNIMPLEMENTED" => 501, "UNKNOWN" | "INTERNAL" | "DATA_LOSS" => 500, "UNAVAILABLE" => 503,
+        _ => 0,
+    }
+}
+
+priv fn anthropic_stream_status(kind: str) -> u64 {
+    match kind {
+        "api_error" => 500, "overloaded_error" => 529, "rate_limit_error" => 429,
+        "request_too_large" => 413, "authentication_error" => 401, "permission_error" => 403,
+        "not_found_error" => 404, "billing_error" | "invalid_request_error" => 400,
+        _ => 0,
+    }
+}
+
+priv fn openai_stream_status(kind: str, code: str) -> u64 {
+    let key = std.text.ascii_lower_str("$code $kind")
+    if key.contains("insufficient_quota") || key.contains("rate_limit") { return 429 }
+    if key.contains("authentication") { return 401 }
+    if key.contains("permission") { return 403 }
+    if key.contains("not_found") { return 404 }
+    if key.contains("invalid") || key.contains("bad_request") || key.contains("context_length") { return 400 }
+    if key.contains("overload") { return 503 }
+    if key.contains("timeout") { return 504 }
+    500
+}
+
+priv fn frame_failure(provider: Provider, request: Request, stream: Stream) -> Option<SDKError> {
+    let frame = stream.error_frame
+    let error = frame.get("error") ?? frame.clone()
+    let failed = json_text(frame, "type") == "response.failed"
+    if failed { error = (frame.get("response") ?? .Null).get("error") ?? .Null }
+    if !string_fields(error, ["message"]) { return .None }
+    let message = json_text(error, "message")
+    let kind = if failed { "response.failed" } else { json_text(error, "type") }
+    let code = error.get("code") ?? .Null
+    let key = code.as_str() ?? code.encode()
+    let status: u64 = 0
+    if key.len() == 3 { status = std.num.parse_u64(key) ?? 0 }
+    if status < 400 || status > 599 { status = 0 }
+    let data = project_fields(error, ["message","type","param","code"])
+    let early = !stream.emitted
+    let retry = false
+    match provider {
+        .Anthropic => {
+            early = early && !stream.message_started
+            data = error.get("data") ?? project_fields(error, ["type","message","code","statusCode","isRetryable"])
+            let inferred = anthropic_stream_status(kind)
+            status = (error.get("statusCode") ?? .Null).as_u64() ?? inferred
+            retry = (error.get("isRetryable") ?? .Null).as_bool() ?? retryable(.Http(inferred))
+            if early && status == 0 { status = 500 }
+        },
+        .Gemini => {
+            early = false
+            kind = json_text(error, "status")
+            data = project_fields(error, ["code","message","status","details"])
+            if status == 0 { status = google_stream_status(kind) }
+            retry = retryable(.Http(status))
+        },
+        .Compatible { .. } => {
+            early = false
+            let inferred: u64 = match std.text.ascii_lower_str(trim_header(message)) {
+                "overloaded" | "overloaded error" | "model overloaded" | "service unavailable" => 503,
+                "internal server error" => 500,
+                _ => 0,
+            }
+            if status == 0 { status = inferred }
+            retry = inferred != 0 || retryable(.Http(status))
+        },
+        .OpenAI | .Responses => {
+            if status == 0 { status = openai_stream_status(kind, key) }
+            retry = retryable(.Http(status)) && key != "insufficient_quota" && kind != "insufficient_quota"
+            if provider is .Responses {
+                data = if failed { frame.clone() } else { project_fields(frame, ["type","sequence_number","code","message","param"]) }
+            }
+        },
+        .Custom { .. } => return .None,
+    }
+    let fields = std.json.object()
+    fields.push("isRetryable", .Bool(retry))
+    if status != 0 { fields.push("statusCode", .Number(std.json.Number { text: "$status" })) }
+    if early {
+        let body = std.json.Value.parse(request.body) ?? .Null
+        if provider is .Responses { body = without_fields(body, ["stream"]) }
+        fields.push("url", .Str(request.url.clone()))
+        fields.push("requestBodyValues", body)
+        fields.push("responseHeaders", stream.result.response_headers)
+        fields.push("responseBody", .Str(data.encode()))
+        if !(provider is .Anthropic) { fields.push("data", data) }
+        return .Some(SDKError.api_call(message, fields.finish()))
+    }
+    if !kind.is_empty() { fields.push("type", .Str(kind)) }
+    if !code.is_null() { fields.push("code", code) }
+    fields.push("data", data)
+    .Some(SDKError.stream_provider(message, fields.finish()))
+}
