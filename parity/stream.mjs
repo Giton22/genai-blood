@@ -14,6 +14,7 @@ const modelId = 'gpt-4.1-mini';
 const prompt = 'Hello';
 
 export async function testStream(cwd, runner) {
+  await testBinary(cwd, runner);
   let sdkRequest;
   const provider = createOpenAICompatible({name:'demo', apiKey:'synthetic',
     baseURL:'http://127.0.0.1/v1', fetch:async (url, init) => {
@@ -107,4 +108,25 @@ export async function testStream(cwd, runner) {
   await scenario('truncated', '🌍', 1, /InvalidResponse/);
   await scenario('idle', '🌍', 1, /Timeout/);
   await scenario('timeout', '', 2, /Timeout/);
+}
+
+async function testBinary(cwd,runner) {
+  let received;
+  const server = createServer(async (req,res)=>{
+    const chunks = [];
+    for await(const chunk of req) chunks.push(chunk);
+    received = [req.method,req.headers.authorization,req.headers['content-type'],...Buffer.concat(chunks)];
+    res.writeHead(201).end("ok");
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  try {
+    const child = spawn(runner,['binary','http://127.0.0.1:'+server.address().port],{cwd,timeout:8000,windowsHide:true});
+    let err='';
+    child.stderr.on('data',data=>{err+=data});
+    const [exit] = await once(child,'close');
+    assert.equal(exit,0,err);
+    assert.deepEqual(received,['POST','Bearer synthetic','application/octet-stream',0,255,1,13,10]);
+    console.log("Matched binary POST over curl");
+  } finally { server.close(); }
 }
