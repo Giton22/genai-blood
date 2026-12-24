@@ -36,6 +36,23 @@ let remaining_body = stream.resume(cursor)?
 
 Send the headers once, then write the two body segments in order. Use `true` for plain text. For SSE, the opening frames are automatic. A terminal `.Finish`, `.Error` or `.Abort` closes the stream. Emit `.ToolInput`, `.Approval` and `.ToolOutput` explicitly when managing tool state. Keep error messages safe to display.
 
+For a decoded SDK text stream part, call [to_ui_message_chunk](../ui_chunk.blood). For an entire stream, use [UIChunkStream](../ui_chunk_stream.blood). It suppresses duplicate invalid tool errors and emits metadata before step boundaries. Pass normalized URLs in steering attachments. When a tool transforms its arguments, set `input_schema_input` to the original input on the approval request and clear it afterward.
+
+```blood
+let options = genai.UIChunkOptions {
+    response_message_id: .Some("reply-1"),
+    redact_tool_errors: .Some(true),
+}
+let converter = genai.UIChunkStream.new(move options, .Null, true)?
+// Repeat for each SDK text stream part. Each call returns zero or more chunks.
+let chunks = converter.push(part, .Null)?
+let event = converter.finish(false)
+```
+
+Pass original messages instead of `.Null` to continue an assistant response. The final constructor argument enables snapshots. Call `snapshot()` after a finish-step to read a step event. On source failure call `fail_source(error)`, then close with `finish(false)`. Use `finish(true)` on consumer cancellation. A second close returns `.None`.
+
+Local tool error text reaches the UI by default. A custom `on_error` masks it unless you explicitly disable redaction. Provider execution errors always preserve their payloads. Keep sensitive data out of errors and treat the final event as server-side state because it can contain the original failure. If `history_warning` contains a tool call ID, later reasoning followed a redacted error. Use your saved model history when resuming that conversation.
+
 For live model output, implement `genai.UISink.write(bytes: str) fails { genai.Error }` on a layer such as `HttpBody`. Write through to the response and implement `cancelled()` for disconnects. Send the matching headers before streaming.
 
 ```blood

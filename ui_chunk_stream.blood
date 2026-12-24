@@ -1,0 +1,142 @@
+namespace genai
+
+/// Incrementally convert SDK text stream parts. Enable tracking to build
+/// step and final snapshots. Otherwise conversion retains no UI message history.
+pub struct UIChunkStream {
+    pub options: UIChunkOptions,
+    priv invalid: Set<str>,
+    priv current_mismatch: Option<str> = .None,
+    priv earlier_mismatch: Option<str> = .None,
+    /// First redacted call followed by reasoning in a later step.
+    pub history_warning: Option<str> = .None,
+    priv original: std.json.Value = .Null,
+    priv reader: UIReader,
+    priv track: bool,
+    priv status: str = "unknown",
+    priv error: std.json.Value = .Null,
+    priv aborted: bool = false,
+    priv closed: bool = false,
+    priv fatal: bool = false,
+}
+
+pub fn UIChunkStream.new(move options: UIChunkOptions, original_messages: std.json.Value, track: bool) -> UIChunkStream fails { Error } {
+    if !original_messages.is_null() && !original_messages.is_array() { fail .InvalidInput("originalMessages") }
+    let stream = UIChunkStream { options: move options, reader: UIReader.new(), track, invalid: Set.new() }
+    let last: std.json.Value = if original_messages.len() > 0 { original_messages.at(original_messages.len() - 1) ?? .Null } else { .Null }
+    let continuing = json_text(last, "role") == "assistant"
+    if continuing { stream.options.response_message_id = .Some(json_text(last, "id")) }
+    if track {
+        stream.original = original_messages.clone()
+        let reader = if continuing { UIReader.resume(last)? } else { UIReader.new() }
+        if stream.options.response_message_id is .Some(id) { reader.id = id.clone() }
+        stream.reader = move reader
+    }
+    stream
+}
+
+priv fn UIChunkStream.note_history(mut stream: UIChunkStream, part: std.json.Value, chunk: std.json.Value) {
+    let kind = json_text(part, "type")
+    if kind == "start-step" {
+        if stream.earlier_mismatch.is_none() { stream.earlier_mismatch = stream.current_mismatch.clone() }
+        stream.current_mismatch = .None
+    } else if kind == "reset-step" {
+        stream.current_mismatch = .None
+    } else if (json_text(chunk, "type") == "tool-output-error" || json_text(chunk, "type") == "tool-input-error") &&
+              !json_flag(part, "providerExecuted") && stream.current_mismatch.is_none() {
+        let plain = UIChunkOptions {}
+        if ui_error_text(part, plain) != json_text(chunk, "errorText") {
+            stream.current_mismatch = .Some(json_text(part, "toolCallId"))
+        }
+    } else if json_text(chunk, "type") == "reasoning-start" && stream.history_warning.is_none() {
+        stream.history_warning = stream.earlier_mismatch.clone()
+    }
+}
+
+/// Record a source failure before closing a tracked stream.
+pub fn UIChunkStream.fail_source(mut stream: UIChunkStream, error: std.json.Value) {
+    if stream.closed || stream.fatal { return }
+    stream.fatal = true
+    stream.status = "failed"
+    stream.error = error.clone()
+}
+
+/// Pass the metadata for this part. Filtered parts can still emit metadata.
+pub fn UIChunkStream.push(mut stream: UIChunkStream, part: std.json.Value, metadata: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    if stream.closed || stream.fatal { fail .ProtocolError }
+    let kind = json_text(part, "type")
+    let id = json_text(part, "toolCallId")
+    if kind == "tool-call" && json_flag(part, "invalid") { let _ = stream.invalid.insert(id.clone()) }
+    let duplicate = kind == "tool-error" && !json_flag(part, "providerExecuted") && stream.invalid.contains(id)
+    stream.options.message_metadata = metadata.clone()
+    let chunk = if duplicate {
+        let _ = stream.invalid.remove(id)
+        std.json.Value.Null
+    } else {
+        let converted = to_ui_message_chunk(part, stream.options) catch { err => {
+            let message = if err == .InvalidInput("stream part") { "Unknown chunk type: $kind" } else { "Invalid stream part: $kind" }
+            let issue = SDKError { name: "Error", message }
+            stream.fail_source(issue.json())
+            fail err
+        } }
+        converted ?? .Null
+    }
+    stream.note_history(part, chunk)
+    let chunks: Vec<std.json.Value> = []
+    if !chunk.is_null() && kind != "finish-step" { chunks.push(chunk.clone()) }
+    if !metadata.is_null() && kind != "start" && kind != "finish" {
+        let meta = with_field(.Null, "type", .Str("message-metadata"))
+        chunks.push(with_field(meta, "messageMetadata", metadata))
+    }
+    if kind == "finish-step" { chunks.push(move chunk) }
+    if kind == "abort" { stream.aborted = true }
+    if stream.status == "unknown" || stream.status == "failed" {
+        if kind == "finish" { stream.status = "completed" }
+        if kind == "abort" { stream.status = "aborted" }
+        if kind == "error" && stream.status == "unknown" {
+            stream.status = "failed"
+            stream.error = part.get("error") ?? .Null
+        }
+    }
+    if stream.track {
+        for item in chunks {
+            if json_text(item, "type") == "error" { continue }
+            let _ = stream.reader.push(item) catch { err => {
+                stream.fail_source(chunk_issue(item).json())
+                fail err
+            } }
+        }
+    }
+    chunks
+}
+
+/// Read immediately after a finish-step to get the corresponding step event.
+pub fn UIChunkStream.snapshot(stream: UIChunkStream) -> Option<std.json.Value> {
+    if !stream.track { return .None }
+    let message = stream.reader.snapshot()
+    let count = stream.original.len()
+    let last: std.json.Value = if count > 0 { stream.original.at(count - 1) ?? .Null } else { .Null }
+    let continuing = json_text(last, "role") == "assistant" && json_text(last, "id") == json_text(message, "id")
+    let history: Vec<std.json.Value> = []
+    let end = if continuing { count - 1 } else { count }
+    for i in 0..end { history.push(stream.original.at(i) ?? .Null) }
+    history.push(message.clone())
+    let obj = std.json.object()
+    obj.push("isContinuation", .Bool(continuing))
+    obj.push("responseMessage", message)
+    obj.push("messages", .List(history.items))
+    .Some(obj.finish())
+}
+
+/// Close once. The outcome records source errors independently of UI masking.
+pub fn UIChunkStream.finish(mut stream: UIChunkStream, cancelled: bool) -> Option<std.json.Value> {
+    if stream.closed { return .None }
+    stream.closed = true
+    let .Some(event) = stream.snapshot() else { return .None }
+    let outcome = with_field(.Null, "status", .Str(stream.status.clone()))
+    if stream.status == "failed" { outcome = with_field(outcome, "error", stream.error) }
+    let result = with_field(event, "outcome", outcome)
+    result = with_field(result, "isAborted", .Bool(stream.aborted))
+    if cancelled && stream.status == "unknown" { result = with_field(result, "isCancelled", .Bool(true)) }
+    if stream.reader.finish_reason is .Some(reason) { result = with_field(result, "finishReason", .Str(reason.clone())) }
+    .Some(result)
+}

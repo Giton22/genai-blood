@@ -53,3 +53,76 @@ export function testUIChunks(compare) {
   compare('ui-chunk', parts.flatMap(part => settings.map(s => [part,s])), ([part,s]) =>
     JSON.parse(JSON.stringify(ai.toUIMessageChunk(part, { ...s, onError:s.custom ? mask : undefined }) ?? null)));
 }
+
+export async function testUIStreams(compareAsync) {
+  const assistant = { role:'assistant', id:'earlier', parts:[{ type:'text', text:'original' }] };
+  const user = { role:'user', id:'user', parts:[{ type:'text', text:'go' }] };
+  const start = { type:'start' }, step = { type:'start-step' }, done = { type:'finish-step' };
+  const finish = { type:'finish', finishReason:'stop' };
+  const error = { type:'error', error:'one' };
+  const invalid = { ...call, invalid:true, error:'invalid' };
+  const failure = { ...call, type:'tool-error', error:'invalid' };
+  const text = [{ type:'text-start', id:'x' }, { type:'text-delta', id:'x', text:'ok' }, { type:'text-end', id:'x' }];
+  const reasoning = [{ type:'reasoning-start', id:'r' }, { type:'reasoning-end', id:'r' }];
+  const examples = [
+    [start,step,...text,done,finish],
+    [start,step,invalid,failure,done,step,...reasoning,done,finish],
+    [start,step,call,{ ...call,type:'tool-result', output:3 },done,step,...text,done,finish],
+    [start,step,call,failure,{ type:'reset-step' },done,step,...reasoning,done,finish],
+    [start,step,call,{ type:'tool-approval-request', toolCall:call, approvalId:'req' },done,finish],
+    [start,{ type:'ping' },{ type:'raw' },{ type:'source', sourceType:'url', id:'a', url:'https://example.com/' },finish],
+    [start,step,...text,{ type:'abort', reason:'stopped' }],
+    [start,error,{ ...error,error:'two' }], [start,error,finish], [start,step,...text], [],
+  ];
+  const cases = [];
+  for (const originalMessages of [undefined,[],[user],[user,assistant]]) {
+    for (const options of [{}, { metadata:true, custom:true, responseMessageId:'reply', sendSources:true },
+      { metadata:true, sendReasoning:false, sendStart:false, sendFinish:false, responseMessageId:'id' }]) {
+      for (const track of [false,true]) {
+        for (const parts of examples) cases.push([parts,{ ...options, originalMessages, track }]);
+      }
+      cases.push([[invalid,{ ...failure, providerExecuted:true },failure,failure],{ ...options,originalMessages }]);
+    }
+  }
+
+  for (const originalMessages of [undefined,[user],[user,assistant]]) {
+    cases.push([[start],{ cancel:true, track:true, originalMessages }]);
+    for (const part of [text[1],reasoning[1],failure,{ type:'unknown' }]) {
+      cases.push([[part],{ fail:true, track:true, originalMessages }]);
+    }
+  }
+
+  await compareAsync('ui-conversion',cases,async ([parts,s]) => {
+    const result = { chunks:[], steps:[], warning:false };
+    const previous = globalThis.AI_SDK_LOG_WARNINGS;
+    globalThis.AI_SDK_LOG_WARNINGS = ({warnings}) => {
+      if (warnings.some(w => w.message?.includes('error text sent to the UI'))) result.warning = true;
+    };
+    try {
+      const converted = ai.toUIMessageStream({
+        ...s,
+        stream: new ReadableStream({ start(c) { for (const part of parts) c.enqueue(part); if (!s.cancel) c.close(); } }),
+        messageMetadata:s.metadata ? ({part})=>({ part:part.type }) : undefined,
+        generateMessageId:s.responseMessageId ? ()=>s.responseMessageId : undefined,
+        onError:s.custom ? mask : undefined,
+        onStepEnd:s.track ? event=>{ result.steps.push(event); } : undefined,
+        onEnd:s.track ? event=>{ result.end = event; } : undefined,
+      });
+      const reader = converted.getReader();
+      try {
+        while (true) {
+          const { value,done } = await reader.read();
+          if (done) break;
+          result.chunks.push(value);
+          if (s.cancel) { await reader.cancel(); break; }
+        }
+        if (s.fail) throw new Error('SDK accepted invalid part');
+      } catch (e) {
+        if (!s.fail || result.end?.outcome.error !== e) throw e;
+        const { name,message,chunkType,chunkId } = e;
+        result.end.outcome.error = { name,message,chunkType,chunkId };
+      }
+      return result;
+    } finally { globalThis.AI_SDK_LOG_WARNINGS = previous; }
+  });
+}
