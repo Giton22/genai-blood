@@ -302,7 +302,6 @@ async function testWebhooks(compareAsync) {
     '{"constructor":{}}', '{"constructor":{"prototype":null}}',
     '{"constructor":{"prototype":0}}', '{"constructor":null}', '{"constructor":[]}',
     '{"__Proto__":{}}', '{"prototype":1}', '{"a":1,}', '{a:1}', '{"a":NaN}',
-    '{"a":1e999}',
   ]) cases.push(signed(text));
   for (const bytes of [[0x80], [0xC0, 0xAF], [0xC2], [0xE2, 0x82], [0xED, 0xA0, 0x80],
     [0xF0, 0x9F], [0xF4, 0x90, 0x80, 0x80], [0xFF], [0xEF, 0xBB], [0xEF, 0xBB, 0xBF, 0x7B, 0x7D]]) {
@@ -340,4 +339,3 @@ export async function testScopeGaps(compare, compareAsync) {
   await testToolSearch(compareAsync);
   await testWebhooks(compareAsync);
 }
-

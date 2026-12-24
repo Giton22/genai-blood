@@ -344,3 +344,11 @@
 - **Chat and Gemini sources** — 312 comparisons check buffered and streamed step sources, full agent events, UI source opt-in, repeated citations, image attribution, document filenames, tool inputs and raw chunks. Source IDs must remain unique and match across the emitted events and the final step records.
 
 - **Responses citations** — 500 comparisons check URL, file, container file and file path annotations in buffered and streamed steps, inline citation offsets, assistant annotation metadata, multiple messages, empty text, tools between messages, raw chunks and UI source opt-in. They include truncated streams, provider errors before and after the text part ends, and retries that discard held sources. [Native tests](../source_tests.blood) check that web and file search results replace citation sources. The search tool calls and results themselves are not yet emitted.
+
+- **Model message validation** — 188 more comparisons check truthy and falsy `providerExecuted` values, malformed IDs and names in earlier turns, and approvals that refer to provider-executed calls.
+
+- **Schemas, tool search, tool fingerprints and webhooks** — 352 comparisons check integer spellings such as `1.0` and `1e2`, safe integer limits, unusual keys, missing tool schemas, Unicode search queries, empty queries, signature headers, timestamps, body limits and invalid UTF-8. A webhook payload keeps an over-range number such as `1e999` as signed, where the SDK returns `Infinity`. Blood still rejects duplicate object keys in structured output, where the SDK keeps the last value. A webhook body limit of zero returns a verification error instead of `AI_InvalidArgumentError`.
+
+- **Embedding and reranking options** — 88 more comparisons check explicit null options and metadata, large dimensions, invalid parallel limits, raw `topN` values and invalid ranking indexes. Fractional `maxParallelCalls` values do not follow JavaScript’s fractional grouping.
+
+- **Smooth streaming boundaries** — 102 more comparisons check Unicode whitespace, emoji graphemes, metadata, errors and interleaved part IDs.
