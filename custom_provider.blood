@@ -1,0 +1,101 @@
+namespace genai
+
+/// A string model identifier is resolved against the configured default
+/// provider, independently of the fallback for unknown alias names.
+pub struct ModelIdAlias {
+    pub family: ModelFamily,
+    pub id: str,
+    pub model: str,
+}
+
+pub struct CustomProvider {
+    pub aliases: Vec<ModelAlias> = [],
+    pub identifiers: Vec<ModelIdAlias> = [],
+    pub fallback: Option<ProviderEntry> = .None,
+    pub default_provider: Option<ProviderEntry> = .None,
+}
+
+pub fn ModelFamily.from_method(method: str) -> Option<ModelFamily> {
+    match method {
+        "languageModel" => .Some(.Language),
+        "embeddingModel" | "textEmbeddingModel" => .Some(.Embedding),
+        "imageModel" => .Some(.Image),
+        "transcriptionModel" => .Some(.Transcription),
+        "speechModel" => .Some(.Speech),
+        "rerankingModel" => .Some(.Reranking),
+        "videoModel" => .Some(.Video),
+        "decisionModel" | "evaluationModel" => .Some(.Decision),
+        "extractionModel" => .Some(.Extraction),
+        "files" => .Some(.Files),
+        "skills" => .Some(.Skills),
+        _ => .None,
+    }
+}
+
+priv fn check_alias_version(alias: ModelAlias) fails { SDKError } {
+    let v = alias.version
+    if v == "v4" { return }
+    let valid = match alias.family {
+        .Language | .Image | .Embedding | .Transcription | .Speech => v == "v2" || v == "v3",
+        .Reranking | .Video => v == "v3",
+        .Decision | .Extraction => false,
+        .Files | .Skills => true,
+    }
+    if !valid { fail SDKError.unsupported_model_version(alias.endpoint, v) }
+}
+
+priv fn provider_endpoint(entry: ProviderEntry, family: ModelFamily, id: str) -> Option<Endpoint> {
+    let resource = family == .Files || family == .Skills
+    if resource && entry.version != "v4" { return .None }
+    if family == .Reranking && entry.version == "v2" { return .None }
+    for alias in entry.aliases {
+        if alias.family == family && alias.id == id { return .Some(alias.endpoint.clone()) }
+    }
+    if !entry.fallback.contains(family) { return .None }
+    .Some(Endpoint { provider: entry.provider.clone(), model: if resource { family.method() } else { id.clone() } })
+}
+
+priv fn default_endpoint(provider: CustomProvider, family: ModelFamily, id: str) -> Option<Endpoint> fails { SDKError } {
+    let .Some(entry) = provider.default_provider else { return .Some(Endpoint { provider: "gateway", model: id.clone() }) }
+    if provider_endpoint(entry, family, id) is .Some(endpoint) { return .Some(endpoint.clone()) }
+    if family == .Transcription || family == .Speech { return .None }
+    if family == .Decision || family == .Extraction {
+        let kind = if family == .Decision { "decision" } else { "extraction" }
+        let article = if family == .Decision { "a" } else { "an" }
+        let message = "The default provider does not support $kind models. Pass $article $kind model instance or configure AI_SDK_DEFAULT_PROVIDER with $article ${family.method()} method."
+        fail SDKError.no_such_model(id, family.method(), .Some(message))
+    }
+    if family == .Reranking {
+        fail SDKError { name: "Error", message: "The default provider does not support reranking models. Please use a RerankingModel object from a provider (e.g., gateway.rerankingModel(\"model-id\"))." }
+    }
+    if family == .Video {
+        fail SDKError { name: "Error", message: "The default provider does not support video models. Please use a Experimental_VideoModelV4 object from a provider (e.g., vertex.video(\"model-id\"))." }
+    }
+    fail SDKError.no_such_model(id, family.method())
+}
+
+priv fn custom_endpoint(provider: CustomProvider, family: ModelFamily, id: str) -> Option<Endpoint> fails { SDKError } {
+    for alias in provider.aliases {
+        if alias.family == family && alias.id == id {
+            check_alias_version(alias)?
+            return .Some(alias.endpoint.clone())
+        }
+    }
+    if family != .Files && family != .Skills {
+        for alias in provider.identifiers {
+            if alias.family == family && alias.id == id {
+                if default_endpoint(provider, family, alias.model)? is .Some(endpoint) { return .Some(endpoint.clone()) }
+                break
+            }
+        }
+    }
+    if provider.fallback is .Some(entry) { return provider_endpoint(entry, family, id) }
+    .None
+}
+
+/// Resolve directly, without a registry prefix. Resource aliases use the
+/// empty key. A custom provider owns its lookup errors even inside a registry.
+pub fn CustomProvider.resolve(provider: CustomProvider, family: ModelFamily, id: str) -> Endpoint fails { SDKError } {
+    if custom_endpoint(provider, family, id)? is .Some(endpoint) { return endpoint.clone() }
+    fail SDKError.no_such_model(id, family.method())
+}

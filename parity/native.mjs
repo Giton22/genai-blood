@@ -373,6 +373,7 @@ compare('pcm',samples.flatMap(values=>[[1,1],[2,1],[1,2],[44100,24000],[8000,441
 await (await import('./media.mjs')).testMedia(compareAsync);
 await (await import('./steering.mjs')).testSteering(compareAsync);
 (await import('./registry.mjs')).testRegistry(compare);
+(await import('./provider-resolve.mjs')).testProviders(compare);
 await (await import('./registry.mjs')).testWrappers(compareAsync);
 await (await import('./chat-http.mjs')).testHttp(compareAsync);
 await (await import('./chat-decoder.mjs')).testChatDecoder(compareAsync);

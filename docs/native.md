@@ -69,6 +69,22 @@ provide { std.sys.Host, genai.Curl, genai.Native("openai", key) } {
 
 The enclosing function handles `genai.SDKError` for registry resolution and `genai.Error` for requests. Configure explicit [aliases](../provider_registry.blood) to limit permitted models. [Model middleware](../model_middleware.blood) can apply defaults, intercept calls or transform results.
 
+To reproduce `customProvider`, use `registry.register_custom`. An explicit alias keeps the original endpoint and provider options. A string alias resolves through the custom provider's `default_provider`, which defaults to Gateway. The optional `fallback` handles unrecognized names. Both choices are local to the custom provider.
+
+```blood
+let models = genai.CustomProvider {
+    aliases: [genai.ModelAlias { family: .Language, id: "fast",
+        endpoint: genai.Endpoint { provider: "openai", model: "gpt-4.1-mini" } }],
+    identifiers: [genai.ModelIdAlias { family: .Language, id: "shared", model: "openai/gpt-4.1-mini" }],
+    fallback: .Some(genai.ProviderEntry { provider: "openai", fallback: [.Embedding] }),
+}
+let registry = genai.ProviderRegistry.new()
+registry.register_custom("team", move models)
+let endpoint = registry.resolve(.Language, "team:fast")?
+```
+
+For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. Version checks on aliases concern model selection. Backend calls use the Blood endpoint protocol.
+
 ### File and skill uploads
 
 ```blood
