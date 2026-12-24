@@ -1,0 +1,66 @@
+namespace genai
+
+/// Only attach request/response data that the recipient may see.
+pub fn SDKError.api_call(message: str, fields: std.json.Value) -> SDKError {
+    let details = fields.clone()
+    if details.get_view("isRetryable").is_none() {
+        let status = (fields.get("statusCode") ?? .Null).as_u64() ?? 0
+        let again = status == 408 || status == 409 || status == 429 || status >= 500
+        details = with_field(details, "isRetryable", .Bool(again))
+    }
+    SDKError { name: "AI_APICallError", message: message.clone(), details }
+}
+
+/// Keep one state per operation. The caller schedules the returned delay. A
+/// terminal failure retains every attempt unless retries were never entered.
+pub struct RetryState {
+    pub max_retries: u64 = 2,
+    priv delay_ms: u64 = 2000,
+    priv errors: Vec<std.json.Value> = [],
+}
+
+pub fn RetryState.new(max_retries: u64) -> RetryState { RetryState { max_retries } }
+
+pub fn retry_delay(headers: std.json.Value, fallback: u64) -> u64 {
+    let millis: Option<f64> = .None
+    let seconds: Option<f64> = .None
+    if headers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(value) = values[i].as_str() else { continue }
+            let parsed = (try std.num.parse_f64(value.trim())).ok()
+            match keys[i].lower() {
+                "retry-after-ms" => millis = parsed,
+                "retry-after" => seconds = parsed,
+                _ => {},
+            }
+        }
+    }
+    let delay = millis ?? ((seconds ?? -1.0) * 1000.0)
+    if delay >= 0.0 && (delay < 60000.0 || delay < fallback.to_f64()) { return delay.to_u64() }
+    fallback
+}
+
+pub fn RetryState.failed(mut state: RetryState, error: SDKError) -> u64 fails { SDKError } {
+    if state.max_retries == 0 || error.name == "AbortError" || error.name == "TimeoutError" || error.name == "ResponseAborted" {
+        fail error.clone()
+    }
+    let retry = json_flag(error.details, "isRetryable")
+    if !retry && state.errors.is_empty() { fail error.clone() }
+    state.errors.push(error.json())
+    let count = state.errors.len()
+    if retry && count <= state.max_retries {
+        let delay = retry_delay(error.details.get("responseHeaders") ?? .Null, state.delay_ms)
+        state.delay_ms = std.num.min(state.delay_ms, 4611686018427387903) * 2
+        return delay
+    }
+    let exhausted = count > state.max_retries
+    let cause = if error.message.is_empty() { error.name.clone() } else { "${error.name}: ${error.message}" }
+    let message = if exhausted { "Failed after $count attempts. Last error: $cause" }
+                  else { "Failed after $count attempts with non-retryable error: '$cause'" }
+    let reason = if exhausted { "maxRetriesExceeded" } else { "errorNotRetryable" }
+    let details = std.json.object()
+    details.push("reason", .Str(reason))
+    details.push("lastError", error.json())
+    details.push("errors", .List(state.errors.clone().items))
+    fail SDKError { name: "AI_RetryError", message, details: details.finish() }
+}
