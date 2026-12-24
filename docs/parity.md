@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 70 verified, 182 partial, 2 delegated and 5 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 70 verified, 184 partial, 0 delegated and 5 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -100,6 +100,7 @@ The 259 entries currently include 70 verified, 182 partial, 2 delegated and 5 un
 - **Signed tool approvals** compare v1 signatures, missing and changed inputs and unmatched calls against 36 pinned `generateText` cases. `ToolSession.run_signed` revalidates the signed arguments before applying the host policy and replay checks. Canonicalization has the same number and key ordering limits as tool fingerprints. Interoperability tests are not a security audit.
 - **Native schema builders** compare 58 cases each with `asSchema` and `zodSchema`, including Draft 7 JSON, nested arrays, optional fields, literals, nullable enums, stripped keys and `Output.object` failures. `Shape` represents a subset of Zod 4. Arbitrary JS schemas, refinements, recursive references, Zod issue trees and exact JSON parser messages remain open.
 - **Native OpenAI realtime** compares 47 incoming and 30 outgoing events including conversation and transcription setup, metadata, usage and function calls. A replay socket exercises connect, receive, history bounds and cleanup. The host supplies the socket. Browser devices, WebRTC, other providers and a complete browser session reducer remain open.
+- **Native uploads.** [Multipart uploads](../upload.blood) match seven [adapter fixtures](../bridge/tests/native.mjs) for OpenAI, Anthropic and xAI files and OpenAI and Anthropic skills. Includes ordered fields, bytes, optional expiration, version lookup, references and warnings. Buffered inputs only. [Loopback](../parity/stream.mjs) checks binary curl delivery. `Curl` requires the host environment service and curl 8.3+ for uploads. Other providers may still need the Node backend.
 
 ## Version matrix
 

@@ -72,7 +72,19 @@ const jobs = [job,{id:'batch_b',status:'expired',errors:{data:[{code:'expired'}]
   {id:'batch_c',status:'cancelled',request_counts:{total:1,completed:2,failed:0}},
   {id:'batch_d',status:'completed',output_file_id:'a',error_file_id:'b'},
   {id:'batch_e',status:'new_status'}];
+const file={filename:'demo.txt',mediaType:'text/plain',data:'AAH/'};
+const skill={displayTitle:'Title',files:[{path:'SKILL.md',data:'YQ=='},{path:'sample.bin',data:'AAH/'}]};
+const uploaded={id:'file-id',bytes:3,filename:'name.txt'};
+const skillInfo={id:'skill-id',source:'custom',name:'Test',description:'D',display_title:'Title',
+  created_at:'2026-01-02T00:00:00Z',updated_at:'2026-01-03T00:00:00Z'};
 const fixtures = [
+  ['openai','demo','file',file,uploaded,{}],
+  ['openai','demo','file',file,{id:'file-id'},{purpose:'batch',expiresAfter:7200}],
+  ['anthropic','demo','file',file,{id:'file-id',size_bytes:3,mime_type:'text/markdown'},{}],
+  ['xai','demo','file',file,uploaded,{teamId:'a',expiresAfter:3600}],
+  ['openai','demo','skill',skill,{id:'s',name:'Test',created_at:123,latest_version:'2',default_version:'1'},{}],
+  ['anthropic','demo','skill',skill,skillInfo,{}],
+  ['anthropic','demo','skill',skill,{...skillInfo,latest_version:'2',type:'version',skill_id:'skill-id'},{}],
   ['openai','demo','batch-list',{limit:5,cursor:'x & 🌍'},{object:'list',data:jobs,has_more:true,last_id:'batch_e'},{}],
   ['openai','demo','batch-list',{},{object:'list',data:[],has_more:false},{}],
   ['openai','demo','batch-status',openaiBatch,job,{}],
@@ -105,18 +117,30 @@ const fixtures = [
     {results:[{index:1,relevance_score:0.9}]},{maxTokensPerDoc:512,priority:1}],
 ];
 
-function trace(url,headers,body,method='POST') {
+async function trace(url,headers,body,method='POST') {
   const h = new Headers(headers);
+  let type=h.get('content-type');
+  if (body instanceof FormData || type?.startsWith('multipart/form-data')) {
+    const form=body instanceof FormData ? body :
+      await new Response(Buffer.from(body,'base64'),{headers:h}).formData();
+    type='multipart/form-data';
+    const parts=[];
+    for(const [key,value] of form) {
+      parts.push([key,typeof value==='string'?value:{filename:value.name,mediaType:value.type||'application/octet-stream',
+        data:Buffer.from(await value.arrayBuffer()).toString('base64')}]);
+    }
+    body=parts;
+  } else body=body?JSON.parse(body):null;
   return {url, method, auth:h.get('authorization'), google:h.get('x-goog-api-key'),
-    type:h.get('content-type'), anthropic:h.get('x-api-key'), version:h.get('anthropic-version'),
-    gateway:Object.fromEntries([...h].filter(([key])=>key.startsWith('ai-'))),body:body?JSON.parse(body):null};
+    type, beta:h.get('anthropic-beta'), anthropic:h.get('x-api-key'), version:h.get('anthropic-version'),
+    gateway:Object.fromEntries([...h].filter(([key])=>key.startsWith('ai-'))),body};
 }
 
 export async function compareNative(cwd,runner) {
   for (const [provider,model,operation,input,response,settings] of fixtures) {
     const requests = [];
     const api = factories[provider]({apiKey:'synthetic',fetch:async(url,init)=>{
-      requests.push(trace(url,init.headers,init.body,init.method));
+      requests.push(await trace(url,init.headers,init.body,init.method));
       if(operation==='batch-results') return new Response(response,{headers:{'content-type':'application/x-ndjson'}});
       if(operation==='video') return new Response('data: '+JSON.stringify(response)+'\n\n',
         {headers:{'content-type':'text/event-stream'}});
@@ -128,10 +152,10 @@ export async function compareNative(cwd,runner) {
       JSON.stringify(providerOptions),operation,JSON.stringify(input)],{cwd,encoding:'utf8',timeout:10000});
     const lines = actual.trim().split(/\r?\n/).map(line=>JSON.parse(line));
     const result = lines.pop();
-    const recorded = lines.map(({url,headers,body,method})=>trace(url,headers.map(header=>{
+    const recorded = await Promise.all(lines.map(({url,headers,body,method})=>trace(url,headers.map(header=>{
       const i = header.indexOf(':');
       return [header.slice(0,i),header.slice(i+1).trim()];
-    }),body,method));
+    }),body,method)));
     if(operation==='video-start'||operation==='video-status') {
       // The buffered transport does not retain response timestamps or headers.
       assert.equal(expected.response.modelId,model);

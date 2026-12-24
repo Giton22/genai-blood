@@ -1,0 +1,145 @@
+namespace genai
+
+priv struct Multipart {
+    boundary: str,
+    body: std.bytes.Bytes,
+}
+
+priv fn Multipart.field(mut form: Multipart, key: str, value: str) {
+    form.body.push_str("--${form.boundary}\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n")
+}
+
+priv fn Multipart.file(mut form: Multipart, key: str, path: str, mime: str, data: std.json.Value) fails { Error } {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("../") || path.ends_with("/..") || path == ".." {
+        fail .InvalidInput("path")
+    }
+    for ch in path.chars() { if ch < 32 || ch == 127 { fail .InvalidInput("path") } }
+    for ch in mime.chars() { if ch < 32 || ch > 126 { fail .InvalidInput("mediaType") } }
+    if !string_fields(data, ["data"]) { fail .InvalidInput("data") }
+    let bytes = decode_base64(json_text(data, "data"))?
+    let filename = path.replace("\"", "%22")
+    let kind = if mime.is_empty() { "application/octet-stream" } else { mime.lower() }
+    form.body.push_str("--${form.boundary}\r\nContent-Disposition: form-data; name=\"$key\"; filename=\"$filename\"\r\nContent-Type: $kind\r\n\r\n")
+    form.body.push_bytes(bytes.view_of())
+    form.body.push_str("\r\n")
+}
+
+priv fn prepare_file(mut form: Multipart, provider: str, input: std.json.Value, settings: std.json.Value) fails { Error } {
+    if !string_fields(input, ["mediaType"]) || !optional_string(input, "filename") { fail .InvalidInput("file") }
+    if provider == "xai" {
+        if settings.get_view("expiresAfter") is .Some(expiry) {
+            let .Some(ttl) = expiry.as_u64() else { fail .InvalidInput("expiresAfter") }
+            if ttl < 3600 || ttl > 2592000 { fail .InvalidInput("expiresAfter") }
+            form.field("expires_after", "$ttl")
+        }
+        if settings.get_view("teamId") is .Some(team) {
+            let .Some(id) = team.as_str() else { fail .InvalidInput("teamId") }
+            form.field("team_id", id)
+        }
+    }
+    form.file("file", setting_or(input, "filename", "blob"), json_text(input,"mediaType"), input)?
+    if provider == "openai" {
+        if !optional_string(settings, "purpose") { fail .InvalidInput("purpose") }
+        form.field("purpose", setting_or(settings, "purpose", "assistants"))
+        if settings.get_view("expiresAfter") is .Some(expiry) {
+            if expiry.as_f64().is_none() { fail .InvalidInput("expiresAfter") }
+            form.field("expires_after[anchor]", "created_at")
+            form.field("expires_after[seconds]", expiry.encode())
+        }
+    }
+}
+
+priv fn prepare_skill(mut form: Multipart, provider: str, input: std.json.Value) fails { Error } {
+    if !optional_string(input, "displayTitle") { fail .InvalidInput("displayTitle") }
+    if provider == "anthropic" && input.get_view("displayTitle").is_some() {
+        form.field("display_title", json_text(input,"displayTitle"))
+    }
+    let .Some(files) = input.get_view("files") else { fail .InvalidInput("files") }
+    if !files.is_array() || files.len() == 0 { fail .InvalidInput("files") }
+    for i in 0..files.len() {
+        let .Some(file) = files.at_view(i) else { fail .InvalidInput("files") }
+        form.file("files[]", json_text(file, "path"), "", file)?
+    }
+}
+
+priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, settings: std.json.Value) -> str needs { Transport } fails { Error } {
+    // Derive a boundary from every caller-controlled part, including optional fields.
+    let raw = std.bytes.of_str("${input.encode()}${settings.encode()}")
+    let digest = std.enc.base64_str(std.crypto.sha256(raw.view_of()), .UrlNoPad)
+    let form = Multipart { boundary: "----genai-$digest", body: std.bytes.Bytes.new() }
+    if op == "file" { prepare_file(mut form, provider, input, settings)? }
+    else { prepare_skill(mut form, provider, input)? }
+    form.body.push_str("--${form.boundary}--\r\n")
+    let base = match provider {
+        "openai" => "https://api.openai.com/v1",
+        "anthropic" => "https://api.anthropic.com/v1",
+        "xai" => "https://api.x.ai/v1",
+        _ => fail .Unsupported(op.clone()),
+    }
+    let url = "$base/${op}s"
+    let headers: Vec<str> = []
+    if provider == "anthropic" {
+        headers.push("x-api-key: $key")
+        headers.push("anthropic-version: 2023-06-01")
+        headers.push(if op == "file" { "anthropic-beta: files-api-2025-04-14" } else { "anthropic-beta: skills-2025-10-02" })
+    } else { headers.push("Authorization: Bearer $key") }
+    let post = headers.clone()
+    post.push("Content-Type: multipart/form-data; boundary=${form.boundary}")
+    let response = Transport.post_bytes(Request { url: url.clone(), headers: post, body: "" }, form.body.view_of())?
+    check_status(response.status)?
+    let reply = std.json.Value.parse(response.body) catch { _ => fail .InvalidResponse }
+    let id = json_text(reply, "id")
+    if id.is_empty() { fail .InvalidResponse }
+    let reference = std.json.object()
+    reference.push(provider, .Str(id.clone()))
+    let result = with_field(std.json.object().finish(), "providerReference", reference.finish())
+    if op == "file" {
+        copy_json_field(mut result, input, "filename")
+        copy_json_field(mut result, input, "mediaType")
+        mapped_field(mut result, reply, "filename", "filename")
+        if provider == "anthropic" {
+            mapped_field(mut result, reply, "mime_type", "mediaType")
+            mapped_field(mut result, reply, "size_bytes", "byteSize")
+        } else { mapped_field(mut result, reply, "bytes", "byteSize") }
+        return result.encode()
+    }
+    let metadata = std.json.object().finish()
+    mapped_field(mut metadata, reply, "created_at", "createdAt")
+    mapped_field(mut metadata, reply, "updated_at", "updatedAt")
+    mapped_field(mut result, reply, "latest_version", "latestVersion")
+    mapped_field(mut result, reply, "name", "name")
+    mapped_field(mut result, reply, "description", "description")
+    let warnings: Vec<std.json.Value> = []
+    if provider == "openai" {
+        let .Some(created) = reply.get_view("created_at") else { fail .InvalidResponse }
+        if created.as_f64().is_none() { fail .InvalidResponse }
+        mapped_field(mut metadata, reply, "default_version", "defaultVersion")
+        if input.get_view("displayTitle").is_some() {
+            let warning = std.json.object()
+            warning.push("type", .Str("unsupported"))
+            warning.push("feature", .Str("displayTitle"))
+            warnings.push(warning.finish())
+        }
+    } else {
+        if !string_fields(reply, ["source","created_at","updated_at"]) { fail .InvalidResponse }
+        copy_json_field(mut metadata, reply, "source")
+        mapped_field(mut result, reply, "display_title", "displayTitle")
+        let version = json_text(reply, "latest_version")
+        if !version.is_empty() {
+            if version == "." || version == ".." || id == "." || id == ".." { fail .InvalidResponse }
+            url.push("/")
+            std.enc.push_percent(mut url, id, .Component)
+            url.push("/versions/")
+            std.enc.push_percent(mut url, version, .Component)
+            let details = Transport.get(Request { url, headers, body: "" })?
+            check_status(details.status)?
+            let info = std.json.Value.parse(details.body) catch { _ => fail .InvalidResponse }
+            if !string_fields(info, ["type","skill_id"]) { fail .InvalidResponse }
+            mapped_field(mut result, info, "name", "name")
+            mapped_field(mut result, info, "description", "description")
+        }
+    }
+    let nested = with_field(std.json.object().finish(), provider, metadata)
+    result = with_field(result, "providerMetadata", nested)
+    with_field(result, "warnings", .List(warnings.items)).encode()
+}
