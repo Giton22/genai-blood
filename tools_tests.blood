@@ -1,0 +1,88 @@
+namespace genai
+
+priv fn lookup_tool() -> Tool {
+    Tool {
+        name: "lookup", approval: true,
+        schema: r#"{"type":"object","properties":{"city":{"type":"string","minLength":1}},"required":["city"],"additionalProperties":false}"#,
+    }
+}
+
+priv layer Lookup: Tools {
+    fn approve(call: ToolCall) -> bool { call.arguments == r#"{"city":"Rome"}"# }
+    fn execute(call: ToolCall) -> str {
+        assert call.arguments == r#"{"city":"Rome"}"#
+        r#"{"weather":"sunny"}"#
+    }
+    fn repair(call: ToolCall) -> Option<str> {
+        if call.arguments == "rome" { return .Some(r#"{"city":"Rome"}"#) }
+        .None
+    }
+}
+
+test "tool-only turns are typed, approved, executed once and sent back" {
+    let answer = parse(.OpenAI, Response { status: 200, body: r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"# })?
+    assert answer.finish == .ToolCalls
+    assert answer.calls.len() == 1
+    let opts = Options { tools: [lookup_tool()], tool_choice: .Named("lookup") }
+    provide { Lookup } {
+        let session = ToolSession.new()
+        let results = session.run(opts.tools, answer.calls)?
+        assert results[0].json.contains("sunny")
+        assert (try session.run(opts.tools, answer.calls)).is_err()
+        let messages: Vec<Message> = [Message { role: .Assistant, calls: answer.calls.clone() }, Message { role: .User, results }]
+        let providers: Vec<Provider> = [.OpenAI, .Responses, .Anthropic, .Gemini]
+        for provider in move providers {
+            let model = Model { provider, id: "demo", api_key: "test" }
+            let req = prepare(model, messages, opts)?
+            assert req.body.contains("sunny")
+            assert req.body.contains("lookup")
+            let _ = std.json.Value.parse(req.body)?
+        }
+    }
+}
+
+test "repair is validated before approval and invalid or denied calls cannot execute" {
+    provide { Lookup } {
+        let session = ToolSession.new()
+        let tools: Vec<Tool> = [lookup_tool()]
+        let call = ToolCall { id: "c", name: "lookup", arguments: "{}" }
+        assert (try session.run(tools, [call.clone()])).err() == .Some(Error.InvalidTool("lookup"))
+        call.arguments = r#"{"city":"Oslo"}"#
+        assert (try session.run(tools, [call.clone()])).err() == .Some(Error.Denied("c"))
+        call.arguments = "rome"
+        let results = session.run(tools, [call.clone()])?
+        assert results[0].json.contains("sunny")
+    }
+}
+
+priv layer ToolChunks: StreamTransport needs { Observer } {
+    fn send(_req: Request, mut stream: Stream) fails { Error } {
+        stream.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n")?
+        stream.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+test "argument deltas assemble without executing a tool" {
+    provide { ToolChunks, Silent } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let result = stream_text(model, history(), Options { tools: [lookup_tool()] })?
+        assert result.calls[0].arguments == "{}"
+        assert result.calls[0].name == "lookup"
+    }
+}
+
+priv layer Structured: Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains("json_schema")
+        Response { status: 200, body: r#"{"choices":[{"message":{"content":"{\"answer\":42}"}}]}"# }
+    }
+}
+
+test "structured output validates actual model text" {
+    provide { Structured } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let opts = Options { output_schema: r#"{"type":"object","required":["answer"]}"# }
+        assert chat(model, history(), opts)?.output.is_some()
+        assert (try chat(model, history(), Options { output_schema: r#"{"type":"array"}"# })).err() == .Some(Error.InvalidOutput)
+    }
+}

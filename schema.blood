@@ -1,0 +1,164 @@
+namespace genai
+
+/// A deliberately bounded JSON Schema subset. Unsupported assertions fail closed.
+pub fn validate_json(schema: str, text: str) -> std.json.Value fails { Error } {
+    let contract = parse_schema(schema)?
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .InvalidOutput }
+    if !matches_schema(contract, value) { fail .InvalidOutput }
+    value
+}
+
+priv fn parse_schema(schema: str) -> std.json.Value fails { Error } {
+    let root = std.json.Value.parse(schema) catch { std.json.Bad { .. } => fail .InvalidInput("schema") }
+    if !supported_schema(root, 0) { fail .InvalidInput("schema") }
+    root
+}
+
+priv fn supported_schema(schema: std.json.Value, depth: u64) -> bool {
+    if depth > 32 { return false }
+    let .Object { keys, values } = schema else { return false }
+    let .Some(kind) = schema.get_view("type") else { return false }
+    let .Some(name) = kind.as_str() else { return false }
+    if !(name == "object" || name == "array" || name == "string" || name == "boolean" ||
+         name == "integer" || name == "number" || name == "null") { return false }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !seen.insert(key.clone()) { return false }
+        let v = values.get(i)
+        match key {
+            "type" | "description" | "title" => if !v.is_str() { return false },
+            "additionalProperties" => if !v.is_bool() { return false },
+            "minimum" | "maximum" => if v.as_f64().is_none() { return false },
+            "minLength" | "maxLength" | "minItems" | "maxItems" => if v.as_u64().is_none() { return false },
+            "enum" => if !v.is_array() || v.len() == 0 { return false },
+            "items" => if !supported_schema(v, depth + 1) { return false },
+            "required" => {
+                if !v.is_array() { return false }
+                for j in 0..v.len() {
+                    let .Some(field) = v.at_view(j) else { return false }
+                    if !field.is_str() { return false }
+                }
+            },
+            "properties" => {
+                let .Object { keys: names, values: children } = v else { return false }
+                let unique: Set<str> = Set.new()
+                for j in 0..names.len() {
+                    if !unique.insert(names.get(j).clone()) || !supported_schema(children.get(j), depth + 1) { return false }
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn size_matches(schema: std.json.Value, size: u64, min_key: str, max_key: str) -> bool {
+    if schema.get_view(min_key) is .Some(min) {
+        if size < (min.as_u64() ?? 0) { return false }
+    }
+    if schema.get_view(max_key) is .Some(max) {
+        if size > (max.as_u64() ?? 0) { return false }
+    }
+    true
+}
+
+priv fn matches_schema(schema: std.json.Value, value: std.json.Value) -> bool {
+    let .Some(kind) = schema.get_view("type") else { return false }
+    if schema.get_view("enum") is .Some(choices) {
+        let found = false
+        for i in 0..choices.len() {
+            if choices.at_view(i) is .Some(item) {
+                if item == value { found = true }
+            }
+        }
+        if !found { return false }
+    }
+    match kind.as_str() ?? "" {
+        "null" => value.is_null(),
+        "boolean" => value.is_bool(),
+        "string" => {
+            let .Some(text) = value.as_str() else { return false }
+            let count: u64 = 0
+            for _ in text.chars() { count += 1 }
+            size_matches(schema, count, "minLength", "maxLength")
+        },
+        "integer" | "number" => {
+            let .Some(n) = value.as_f64() else { return false }
+            if kind.as_str() == .Some("integer") && value.as_i64().is_none() && value.as_u64().is_none() { return false }
+            if schema.get_view("minimum") is .Some(min) {
+                if n < (min.as_f64() ?? 0.0) { return false }
+            }
+            if schema.get_view("maximum") is .Some(max) {
+                if n > (max.as_f64() ?? 0.0) { return false }
+            }
+            true
+        },
+        "array" => {
+            if !value.is_array() || !size_matches(schema, value.len(), "minItems", "maxItems") { return false }
+            if schema.get_view("items") is .Some(child) {
+                for i in 0..value.len() {
+                    let .Some(element) = value.at_view(i) else { return false }
+                    if !matches_schema(child, element) { return false }
+                }
+            }
+            true
+        },
+        "object" => matches_object(schema, value),
+        _ => false,
+    }
+}
+
+priv fn matches_object(schema: std.json.Value, value: std.json.Value) -> bool {
+    let .Object { keys, values } = value else { return false }
+    if schema.get_view("required") is .Some(fields) {
+        for i in 0..fields.len() {
+            let .Some(field) = fields.at_view(i) else { return false }
+            if value.get_view(field.as_str() ?? "").is_none() { return false }
+        }
+    }
+    let extra = if schema.get_view("additionalProperties") is .Some(flag) { flag.as_bool() ?? false } else { true }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        if !seen.insert(name.clone()) { return false }
+        if schema.get_view("properties") is .Some(properties) {
+            if properties.get_view(name) is .Some(child) {
+                if !matches_schema(child, values.get(i)) { return false }
+                continue
+            }
+        }
+        if !extra { return false }
+    }
+    true
+}
+
+/// Return only complete top-level members from a partial object or array.
+/// A preview is never used for validation or tool execution.
+pub fn partial_json(prefix: str) -> Option<str> {
+    let s = prefix.trim()
+    if (try std.json.Value.parse(s)).is_ok() { return .Some(s) }
+    if !s.starts_with("{") && !s.starts_with("[") { return .None }
+    let in_string = false
+    let escaped = false
+    let depth: u64 = 0
+    let last: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped { escaped = false }
+        else if in_string && b == '\\' { escaped = true }
+        else if b == '"' { in_string = !in_string }
+        else if !in_string {
+            if b == '{' || b == '[' { depth += 1 }
+            if b == '}' || b == ']' {
+                if depth == 0 { return .None }
+                depth -= 1
+            }
+            if depth == 1 && b == ',' { last = i }
+        }
+    }
+    if last == 0 { return .None }
+    let candidate = s[0..last].clone()
+    candidate.push(if s.starts_with("{") { "}" } else { "]" })
+    if (try std.json.Value.parse(candidate)).is_ok() { .Some(candidate) } else { .None }
+}

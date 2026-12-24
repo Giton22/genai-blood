@@ -1,0 +1,200 @@
+namespace genai
+
+priv fn verify_generation(mut result: Generation, options: Options) fails { Error } {
+    if result.calls.is_empty() {
+        if options.tool_choice is .Required | .Named { .. } { fail .InvalidOutput }
+        if !options.output_schema.is_empty() {
+            result.output = .Some(validate_json(options.output_schema, result.text)?)
+        }
+    }
+    for call in result.calls {
+        if options.tool_choice is .None { fail .InvalidTool(call.name.clone()) }
+        if options.tool_choice is .Named(name) {
+            if call.name != name { fail .InvalidTool(call.name.clone()) }
+        }
+    }
+}
+
+priv fn check_contract(options: Options) fails { Error } {
+    if !options.output_schema.is_empty() { let _ = parse_schema(options.output_schema)? }
+    let names: Set<str> = Set.new()
+    for tool in options.tools {
+        if tool.name.is_empty() || !names.insert(tool.name.clone()) { fail .InvalidInput("tool name") }
+        let schema = parse_schema(tool.schema)?
+        let .Some(kind) = schema.get_view("type") else { fail .InvalidInput("tool schema") }
+        if kind.as_str() != .Some("object") { fail .InvalidInput("tool schema") }
+    }
+    if options.tool_choice is .Named(name) {
+        if !names.contains(name) { fail .InvalidTool(name.clone()) }
+    }
+    if (options.tool_choice is .Required) && options.tools.is_empty() { fail .InvalidInput("tools") }
+}
+
+priv fn write_contract(mut w: std.json.Writer, provider: Provider, options: Options) fails { Error } {
+    let gemini = provider is .Gemini
+    let anthropic = provider is .Anthropic
+    let responses = provider is .Responses
+    let chat_api = provider is .OpenAI | .Compatible { .. }
+    if !options.output_schema.is_empty() && !gemini {
+        if responses || anthropic {
+            w.key(if responses { "text" } else { "output_config" })
+            w.begin_object()
+            w.key("format")
+        } else { w.key("response_format") }
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        if chat_api {
+            w.key("json_schema")
+            w.begin_object()
+        }
+        if !anthropic { w.field_str("name", "result") }
+        ui_json(mut w, "schema", options.output_schema)?
+        w.end_object()
+        w.end_object()
+    }
+    if options.tools.is_empty() || (options.tool_choice is .None) { return }
+    w.key("tools")
+    w.begin_array()
+    if gemini {
+        w.begin_object()
+        w.key("functionDeclarations")
+        w.begin_array()
+    }
+    for tool in options.tools {
+        w.begin_object()
+        if chat_api || responses { w.field_str("type", "function") }
+        if chat_api {
+            w.key("function")
+            w.begin_object()
+        }
+        w.field_str("name", tool.name)
+        w.field_str("description", tool.description)
+        let key = if anthropic { "input_schema" } else if gemini { "parametersJsonSchema" } else { "parameters" }
+        ui_json(mut w, key, tool.schema)?
+        if chat_api { w.end_object() }
+        w.end_object()
+    }
+    if gemini {
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    if options.tool_choice is .Auto { return }
+    if gemini {
+        w.key("toolConfig")
+        w.begin_object()
+        w.key("functionCallingConfig")
+        w.begin_object()
+        w.field_str("mode", "ANY")
+        if options.tool_choice is .Named(name) {
+            w.key("allowedFunctionNames")
+            w.begin_array()
+            w.str(name)
+            w.end_array()
+        }
+        w.end_object()
+        w.end_object()
+    } else if options.tool_choice is .Named(name) {
+        w.key("tool_choice")
+        w.begin_object()
+        w.field_str("type", if anthropic { "tool" } else { "function" })
+        if chat_api {
+            w.key("function")
+            w.begin_object()
+        }
+        w.field_str("name", name)
+        if chat_api { w.end_object() }
+        w.end_object()
+    } else if anthropic {
+        w.key("tool_choice")
+        w.begin_object()
+        w.field_str("type", "any")
+        w.end_object()
+    } else {
+        w.field_str("tool_choice", "required")
+    }
+}
+
+priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message) fails { Error } {
+    let chat_api = provider is .OpenAI | .Compatible { .. }
+    let responses = provider is .Responses
+    let gemini = provider is .Gemini
+    let calling = !msg.calls.is_empty()
+    if responses && !msg.text.is_empty() { write_message(mut w, "assistant", msg.text) }
+    if chat_api && calling {
+        w.begin_object()
+        w.field_str("role", "assistant")
+        if !msg.text.is_empty() { w.field_str("content", msg.text) }
+        w.key("tool_calls")
+        w.begin_array()
+    } else if !chat_api && !responses {
+        w.begin_object()
+        let actor = if gemini { "model" } else { "assistant" }
+        w.field_str("role", if calling { actor } else { "user" })
+        w.key(if gemini { "parts" } else { "content" })
+        w.begin_array()
+        if !msg.text.is_empty() {
+            w.begin_object()
+            if !gemini { w.field_str("type", "text") }
+            w.field_str("text", msg.text)
+            w.end_object()
+        }
+    }
+    for call in msg.calls {
+        w.begin_object()
+        if chat_api {
+            w.field_str("id", call.id)
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+        } else if responses {
+            w.field_str("type", "function_call")
+            w.field_str("call_id", call.id)
+        } else if gemini {
+            w.key("functionCall")
+            w.begin_object()
+        } else {
+            w.field_str("type", "tool_use")
+            w.field_str("id", call.id)
+        }
+        w.field_str("name", call.name)
+        if chat_api || responses { w.field_str("arguments", call.arguments) }
+        else { ui_json(mut w, if gemini { "args" } else { "input" }, call.arguments)? }
+        if chat_api || gemini { w.end_object() }
+        w.end_object()
+    }
+    for result in msg.results {
+        w.begin_object()
+        if chat_api {
+            w.field_str("role", "tool")
+            w.field_str("tool_call_id", result.id)
+            w.field_str("content", result.json)
+        } else if responses {
+            w.field_str("type", "function_call_output")
+            w.field_str("call_id", result.id)
+            w.field_str("output", result.json)
+        } else if gemini {
+            w.key("functionResponse")
+            w.begin_object()
+            w.field_str("name", result.name)
+            w.key("response")
+            w.begin_object()
+            ui_json(mut w, "result", result.json)?
+            w.end_object()
+            w.end_object()
+        } else {
+            w.field_str("type", "tool_result")
+            w.field_str("tool_use_id", result.id)
+            w.field_str("content", result.json)
+        }
+        w.end_object()
+    }
+    if !responses && (!chat_api || calling) {
+        w.end_array()
+        w.end_object()
+    }
+}
+
+priv fn read_call(mut result: Generation, id: str, name: str, arguments: str) {
+    result.calls.push(ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })
+}

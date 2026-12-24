@@ -6,6 +6,8 @@ pub enum Event {
     Start,
     Retry { attempt: u64 },
     Delta { text: str },
+    Partial { json: str },
+    Arguments { index: u64, delta: str },
     Finish { generation: Generation },
 }
 
@@ -44,6 +46,10 @@ pub struct Stream {
     priv after_cr: bool = false,
     priv done: bool = false,
     priv emitted: bool = false,
+    priv structured: bool = false,
+    priv preview: str = "",
+    priv pending: Vec<PendingCall> = [],
+    priv fragments: Vec<Fragment> = [],
     priv received: u64 = 0,
 }
 
@@ -61,6 +67,7 @@ pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Ge
     loop (attempt: u64 = 0) {
         if Observer.cancelled() { fail .Cancelled }
         let stream = new_stream(format)
+        stream.structured = !options.output_schema.is_empty()
         let outcome = try StreamTransport.send(request, mut stream)
         if outcome is .Err(err) {
             if stream.emitted || attempt >= options.max_retries || !retryable(err) { fail err.clone() }
@@ -70,7 +77,12 @@ pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Ge
         }
         if Observer.cancelled() { fail .Cancelled }
         if !stream.done { fail .InvalidResponse }
+        for pending in stream.pending {
+            if pending.call.name.is_empty() || pending.call.id.is_empty() { fail .InvalidResponse }
+            stream.result.calls.push(pending.call.clone())
+        }
         let result = finalize(stream.result.clone(), options.allow_empty)?
+        verify_generation(mut result, options)?
         Observer.on_event(.Finish(result.clone()))?
         return result
     }
@@ -117,10 +129,23 @@ priv fn Stream.accept_line(mut stream: Stream, line: str) needs { Observer } fai
             std.json.Bad { .. } => fail .InvalidResponse,
             _ => ?,
         }
+        for fragment in stream.fragments {
+            stream.emitted = true
+            Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })?
+        }
+        stream.fragments.clear()
         if !delta.is_empty() {
             stream.emitted = true
             stream.result.text.push(delta)
             Observer.on_event(.Delta(move delta))?
+            if stream.structured {
+                if partial_json(stream.result.text) is .Some(json) {
+                    if json != stream.preview {
+                        stream.preview = json.clone()
+                        Observer.on_event(.Partial(json.clone()))?
+                    }
+                }
+            }
         }
     }
 }

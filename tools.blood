@@ -1,0 +1,64 @@
+namespace genai
+
+/// The host controls tool execution. An approval always applies to the
+/// validated arguments, including any explicit repair made by the host.
+pub shareable service Tools {
+    fn execute(call: ToolCall) -> str fails { Error }
+    fn approve(_call: ToolCall) -> bool { false }
+    fn repair(_call: ToolCall) -> Option<str> { .None }
+}
+
+pub struct ToolSession {
+    priv consumed: Set<str>,
+}
+
+pub fn ToolSession.new() -> ToolSession {
+    ToolSession { consumed: Set.new() }
+}
+
+priv fn checked_call(tools: Vec<Tool>, call: ToolCall) -> ToolCall needs { Tools } fails { Error } {
+    for tool in tools {
+        if tool.name != call.name { continue }
+        let checked = call.clone()
+        if (try validate_json(tool.schema, call.arguments)).is_err() {
+            let .Some(repaired) = Tools.repair(call) else { fail .InvalidTool(call.name.clone()) }
+            if (try validate_json(tool.schema, repaired)).is_err() { fail .InvalidTool(call.name.clone()) }
+            checked.arguments = repaired.clone()
+        }
+        if tool.approval && !Tools.approve(checked) { fail .Denied(call.id.clone()) }
+        return checked
+    }
+    fail .InvalidTool(call.name.clone())
+}
+
+/// Check every call before dispatch. Reserve IDs before invoking user code,
+/// including calls that could have side effects and subsequently fail.
+pub fn ToolSession.authorize(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>)
+    -> Vec<ToolCall> needs { Tools } fails { Error }
+{
+    let ids: Set<str> = Set.new()
+    let approved: Vec<ToolCall> = []
+    for call in calls {
+        if call.id.is_empty() || session.consumed.contains(call.id) || !ids.insert(call.id.clone()) {
+            fail .InvalidInput("tool call id")
+        }
+        approved.push(checked_call(tools, call)?)
+    }
+    for call in approved { let _ = session.consumed.insert(call.id.clone()) }
+    approved
+}
+
+priv fn invoke(call: ToolCall) -> ToolResult needs { Tools } fails { Error } {
+    let json = Tools.execute(call)?
+    if (try std.json.Value.parse(json)).is_err() { fail .InvalidOutput }
+    ToolResult { id: call.id.clone(), name: call.name.clone(), json }
+}
+
+pub fn ToolSession.run(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>)
+    -> Vec<ToolResult> needs { Tools } fails { Error }
+{
+    let approved = session.authorize(tools, calls)?
+    let results: Vec<ToolResult> = []
+    for call in approved { results.push(invoke(call)?) }
+    results
+}

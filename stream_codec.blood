@@ -22,6 +22,13 @@ priv fn Stream.chat_delta(mut stream: Stream, root: std.json.Cursor) -> str fail
     let .Some(choice) = choices.next_elem()? else { return "" }
     if choice.opt_str("finish_reason")? is .Some(reason) { stream.result.finish_reason = .Some(reason) }
     if choice.opt_field("delta")? is .Some(delta) {
+        if delta.opt_field("tool_calls")? is .Some(calls) {
+            while calls.next_elem()? is .Some(call) {
+                let f = call.field("function")?
+                fragment(mut stream, call.field("index")?.as_u64()?, call.str_or("id", "")?,
+                    f.str_or("name", "")?, f.str_or("arguments", "")?)
+            }
+        }
         return delta.opt_str("content")? ?? ""
     }
     ""
@@ -29,6 +36,18 @@ priv fn Stream.chat_delta(mut stream: Stream, root: std.json.Cursor) -> str fail
 
 priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad, Error } {
     match root.field("type")?.as_str()? {
+        "response.output_item.added" => {
+            let item = root.field("item")?
+            if item.str_or("type", "")? == "function_call" {
+                fragment(mut stream, root.field("output_index")?.as_u64()?, item.field("call_id")?.as_str()?,
+                    item.field("name")?.as_str()?, item.str_or("arguments", "")?)
+            }
+            ""
+        },
+        "response.function_call_arguments.delta" => {
+            fragment(mut stream, root.field("output_index")?.as_u64()?, "", "", root.field("delta")?.as_str()?)
+            ""
+        },
         "response.output_text.delta" => root.field("delta")?.as_str()?,
         "response.refusal.delta" => {
             stream.result.finish = .ContentFilter
@@ -56,9 +75,15 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         }
     } else if kind == "content_block_start" {
         let block = root.field("content_block")?
+        if block.str_or("type", "")? == "tool_use" {
+            fragment(mut stream, root.field("index")?.as_u64()?, block.field("id")?.as_str()?, block.field("name")?.as_str()?, "")
+        }
         if block.field("type")?.as_str()? == "text" { return block.str_or("text", "")? }
     } else if kind == "content_block_delta" {
         let delta = root.field("delta")?
+        if delta.str_or("type", "")? == "input_json_delta" {
+            fragment(mut stream, root.field("index")?.as_u64()?, "", "", delta.field("partial_json")?.as_str()?)
+        }
         if delta.field("type")?.as_str()? == "text_delta" { return delta.field("text")?.as_str()? }
     } else if kind == "message_delta" {
         stream.result.finish_reason = root.field("delta")?.opt_str("stop_reason")?
@@ -74,6 +99,10 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
 
 priv fn Stream.gemini_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad } {
     let chunk = read_gemini(root)?
+    for call in chunk.calls {
+        let index = stream.pending.len()
+        fragment(mut stream, index, call.id, call.name, call.arguments)
+    }
     if chunk.finish_reason.is_some() {
         stream.done = true
         stream.result.finish_reason = chunk.finish_reason.clone()
@@ -88,4 +117,21 @@ priv fn Stream.gemini_delta(mut stream: Stream, root: std.json.Cursor) -> str fa
         stream.result.raw_usage = chunk.raw_usage.clone()
     }
     chunk.text.clone()
+}
+
+priv struct PendingCall { index: u64, call: ToolCall }
+priv struct Fragment { index: u64, delta: str }
+
+priv fn fragment(mut stream: Stream, index: u64, id: str, name: str, args: str) {
+    if !args.is_empty() { stream.fragments.push(Fragment { index, delta: args.clone() }) }
+    for entry in mut stream.pending {
+        if entry.index == index {
+            if !id.is_empty() { entry.call.id = id.clone() }
+            entry.call.name.push(name)
+            entry.call.arguments.push(args)
+            return
+        }
+    }
+    let call = ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() }
+    stream.pending.push(PendingCall { index, call })
 }

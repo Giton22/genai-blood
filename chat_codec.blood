@@ -7,7 +7,7 @@ priv fn write_message(mut w: std.json.Writer, role: str, text: str) {
     w.end_object()
 }
 
-priv fn write_chat(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options) {
+priv fn write_chat(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options) fails { Error } {
     w.field_str("model", model.id)
     if options.provider_options is .OpenAI(store) { w.field_bool("store", store) }
     if options.provider_options is .Anthropic(user_id) {
@@ -27,6 +27,10 @@ priv fn write_chat(mut w: std.json.Writer, model: Model, messages: Vec<Message>,
         write_message(mut w, "system", options.system)
     }
     for message in messages {
+        if !message.calls.is_empty() || !message.results.is_empty() {
+            write_exchange(mut w, model.provider, message)?
+            continue
+        }
         let role = if message.role == .User { "user" } else { "assistant" }
         w.begin_object()
         w.field_str("role", role)
@@ -42,6 +46,12 @@ priv fn read_chat(root: std.json.Cursor) -> Generation fails { std.json.Bad } {
     let result = Generation {
         text: message.opt_str("content")? ?? "",
         finish_reason: choice.opt_str("finish_reason")?,
+    }
+    if message.opt_field("tool_calls")? is .Some(calls) {
+        while calls.next_elem()? is .Some(call) {
+            let f = call.field("function")?
+            read_call(mut result, call.field("id")?.as_str()?, f.field("name")?.as_str()?, f.field("arguments")?.as_str()?)
+        }
     }
     chat_metadata(mut result, root)?
     result
@@ -68,6 +78,9 @@ priv fn read_anthropic(root: std.json.Cursor) -> Generation fails { std.json.Bad
     while blocks.next_elem()? is .Some(block) {
         if block.field("type")?.as_str()? == "text" {
             result.text.push(block.field("text")?.as_str()?)
+        } else if block.str_or("type", "")? == "tool_use" && block.opt_field("input")?.is_some() {
+            let args = std.text.from_utf8_lossy(block.field("input")?.raw()?)
+            read_call(mut result, block.field("id")?.as_str()?, block.field("name")?.as_str()?, args)
         } else {
             result.warnings.push("Skipped non-text content")
         }
