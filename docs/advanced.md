@@ -121,6 +121,12 @@ Use `consume_live_stream()?` to drain a stream. Bind `StreamObserver.on_error` t
 
 Use `read_ui_message_stream(message, terminate_on_error)?` with decoded UI chunks. Both arguments are optional. Provide a `UIMessageSink` whose `publish(snapshot, index)` returns false to cancel. A previous assistant message restores the last step. By default an error chunk goes to the observer and reading continues. With termination enabled, `terminate(cause)` signals the first failure immediately, while the source can still deliver additional errors. The final result is `.Closed`, `.Cancelled` or `.Terminated(cause)`. For applications that already own the read loop, `UIReader.push_checked` accepts one chunk at a time.
 
+### Pacing text and reasoning
+
+Use `SmoothStream.new(.Word)`, `SmoothStream.new(.Line)` or `SmoothStream.graphemes()`. Call `emit(part)?` with a `SmoothSink` and clock for each incoming SDK part. Each detected chunk incurs a 10 ms delay by default. Pass `.None` to skip waiting or `.Some(ms)` to change the delay. Implement `SmoothSink.hidden()` to skip waiting while the display is hidden. Rejected writes stop the stream. Metadata changes and non-delta events flush buffered text without waiting. Pings pass through immediately. An explicit finish event flushes the last fragment. If the source simply ends, call `flush()` only when you want to emit that fragment.
+
+Use `push` to collect available parts without a clock. A custom `.Detect` callback returns a nonempty prefix or `.None`. A `SmoothStream.matching` callback supplies a byte range in the remaining buffer, and the stream emits through the end of the match. Both offsets must be UTF-8 boundaries. Grapheme mode uses [Unicode 17 extended grapheme boundaries](https://www.unicode.org/reports/tr29/tr29-47.html#Grapheme_Cluster_Boundary_Rules) within the current buffer, so a sequence split across separate input deltas can still appear in separate writes.
+
 ### Piping to an HTTP server
 
 Bind a `StreamSource` and a `ResponseSink`, then call `response.pipe_to_response()?`. Use `StreamResponse { protocol: .Text }` for UTF-8 strings. The default protocol accepts decoded UI chunks and writes SSE. The host sets the headers and status in `head`. Repeated Set-Cookie fields arrive as a list. Other repeated headers are joined with a comma and space.

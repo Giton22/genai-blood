@@ -7,7 +7,22 @@ pub enum Chunking {
     Detect { prefix: fn(str) -> Option<str> },
 }
 
+/// Byte offsets returned by a host search function, relative to the remaining text.
+@derive(Copy)
+pub struct ChunkMatch {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub service SmoothSink {
+    fn write(part: std.json.Value) fails { SDKError }
+    fn hidden() -> bool { false }
+}
+
 pub struct SmoothStream {
+    priv grapheme: bool = false,
+    priv failure: Option<SDKError> = .None,
+    priv search: Option<fn(str) -> Option<ChunkMatch>> = .None,
     pub chunking: Chunking = .Word,
     priv text: str = "",
     priv id: str = "",
@@ -17,15 +32,38 @@ pub struct SmoothStream {
 
 pub fn SmoothStream.new(chunking: Chunking) -> SmoothStream { SmoothStream { chunking } }
 
+/// Extended grapheme clusters, as in Intl.Segmenter with grapheme granularity.
+pub fn SmoothStream.graphemes() -> SmoothStream { SmoothStream { grapheme: true } }
+
+/// Supply a stateless matcher. Like the SDK's RegExp option, the emitted
+/// chunk includes everything preceding the match in the current buffer.
+pub fn SmoothStream.matching(search: fn(str) -> Option<ChunkMatch>) -> SmoothStream {
+    SmoothStream { search: .Some(search) }
+}
+
 priv fn whitespace(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
         c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
 }
 
-priv fn smooth_prefix(buffer: str, mode: Chunking) -> u64 fails { Error } {
+priv fn detector_failure(message: str) -> SDKError { SDKError { name: "Error", message: message.clone() } }
+
+priv fn smooth_prefix(text: str, start: u64, mode: Chunking, search: Option<fn(str) -> Option<ChunkMatch>>) -> u64 fails { SDKError } {
+    let buffer = text[start..text.len()]
+    if search is .Some(find) {
+        let .Some(span) = find(buffer.clone()) else { return 0 }
+        if span.start == span.end { fail detector_failure("Chunking RegExp must not match an empty string.") }
+        if span.start > span.end || span.end > buffer.len() || !buffer.is_char_boundary(span.start) || !buffer.is_char_boundary(span.end) {
+            fail detector_failure("Invalid match range.")
+        }
+        return span.end
+    }
     if mode is .Detect(prefix) {
-        let .Some(chunk) = prefix(buffer) else { return 0 }
-        if chunk.is_empty() || !buffer.starts_with(chunk) { fail .InvalidInput("chunk") }
+        let .Some(chunk) = prefix(buffer.clone()) else { return 0 }
+        if chunk.is_empty() { fail detector_failure("Chunking function must return a non-empty string.") }
+        if !buffer.starts_with(chunk) {
+            fail detector_failure("Chunking function must return a match that is a prefix of the buffer. Received: \"$chunk\" which is not a prefix of buffer \"$buffer\"")
+        }
         return chunk.len()
     }
     let word = false
@@ -58,32 +96,93 @@ pub fn SmoothStream.flush(mut s: SmoothStream) -> Vec<std.json.Value> {
     chunks
 }
 
-/// Accept SDK text stream parts. The sink controls pacing between output chunks.
-pub fn SmoothStream.push(mut s: SmoothStream, part: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+priv struct SmoothBatch {
+    immediate: Vec<std.json.Value>,
+    detect: bool = false,
+}
+
+priv fn begin_smooth(mut s: SmoothStream, part: std.json.Value) -> SmoothBatch {
     let kind = json_text(part, "type")
-    if kind == "ping" { return [part.clone()] }
+    if kind == "ping" { return SmoothBatch { immediate: [part.clone()] } }
     let text = json_text(part, "text")
     let meta = (try part.get("providerMetadata")).ok()
+    if meta is .Some(value) { if value.is_null() { meta = .None } }
     if !(kind == "text-delta" || kind == "reasoning-delta") || (text.is_empty() && meta.is_some()) {
         let out = s.flush()
         out.push(part.clone())
-        return out
+        return SmoothBatch { immediate: move out }
     }
     let id = json_text(part, "id")
     let out: Vec<std.json.Value> = []
-    if kind != s.kind || id != s.id || s.metadata.is_some() || meta.is_some() { out = s.flush() }
+    if !s.text.is_empty() && (kind != s.kind || id != s.id || s.metadata.is_some() || meta.is_some()) { out = s.flush() }
     s.kind = kind.clone()
     s.id = id.clone()
-    s.metadata = meta.clone()
+    s.metadata = move meta
     s.text.push(text)
-    let offset: u64 = 0
-    while offset < s.text.len() {
-        let n = smooth_prefix(s.text[offset..s.text.len()], s.chunking)?
-        if n == 0 { break }
-        out.push(s.delta(s.text[offset..offset + n]))
-        offset += n
-    }
+    SmoothBatch { immediate: move out, detect: true }
+}
+
+priv fn next_smooth(s: SmoothStream, mut offset: u64) -> Option<std.json.Value> fails { SDKError } {
+    let start = offset
+    let n = if s.grapheme { first_grapheme(s.text[start..s.text.len()]) }
+        else { smooth_prefix(s.text, start, s.chunking, s.search)? }
+    if n == 0 { return .None }
+    let item = s.delta(s.text[start..start + n])
+    offset += n
+    .Some(move item)
+}
+
+priv fn retain_smooth(mut s: SmoothStream, offset: u64) {
     if offset > 0 { s.text = s.text[offset..s.text.len()].clone() }
     if s.text.is_empty() { s.metadata = .None }
-    out
+}
+
+/// Return all available parts for hosts that control their own pacing.
+pub fn SmoothStream.push(mut s: SmoothStream, part: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    if s.failure.is_some() { fail .StreamFailed }
+    let batch = begin_smooth(mut s, part)
+    if batch.detect {
+        let offset: u64 = 0
+        loop {
+            let item = next_smooth(s, mut offset) catch { _ => fail .InvalidInput("chunk") }
+            let .Some(value) = item else { break }
+            batch.immediate.push(value.clone())
+        }
+        retain_smooth(mut s, offset)
+    }
+    move batch.immediate
+}
+
+/// Emit each match before waiting. Boundary flushes and pass-through events
+/// do not incur a delay. A bare EOF leaves an unmatched suffix buffered.
+pub fn SmoothStream.emit(mut s: SmoothStream, part: std.json.Value, delay_ms: Option<u64> = .Some(10))
+    needs { SmoothSink, std.sys.Clock } fails { SDKError }
+{
+    if s.failure is .Some(issue) { fail issue.clone() }
+    if (try emit_smooth(mut s, part, delay_ms)) is .Err(issue) {
+        s.failure = .Some(issue.clone())
+        s.text = ""
+        s.metadata = .None
+        fail issue.clone()
+    }
+}
+
+priv fn emit_smooth(mut s: SmoothStream, part: std.json.Value, delay_ms: Option<u64>)
+    needs { SmoothSink, std.sys.Clock } fails { SDKError }
+{
+    let batch = begin_smooth(mut s, part)
+    for item in batch.immediate { SmoothSink.write(item)? }
+    if !batch.detect { return }
+    let offset: u64 = 0
+    loop {
+        let .Some(item) = next_smooth(s, mut offset)? else { break }
+        SmoothSink.write(item)?
+        if !SmoothSink.hidden() {
+            if delay_ms is .Some(ms) {
+                let duration: u64 = if ms > 2147483647 { 1 } else { ms }
+                std.sys.Clock.sleep(std.time.millis(duration.to_i64()))
+            }
+        }
+    }
+    retain_smooth(mut s, offset)
 }

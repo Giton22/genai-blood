@@ -1,0 +1,60 @@
+namespace parity
+
+priv fn punctuation(text: str) -> Option<genai.ChunkMatch> {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 33 || c == 63 { return .Some(genai.ChunkMatch { start: i, end: i+1 }) }
+    }
+    .None
+}
+
+priv fn empty_match(_text: str) -> Option<genai.ChunkMatch> { .Some(genai.ChunkMatch { start: 0, end: 0 }) }
+priv fn empty_prefix(_text: str) -> Option<str> { .Some("") }
+priv fn invalid_prefix(_text: str) -> Option<str> { .Some("invalid") }
+priv fn scalar_prefix(text: str) -> Option<str> {
+    for c in text.chars() { return .Some(std.text.from_scalar(c)) }
+    .None
+}
+
+priv fn elapsed_ms() -> u64 needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reading() / 1000000
+}
+
+priv layer PaceTrace(move input: std.json.Value): genai.SmoothSink needs { std.sys.Stdio, std.sys.Clock.TestControl } {
+    fn hidden() -> bool {
+        if (input.get("hideAt") ?? .Null).as_u64() is .Some(limit) { return elapsed_ms() >= limit }
+        false
+    }
+    fn write(part: std.json.Value) {
+        let row: Vec<std.json.Value> = [.Number(std.json.Number { text: "${elapsed_ms()}" }), part.clone()]
+        completion_event("write", .List(row.items))
+    }
+}
+
+priv fn test_paced_stream(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    let chunks = input.get("chunks") ?? .Null
+    let s = match (input.get("mode") ?? .Null).as_str() ?? "" {
+        "line" => genai.SmoothStream.new(.Line),
+        "punctuation" => genai.SmoothStream.matching(punctuation),
+        "emptyMatch" => genai.SmoothStream.matching(empty_match),
+        "invalid" => genai.SmoothStream.new(.Detect(invalid_prefix)),
+        "empty" => genai.SmoothStream.new(.Detect(empty_prefix)),
+        "scalar" => genai.SmoothStream.new(.Detect(scalar_prefix)),
+        "segment" => genai.SmoothStream.graphemes(),
+        _ => genai.SmoothStream.new(.Word),
+    }
+    provide { PaceTrace(input.clone()) } {
+        std.sys.Clock.Test.reset()
+        std.sys.Stdio.write_out("[\"pace\"")?
+        let delay: Option<u64> = .Some(10)
+        if input.get_view("delayInMs") is .Some(ms) { delay = ms.as_u64() }
+        for i in 0..chunks.len() {
+            if (try s.emit(chunks.at(i) ?? .Null, delay)) is .Err(issue) {
+                completion_event("error", issue.json())
+                break
+            }
+        }
+        completion_event("time", .Number(std.json.Number { text: "${elapsed_ms()}" }))
+        print_line("]")?
+    }
+}

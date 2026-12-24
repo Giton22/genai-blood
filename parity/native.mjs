@@ -412,3 +412,4 @@ const liveStreams = await import('./live-streams.mjs');
 await liveStreams.testConsumeStream(compareAsync);
 await liveStreams.testLiveUI(compareAsync);
 await (await import('./pipe-live.mjs')).testPipe(compareAsync);
+await (await import('./smooth-live.mjs')).testPacing(compareAsync);

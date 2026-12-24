@@ -1,0 +1,80 @@
+namespace genai
+
+// Extended grapheme boundaries from UAX #29, Unicode 17.0.0, section 3.1.1.
+// https://www.unicode.org/reports/tr29/tr29-47.html#Grapheme_Cluster_Boundary_Rules
+priv fn grapheme_hex(offset: u64, length: u64) -> u32 {
+    let value: u32 = 0
+    for i in offset..offset + length {
+        let c = GRAPHEME_RANGES.byte(i).to_u32()
+        value = value * 16 + (if c <= 57 { c - 48 } else { c - 87 })
+    }
+    value
+}
+
+priv fn grapheme_properties(c: u32) -> u32 {
+    if c < 128 {
+        if c == 13 { return 1 }
+        if c == 10 { return 2 }
+        if c < 32 || c == 127 { return 3 }
+        return 0
+    }
+    if c >= 44032 && c <= 55203 {
+        return if (c - 44032) % 28 == 0 { 7 } else { 8 }
+    }
+    let low: u64 = 0
+    let high = GRAPHEME_RANGES.len() / 8
+    while low + 1 < high {
+        let mid = low + (high - low) / 2
+        if grapheme_hex(mid * 8, 6) > c { high = mid } else { low = mid }
+    }
+    grapheme_hex(low * 8 + 6, 2)
+}
+
+@derive(Copy)
+priv struct GraphemeState {
+    previous: u32 = 0,
+    pictograph: bool = false,
+    joined: bool = false,
+    odd_regional: bool = false,
+    consonant: bool = false,
+    linked: bool = false,
+}
+
+priv fn joins_grapheme(state: GraphemeState, next: u32, indic: u32, emoji: bool) -> bool {
+    let prev = state.previous
+    // CR, LF and Control (GB3-5).
+    if prev == 1 && next == 2 { return true }
+    if (prev >= 1 && prev <= 3) || (next >= 1 && next <= 3) { return false }
+    // Hangul L, V, T, LV and LVT (GB6-8).
+    if prev == 4 && (next == 4 || next == 5 || next == 7 || next == 8) { return true }
+    if (prev == 7 || prev == 5) && (next == 5 || next == 6) { return true }
+    if (prev == 8 || prev == 6) && next == 6 { return true }
+    // Extend, ZWJ, SpacingMark, Prepend and Indic linking consonants (GB9-9c).
+    if next == 9 || next == 10 || next == 11 || prev == 12 { return true }
+    if state.linked && indic == 1 { return true }
+    if state.joined && emoji { return true }
+    state.odd_regional && next == 13
+}
+
+priv fn first_grapheme(text: str) -> u64 {
+    let state = GraphemeState {}
+    let bytes: u64 = 0
+    for c in text.chars() {
+        let flags = grapheme_properties(c)
+        let next = flags % 16
+        let indic = (flags / 16) % 4
+        let emoji = flags >= 64
+        if bytes > 0 && !joins_grapheme(state, next, indic, emoji) { break }
+        // GB11 preserves the pictograph through Extend up to the joiner.
+        state.joined = next == 10 && state.pictograph
+        if next != 9 { state.pictograph = emoji }
+        state.odd_regional = next == 13 && !state.odd_regional
+        if indic == 0 || indic == 1 {
+            state.consonant = indic == 1
+            state.linked = false
+        } else if indic == 3 && state.consonant { state.linked = true }
+        state.previous = next
+        bytes += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+    }
+    bytes
+}
