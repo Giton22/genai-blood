@@ -1,0 +1,207 @@
+namespace genai
+
+priv fn claude_system_shape() -> str { r#"{"obj":{
+  "clearAt?":{"in":["next_user_message"]},"effort?":{"in":["low","medium","high","xhigh","max"]},
+  "toolChanges?":{"list":{"or":[
+    {"obj":{"type":{"in":["tool_addition"]},"toolName":"str"}},
+    {"obj":{"type":{"in":["tool_addition"]},"tool":{"or":[
+      {"loose":{"type":{"in":["function"]},"name":"str","inputSchema":"record"}},
+      {"loose":{"type":{"in":["provider"]},"id":"str","name":"str","args":"record"}}]}}},
+    {"obj":{"type":{"in":["tool_removal"]},"toolName":"str"}}]}}
+}}"# }
+
+// One system message for Claude. Adjacent ones form a block with shared rules.
+priv struct ClaudeSystemTurn {
+    content: Vec<std.json.Value> = [],
+    clear_at: str = "",
+    effort: str = "",
+    changes: u64 = 0,
+    defines_tool: bool = false,
+}
+
+priv fn claude_system_turn(message: Message, model: Model, options: Options, mut state: ToolEncoding) -> ClaudeSystemTurn fails { Error } {
+    let given = turn_level(message, 0)
+    let probe = Options {}
+    probe.provider_settings = given.clone()
+    let settings = checked_settings(probe, "anthropic", claude_system_shape())?
+    let changes = settings.get("toolChanges") ?? .Null
+    let turn = ClaudeSystemTurn { clear_at: json_text(settings, "clearAt"), effort: json_text(settings, "effort") }
+    let writes_text = !message.text.is_empty() || (changes.len() == 0 && turn.clear_at.is_empty() && turn.effort.is_empty())
+    if writes_text {
+        let cache = claude_cache(mut state, [given.clone()])
+        turn.content.push(cached_block(compatible_block("text", "text", .Str(message.text.clone())), with_cache(given, cache)))
+    }
+    for i in 0..changes.len() {
+        let change = changes.at(i) ?? .Null
+        let tool = change.get("tool") ?? .Null
+        let entry: std.json.Value = .Null
+        if tool.is_null() {
+            let name = json_text(change, "toolName")
+            for item in options.tools { if item.name == name && item.anthropic_wait.is_some() { name = "wait" } }
+            entry = compatible_block("tool_reference", "name", .Str(name))
+        } else {
+            let definition = claude_inline_tool(tool, model, options, mut state)?
+            if definition.is_null() { continue }
+            entry = compatible_block("tool_definition", "definition", definition)
+            turn.defines_tool = true
+        }
+        turn.content.push(compatible_block(json_text(change, "type"), "tool", entry))
+        turn.changes += 1
+    }
+    // Without text, the last change ends the cached prefix unless its tool does.
+    if !writes_text && !turn.content.is_empty() {
+        let index = turn.content.len()-1
+        let own = ((turn.content[index].get("tool") ?? .Null).get("definition") ?? .Null).get("cache_control") ?? .Null
+        if own.is_null() {
+            let cache = claude_cache(mut state, [given.clone()])
+            turn.content[index] = cached_block(turn.content[index], with_cache(given, cache))
+        }
+    }
+    turn
+}
+
+// A tool added by value is written like an entry of the request's tool list.
+priv fn claude_inline_tool(tool: std.json.Value, model: Model, options: Options, mut state: ToolEncoding) -> std.json.Value fails { Error } {
+    let name = json_text(tool, "name")
+    if json_text(tool, "type") == "provider" {
+        let id = json_text(tool, "id")
+        if !id.starts_with("anthropic.computer_") && id != "anthropic.wait_20261101" { fail .Unsupported("provider tool in a tool change") }
+        state.warnings.push(compatible_block("other", "message",
+            .Str("The tool '$name' cannot be added by value in a tool change. Declare it in the tools option and add it by reference with toolName. The tool change has been ignored.")))
+        return .Null
+    }
+    let entry = Tool { name, schema: (tool.get("inputSchema") ?? .Null).encode(), strict: (tool.get("strict") ?? .Null).as_bool(),
+        provider_options: tool.get("providerOptions") ?? .Null }
+    if (tool.get("description") ?? .Null).as_str() is .Some(text) {
+        entry.description = text.clone()
+        entry.description_present = true
+    }
+    if (tool.get("inputExamples") ?? .Null) is .List(items) {
+        let examples: Vec<std.json.Value> = []
+        for i in 0..items.len() { examples.push(items[i].clone()) }
+        entry.input_examples = .Some(examples)
+    }
+    if entry.strict == .Some(true) { state.inline_strict = true }
+    // The definition is replayed, so it must not depend on streaming.
+    let eager = state.eager_input
+    let answer = std.mem.take(mut state.output_tool)
+    state.eager_input = false
+    let plain = Options.sdk()
+    plain.tools = [entry]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_tool_list(mut w, model, plain, mut state)?
+    w.end_object()
+    state.eager_input = eager
+    state.output_tool = move answer
+    let written = std.json.Value.parse(w.finish()) catch { std.json.Bad { .. } => fail .InvalidInput("tool schema") }
+    (written.get("tools") ?? .Null).at(0) ?? .Null
+}
+
+priv fn claude_system_block(messages: Vec<Message>, model: Model, options: Options, mut state: ToolEncoding) -> Vec<ClaudeSystemTurn> fails { Error } {
+    let turns: Vec<ClaudeSystemTurn> = []
+    for message in messages {
+        let turn = claude_system_turn(message, model, options, mut state)?
+        // Every change was ignored and nothing else is left to send.
+        if turn.content.is_empty() && turn.clear_at.is_empty() && turn.effort.is_empty() { continue }
+        turns.push(move turn)
+    }
+    turns
+}
+
+priv fn claude_prompt_warning(mut state: ToolEncoding, message: str) {
+    state.warnings.push(compatible_block("other", "message", .Str(message.clone())))
+}
+
+// Text of the first system block belongs in the request's own field.
+priv fn claude_system_field(turns: Vec<ClaudeSystemTurn>, mut state: ToolEncoding) -> std.json.Value {
+    if turns.any({ turn => turn.changes > 0 }) {
+        claude_prompt_warning(mut state, "tool changes on the initial system message are not supported by Anthropic. Configure the initial tool set via the tools option instead. The tool changes have been ignored.")
+    }
+    let kept: Vec<std.json.Value> = []
+    for turn in turns {
+        for block in turn.content { if json_text(block, "type") == "text" { kept.push(block.clone()) } }
+        if effort_only(turn) { tool_beta(mut state, "mid-conversation-output-config-2026-07-01") }
+        else if !turn.clear_at.is_empty() || !turn.effort.is_empty() {
+            claude_prompt_warning(mut state, "clearAt and effort on this initial system message are not supported by Anthropic. Use a separate effort-only system message with empty content to set effort. These options have been ignored.")
+        }
+    }
+    .List(kept.items)
+}
+
+priv fn effort_only(turn: ClaudeSystemTurn) -> bool { turn.content.is_empty() && turn.clear_at.is_empty() && !turn.effort.is_empty() }
+
+priv fn write_claude_system_turn(mut w: std.json.Writer, turn: ClaudeSystemTurn) {
+    w.begin_object()
+    w.field_str("role", "system")
+    w.field("content", turn.content)
+    if !turn.clear_at.is_empty() { w.field_str("clear_at", turn.clear_at) }
+    if !turn.effort.is_empty() { w.field("output_config", with_field(.Null, "effort", .Str(turn.effort.clone()))) }
+    w.end_object()
+}
+
+priv fn note_claude_system_betas(turns: Vec<ClaudeSystemTurn>, mut state: ToolEncoding) {
+    tool_beta(mut state, "mid-conversation-system-2026-04-07")
+    for turn in turns {
+        if turn.defines_tool { tool_beta(mut state, "inline-tools-2026-09-15") }
+        else if turn.changes > 0 { tool_beta(mut state, "mid-conversation-tool-changes-2026-07-01") }
+        if !turn.clear_at.is_empty() { tool_beta(mut state, "mid-conversation-system-clear-at-2026-08-21") }
+        if !turn.effort.is_empty() { tool_beta(mut state, "mid-conversation-output-config-2026-07-01") }
+    }
+}
+
+// Writes the messages and then the system field, which a later message can fill.
+priv fn write_claude_messages(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options, mut state: ToolEncoding) fails { Error } {
+    let keeps = false
+    let drops = false
+    let continues = false
+    if state.claude is .Some(call) {
+        keeps = json_flag(call.settings, "midConversationSystemMessages")
+        drops = call.drops_reasoning
+        continues = call.continues
+    }
+    let turns = system_texts(options)
+    for message in messages { turns.push(message.clone()) }
+    let lost = drop_lost_callers(mut turns)
+    let system: std.json.Value = .Null
+    let user_block = false
+    let index: u64 = 0
+    w.key("messages")
+    w.begin_array()
+    while index < turns.len() {
+        if !turns[index].system {
+            let message = claude_marked(turns[index], mut state)
+            index += 1
+            for file in message.attachments { for beta in file.betas { tool_beta(mut state, beta) } }
+            anthropic_history_notes(message, mut state)
+            if drops && has_reasoning(message) { write_turn(mut w, model, without_reasoning(message), options, mut user_block, mut state)? }
+            else { write_turn(mut w, model, message, options, mut user_block, mut state)? }
+            continue
+        }
+        let first = index == 0
+        let group: Vec<Message> = []
+        while index < turns.len() && turns[index].system { group.push(turns[index].clone()); index += 1 }
+        let block = claude_system_block(group, model, options, mut state)?
+        if user_block {
+            w.end_array()
+            w.end_object()
+            user_block = false
+        }
+        let plain = block.all({ turn => turn.changes == 0 && turn.clear_at.is_empty() && turn.effort.is_empty() })
+        if first || (!keeps && system.is_null() && plain) {
+            system = claude_system_field(block, mut state)
+            for turn in block { if effort_only(turn) { write_claude_system_turn(mut w, turn) } }
+        } else {
+            note_claude_system_betas(block, mut state)
+            for turn in block { write_claude_system_turn(mut w, turn) }
+        }
+    }
+    if user_block {
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    for warning in move lost { state.warnings.push(move warning) }
+    state.sends_system = !system.is_null()
+    if !system.is_null() && !continues { w.field("system", system) }
+}

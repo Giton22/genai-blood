@@ -521,6 +521,9 @@ await (await import('./compatible-options.mjs')).testCompatibleMetadata(compareA
 await (await import('./google-options.mjs')).testGoogleModels(compareAsync);
 await (await import('./google-options.mjs')).testGoogleOptions(compareAsync);
 await (await import('./google-options.mjs')).testGoogleHistory(compareAsync);
+await (await import('./message-options.mjs')).testClaudeCache(compareAsync);
+await (await import('./message-options.mjs')).testSystemMessages(compareAsync);
+await (await import('./message-options.mjs')).testClaudeHistory(compareAsync);
 await (await import('./source-parts.mjs')).testSources(compareAsync);
 await (await import('./anthropic-sources.mjs')).testAnthropicSources(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnthropicTools(compareAsync);

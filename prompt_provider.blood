@@ -11,6 +11,8 @@ pub struct ProviderPromptItem {
     priv source: std.json.Value = .Null,
     /// The tool name of a Google call that had no signature.
     priv unsigned: Option<str> = .None,
+    /// What the SDK reports about a Claude part it cannot send, or not fully.
+    priv note: str = "",
 }
 
 priv fn google_server_part(model: Model, part: std.json.Value) -> std.json.Value fails { Error, SDKError } {
@@ -60,6 +62,7 @@ priv fn provider_prompt_part(mut message: Message, model: Model, config: Options
     fails { Error, SDKError }
 {
     let call = json_text(part,"type") == "tool-call"
+    let known = !call && mcp.contains(json_text(part,"toolCallId"))
     let block = match model.provider {
         .Responses => responses_server_part(part),
         .Gemini => google_server_part(model,part)?,
@@ -72,6 +75,7 @@ priv fn provider_prompt_part(mut message: Message, model: Model, config: Options
         return
     }
     let item = ProviderPromptItem { provider: attachment_provider(model,config), block }
+    if model.provider is .Anthropic { item.note = anthropic_part_note(part,item.block,known) }
     if model.provider is .Responses { item.source = part.clone() }
     if model.provider is .Gemini && call && (content_options(part,"google").get("thoughtSignature") ?? .Null).is_null() &&
         item.block.get_view("thoughtSignature").is_some() { item.unsigned = .Some(json_text(part,"toolName")) }
@@ -79,7 +83,9 @@ priv fn provider_prompt_part(mut message: Message, model: Model, config: Options
         item.call_id = .Some(json_text(part,"toolCallId"))
         item.name = json_text(part,"toolName")
     }
-    message.response_text.push(ResponseText { text: "", after_calls: message.calls.len(), provider_item: .Some(item) })
+    let kept = ResponseText { text: "", after_calls: message.calls.len(), provider_item: .Some(item) }
+    if model.provider is .Anthropic { kept.provider_metadata = part.get("providerOptions") ?? .Null }
+    message.response_text.push(kept)
 }
 
 priv fn omitted_server_turn(message: Message) -> bool {
@@ -107,4 +113,20 @@ priv fn message_provider_result(message: Message, id: str) -> Option<ProviderRes
         if entry.call_id.is_none() && json_text(entry.source,"toolCallId") == id { return .Some(prompt_provider_result(entry.source)) }
     }
     .None
+}
+
+priv fn anthropic_part_note(part: std.json.Value, block: std.json.Value, mcp: bool) -> str {
+    let name = json_text(part,"toolName")
+    if json_text(part,"type") == "tool-call" {
+        if !block.is_null() { return "" }
+        if json_text(content_options(part,"anthropic"),"type") == "mcp-tool-use" { return "mcp tool use server name is required and must be a string" }
+        return "provider executed tool call for tool $name is not supported"
+    }
+    let hosted: Vec<str> = ["code_execution","web_fetch","web_search","tool_search_tool_regex","tool_search_tool_bm25","advisor"]
+    // The SDK also reports the MCP results that it does send.
+    if !block.is_null() { return if mcp { "provider executed tool result for tool $name is not supported" } else { "" } }
+    if !mcp && !hosted.contains(name) { return "provider executed tool result for tool $name is not supported" }
+    let kind = json_text(part.get("output") ?? .Null,"type")
+    if kind == "json" { return "provider executed tool result output value is not a valid code execution result for tool $name" }
+    "provider executed tool result output type $kind for tool $name is not supported"
 }

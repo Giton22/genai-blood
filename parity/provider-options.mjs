@@ -32,7 +32,7 @@ export async function request(input){
         controller.enqueue(part);
       }}))};
     }}});
-  const config={model,...(input.messages?{messages:input.messages}:{prompt:'Hi'}),maxRetries:0,...input.settings,instructions:input.instructions,
+  const config={model,...(input.messages?{messages:input.messages}:{prompt:'Hi'}),allowSystemInMessages:input.trusted,maxRetries:0,...input.settings,instructions:input.instructions,
     providerOptions:input.providerOptions,output:input.output?outputFixture(input.output):undefined,toolChoice:input.toolChoice,
     tools:input.tools?{lookup:tool({inputSchema:z.object({city:z.string()}),strict:input.strict})}:undefined};
   let failure;

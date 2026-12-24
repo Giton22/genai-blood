@@ -1,0 +1,47 @@
+namespace genai
+
+priv fn message_request(move provider: Provider, id: str, prompt: str) -> Request fails { Error, SDKError, std.json.Bad } {
+    let model = Model { provider: move provider, id: id.clone(), api_key: "test" }
+    let ready = prepare_prompt(model, std.json.Value.parse(prompt)?, Options.sdk(), true)?
+    prepare(model, ready.messages, ready.options)?
+}
+
+test "Claude cache breakpoints reach instructions, parts and whole messages" {
+    let request = message_request(.Anthropic, "claude-sonnet-4-5", r#"{"instructions":{"role":"system","content":"Be brief","providerOptions":{"anthropic":{"cacheControl":{"type":"ephemeral"}}}},
+        "messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"providerOptions":{"anthropic":{"cacheControl":{"type":"ephemeral","ttl":"1h"}}}}]}"#)?
+    assert request.body.contains(r#"{"type":"text","text":"Be brief","cache_control":{"type":"ephemeral"}}"#)
+    assert request.body.contains(r#"{"type":"text","text":"a"},{"type":"text","text":"b","cache_control":{"type":"ephemeral","ttl":"1h"}}"#)
+}
+
+test "Claude gets four cache breakpoints and the rest are reported" {
+    let part = r#"{"type":"text","text":"a","providerOptions":{"anthropic":{"cacheControl":{"type":"ephemeral"}}}}"#
+    let request = message_request(.Anthropic, "claude-sonnet-4-5", "{\"messages\":[{\"role\":\"user\",\"content\":[$part,$part,$part,$part,$part]}]}")?
+    assert request.body.split("cache_control").len() == 5
+    assert request.sdk_warnings.len() == 1 && json_text(request.sdk_warnings[0], "feature") == "cacheControl breakpoint limit"
+}
+
+test "A later system message keeps its place where the provider allows it" {
+    let prompt = r#"{"instructions":"One","messages":[{"role":"user","content":"Hi"},{"role":"system","content":"Two"}]}"#
+    let chat = message_request(.OpenAI, "gpt-4.1", prompt)?
+    assert chat.body.contains(r#"{"role":"user","content":"Hi"},{"role":"system","content":"Two"}"#)
+    let claude = message_request(.Anthropic, "claude-sonnet-4-5", prompt)?
+    assert claude.body.contains(r#"{"role":"system","content":[{"type":"text","text":"Two"}]}"#)
+    assert claude.headers.any({ header => header.contains("mid-conversation-system-2026-04-07") })
+    let google: Option<Request> = try message_request(.Gemini, "gemini-3.5-flash", prompt)
+    assert google.is_none()
+}
+
+test "Claude system messages can change effort and tools" {
+    let request = message_request(.Anthropic, "claude-sonnet-4-5", r#"{"instructions":"One","messages":[{"role":"user","content":"Hi"},{"role":"system","content":"","providerOptions":
+        {"anthropic":{"effort":"low","toolChanges":[{"type":"tool_removal","toolName":"old"},{"type":"tool_addition","tool":{"type":"function","name":"new","inputSchema":{"type":"object"}}}]}}}]}"#)?
+    assert request.body.contains(r#"{"type":"tool_removal","tool":{"type":"tool_reference","name":"old"}}"#)
+    assert request.body.contains(r#""output_config":{"effort":"low"}"#)
+    assert request.headers.any({ header => header.contains("inline-tools-2026-09-15") })
+}
+
+test "Calls lose a caller whose code run was pruned" {
+    let request = message_request(.Anthropic, "claude-sonnet-4-5", r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"lookup","input":{},
+        "providerOptions":{"anthropic":{"caller":{"type":"code_execution_20260120","toolId":"run"}}}}]},{"role":"tool","content":[{"type":"tool-result","toolCallId":"a","toolName":"lookup",
+        "output":{"type":"text","value":"ok"}}]},{"role":"user","content":"Again"}]}"#)?
+    assert !request.body.contains("caller") && request.sdk_warnings.len() == 1
+}

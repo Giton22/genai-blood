@@ -128,6 +128,14 @@ A Gemini model ID can be a path such as `tunedModels/my-model`. Gemma has no sys
 
 With `Options.sdk()`, messages can be empty, as in the SDK. `Message.no_content` marks one without any content. The original `Options {}` still rejects empty text.
 
+### Message options and later system messages
+
+`prepare_prompt` keeps the `providerOptions` of instructions, messages and content parts. For Claude, set `cacheControl` on any of them to end a cached prefix there. Claude accepts four breakpoints in a request, so Blood leaves out the rest and adds a warning.
+
+Pass `allow_system_in_messages: true` to accept system messages inside a trusted conversation. OpenAI, compatible servers and Claude receive a later system message at its place. Google rejects it. On Claude, a system message can also set `clearAt`, `effort` or `toolChanges`. Never accept system messages from user input.
+
+In native code, `Message.system` marks a system message, and `turn_options`, `part_options` and `Options.system_options` hold these options.
+
 With a Responses `conversation`, keep passing the full history. Blood leaves out replies the conversation already holds, using the item IDs stored in each message. With `previousResponseId`, send only the turns after that response.
 
 ### Anthropic streaming tools

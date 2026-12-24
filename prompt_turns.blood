@@ -48,8 +48,14 @@ priv fn prompt_turn(model: Model, item: std.json.Value, last: bool, config: Opti
     let end = content.len()
     while claude && end > 0 && blank_text(content.at(end-1) ?? .Null) { end -= 1 }
     let message = Message { role: if role == "assistant" { .Assistant } else { .User }, no_content: content.len() == 0 }
+    let options = item.get("providerOptions") ?? .Null
+    let pieces: u64 = 0
     for i in 0..content.len() {
         let part = content.at(i) ?? .Null
+        if !(claude && blank_text(part)) { pieces += 1 }
+        if role == "user" && !(part.get("providerOptions") ?? .Null).is_null() {
+            place_options(mut message.part_options,i,part.get("providerOptions") ?? .Null)
+        }
         if role == "assistant" {
             let kind = json_text(part,"type")
             if kind == "tool-result" || (kind == "tool-call" && json_flag(part,"providerExecuted")) {
@@ -83,6 +89,7 @@ priv fn prompt_turn(model: Model, item: std.json.Value, last: bool, config: Opti
             }
         }
     }
+    if !options.is_null() && pieces > 0 { message.turn_options.push(TurnOptions { end: pieces, options }) }
     message
 }
 
@@ -93,11 +100,20 @@ priv fn native_prompt(model: Model, items: Vec<std.json.Value>, mut config: Opti
     let mcp: Set<str> = Set.new()
     config.system = ""
     config.system_blocks.clear()
+    config.system_options.clear()
     for i in 0..items.len() {
         let item = items[i]
         if json_text(item,"role") == "system" {
-            if !messages.is_empty() { fail .Unsupported("non-leading system message") }
             let block = json_text(item,"content")
+            let options = item.get("providerOptions") ?? .Null
+            if !messages.is_empty() {
+                if model.provider is .Gemini { fail .Unsupported("system messages are only supported at the beginning of the conversation") }
+                messages.push(system_message(block,options))
+                continue
+            }
+            if !options.is_null() {
+                place_options(mut config.system_options,config.system_blocks.len() + (if config.system.is_empty() { 0 } else { 1 }),options)
+            }
             if config.system.is_empty() && config.system_blocks.is_empty() && !block.is_empty() { config.system = move block }
             else { config.system_blocks.push(move block) }
             continue
@@ -108,6 +124,8 @@ priv fn native_prompt(model: Model, items: Vec<std.json.Value>, mut config: Opti
             if messages[index].role == .Assistant {
                 messages[index].text.push(turn.text)
                 let offset = messages[index].calls.len()
+                let pieces = messages[index].response_text.len() + offset
+                for entry in move turn.turn_options { messages[index].turn_options.push(TurnOptions { end: pieces + entry.end, options: entry.options }) }
                 for part in move turn.response_text {
                     part.after_calls += offset
                     messages[index].response_text.push(move part)
@@ -137,4 +155,10 @@ priv fn keep_trimmed_text(mut message: Message, provider: str) {
     let item = message.response_text[index].clone()
     if !item.text.is_empty() || json_text(item.provider_metadata.get("anthropic") ?? .Null,"type") == "compaction" { return }
     message.response_text[index].provider_item = .Some(ProviderPromptItem { provider: provider.clone(), block: anthropic_text_block(item) })
+}
+
+// Sets the last entry of a list that leaves out trailing nulls.
+priv fn place_options(mut list: Vec<std.json.Value>, index: u64, options: std.json.Value) {
+    for _ in list.len()..index { list.push(.Null) }
+    list.push(options.clone())
 }

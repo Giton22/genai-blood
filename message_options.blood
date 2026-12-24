@@ -1,0 +1,163 @@
+namespace genai
+
+/// Options of one SDK prompt message. `end` counts the content parts up to its last one.
+pub struct TurnOptions {
+    pub end: u64,
+    pub options: std.json.Value,
+}
+
+/// Provider options of the message whose last content part is at `position`.
+priv fn turn_level(message: Message, position: u64) -> std.json.Value {
+    for turn in message.turn_options { if turn.end == position+1 { return turn.options.clone() } }
+    .Null
+}
+
+priv fn cache_option(options: std.json.Value) -> std.json.Value {
+    let own = options.get("anthropic") ?? .Null
+    let value = own.get("cacheControl") ?? .Null
+    if value.is_null() { value = own.get("cache_control") ?? .Null }
+    if value.as_bool() == .Some(false) || value.as_str() == .Some("") || value.as_f64() == .Some(0.0) { return .Null }
+    value
+}
+
+// The first breakpoint among these options. Claude accepts four in a request.
+priv fn claude_cache(mut state: ToolEncoding, levels: Vec<std.json.Value>) -> std.json.Value {
+    for options in levels {
+        let value = cache_option(options)
+        if value.is_null() { continue }
+        state.cache_count += 1
+        if state.cache_count <= 4 { return value }
+        state.cache_warnings.push(sdk_warning("unsupported", "cacheControl breakpoint limit",
+            "Maximum 4 cache breakpoints exceeded (found ${state.cache_count}). This breakpoint will be ignored."))
+    }
+    .Null
+}
+
+// Replaces the breakpoint in part options with the one that will be sent.
+priv fn with_cache(metadata: std.json.Value, cache: std.json.Value) -> std.json.Value {
+    if cache.is_null() && cache_option(metadata).is_null() { return metadata.clone() }
+    let own = without_fields(metadata.get("anthropic") ?? .Null, ["cacheControl", "cache_control"])
+    if !cache.is_null() { own = with_field(own, "cacheControl", cache) }
+    with_field(metadata, "anthropic", own)
+}
+
+priv fn cached_block(block: std.json.Value, options: std.json.Value) -> std.json.Value {
+    let cache = cache_option(options)
+    if cache.is_null() || block.is_null() || json_text(block, "type") == "container_upload" { return block.clone() }
+    with_field(block, "cache_control", cache)
+}
+
+priv fn write_cache(mut w: std.json.Writer, options: std.json.Value) {
+    let cache = cache_option(options)
+    if !cache.is_null() { w.field("cache_control", cache) }
+}
+
+priv fn output_options(result: ToolResult) -> std.json.Value {
+    let options = result.output_provider_options.clone()
+    let content = if result.kind == .Content { std.json.Value.parse(result.json) ?? .Null } else { std.json.Value.Null }
+    if result.model_output is .Some(output) {
+        options = output.get("providerOptions") ?? .Null
+        content = if json_text(output, "type") == "content" { output.get("value") ?? .Null } else { .Null }
+    }
+    for i in 0..content.len() {
+        if options.is_null() { options = (content.at(i) ?? .Null).get("providerOptions") ?? .Null }
+    }
+    options
+}
+
+priv fn marks_cache(message: Message) -> bool {
+    message.turn_options.any({ turn => !cache_option(turn.options).is_null() }) ||
+        message.part_options.any({ options => !cache_option(options).is_null() }) ||
+        message.response_text.any({ item => !cache_option(item.provider_metadata).is_null() }) ||
+        message.calls.any({ call => !cache_option(call.provider_metadata).is_null() }) ||
+        message.provider_results.any({ result => !cache_option(result.provider_metadata).is_null() }) ||
+        message.results.any({ result => !cache_option(result.provider_metadata).is_null() || !cache_option(output_options(result)).is_null() })
+}
+
+// Settles the cache breakpoints of one Claude message in content order. The
+// writers then send whatever is left in the options of each part.
+priv fn claude_marked(message: Message, mut state: ToolEncoding) -> Message {
+    let next = message.clone()
+    if !marks_cache(message) { return next }
+    if !message.results.is_empty() {
+        for i in 0..message.results.len() {
+            let position = i
+            for approval in message.provider_approvals { if approval.after_results <= i { position += 1 } }
+            let result = message.results[i]
+            let cache = claude_cache(mut state, [result.provider_metadata.clone(), output_options(result), turn_level(message, position)])
+            next.results[i].provider_metadata = with_cache(result.provider_metadata, cache)
+        }
+        return next
+    }
+    if message.role == .User {
+        let count = std.num.max(message.parts.len() + message.attachments.len(), 1)
+        next.part_options.clear()
+        for i in 0..count {
+            let options: std.json.Value = if i < message.part_options.len() { message.part_options[i].clone() } else { .Null }
+            let cache = claude_cache(mut state, [options.clone(), turn_level(message, i)])
+            next.part_options.push(with_cache(options, cache))
+        }
+        return next
+    }
+    let position: u64 = 0
+    let cursor: u64 = 0
+    for i in 0..message.calls.len()+1 {
+        for j in 0..message.provider_results.len() {
+            let result = message.provider_results[j]
+            if result.after_calls != i { continue }
+            let cache = claude_cache(mut state, [result.provider_metadata.clone(), turn_level(message, position)])
+            next.provider_results[j].provider_metadata = with_cache(result.provider_metadata, cache)
+            position += 1
+        }
+        while cursor < message.response_text.len() && message.response_text[cursor].after_calls == i {
+            let item = message.response_text[cursor]
+            let cache = claude_cache(mut state, [item.provider_metadata.clone(), turn_level(message, position)])
+            if item.reasoning_provider.is_some() {
+                note_uncached_thinking(item, mut state)
+                cache = .Null
+            }
+            next.response_text[cursor].provider_metadata = with_cache(item.provider_metadata, cache)
+            position += 1
+            cursor += 1
+        }
+        if i < message.calls.len() {
+            let call = message.calls[i]
+            let cache = claude_cache(mut state, [call.provider_metadata.clone(), turn_level(message, position)])
+            next.calls[i].provider_metadata = with_cache(call.provider_metadata, cache)
+            position += 1
+        }
+    }
+    next
+}
+
+priv fn note_uncached_thinking(item: ResponseText, mut state: ToolEncoding) {
+    if state.claude is .Some(call) && call.drops_reasoning { return }
+    if cache_option(item.provider_metadata).is_null() { return }
+    let .Some(block) = anthropic_reasoning_block(item) else { return }
+    let kind = if json_text(block, "type") == "thinking" { "thinking block" } else { "redacted thinking block" }
+    state.cache_warnings.push(sdk_warning("unsupported", "cache_control on non-cacheable context",
+        "cache_control cannot be set on $kind. It will be ignored."))
+}
+
+// Options of the instructions, in the order of Options.system and system_blocks.
+priv fn system_option(options: Options, index: u64) -> std.json.Value {
+    if index < options.system_options.len() { options.system_options[index].clone() } else { .Null }
+}
+
+priv fn system_texts(options: Options) -> Vec<Message> {
+    let turns: Vec<Message> = []
+    if !options.system.is_empty() { turns.push(system_message(options.system, system_option(options, 0))) }
+    for block in options.system_blocks { turns.push(system_message(block, system_option(options, turns.len()))) }
+    turns
+}
+
+priv fn system_message(text: str, options: std.json.Value) -> Message {
+    let message = Message { role: .User, system: true, text: text.clone() }
+    if !options.is_null() { message.turn_options.push(TurnOptions { end: 1, options: options.clone() }) }
+    message
+}
+
+priv fn write_system_message(mut w: std.json.Writer, message: Message, role: str, mut state: ToolEncoding) {
+    if role == "remove" { state.warnings.push(openai_message_warning("system messages are removed for this model")) }
+    else { write_message(mut w, role, message.text) }
+}

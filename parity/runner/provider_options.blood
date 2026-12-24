@@ -9,7 +9,7 @@ priv fn compatible_fixture(mut options: genai.Options, input: std.json.Value) {
     options.compatible_include_usage = fixture_flag(compatible,"includeUsage")
 }
 
-priv fn provider_option_request(input: std.json.Value) -> genai.Request fails { genai.Error } {
+priv fn provider_option_request(input: std.json.Value) -> genai.Request fails { genai.Error, genai.SDKError } {
     let options = genai.Options.sdk()
     let call = input.get("settings") ?? .Null
     compatible_fixture(mut options,input)
@@ -24,12 +24,6 @@ priv fn provider_option_request(input: std.json.Value) -> genai.Request fails { 
     options.seed = (call.get("seed") ?? .Null).as_i64()
     let instructions = input.get("instructions") ?? .Null
     options.system = instructions.as_str() ?? ""
-    // Structured instructions, and text the plain setting would leave out.
-    if instructions.as_str() == .Some("") { options.system_blocks = [""] }
-    if instructions.is_object() { options.system_blocks = [(instructions.get("content") ?? .Null).as_str() ?? ""] }
-    if instructions.is_array() {
-        for i in 0..instructions.len() { options.system_blocks.push(((instructions.at(i) ?? .Null).get("content") ?? .Null).as_str() ?? "") }
-    }
     let stops = call.get("stopSequences") ?? .Null
     for i in 0..stops.len() { options.stop_sequences.push((stops.at(i) ?? .Null).as_str() ?? "") }
     if fixture_flag(input,"tools") {
@@ -47,13 +41,14 @@ priv fn provider_option_request(input: std.json.Value) -> genai.Request fails { 
         options.output = .Some(output_fixture(spec) catch { _ => fail .InvalidInput("output") })
     }
     let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
-    if input.get_view("messages") is .Some(history) {
+    // Structured instructions, and text the plain setting would leave out.
+    let structured = !instructions.is_null() && (instructions.as_str() ?? "").is_empty()
+    if structured || input.get_view("messages").is_some() {
         let source = std.json.object()
-        source.push("messages",history.to_owned())
-        let ready = genai.prepare_prompt(fixture_model(input),source.finish(),options.clone()) catch {
-            genai.SDKError { name, message, .. } => fail if name == "AI_UnsupportedFunctionalityError" { genai.Error.Unsupported(message) } else { genai.Error.InvalidInput("messages") },
-            _ => fail .InvalidInput("messages"),
-        }
+        if input.get_view("messages") is .Some(history) { source.push("messages",history.to_owned()) }
+        else { source.push("prompt",.Str("Hi")) }
+        if structured { source.push("instructions",instructions) }
+        let ready = genai.prepare_prompt(fixture_model(input),source.finish(),options.clone(),fixture_flag(input,"trusted"))?
         messages = ready.messages.clone()
         options = ready.options.clone()
     }
@@ -61,33 +56,42 @@ priv fn provider_option_request(input: std.json.Value) -> genai.Request fails { 
     else { genai.prepare(fixture_model(input),messages,options)? }
 }
 
-priv fn test_provider_options(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn option_report(input: std.json.Value) -> std.json.Value fails { genai.Error, genai.SDKError } {
+    let request = provider_option_request(input)?
     let out = std.json.object()
-    match (try provider_option_request(input)) {
-        .Ok(request) => {
-            out.push("url",.Str(request.url.clone()))
-            let body = std.json.Value.parse(request.body) ?? .Null
-            if json_provider(input) == "compatible" && body is .Object { keys, .. } {
-                let names: Vec<std.json.Value> = []
-                for i in 0..keys.len() { names.push(.Str(keys[i].clone())) }
-                out.push("keys",.List(names.items))
-            }
-            out.push("body",body)
-            let betas = ""
-            for header in request.headers {
-                if header.starts_with("anthropic-beta: ") { betas = header[16..header.len()].clone() }
-            }
-            out.push("betas",.Str(betas))
-            out.push("warnings",.List(request.sdk_warnings.clone().items))
-        },
-        .Err(issue) => out.push("error",.Str(match issue {
-            .InvalidInput("provider reference") => "AI_NoSuchProviderReferenceError",
-            .InvalidInput(_) => "AI_InvalidArgumentError",
-            .Unsupported(_) => "AI_UnsupportedFunctionalityError",
-            _ => "other",
-        })),
+    out.push("url",.Str(request.url.clone()))
+    let body = std.json.Value.parse(request.body) ?? .Null
+    if json_provider(input) == "compatible" && body is .Object { keys, .. } {
+        let names: Vec<std.json.Value> = []
+        for i in 0..keys.len() { names.push(.Str(keys[i].clone())) }
+        out.push("keys",.List(names.items))
     }
-    print_line("[\"provider-options\",${out.finish().encode()}]")?
+    out.push("body",body)
+    let betas = ""
+    for header in request.headers {
+        if header.starts_with("anthropic-beta: ") { betas = header[16..header.len()].clone() }
+    }
+    out.push("betas",.Str(betas))
+    out.push("warnings",.List(request.sdk_warnings.clone().items))
+    out.finish()
+}
+
+priv fn option_failure(name: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("error",.Str(name.clone()))
+    out.finish()
+}
+
+priv fn test_provider_options(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError, genai.Error } {
+    let report = option_report(input) catch {
+        genai.SDKError { name, .. } => option_failure(name),
+        genai.Error.InvalidInput("provider reference") => option_failure("AI_NoSuchProviderReferenceError"),
+        genai.Error.InvalidInput(_) => option_failure("AI_InvalidArgumentError"),
+        genai.Error.Unsupported(_) => option_failure("AI_UnsupportedFunctionalityError"),
+        genai.Error.MissingToolResults => option_failure("AI_MissingToolResultsError"),
+        _ => ?,
+    }
+    print_line("[\"provider-options\",${report.encode()}]")?
 }
 
 priv fn json_provider(input: std.json.Value) -> str { (input.get("provider") ?? .Null).as_str() ?? "" }

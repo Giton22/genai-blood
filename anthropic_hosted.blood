@@ -110,11 +110,11 @@ priv fn anthropic_content_block(item: ResponseText) -> Option<std.json.Value> {
         return .Some(block)
     }
     if item.text.is_empty() { return .None }
-    if json_text(fields, "type") != "compaction" { return .Some(anthropic_text_block(item)) }
+    if json_text(fields, "type") != "compaction" { return .Some(cached_block(anthropic_text_block(item), item.provider_metadata)) }
     let block = with_field(.Null, "type", .Str("compaction"))
     block = with_field(block, "content", .Str(item.text.clone()))
     if (fields.get("signature") ?? .Null).is_str() { copy_json_field(mut block, fields, "signature") }
-    .Some(block)
+    .Some(cached_block(block, item.provider_metadata))
 }
 
 // Beta flags and warnings for resent blocks, in content order.
@@ -140,6 +140,10 @@ priv fn anthropic_history_notes(message: Message, mut state: ToolEncoding) {
 }
 
 priv fn anthropic_item_notes(item: ResponseText, mut state: ToolEncoding) {
+    if item.provider_item is .Some(entry) {
+        if !entry.note.is_empty() { state.warnings.push(compatible_block("other", "message", .Str(entry.note.clone()))) }
+        return
+    }
     let fields = item.provider_metadata.get("anthropic") ?? .Null
     if item.custom_kind == .Some("anthropic.fallback") {
         if anthropic_fallback_valid(fields) { return tool_beta(mut state, "server-side-fallback-2026-06-01") }
@@ -186,4 +190,64 @@ priv fn release_held_text(mut stream: Stream) {
         queue_part(mut stream, .Text(item.text))
         queue_part(mut stream, .Boundary { boundary: .End, id, phase: .None, annotations: item.citations, metadata: .Null })
     }
+}
+
+// Pruned history can lose the code run that made a call. Before a later user
+// turn, such calls are sent without their caller. Returns the SDK's warnings.
+priv fn drop_lost_callers(mut turns: Vec<Message>) -> Vec<std.json.Value> {
+    let runs: Set<str> = Set.new()
+    let last: u64 = 0
+    for i in 0..turns.len() {
+        let turn = turns[i]
+        if turn.role == .User {
+            if !turn.system && !turn.no_content && turn.results.is_empty() && turn.provider_approvals.is_empty() { last = i }
+            continue
+        }
+        let mcp: Set<str> = Set.new()
+        for call in turn.calls {
+            if call.provider_executed { note_code_run(anthropic_server_call(anthropic_provider_call_part(call), mut mcp), mut runs) }
+        }
+        for item in turn.response_text { if item.provider_item is .Some(entry) { note_code_run(entry.block, mut runs) } }
+    }
+    let seen: Set<str> = Set.new()
+    let warnings: Vec<std.json.Value> = []
+    for i in 0..last {
+        if turns[i].role == .User { continue }
+        for item in mut turns[i].response_text {
+            let .Some(entry) = item.provider_item.clone() else { continue }
+            let id = json_text(entry.block, "id")
+            if id.is_empty() { id = json_text(entry.block, "tool_use_id") }
+            if !lost_caller(entry.block.get("caller") ?? .Null, runs, id, mut seen, mut warnings) { continue }
+            entry.block = without_fields(entry.block, ["caller"])
+            item.provider_item = .Some(entry)
+        }
+        for result in mut turns[i].provider_results {
+            if result.name != "web_search" && result.name != "web_fetch" { continue }
+            let caller = anthropic_caller_wire(result.provider_metadata.get("anthropic") ?? .Null) ?? .Null
+            if lost_caller(caller, runs, result.id, mut seen, mut warnings) { result.provider_metadata = without_caller(result.provider_metadata) }
+        }
+        for call in mut turns[i].calls {
+            let caller = anthropic_caller_wire(call.provider_metadata.get("anthropic") ?? .Null) ?? .Null
+            if lost_caller(caller, runs, call.id, mut seen, mut warnings) { call.provider_metadata = without_caller(call.provider_metadata) }
+        }
+    }
+    warnings
+}
+
+priv fn note_code_run(block: std.json.Value, mut runs: Set<str>) {
+    if json_text(block, "type") == "server_tool_use" && json_text(block, "name") == "code_execution" { let _ = runs.insert(json_text(block, "id")) }
+}
+
+priv fn without_caller(metadata: std.json.Value) -> std.json.Value {
+    with_field(metadata, "anthropic", without_fields(metadata.get("anthropic") ?? .Null, ["caller"]))
+}
+
+priv fn lost_caller(caller: std.json.Value, runs: Set<str>, id: str, mut seen: Set<str>, mut warnings: Vec<std.json.Value>) -> bool {
+    let run = json_text(caller, "tool_id")
+    if caller.is_null() || json_text(caller, "type") == "direct" || runs.contains(run) { return false }
+    if seen.insert(id.clone()) {
+        warnings.push(compatible_block("other", "message",
+            .Str("Omitted caller metadata for tool $id because source code execution tool $run is missing from the conversation history.")))
+    }
+    true
 }
