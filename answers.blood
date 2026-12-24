@@ -4,6 +4,9 @@ namespace genai
 pub struct AnswerSchema {
     pub endpoint: Endpoint,
     pub extraction: bool = false,
+    /// Text, JSON or ordered state parts used to validate extraction sources.
+    pub state: std.json.Value = .Null,
+    pub reference_date: Option<str> = .None,
     pub supported: Vec<str>,
     pub fields: std.json.Value,
 }
@@ -14,12 +17,18 @@ priv fn invalid_answer() -> SDKError {
 
 pub fn AnswerSchema.check(schema: AnswerSchema) fails { SDKError } {
     let .Object { keys, values } = schema.fields else { fail invalid_answer() }
+    if schema.extraction && schema.reference_date is .Some(date) {
+        if !calendar_date(date) {
+            fail SDKError.invalid_argument("referenceDate", .Str(date.clone()), "must be a YYYY-MM-DD calendar date")
+        }
+    }
     if keys.len() == 0 {
         if schema.extraction { fail SDKError.invalid_argument("fields", schema.fields, "must be a nonempty field map") }
         fail SDKError.invalid_argument("questions", schema.fields, "must be a nonempty question map")
     }
-    if !schema.extraction {
-        for i in 0..keys.len() { check_question(keys[i], values[i])? }
+    for i in 0..keys.len() {
+        if schema.extraction { check_extraction_field(keys[i], values[i])? }
+        else { check_question(keys[i], values[i])? }
     }
     for i in 0..keys.len() {
         let kind = json_text(values[i], "type")
@@ -33,38 +42,6 @@ priv fn probability(value: std.json.Value) -> bool {
     n >= 0.0 && n <= 1.0
 }
 
-priv fn extraction_value(kind: str, value: std.json.Value, integer: bool) -> bool {
-    if kind == "number" || kind == "duration" {
-        let .Some(n) = value.as_f64() else { return false }
-        return (!integer || n == n.floor()) && (kind != "duration" || n >= 0.0)
-    }
-    value.is_str()
-}
-
-priv fn extraction_answer(field: std.json.Value, answer: std.json.Value) -> std.json.Value fails { SDKError } {
-    for name in ["pNull","confidence"] {
-        if answer.get_view(name) is .Some(n) { if !probability(n) { fail invalid_answer() } }
-    }
-    let kind = json_text(field, "type")
-    let .Some(value) = answer.get_view("value") else { fail invalid_answer() }
-    if value.as_str() == .Some("") || (value.is_array() && value.len() == 0) {
-        let normalized = with_field(answer, "value", .Null)
-        if kind == "list" { return without_fields(normalized, ["items"]) }
-        return normalized
-    }
-    if value.is_null() { return answer.clone() }
-    if kind == "list" {
-        let .List(items) = value else { fail invalid_answer() }
-        for i in 0..items.len() {
-            if !extraction_value(json_text(field,"items"), items.get(i), json_flag(field,"integer")) { fail invalid_answer() }
-        }
-        if answer.get_view("items") is .Some(metadata) {
-            if !metadata.is_array() || metadata.len() != items.len() { fail invalid_answer() }
-        }
-    } else if !extraction_value(kind, value, json_flag(field,"integer")) { fail invalid_answer() }
-    answer.clone()
-}
-
 /// Preserve field order for refusal IDs. Empty extracted values normalize to null.
 pub fn AnswerSchema.parse(schema: AnswerSchema, answers: std.json.Value) -> std.json.Value fails { SDKError } {
     schema.parse_rounded(answers, .Null)?
@@ -73,6 +50,15 @@ pub fn AnswerSchema.parse(schema: AnswerSchema, answers: std.json.Value) -> std.
 /// Apply the model's declared decimal precision when validating decision distributions.
 pub fn AnswerSchema.parse_rounded(schema: AnswerSchema, answers: std.json.Value, rounding: std.json.Value) -> std.json.Value fails { SDKError } {
     schema.check()?
+    if schema.extraction {
+        let normalized = normalize_extraction(answers)
+        return parse_answers(schema, normalized, rounding, extraction_sources(schema.state))?
+    }
+    parse_answers(schema, answers, rounding, [])?
+}
+
+priv fn parse_answers(schema: AnswerSchema, answers: std.json.Value, rounding: std.json.Value,
+    parts: Vec<SourcePart>) -> std.json.Value fails { SDKError } {
     let .Object { keys, values } = schema.fields else { fail invalid_answer() }
     let tolerance = AnswerTolerance {}
     if !schema.extraction {
@@ -100,14 +86,9 @@ pub fn AnswerSchema.parse_rounded(schema: AnswerSchema, answers: std.json.Value,
             fail SDKError.invalid_response_data(answers, .Some("$category \"$id\" returned an answer with the wrong type."))
         }
         if schema.extraction {
-            let item = extraction_answer(values[i], answer) catch {
-                _ => fail SDKError.invalid_response_data(answers, .Some("Field \"$id\" must return null or a valid $kind value."))
-            }
-            result.push(id, item)
-        } else {
-            decision_answer(id, values[i], answer, tolerance, answers)?
-            result.push(id, answer)
-        }
+            extraction_answer(id, values[i], answer, parts, answers)?
+        } else { decision_answer(id, values[i], answer, tolerance, answers)? }
+        result.push(id, answer)
     }
     if !refused.is_empty() { fail refused_answers(schema.endpoint, schema.extraction, refused, .None) }
     result.finish()

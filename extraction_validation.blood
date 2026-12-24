@@ -1,0 +1,130 @@
+namespace genai
+
+priv fn check_extraction_field(id: str, field: std.json.Value) fails { SDKError } {
+    let parameter = "fields.$id"
+    if field.get_view("decimals") is .Some(value) {
+        let n = value.as_f64() ?? -1.0
+        if n < 0.0 || n > 6.0 || n != n.floor() {
+            fail SDKError.invalid_argument(parameter, field, "decimals must be an integer from 0 to 6")
+        }
+    }
+    let kind = json_text(field, "type")
+    if kind == "duration" && field.get_view("unit").is_some() {
+        match json_text(field, "unit") {
+            "seconds" | "minutes" | "hours" | "days" | "weeks" | "months" | "years" => {},
+            _ => fail SDKError.invalid_argument(parameter, field, "duration unit must be one of seconds, minutes, hours, days, weeks, months, years"),
+        }
+    }
+    if kind == "list" {
+        match json_text(field, "items") {
+            "text" | "number" | "date" => {},
+            _ => fail SDKError.invalid_argument(parameter, field, "list items must be one of text, number, date"),
+        }
+    }
+}
+
+// Normalize the complete reply before validating any answer. Invalid response
+// errors include the normalized data even for a different field.
+priv fn normalize_extraction(answers: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = answers else { return answers.clone() }
+    let result = std.json.object()
+    for i in 0..keys.len() {
+        let answer = values[i]
+        let value = answer.get("value") ?? .Null
+        let kind = json_text(answer, "type")
+        if kind != "refusal" && (value.as_str() == .Some("") || (value.is_array() && value.len() == 0)) {
+            let item = with_field(answer, "value", .Null)
+            if kind == "list" { item = without_fields(item, ["items"]) }
+            result.push(keys[i], item)
+        } else { result.push(keys[i], answer) }
+    }
+    result.finish()
+}
+
+@derive(Copy)
+priv enum SourcePart { Text { units: u64 }, File, Other }
+
+priv fn extraction_sources(state: std.json.Value) -> Vec<SourcePart> {
+    let parts: Vec<SourcePart> = []
+    if state.as_str() is .Some(text) { parts.push(.Text(json_units(text, text.len()))) }
+    else if state is .List(items) {
+        for i in 0..items.len() {
+            let item = items.get(i)
+            match json_text(item, "type") {
+                "text" => {
+                    let text = json_text(item, "text")
+                    parts.push(.Text(json_units(text, text.len())))
+                },
+                "file" => parts.push(.File),
+                _ => parts.push(.Other),
+            }
+        }
+    }
+    parts
+}
+
+priv fn valid_source(source: std.json.Value, parts: Vec<SourcePart>) -> bool {
+    let index = (source.get("part") ?? .Null).as_f64() ?? -1.0
+    if index < 0.0 || index >= parts.len().to_f64() || index != index.floor() { return false }
+    let kind = json_text(source, "type")
+    let part = parts[index.to_u64()]
+    if kind == "file" { return part is .File }
+    let .Text(units) = part else { return false }
+    if kind != "text" { return false }
+    let start = (source.get("start") ?? .Null).as_f64() ?? -1.0
+    let end = (source.get("end") ?? .Null).as_f64() ?? -1.0
+    start >= 0.0 && start < end && end <= units.to_f64() && start == start.floor() && end == end.floor()
+}
+
+priv fn valid_list_items(items: std.json.Value, values: std.json.Value, parts: Vec<SourcePart>) -> bool {
+    if !values.is_array() || !items.is_array() || items.len() != values.len() { return false }
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { return false }
+        if !item.is_object() { return false }
+        if item.get_view("confidence") is .Some(n) { if !probability(n) { return false } }
+        if item.get_view("source") is .Some(source) { if !valid_source(source, parts) { return false } }
+    }
+    true
+}
+
+priv fn extraction_answer(id: str, field: std.json.Value, answer: std.json.Value, parts: Vec<SourcePart>,
+    answers: std.json.Value) fails { SDKError } {
+    let label = "Field \"$id\""
+    for name in ["pNull","confidence"] {
+        if answer.get_view(name) is .Some(n) {
+            if !probability(n) {
+                fail SDKError.invalid_response_data(answers, .Some("$label must return pNull and confidence as finite probabilities in [0, 1]."))
+            }
+        }
+    }
+    let kind = json_text(field, "type")
+    let value = answer.get("value") ?? .Null
+    let missing = answer.get_view("value").is_none()
+    if kind == "list" {
+        let item = json_text(field, "items")
+        let reason = "$label must return null or a list of $item values."
+        if missing || (!value.is_null() && !value.is_array()) { fail SDKError.invalid_response_data(answers, .Some(reason)) }
+        if value is .List(entries) {
+            for i in 0..entries.len() {
+                if !extraction_value(item, entries.get(i), field) { fail SDKError.invalid_response_data(answers, .Some(reason)) }
+            }
+        }
+        if answer.get_view("items") is .Some(items) {
+            if !valid_list_items(items, value, parts) {
+                fail SDKError.invalid_response_data(answers, .Some("$label must return one item entry per list value, with confidences in [0, 1] and sources inside the state."))
+            }
+        }
+        return
+    }
+    if missing || (!value.is_null() && !extraction_value(kind, value, field)) {
+        fail SDKError.invalid_response_data(answers, .Some("$label must return null or a valid $kind value."))
+    }
+    if answer.get_view("guess") is .Some(guess) {
+        if !extraction_value(kind, guess, field) {
+            fail SDKError.invalid_response_data(answers, .Some("$label must return a valid $kind guess."))
+        }
+    }
+    if answer.get_view("source") is .Some(source) {
+        if !valid_source(source, parts) { fail SDKError.invalid_response_data(answers, .Some("$label returned a source outside the state.")) }
+    }
+}

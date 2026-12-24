@@ -1,0 +1,78 @@
+namespace genai
+
+// Only read digits at fixed byte positions. A non-ASCII input fails without
+// taking a slice across a UTF-8 character boundary.
+priv fn date_pair(s: str, i: u64) -> u64 {
+    if !json_digit(s, i) || !json_digit(s, i + 1) { return 100 }
+    (s.byte(i).to_u64() - 48) * 10 + (s.byte(i + 1).to_u64() - 48)
+}
+
+priv fn calendar_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    let century = date_pair(s, 0)
+    let yy = date_pair(s, 2)
+    if century > 99 || yy > 99 { return false }
+    let day = date_pair(s, 8)
+    let month = date_pair(s, 5)
+    let leap = yy % 4 == 0 && (yy != 0 || century % 4 == 0)
+    let last: u64 = match month {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+    month > 0 && month <= 12 && day > 0 && day <= last
+}
+
+priv fn hour_minute(s: str, i: u64) -> bool {
+    i + 5 <= s.len() && date_pair(s, i) < 24 && s.byte(i + 2) == ':' && date_pair(s, i + 3) < 60
+}
+
+priv fn extraction_time(s: str, datetime: bool) -> bool {
+    let i: u64 = 0
+    if datetime {
+        if s.len() < 16 || s.byte(10) != 'T' || !calendar_date(s[0..10]) { return false }
+        i = 11
+    }
+    if !hour_minute(s, i) { return false }
+    i += 5
+    if i < s.len() && s.byte(i) == ':' {
+        if date_pair(s, i + 1) > 59 { return false }
+        i += 3
+        if datetime && i < s.len() && s.byte(i) == '.' {
+            i += 1
+            let start = i
+            while json_digit(s, i) { i += 1 }
+            if i == start || i - start > 9 { return false }
+        }
+    }
+    if i == s.len() { return true }
+    if !datetime { return false }
+    if s.byte(i) == 'Z' { return i + 1 == s.len() }
+    (s.byte(i) == '+' || s.byte(i) == '-') && i + 6 == s.len() && hour_minute(s, i + 1)
+}
+
+priv fn extraction_number(value: std.json.Value, field: std.json.Value, duration: bool) -> bool {
+    let .Some(n) = value.as_f64() else { return false }
+    if duration && n < 0.0 { return false }
+    if n == n.floor() { return true }
+    if json_flag(field, "integer") { return false }
+    let .Some(decimals) = field.get_view("decimals") else { return true }
+    let scale: f64 = 1.0
+    for _i in 0..(decimals.as_f64() ?? 0.0).to_u64() { scale *= 10.0 }
+    // Multiplication can move a value like 0.29 just below its integer
+    // boundary. Compare both adjacent decimal values after conversion.
+    let lower = (n * scale).floor()
+    lower / scale == n || (lower + 1.0) / scale == n
+}
+
+priv fn extraction_value(kind: str, value: std.json.Value, field: std.json.Value) -> bool {
+    if kind == "number" || kind == "duration" { return extraction_number(value, field, kind == "duration") }
+    let .Some(text) = value.as_str() else { return false }
+    match kind {
+        "text" => true,
+        "date" => calendar_date(text),
+        "time" => extraction_time(text, false),
+        "datetime" => extraction_time(text, true),
+        _ => false,
+    }
+}

@@ -16,13 +16,14 @@ export async function testAnswers(compareAsync) {
     }
   }
   decisions(cases);
-  await compareAsync('answers',cases,async ({mode,fields,answers,supported,rounding})=>{
+  extractions(cases);
+  await compareAsync('answers',cases,async ({mode,fields,answers,supported,rounding,state="Ada",referenceDate})=>{
     const handler=async()=>({answers,rounding,warnings:[]});
     const model = mode==='extract'?
       new mocks.Experimental_ExtractionMockModelV4({supportedFieldTypes:supported,doExtract:handler}):
       new mocks.Experimental_DecisionMockModelV4({supportedQuestionTypes:supported,doDecide:handler});
     try {
-      return (await ai['experimental_'+mode]({model,state:'Ada',[mode==='extract'?'fields':'questions']:fields})).answers;
+      return (await ai['experimental_'+mode]({model,state,referenceDate,[mode==='extract'?'fields':'questions']:fields})).answers;
     } catch (error) {
       return {...error,message:error.message};
     }
@@ -67,4 +68,54 @@ function decisions(cases) {
       }
     }
   }
+}
+
+function extractions(cases) {
+  const supported=['text','number','date','time','datetime','duration','list'];
+  const mode='extract';
+  const base={mode,supported};
+  const add=(field,value,extra={},settings={})=>{
+    if(typeof field==='string') field={type:field};
+    cases.push({...base,fields:{x:field},answers:{x:{type:field.type,value,...extra}},...settings});
+  };
+  const dates=['2026-03-01','2026-13-01','2026-00-01','2026-11-31','2024-02-29','2023-02-29',
+    '1900-02-29','2000-02-29','0000-02-29','0001-01-00','0012-03-1','2026/01/01','2026-03-01Z','😀','1'];
+  const times=['00:00','00:30:45','23:59:59','24:00','00:60:00','00:00:60','01:02:03.123','12:34Z','12:01+23:00','12:01:-1'];
+  const datetimes=[...times.map(t=>'2024-01-01T'+t),...dates.map(d=>d+'T15:00:25Z'),
+    ...['.1','.123456789Z','.1234567890Z','.+00:00','+03:30','-21:30','+24:00','-00:60','Z+01:00','z','\n'].map(t=>'2024-03-20T14:01:02'+t)];
+  for(const [kind,examples] of Object.entries({date:dates,time:times,datetime:datetimes,text:['Ada','😀',' ',['text'],{}]})) {
+    for(const value of [...examples,null,1,false,'',[]]) {
+      add(kind,value);
+      add(kind,null,{guess:value});
+      if(kind==='date'||kind==='text') add({type:'list',items:kind},[value]);
+    }
+  }
+  for(const referenceDate of [...dates,'']) add('text',null,{}, {referenceDate});
+  for(const decimals of [undefined,0,1,2,6,-1,7,0.5,'1',null]) {
+    for(const [type,items] of [['number'],['duration'],['list','number']]) {
+      for(const integer of [true,false]) for(const value of [0,null,'1',-1,-1.25,1.1,1.005,0.3,1e-6,1e-7,1.234567,0.1+0.2]) {
+        add({type,items,integer,decimals},items?[value]:value);
+      }
+    }
+  }
+  for(const unit of [null,'','days','minutes','seconds','weeks','hours','months','years','ms']) add({type:'duration',unit},1);
+  for(const items of ['text','date','number','duration','datetime',null]) add({type:'list',items},null);
+  const list={type:'list',items:'text'};
+  for(const value of [null,'',[],['abc'],['a','b'],'a']) {
+    for(const items of [null,{},[],[null],[{}],[{confidence:-0.1}],[{},{}]]) add(list,value,{items});
+  }
+  for(const p of [null,false,0,0.1,1,1.1,'1']) for(const name of ['confidence','pNull']) add('text','ok',{[name]:p});
+  const state=[{type:'text',text:'🌸a'},{type:'json',value:{x:1}},{type:'file',data:'AAE=',mediaType:'application/octet-stream'}];
+  for(const part of [-1,0,0.5,1,2,3]) {
+    for(const source of [{type:'file',part},{type:'unknown',part},null,
+      ...[[0,3],[0,4],[-1,1],[0.5,1],[1,1],[2,3],[1,2],[0,1.5]].map(([start,end])=>({type:'text',part,start,end}))]) {
+      add('text','x',{source},{state});
+      add(list,['x'],{items:[{source}]},{state});
+    }
+  }
+  for(const state of ['hello','😀',{key:'text'},[]]) add('text','x',{source:{type:'text',part:0,start:0,end:2}},{state});
+  for(const answers of [null,{},[],{x:null},{x:{type:'wrong'}},{x:{type:'text'}},{x:{type:'text',value:''},y:null}]) {
+    cases.push({...base,fields:{x:{type:'text'}},answers});
+  }
+  cases.push({...base,fields:{},answers:{}});
 }
