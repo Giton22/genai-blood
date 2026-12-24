@@ -83,6 +83,8 @@ registry.register_custom("team", move models)
 let endpoint = registry.resolve(.Language, "team:fast")?
 ```
 
+For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. The resolved endpoint retains the model specification version. Set `ModelAlias.version` for explicitly registered models and `ProviderEntry.version` for fallback factories.
+
 Set `registry.middleware` before calling `registry.model` to apply language or image hooks after model selection. Use `resolve` when you need the original endpoint.
 
 ```blood
@@ -123,7 +125,7 @@ The first step is `.Start`. Each `.Invoke` runs the remaining layers again with 
 - `StreamSource` reads one event at a time, before model version upgrades and output transforms. The wrapper cancels an abandoned reader and releases every acquired reader.
 - `ModelStreamSink.start` receives metadata. `publish` receives V4 events with a zero-based output index. Return false to stop delivery. Source and sink errors propagate as `ErrorCause`.
 
-A backend or cache can also return a buffered `stream` array. The wrapper publishes those events without opening a reader. A repeated live call cancels the previous pending reader. Each host binding supports one pending source at a time.
+A backend or cache can also return a buffered `stream` array. The wrapper publishes those events without opening the host reader. A repeated live call cancels the previous pending reader. Each host binding supports one pending source at a time.
 
 ```blood
 model.middleware = [
@@ -135,7 +137,13 @@ let end = model.stream(params)?
 
 Output transforms run from the innermost layer out. This example separates reasoning before extracting JSON. The same hooks work with buffered `model.call` operations. For custom JSON extraction use `.TransformJson`. The `.Custom` generation callback accepts a high-level `Generation` and cannot transform provider events.
 
-For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. The resolved endpoint retains the model specification version. Set `ModelAlias.version` for explicitly registered models and `ProviderEntry.version` for fallback factories.
+For a backend that only implements text generation, add `genai.ModelHook.simulate_streaming()`. A stream request calls the wrapped text model once, then publishes the request and response metadata and the simulated events. Outer transforms operate on events. Inner transforms operate on the generated result.
+
+### Custom event transforms
+
+Set `ModelHook.stream_transform` to a callback that returns `Result<ModelStreamOutput,ErrorCause>`. Each layer has its own `ModelStreamContext` with the inner model, the parameters seen by that layer and JSON state initialized to null. The callback receives `.Start`, then `.Part(value)` for each event and `.End` on normal completion. Return an empty `parts` vector to suppress a part, or return several parts to expand it. Set `state` on the output to carry a value to the next callback. Cancellation and failures skip the normal flush.
+
+See [the comparison callbacks](../parity/runner/model_stream.blood) for examples of collecting text and rejecting a file. A live transform error cancels the upstream source and propagates the cause. The buffered `model.call` API reports `Error.InvalidResponse` for stream callback failures.
 
 ### Language model versions
 

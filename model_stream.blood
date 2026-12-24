@@ -13,7 +13,7 @@ pub enum ModelStreamEnd { Closed, Cancelled }
 priv struct ModelInvocation {
     priv live: bool = false,
     priv pending: bool = false,
-    priv transforms: Vec<OutputTransform> = [],
+    priv stages: Vec<ModelStage> = [],
 }
 
 priv layer BufferedModelSource: StreamSource {
@@ -22,26 +22,16 @@ priv layer BufferedModelSource: StreamSource {
 
 /// A wrapper may replace an unopened stream or call the backend again.
 priv fn discard_model_stream(mut run: ModelInvocation) needs { StreamSource } {
+    run.stages = []
     if !run.pending { return }
     run.pending = false
-    run.transforms = []
     if (try StreamSource.acquire()).is_ok() {
         cancel_source(.Absent)
         StreamSource.release()
     }
 }
 
-priv fn copy_model_transform(output: OutputTransform) -> OutputTransform {
-    match output {
-        .ExtractJson => .ExtractJson,
-        .TransformJson(transform) => .TransformJson(transform),
-        .ExtractReasoning(tags) => .ExtractReasoning(tags.clone()),
-        .Custom(callback) => .Custom(callback),
-    }
-}
-
 priv fn transform_model_output(output: OutputTransform, operation: str, value: std.json.Value) -> std.json.Value fails { Error } {
-    if output is .Custom(_) { fail .Unsupported("generation transform on model") }
     if operation == "text" {
         return match output {
             .ExtractJson => JsonExtraction {}.generate(value)?,
@@ -50,30 +40,17 @@ priv fn transform_model_output(output: OutputTransform, operation: str, value: s
             .Custom(_) => fail .Unsupported("generation transform on model"),
         }
     }
-    if operation != "stream" { fail .Unsupported("model output transform") }
-    let .Some(raw) = value.get_view("stream") else { fail .InvalidResponse }
-    let .List(items) = raw else { fail .InvalidResponse }
-    let transforms: Vec<OutputTransform> = []
-    transforms.push(copy_model_transform(output))
-    let pipeline = text_pipeline(transforms)?
-    let events: Vec<std.json.Value> = []
-    for i in 0..items.len() {
-        for event in move pipeline_parts(mut pipeline, items.get(i).clone()) { events.push(move event) }
-    }
-    with_field(value, "stream", .List(events.items))
+    fail .Unsupported("model output transform")
 }
 
-priv fn publish_buffered_stream(result: std.json.Value) -> ModelStreamEnd needs { ModelStreamSink } fails { Error, ErrorCause } {
-    let .Some(raw) = result.get_view("stream") else { fail Error.InvalidResponse }
-    let .List(items) = raw else { fail Error.InvalidResponse }
-    if !ModelStreamSink.start(without_fields(result, ["stream"]))? { return .Cancelled }
-    for i in 0..items.len() {
-        if !ModelStreamSink.publish(items.get(i), i)? { return .Cancelled }
+priv layer ModelArraySource(move parts: std.json.Value): StreamSource {
+    fn pull(index: u64) -> StreamRead {
+        if parts.at_view(index) is .Some(part) { return .Chunk(part.to_owned()) }
+        .Done
     }
-    .Closed
 }
 
-priv fn read_model_stream(endpoint: Endpoint, metadata: std.json.Value, mut pipeline: TextPipeline)
+priv fn read_model_stream(endpoint: Endpoint, metadata: std.json.Value, mut stages: Vec<ModelStage>)
     -> ModelStreamEnd needs { StreamSource, ModelStreamSink } fails { Error, ErrorCause }
 {
     StreamSource.acquire()?
@@ -85,24 +62,36 @@ priv fn read_model_stream(endpoint: Endpoint, metadata: std.json.Value, mut pipe
     }
     let index: u64 = 0
     let emitted: u64 = 0
+    let first = true
     loop {
-        match next_stream_chunk(index)? {
-            .Done => return .Closed,
-            .Aborted => { cancel_source(.Absent); return .Cancelled },
-            .Chunk(chunk) => {
-                let part = endpoint.language_part(chunk) catch {
-                    _ => { cancel_source(.Absent); fail Error.InvalidResponse },
-                }
-                for event in move pipeline_parts(mut pipeline, move part) {
-                    match (try ModelStreamSink.publish(event, emitted)) {
-                        .Err(cause) => { cancel_source(cause); fail cause.clone() },
-                        .Ok(false) => { cancel_source(.Absent); return .Cancelled },
-                        .Ok(true) => emitted += 1,
+        let step = ModelStreamEvent.Start
+        let done = false
+        if !first {
+            match next_stream_chunk(index)? {
+                .Done => { done = true; step = .End },
+                .Aborted => { cancel_source(.Absent); return .Cancelled },
+                .Chunk(chunk) => {
+                    let part = endpoint.language_part(chunk) catch {
+                        _ => { cancel_source(.Absent); fail Error.InvalidResponse },
                     }
-                }
-                index += 1
-            },
+                    step = .Part(move part)
+                    index += 1
+                },
+            }
         }
+        first = false
+        let events = match (try model_events(mut stages, move step)) {
+            .Ok(parts) => move parts,
+            .Err(cause) => { if !done { cancel_source(cause) }; fail cause.clone() },
+        }
+        for event in events {
+            match (try ModelStreamSink.publish(event, emitted)) {
+                .Err(cause) => { if !done { cancel_source(cause) }; fail cause.clone() },
+                .Ok(false) => { if !done { cancel_source(.Absent) }; return .Cancelled },
+                .Ok(true) => emitted += 1,
+            }
+        }
+        if done { return .Closed }
     }
 }
 
@@ -118,18 +107,15 @@ pub fn WrappedModel.stream(model: WrappedModel, input: std.json.Value) -> ModelS
         .Ok(value) => value.clone(),
         .Err(err) => { discard_model_stream(mut run); fail err.clone() },
     }
-    if !run.pending || !result.get_view("stream").is_none() {
-        discard_model_stream(mut run)
-        return publish_buffered_stream(result)?
-    }
-    for transform in run.transforms {
-        if transform is .Custom(_) {
-            discard_model_stream(mut run)
-            fail Error.Unsupported("generation transform on model")
+    if !run.pending {
+        let .Some(raw) = result.get_view("stream") else { fail Error.InvalidResponse }
+        let .List(_) = raw else { fail Error.InvalidResponse }
+        // Cached and simulated events already use the public V4 format.
+        let endpoint = model.endpoint.clone()
+        endpoint.specification_version = "v4"
+        provide { ModelArraySource(raw.to_owned()) } {
+            return read_model_stream(endpoint, without_fields(result, ["stream"]), mut run.stages)?
         }
     }
-    let pipeline = text_pipeline(run.transforms) catch {
-        _ => { discard_model_stream(mut run); fail Error.InvalidInput("delimiter") },
-    }
-    read_model_stream(model.endpoint, result, mut pipeline)?
+    read_model_stream(model.endpoint, result, mut run.stages)?
 }

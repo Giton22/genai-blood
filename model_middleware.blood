@@ -25,6 +25,7 @@ pub enum ModelAction {
 pub struct ModelHook {
     /// Apply JSON or reasoning extraction before this layer's response hook.
     pub output: Option<OutputTransform> = .None,
+    pub stream_transform: Option<fn(ModelStreamContext, ModelStreamEvent) -> Result<ModelStreamOutput,ErrorCause>> = .None,
     pub around: Option<fn(ModelContext, std.json.Value, ModelStep) -> ModelAction> = .None,
     pub provider: Option<str> = .None,
     pub model: Option<str> = .None,
@@ -216,17 +217,24 @@ priv fn invoke_model(model: WrappedModel, stack: Vec<ModelContext>, start: u64,
     let j = snapshots.len()
     while j > 0 {
         j -= 1
-        if model.middleware[start + j].output is .Some(output) {
-            if run.pending && value.get_view("stream").is_none() {
-                run.transforms.push(copy_model_transform(output))
+        if run.pending && value.get_view("stream").is_some() { discard_model_stream(mut run) }
+        let hook = model.middleware[start + j]
+        if operation == "stream" && (hook.output.is_some() || hook.stream_transform.is_some()) {
+            let ctx = stack[model.middleware.len() - 1 - start - j]
+            let stage = model_stage(hook, ctx, snapshots[j])?
+            if run.live {
+                run.stages.push(move stage)
             } else {
-                value = transform_model_output(output, operation, value)?
+                value = transform_model_events(move stage, value)?
             }
+        } else if hook.output is .Some(output) {
+            value = transform_model_output(output, operation, value)?
         }
         if model.middleware[start + j].after is .Some(after) {
             let ctx = stack[model.middleware.len() - 1 - start - j].clone()
             ctx.operation = operation.clone()
             value = hook_result(after(ctx, snapshots[j], value).clone())?
+            if run.pending && value.get_view("stream").is_some() { discard_model_stream(mut run) }
         }
     }
     value

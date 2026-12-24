@@ -1,0 +1,102 @@
+namespace genai
+
+/// Each layer owns independent state for the lifetime of a single stream.
+pub struct ModelStreamContext {
+    pub model: ModelContext,
+    pub params: std.json.Value,
+    pub state: std.json.Value = .Null,
+}
+
+pub enum ModelStreamEvent {
+    Start,
+    Part { value: std.json.Value },
+    End,
+}
+
+pub struct ModelStreamOutput {
+    pub state: std.json.Value = .Null,
+    pub parts: Vec<std.json.Value> = [],
+}
+
+priv struct ModelStage {
+    priv pipeline: TextPipeline,
+    priv context: ModelStreamContext,
+    priv transform: Option<fn(ModelStreamContext, ModelStreamEvent) -> Result<ModelStreamOutput,ErrorCause>> = .None,
+}
+
+priv fn model_stage(hook: ModelHook, ctx: ModelContext, params: std.json.Value) -> ModelStage fails { Error } {
+    let pipeline = TextPipeline {}
+    if hook.output is .Some(output) {
+        if !add_text_stage(mut pipeline, output)? { fail .Unsupported("generation transform on model") }
+    }
+    let context = ModelStreamContext { model: ctx.clone(), params: params.clone() }
+    context.model.operation = "stream"
+    ModelStage { pipeline: move pipeline, context: move context, transform: hook.stream_transform }
+}
+
+priv fn emit_model_events(mut stage: ModelStage, move event: ModelStreamEvent, mut next: Vec<std.json.Value>) fails { ErrorCause } {
+    if stage.transform is .Some(transform) {
+        match transform(stage.context, event).clone() {
+            .Err(cause) => fail cause.clone(),
+            .Ok(output) => {
+                stage.context.state = output.state.clone()
+                for part in output.parts { next.push(part.clone()) }
+            },
+        }
+    } else if event is .Part(value) { next.push(value.clone()) }
+}
+
+/// Start emissions from an inner stage flow through already started outer
+/// stages. Flush emissions flow outward before the next stage is flushed.
+priv fn model_events(mut stages: Vec<ModelStage>, move event: ModelStreamEvent) -> Vec<std.json.Value> fails { ErrorCause } {
+    let events: Vec<std.json.Value> = []
+    if event is .Part(value) { events.push(value.clone()) }
+    for i in 0..stages.len() {
+        let next: Vec<std.json.Value> = []
+        if event is .Start { emit_model_events(mut stages[i], .Start, mut next)? }
+        for part in move events {
+            let extracted = pipeline_parts(mut stages[i].pipeline, move part)
+            for item in move extracted { emit_model_events(mut stages[i], .Part(move item), mut next)? }
+        }
+        if event is .End { emit_model_events(mut stages[i], .End, mut next)? }
+        events = move next
+    }
+    events
+}
+
+priv fn transform_model_events(move stage: ModelStage, value: std.json.Value) -> std.json.Value fails { Error } {
+    let .Some(raw) = value.get_view("stream") else { fail .InvalidResponse }
+    let .List(items) = raw else { fail .InvalidResponse }
+    let stages: Vec<ModelStage> = [move stage]
+    let events: Vec<std.json.Value> = []
+    for i in 0..items.len() + 2 {
+        let step = ModelStreamEvent.Start
+        if i == items.len() + 1 { step = .End }
+        else if i > 0 { step = .Part(items.get(i - 1).clone()) }
+        let parts = model_events(mut stages, move step) catch { _ => fail .InvalidResponse }
+        for part in move parts { events.push(move part) }
+    }
+    with_field(value, "stream", .List(events.items))
+}
+
+/// Generate once and expose the buffered response as V4 stream events.
+pub fn ModelHook.simulate_streaming() -> ModelHook {
+    ModelHook { around: .Some(simulate_model_call) }
+}
+
+priv fn simulate_model_call(ctx: ModelContext, _params: std.json.Value, step: ModelStep) -> ModelAction {
+    if step is .Resume { outcome, .. } {
+        if outcome is .Err(err) { return .Reject { error: err.clone() } }
+        let .Ok(result) = outcome else { return .Reject { error: .InvalidResponse } }
+        if ctx.operation != "stream" { return .Return { value: result.clone() } }
+        return match (try simulate_streaming(result)) {
+            .Err(err) => .Reject { error: err.clone() },
+            .Ok(events) => {
+                let info = project_fields(result, ["request","response"])
+                .Return { value: with_field(info, "stream", .List(events.items.clone())) }
+            },
+        }
+    }
+    let op = if ctx.operation == "stream" { "text" } else { ctx.operation.clone() }
+    .Invoke { operation: op, state: .Null }
+}

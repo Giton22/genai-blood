@@ -19,6 +19,9 @@ priv fn model_with_outputs(input: std.json.Value) -> genai.WrappedModel fails { 
     for i in 0..transforms.len() {
         let hook = genai.ModelHook {}
         match (transforms.at(i) ?? .Null).as_str() ?? "" {
+            "collect" => hook.stream_transform = .Some(collect_model_parts),
+            "reject" => hook.stream_transform = .Some(reject_file),
+            "simulate" => hook = genai.ModelHook.simulate_streaming(),
             "reason" => hook.output = .Some(.ExtractReasoning(genai.ReasoningTags {})),
             "json" => hook.output = .Some(.ExtractJson),
             "custom" => hook.output = .Some(.TransformJson(bracket)),
@@ -51,4 +54,44 @@ priv fn test_model_live(input: std.json.Value)
         completion_event(if end == .Closed { "closed" } else { "cancelled" }, .Null)
         print_line("]")?
     }
+}
+
+priv fn raw_event(value: str) -> std.json.Value {
+    let output = std.json.object()
+    output.push("type", .Str("raw"))
+    output.push("rawValue", .Str(value.clone()))
+    output.finish()
+}
+
+priv fn collect_model_parts(ctx: genai.ModelStreamContext, event: genai.ModelStreamEvent)
+    -> Result<genai.ModelStreamOutput,genai.ErrorCause>
+{
+    let output = genai.ModelStreamOutput { state: ctx.state.clone() }
+    let text = ctx.state.as_str() ?? ""
+    match event {
+        .Start => output.parts.push(raw_event("begin:${ctx.model.model}:${ctx.params.len()}")),
+        .Part(part) => {
+            let kind = registry_field(part, "type")
+            if kind == "text-delta" {
+                text.push(registry_field(part, "delta"))
+                output.state = .Str(text.clone())
+            } else {
+                output.parts.push(part.clone())
+                if kind == "file" { output.parts.push(part.clone()) }
+            }
+        },
+        .End => output.parts.push(raw_event("end:$text")),
+    }
+    .Ok(move output)
+}
+
+priv fn reject_file(_ctx: genai.ModelStreamContext, event: genai.ModelStreamEvent)
+    -> Result<genai.ModelStreamOutput,genai.ErrorCause>
+{
+    let output = genai.ModelStreamOutput {}
+    if event is .Part(part) {
+        if registry_field(part, "type") == "file" { return .Err(.Value(.Str("file rejected"))) }
+        output.parts.push(part.clone())
+    }
+    .Ok(move output)
 }

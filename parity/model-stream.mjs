@@ -2,7 +2,32 @@ import * as ai from 'ai';
 import assert from 'node:assert/strict';
 import {setImmediate as tick} from 'node:timers/promises';
 
+function eventHook(reject) {
+  return {
+    specificationVersion:'v4',
+    async wrapStream({model,params,doStream}) {
+      const {stream,...info}=await doStream();
+      let text='';
+      return {...info,stream:stream.pipeThrough(new TransformStream({
+        start(c) {
+          if(!reject) c.enqueue({type:'raw',rawValue:'begin:'+model.modelId+':'+Object.keys(params).length});
+        },
+        transform(part,c) {
+          if(reject && part.type==='file') throw 'file rejected';
+          if(!reject && part.type==='text-delta') { text+=part.delta; return; }
+          c.enqueue(part);
+          if(!reject && part.type==='file') c.enqueue(part);
+        },
+        flush(c) { if(!reject) c.enqueue({type:'raw',rawValue:'end:'+text}); },
+      }))};
+    },
+  };
+}
+
 const transforms = {
+  collect:()=>eventHook(false),
+  reject:()=>eventHook(true),
+  simulate:()=>ai.simulateStreamingMiddleware(),
   reason:()=>ai.extractReasoningMiddleware({tagName:'think'}),
   json:()=>ai.extractJsonMiddleware(),
   custom:()=>ai.extractJsonMiddleware({transform:value=>'['+value+']'}),
@@ -65,8 +90,8 @@ async function run(input) {
     }
   } catch(error) { end=['throw',error]; }
   finally { reader.releaseLock(); }
-  for(let n=0;source.locked && n<chunks.length+10;n++) await tick();
-  assert.equal(source.locked,false);
+  for(let n=0;source?.locked && n<chunks.length+10;n++) await tick();
+  if(source) assert.equal(source.locked,false);
   assert.equal(stream.locked,false);
   return [...events,end];
 }
@@ -82,15 +107,30 @@ export async function testModelStreaming(compare) {
       const chunks=[{type:'stream-start',warnings:[]},{type:'text-start',id:'a'},
         ...pieces.map(delta=>({type:'text-delta',id:'a',delta})),file,
         {type:'text-end',id:'a'},{type:'finish',...finish}];
-      for(const layers of [[],['json'],['reason'],['custom'],['json','reason'],['reason','json'],['custom','reason','json']]) {
+      for(const layers of [[],['json'],['reason'],['custom'],['json','reason'],['reason','json'],['custom','reason','json'],
+        ['collect'],['collect','reason'],['collect','collect'],['reason','collect','json'],['reject'],['json','reject']]) {
         const base={version,transforms:layers,params};
         for(const ending of [{},{failure:{code:409}},{breakAfter:1},{breakAfter:3},{throwAt:0},{pre:true}]) {
           live.push({...base,pipe:true,chunks,result:metadata,...ending});
+        }
+        if(layers.includes('reject')) {
+          const result={...metadata,content:[file],...finish,warnings:[]};
+          live.push({...base,transforms:[...layers,'simulate'],pipe:true,result});
+          continue;
         }
         const text=pieces.join('');
         buffered.push({...base,op:'text',result:{...metadata,content:[{type:'text',text},file],
           structuredOutputText:text,...finish,warnings:[]}});
         buffered.push({...base,op:'stream',result:{...metadata,stream:chunks}});
+        if(layers.length===1 && layers[0]!=='reject') {
+          const result={...metadata,content:[{type:'text',text},file],...finish,warnings:[]};
+          for(const transforms of [['simulate',...layers],[...layers,'simulate']]) {
+            buffered.push({...base,transforms,op:'stream',result});
+            for(const ending of [{},{pre:true},{breakAfter:1},{throwAt:0}]) {
+              live.push({...base,transforms,pipe:true,result,...ending});
+            }
+          }
+        }
       }
     }
   }
