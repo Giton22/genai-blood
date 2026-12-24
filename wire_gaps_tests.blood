@@ -105,3 +105,38 @@ test "Claude streams keep the metadata of a reply" {
     assert data.get("stopDetails")? == std.json.Value.parse(r#"{"type":"refusal","recommendedModel":"m"}"#)?
     assert data.get("contextManagement")? == std.json.Value.parse(r#"{"appliedEdits":[{"type":"clear_thinking_20251015","clearedThinkingTurns":1,"clearedInputTokens":2}]}"#)?
 }
+
+priv layer LoneResult: Transport {
+    fn post(_request: Request) -> Response {
+        Response { status: 200, body: r#"{"id":"r","type":"message","role":"assistant","model":"m","content":[{"type":"web_search_tool_result","tool_use_id":"s","content":[]},{"type":"text","text":"x"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"# }
+    }
+}
+
+test "native messages name the calls that lack a result" {
+    let call = ToolCall { id: "a", name: "lookup", arguments: "{}" }
+    let other = ToolCall { id: "b", name: "lookup", arguments: "{}" }
+    let messages: Vec<Message> = [Message { role: .User, text: "hi" }, Message { role: .Assistant, calls: [call, other] },
+        Message { role: .User, results: [ToolResult { id: "b", name: "lookup", json: "1" }] }]
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    provide { LoneResult } {
+        let (name, details) = try { let _ = chat_checked(model, messages)?; ("", std.json.Value.Null) } catch {
+            SDKError { name, details, .. } => (name, details),
+            _ => ?,
+        }
+        assert name == "AI_MissingToolResultsError" && details.get("toolCallIds")? == std.json.Value.parse(r#"["a"]"#)?
+        assert (try chat(model, messages, Options.sdk())).err() == .Some(Error.MissingToolResults)
+    }
+}
+
+test "a buffered reply cannot hold a result without its call" {
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let messages: Vec<Message> = [Message { role: .User, text: "hi" }]
+    provide { LoneResult } {
+        let message = try { let _ = chat_checked(model, messages)?; "" } catch { SDKError { message, .. } => message, _ => ? }
+        assert message == "Tool call s not found."
+        assert (try chat(model, messages, Options.sdk())).err() == .Some(Error.InvalidResponse)
+        let options = Options.sdk()
+        options.tools = [provider_tool("anthropic.web_search_20250305", "search", std.json.Value.parse("{}")?)]
+        assert chat_checked(model, messages, options)?.text == "x"
+    }
+}

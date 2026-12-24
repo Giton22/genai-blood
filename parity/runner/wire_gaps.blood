@@ -1,0 +1,71 @@
+namespace parity
+
+priv fn saved_turn(turn: std.json.Value) -> genai.Message fails { genai.Error } {
+    let role = (turn.get("role") ?? .Null).as_str() ?? ""
+    let message = genai.Message { role: if role == "assistant" { .Assistant } else { .User } }
+    let content = turn.get("content") ?? .Null
+    if content.as_str() is .Some(text) {
+        message.text = text.clone()
+        return message
+    }
+    for i in 0..content.len() {
+        let part = content.at(i) ?? .Null
+        let id = (part.get("toolCallId") ?? .Null).as_str() ?? ""
+        let name = (part.get("toolName") ?? .Null).as_str() ?? ""
+        match (part.get("type") ?? .Null).as_str() ?? "" {
+            "text" => message.text = (part.get("text") ?? .Null).as_str() ?? "",
+            "tool-call" => message.calls.push(genai.ToolCall { id, name, arguments: (part.get("input") ?? .Null).encode(),
+                provider_executed: fixture_flag(part, "providerExecuted") }),
+            "tool-result" => message.results.push(genai.ToolResult { id, name, json: ((part.get("output") ?? .Null).get("value") ?? .Null).encode() }),
+            _ => fail .InvalidInput("saved part"),
+        }
+    }
+    message
+}
+
+priv layer SavedReply(move reply: std.json.Value): genai.Transport {
+    fn post(_request: genai.Request) -> genai.Response {
+        if !reply.is_null() { return genai.Response { status: 200, body: reply.encode() } }
+        genai.Response { status: 200, body: r#"{"id":"r","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"# }
+    }
+}
+
+// Native messages and JSON prompts give the same error for an incomplete history.
+priv fn saved_history(input: std.json.Value) -> std.json.Value fails { genai.Error, genai.SDKError } {
+    let model = fixture_model(input)
+    let turns = input.get("messages") ?? .Null
+    let options = genai.Options.sdk()
+    let hosted = input.get("hosted") ?? .Null
+    for i in 0..hosted.len() {
+        let tool = hosted.at(i) ?? .Null
+        options.tools.push(genai.provider_tool((tool.at(1) ?? .Null).as_str() ?? "", (tool.at(0) ?? .Null).as_str() ?? "", tool.at(2) ?? .Null))
+    }
+    provide { SavedReply(input.get("reply") ?? .Null) } {
+        if fixture_flag(input, "native") {
+            let messages: Vec<genai.Message> = []
+            for i in 0..turns.len() { messages.push(saved_turn(turns.at(i) ?? .Null)?) }
+            let _ = genai.chat_checked(model, messages, options)?
+        } else {
+            let source = std.json.object()
+            source.push("messages", turns)
+            let _ = genai.generate_text_prompt(model, source.finish(), options, true)?
+        }
+    }
+    .Str("sent")
+}
+
+priv fn test_saved_history(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError, genai.Error } {
+    let report = saved_history(input) catch {
+        genai.SDKError { name, message, details, .. } => {
+            let out = std.json.object()
+            out.push("name", .Str(name.clone()))
+            out.push("message", .Str(message.clone()))
+            out.push("toolCallIds", details.get("toolCallIds") ?? .Null)
+            out.finish()
+        },
+        genai.Error.MissingToolResults => .Str("MissingToolResults"),
+        genai.Error.InvalidInput(reason) => .Str("InvalidInput: $reason"),
+        _ => ?,
+    }
+    print_line("[\"saved-history\",${report.encode()}]")?
+}

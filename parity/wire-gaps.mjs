@@ -1,5 +1,8 @@
+import {anthropic} from '@ai-sdk/anthropic';
+import {generateText} from 'ai';
 import {run,project} from './replay-agent.mjs';
 import {compareRequests} from './provider-options.mjs';
+import {fixtureModel} from './provider-http.mjs';
 
 const user=content=>({role:'user',content}),assistant=content=>({role:'assistant',content}),toolTurn=content=>({role:'tool',content});
 const text=(value,openai)=>({type:'text',text:value,...(openai&&{providerOptions:{openai}})});
@@ -174,7 +177,43 @@ export async function testClaudeGaps(compare){
   await compareRequests(compare,requests);
 }
 
+const tools={'anthropic.web_search_20250305':'webSearch_20250305','anthropic.code_execution_20250825':'codeExecution_20250825','anthropic.web_fetch_20250910':'webFetch_20250910'};
+async function savedHistory(input){
+  const model=fixtureModel(input.provider,input.id,async()=>Response.json(input.reply??{id:'r',created:1,model:'m',choices:[{index:0,message:{role:'assistant',content:'ok'},finish_reason:'stop'}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}}));
+  try{await generateText({model,messages:input.messages,allowSystemInMessages:true,maxRetries:0,
+    tools:input.hosted&&Object.fromEntries(input.hosted.map(([name,id,args])=>[name,anthropic.tools[tools[id]](args)]))});}
+  catch({name,message,toolCallIds=null}){if(name==='TypeError'||name==='RangeError')throw new Error('SDK crash: '+message);return ['saved-history',{name,message,toolCallIds}];}
+  return ['saved-history','sent'];
+}
+
+/** Saved histories with missing, extra, repeated and misplaced tool results. */
+export async function testHistoryGaps(compare){
+  const call=(id,providerExecuted)=>({type:'tool-call',toolCallId:id,toolName:'lookup',input:{city:'Rome'},...(providerExecuted&&{providerExecuted})});
+  const result=(id,toolName='lookup')=>({type:'tool-result',toolCallId:id,toolName,output:{type:'json',value:1}});
+  const hi=user('Hi'),bye=user('Bye'),ab=assistant([call('a'),call('b')]);
+  const histories=[
+    [hi,assistant([call('a')])],[hi,ab],[hi,assistant([call('a')]),bye],[hi,ab,bye],[hi,ab,toolTurn([result('a')])],[hi,ab,toolTurn([result('b')])],[hi,ab,toolTurn([result('b')]),bye],
+    [hi,ab,toolTurn([result('b')]),toolTurn([result('a')])],[hi,ab,toolTurn([result('b'),result('a')]),bye],[hi,ab,toolTurn([result('a')]),bye,toolTurn([result('b')])],
+    [hi,assistant([call('a')]),assistant([call('b')])],[hi,assistant([call('a')]),assistant([call('b')]),toolTurn([result('a'),result('b')])],[hi,assistant([call('b'),call('a')]),bye],
+    [hi,assistant([call('a')]),assistant('x'),toolTurn([result('a')])],[hi,assistant([call('a',true)])],[hi,assistant([call('a',true),call('b')])],[hi,assistant([call('a',true),call('b')]),toolTurn([result('a')])],
+    [hi,assistant([call('a')]),toolTurn([result('a')]),assistant([call('b')])],[hi,assistant([call('a')]),toolTurn([])],[hi,assistant([call('a')]),{role:'system',content:'S'},toolTurn([result('a')])],
+    [hi,assistant([call('a')]),toolTurn([result('a')]),bye,assistant([call('a')]),toolTurn([result('a')])]];
+  // Blood also refuses a second result, a result without its call, one that names another tool, and in native
+  // messages an empty call ID. The SDK sends those.
+  const rows=[...[[hi,assistant([call('')])],[hi,assistant([call('a')]),toolTurn([result('c')])]].map(messages=>({provider:'chat',id:'gpt-4.1-mini',messages})),...histories.flatMap(messages=>[{messages},...(messages.some(turn=>turn.role==='system'||!turn.content.length)?[]:[{messages,native:true}])].map(row=>({provider:'chat',id:'gpt-4.1-mini',...row})))];
+  // Results in a buffered reply whose call is missing. Some tools may answer in a later reply than their call.
+  const use=(id,name)=>({type:'server_tool_use',id,name,input:{}}),found=id=>({type:'web_search_tool_result',tool_use_id:id,content:[]});
+  const ran=id=>({type:'code_execution_tool_result',tool_use_id:id,content:{type:'code_execution_result',stdout:'1',stderr:'',return_code:0,content:[]}});
+  const contents=[[found('s')],[use('s','web_search'),found('s')],[use('t','web_search'),found('s')],[ran('s')],[use('s','code_execution'),ran('s')],[found('s'),use('s','web_search')],[use('s','web_search'),found('s'),ran('u')]];
+  const search=['w','anthropic.web_search_20250305',{}],code=['c','anthropic.code_execution_20250825',{}],fetching=['f','anthropic.web_fetch_20250910',{}];
+  for(const content of contents)for(const hosted of [undefined,[search],[code],[search,code],[fetching]])for(const native of [undefined,true])
+    rows.push({provider:'anthropic',id:'claude-opus-4-6',native,hosted,messages:[hi],reply:{id:'r',type:'message',role:'assistant',model:'m',content:[...content,{type:'text',text:'x'}],stop_reason:'end_turn',stop_sequence:null,usage:{input_tokens:1,output_tokens:1}}});
+  await compare('saved-history',rows,savedHistory);
+  await compareRequests(compare,histories.flatMap(messages=>['chat','responses','anthropic','gemini','compatible'].map(provider=>({provider,messages,trusted:true}))));
+}
+
 export async function testWireGaps(compare){
   await testResponsesGaps(compare);
   await testClaudeGaps(compare);
+  await testHistoryGaps(compare);
 }
