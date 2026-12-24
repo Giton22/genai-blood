@@ -1,0 +1,103 @@
+namespace genai
+
+priv fn capture_embed_error(response: Response) -> GatewayError fails { Error } {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    provide { MockTransport(response.clone()) } {
+        let rows = gateway_embed(GatewaySettings {}, endpoint, "synthetic", ["x"]) catch {
+            GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message } => {
+                return GatewayError { name: name.clone(), error_type: error_type.clone(), status, is_retryable,
+                    generation_id: generation_id.clone(), generation_id_raw: generation_id_raw.clone(),
+                    message: message.clone() }
+            },
+            _ => fail .InvalidInput("expected gateway error"),
+        }
+        assert rows.len() == 0
+        fail .InvalidInput("expected gateway error")
+    }
+}
+
+test "native gateway calls keep the legacy HTTP error" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let body = r#"{"error":{"message":"slow","type":"rate_limit_exceeded"},"generationId":"gen-7"}"#
+    provide { Native("gateway", "test"), MockTransport(Response { status: 429, body }) } {
+        assert (try endpoint.call("embed", r#"{"values":["x"]}"#)).err() == .Some(Error.Http(429))
+    }
+}
+
+test "gateway errors expose type status retryability and generation id" {
+    let body = r#"{"error":{"message":"slow","type":"rate_limit_exceeded"},"generationId":"gen-7"}"#
+    let issue = capture_embed_error(Response { status: 429, body })?
+    assert issue.name == "GatewayRateLimitError"
+    assert issue.error_type == "rate_limit_exceeded"
+    assert issue.status == 429 && issue.is_retryable
+    assert issue.generation_id == .Some("gen-7")
+    assert issue.message == "slow [gen-7]"
+    let invalid = capture_embed_error(Response { status: 401, body: "oops" })?
+    assert invalid.name == "GatewayResponseError"
+    assert invalid.error_type == "response_error"
+    assert invalid.status == 401 && !invalid.is_retryable
+    assert invalid.message == "Invalid error response format: Gateway request failed"
+    let auth = capture_embed_error(Response { status: 401,
+        body: r#"{"error":{"message":"no","type":"authentication_error"}}"# })?
+    assert auth.name == "GatewayAuthenticationError"
+    assert auth.error_type == "authentication_error"
+    assert auth.message.starts_with("AI Gateway authentication failed: Invalid API key or token.")
+}
+
+priv layer GatewayRetryTape(move count: std.sync.Atomic<u64>): Transport {
+    fn post(_request: Request) -> Response {
+        let index = count.load(.Acquire)
+        count.store(index + 1, .Release)
+        if index == 0 {
+            Response { status: 500, body: r#"{"error":{"message":"busy","type":"internal_server_error"}}"# }
+        } else {
+            Response { status: 200, body: r#"{"embeddings":[[0.5],[0.25]],"warnings":[]}"# }
+        }
+    }
+}
+
+test "gateway settings expose base URL headers and retries" {
+    let endpoint = Endpoint { provider: "gateway", model: "openai/demo" }
+    let settings = GatewaySettings {
+        base_url: "https://example.test/api/",
+        headers: ["Authorization: Bearer override", "ai-model-id: ignored", "X-Test: yes"],
+        max_retries: 1,
+    }
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { GatewayRetryTape(count) } {
+        let rows = gateway_embed(settings, endpoint, "synthetic", ["one", "two"])?
+        assert rows.len() == 2 && rows[0][0] == 0.5 && rows[1][0] == 0.25
+    }
+}
+
+priv layer RequestAssertTape: Transport {
+    fn post(request: Request) -> Response {
+        assert request.url == "https://example.test/api/embedding-model"
+        assert request.headers.contains("Authorization: Bearer override")
+        assert request.headers.contains("X-Test: yes")
+        assert request.headers.contains("ai-model-id: openai/demo")
+        assert !request.headers.contains("ai-model-id: ignored")
+        Response { status: 200, body: r#"{"embeddings":[[0.5]],"warnings":[]}"# }
+    }
+}
+
+test "gateway request headers merge like provider settings" {
+    let endpoint = Endpoint { provider: "gateway", model: "openai/demo" }
+    let settings = GatewaySettings {
+        base_url: "https://example.test/api/",
+        headers: ["Authorization: Bearer override", "ai-model-id: ignored", "X-Test: yes"],
+    }
+    provide { RequestAssertTape } {
+        let rows = gateway_embed(settings, endpoint, "synthetic", ["one"])?
+        assert rows[0][0] == 0.5
+    }
+}
+
+test "gateway rerank returns ranking entries" {
+    let endpoint = Endpoint { provider: "gateway", model: "openai/demo" }
+    let body = r#"{"ranking":[{"index":1,"relevanceScore":0.8}],"warnings":[]}"#
+    provide { MockTransport(Response { status: 200, body }) } {
+        let rows = gateway_rerank(GatewaySettings {}, endpoint, "synthetic", "q", ["one", "two"], 1)?
+        assert rows.len() == 1 && rows[0].index == 1 && rows[0].score == 0.8
+    }
+}

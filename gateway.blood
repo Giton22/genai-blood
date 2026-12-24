@@ -152,6 +152,24 @@ priv fn image_request_provider_options(raw: str) -> Option<std.json.Value> fails
 }
 
 priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
+    gateway_call_settings(e, key, op, input, GatewaySettings {}) catch {
+        GatewayError { status, .. } => fail .Http(status),
+        _ => ?,
+    }
+}
+
+pub fn gateway_request(settings: GatewaySettings, e: Endpoint, key: str, op: str, payload: str) -> str
+    needs { Transport } fails { Error, GatewayError }
+{
+    if key.is_empty() || !is_visible(key) { fail .InvalidInput("api_key") }
+    if !is_visible(e.model) { fail .InvalidInput("model") }
+    let input = std.json.Value.parse(payload) catch { std.json.Bad { .. } => fail .InvalidInput("payload") }
+    if !input.is_object() { fail .InvalidInput("payload") }
+    gateway_call_settings(e, key, op, input, settings)?
+}
+
+priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Value, settings: GatewaySettings) -> str
+    needs { Transport } fails { Error, GatewayError } {
     let family = match op {
         "embed" => "embedding",
         "rerank" => "reranking",
@@ -179,12 +197,17 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
         validation = .Some(move schema)
     }
     let suffix = if op == "video-start" { "/start" } else if op == "video-status" { "/status" } else { "" }
-    let url = "https://ai-gateway.vercel.sh/v4/ai/${family}-model$suffix"
-    let headers: Vec<str> = [
+    let url = "${gateway_base_url(settings)}/${family}-model$suffix"
+    let auth_defaults: Vec<str> = [
         "Content-Type: application/json", "Authorization: Bearer $key",
         "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
+    ]
+    let resolved = gateway_merge_headers(auth_defaults, settings.headers)
+    let auth_method = gateway_auth_method(resolved)
+    let model_headers: Vec<str> = [
         "ai-model-id: ${e.model}", "ai-${family}-model-specification-version: 4",
     ]
+    let headers = gateway_merge_headers(resolved, model_headers)
     if op == "video" { headers.push("accept: text/event-stream") }
     let w = std.json.Writer.new()
     w.begin_object()
@@ -261,7 +284,7 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
     if op == "video-start" {
         if Transport.new_idempotency_key(payload) is .Some(token) { headers.push("idempotency-key: aisdk_vid_$token") }
     }
-    let response = send_once(Request { url, headers, body: payload })?
+    let response = gateway_send_request(url, headers, payload, auth_method, settings)?
     if op == "video" { return video_result(response.body)? }
     let reply = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
     match op {

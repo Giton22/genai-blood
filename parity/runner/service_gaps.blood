@@ -119,10 +119,132 @@ priv fn service_telemetry(input: std.json.Value) needs { std.sys.Stdio, std.task
     else { print_line("{\"events\":[$joined],\"failed\":false}")? }
 }
 
+
+priv layer ServiceGatewayTape(move input: std.json.Value, move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move count: std.sync.Atomic<u64>): genai.Transport {
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("method", "POST")
+        w.field_str("url", request.url)
+        w.key("headers")
+        w.begin_array()
+        for header in request.headers { w.str(header) }
+        w.end_array()
+        w.field_str("body", request.body)
+        w.end_object()
+        let row = w.finish()
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+        let index = count.load(.Acquire)
+        count.store(index + 1, .Release)
+        let responses = input.get("responses") ?? .Null
+        let last = if responses.len() == 0 { 0 } else { responses.len() - 1 }
+        let at = if index <= last { index } else { last }
+        let response = responses.at(at) ?? .Null
+        genai.Response {
+            status: (response.get("status") ?? .Null).as_u64() ?? 200,
+            body: (response.get("body") ?? .Null).as_str() ?? "",
+            headers: response.get("headers") ?? .Null,
+        }
+    }
+}
+
+priv fn gateway_attempt(operation: str, settings: genai.GatewaySettings, endpoint: genai.Endpoint,
+    input: std.json.Value) -> Result<std.json.Value, std.json.Value> needs { genai.Transport } {
+    try {
+        let payload = input.get("payload") ?? .Null
+        if operation == "embed" {
+            let values: Vec<str> = []
+            let raw = payload.get("values") ?? .Null
+            for i in 0..raw.len() {
+                values.push((raw.at(i) ?? .Null).as_str() ?? "")
+            }
+            let rows = genai.gateway_embed(settings, endpoint, "synthetic", values)?
+            .Ok(std.json.Value.parse(std.json.encode(rows)) ?? .Null)
+        } else if operation == "rerank" {
+            let documents: Vec<str> = []
+            let raw = payload.get("documents") ?? .Null
+            for i in 0..raw.len() {
+                documents.push((raw.at(i) ?? .Null).as_str() ?? "")
+            }
+            let rows = genai.gateway_rerank(settings, endpoint, "synthetic",
+                (payload.get("query") ?? .Null).as_str() ?? "", documents,
+                (payload.get("topN") ?? .Null).as_u64() ?? 0)?
+            .Ok(std.json.Value.parse(std.json.encode(rows)) ?? .Null)
+        } else { fail genai.Error.InvalidInput("operation") }
+    } catch {
+        genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message } => {
+            let out = std.json.object()
+            out.push("name", .Str(name.clone()))
+            out.push("type", .Str(error_type.clone()))
+            out.push("statusCode", .Number(std.json.Number { text: "$status" }))
+            out.push("isRetryable", .Bool(is_retryable))
+            if !generation_id_raw.is_null() { out.push("generationId", generation_id_raw.clone()) }
+            else if generation_id is .Some(value) { out.push("generationId", .Str(value.clone())) }
+            else { out.push("generationId", .Null) }
+            out.push("message", .Str(message.clone()))
+            .Err(out.finish())
+        },
+        err => {
+            let parsed = std.json.Value.parse(experimental_error(err)) ?? .Null
+            .Err(parsed)
+        },
+    }
+}
+
+priv fn service_gateway(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let operation = (input.get("operation") ?? .Null).as_str() ?? "embed"
+    let model = (input.get("model") ?? .Null).as_str() ?? "fixture"
+    let provider_options = (input.get("providerOptions") ?? .Null).as_str() ?? "{}"
+    let base_url = (input.get("baseURL") ?? .Null).as_str() ?? "https://ai-gateway.vercel.sh/v4/ai"
+    let max_retries = (input.get("maxRetries") ?? .Null).as_u64() ?? 0
+    let headers: Vec<str> = []
+    let raw_headers = input.get("headers") ?? .Null
+    for i in 0..raw_headers.len() {
+        headers.push((raw_headers.at(i) ?? .Null).as_str() ?? "")
+    }
+    let settings = genai.GatewaySettings { base_url, headers, max_retries }
+    let endpoint = genai.Endpoint { provider: "gateway", model, provider_options }
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let log_handle = log.share()
+    let count = std.sync.Atomic.new<u64>(0)
+    let outcome = provide { ServiceGatewayTape(input.clone(), log_handle, count) } {
+        gateway_attempt(operation, settings, endpoint, input)
+    }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items =>
+        for i in 0..items.len() { rows.push(items[i].clone()) }
+    }
+    std.sync.Shared.release_mutex(move log)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("requests")
+    w.begin_array()
+    for row in rows {
+        w.value(std.json.Value.parse(row) ?? .Null)
+    }
+    w.end_array()
+    match outcome {
+        .Ok(value) => {
+            w.key("result")
+            w.value(value)
+        },
+        .Err(value) => {
+            w.key("error")
+            w.value(value)
+        },
+    }
+    w.end_object()
+    print_line(w.finish())?
+}
 pub fn test_service_gap(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, genai.Error } {
     let kind = (input.get("kind") ?? .Null).as_str() ?? ""
     if kind == "telemetry" {
         service_telemetry(input)?
+        return
+    }
+    if kind == "gateway" {
+        service_gateway(input)?
         return
     }
     fail .InvalidInput("kind")
