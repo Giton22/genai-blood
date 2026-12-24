@@ -1,0 +1,89 @@
+namespace genai
+
+/// Implement this service with a host that authorizes destinations and validates
+/// every redirect. No model credentials or ambient headers are passed to it.
+pub service DownloadHost {
+    fn fetch(url: str, mut buffer: DownloadBuffer) fails { SDKError }
+}
+
+pub struct DownloadRequest {
+    pub url: str,
+    pub supported_by_model: bool = false,
+}
+
+pub struct Download {
+    pub max_bytes: u64 = 2147483648,
+}
+
+pub struct Downloaded {
+    pub data: Vec<u8> = [],
+    pub media_type: Option<str> = .None,
+}
+
+pub struct DownloadBuffer {
+    priv url: str,
+    priv limit: u64,
+    priv started: bool = false,
+    priv file: Downloaded = Downloaded {},
+}
+
+priv fn download_error(url: str, message: str) -> SDKError {
+    SDKError { name: "AI_DownloadError", message: message.clone(), details: with_field(.Null,"url",.Str(url.clone())) }
+}
+
+pub fn DownloadBuffer.start(mut buffer: DownloadBuffer, status: u64, status_text: str, content_type: Option<str>, length: Option<u64>) fails { SDKError } {
+    let url = buffer.url
+    if buffer.started { fail download_error(url, "Response already started.") }
+    if status < 200 || status >= 300 {
+        let err = download_error(url, "Failed to download $url: $status $status_text")
+        err.details = with_field(err.details, "statusCode", .Number(std.json.Number { text: "$status" }))
+        err.details = with_field(err.details, "statusText", .Str(status_text.clone()))
+        fail err
+    }
+    if length is .Some(size) {
+        if size > buffer.limit {
+            fail download_error(url, "Download of $url exceeded maximum size of ${buffer.limit} bytes (Content-Length: $size).")
+        }
+    }
+    buffer.started = true
+    buffer.file.media_type = content_type.clone()
+}
+
+pub fn DownloadBuffer.write(mut buffer: DownloadBuffer, bytes: [u8]) fails { SDKError } {
+    if !buffer.started { fail download_error(buffer.url, "Missing response headers.") }
+    if bytes.len > buffer.limit - buffer.file.data.len() {
+        fail download_error(buffer.url, "Download of ${buffer.url} exceeded maximum size of ${buffer.limit} bytes.")
+    }
+    for b in bytes { buffer.file.data.push(b) }
+}
+
+pub fn Download.fetch(download: Download, url: str) -> Downloaded needs { DownloadHost } fails { SDKError } {
+    let buffer = DownloadBuffer { url: url.clone(), limit: download.max_bytes }
+    DownloadHost.fetch(url, mut buffer)?
+    if !buffer.started { fail download_error(url, "Missing response headers.") }
+    buffer.file
+}
+
+pub fn Download.many(download: Download, requests: Vec<DownloadRequest>) -> Vec<Option<Downloaded>> needs { DownloadHost } fails { SDKError } {
+    let values: Vec<Option<Downloaded>> = []
+    for request in requests {
+        if request.supported_by_model { values.push(.None) }
+        else { values.push(.Some(download.fetch(request.url)?)) }
+    }
+    values
+}
+
+pub fn resolve_provider_reference(provider: str, reference: std.json.Value) -> str fails { SDKError } {
+    if reference.get_view(provider) is .Some(value) {
+        if value.as_str() is .Some(id) { return id.clone() }
+    }
+    let names: Vec<str> = []
+    if reference is .Object { keys, .. } {
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+    }
+    let details = std.json.object()
+    details.push("provider", .Str(provider.clone()))
+    details.push("reference", reference)
+    fail SDKError { name: "AI_NoSuchProviderReferenceError", details: details.finish(),
+        message: "No provider reference found for provider '$provider'. Available providers: ${std.text.join(names, ", ")}" }
+}
