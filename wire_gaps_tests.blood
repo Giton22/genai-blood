@@ -150,3 +150,100 @@ test "query parameters are encoded and only reach compatible endpoints" {
     assert prepare(compatible, messages, options)?.url == "https://example.com/v1/chat/completions?api-version=2024-06-01&a+b=x%26y%3Dz%23%C3%A9"
     assert prepare(Model { provider: .OpenAI, id: "m", api_key: "test" }, messages, options)?.url == "https://api.openai.com/v1/chat/completions"
 }
+
+priv fn done_reply(model: Model, frames: Vec<str>) -> Generation fails { Error } {
+    let options = Options.sdk()
+    options.max_retries = 0
+    provide { ClaudeFrames(frames.clone()), Silent } { stream_text(model, [Message { role: .User, text: "hi" }], options)? }
+}
+
+test "every provider skips done events before the stream ends" {
+    let chat: Vec<str> = [
+        r#"{"id":"r","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#,
+        r#"{"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        r#"{"id":"r","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#,
+    ]
+    let responses: Vec<str> = [
+        r#"{"type":"response.created","response":{"id":"r","created_at":1,"model":"m"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m"}}"#,
+        r#"{"type":"response.output_text.delta","item_id":"m","delta":"Hi"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m"}}"#,
+        r#"{"type":"response.completed","response":{"id":"r","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+    ]
+    let google: Vec<str> = [
+        r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Hi"}]}}]}"#,
+        r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[]},"finishReason":"STOP"}]}"#,
+    ]
+    let claude = claude_frames([r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi"}}"#, r#"{"type":"content_block_stop","index":0}"#],
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#, [])
+    let cases: Vec<(Model, Vec<str>)> = [
+        (Model { provider: .OpenAI, id: "gpt-test", api_key: "test" }, move chat),
+        (Model { provider: .Responses, id: "gpt-test", api_key: "test" }, move responses),
+        (Model { provider: .Gemini, id: "gemini-test", api_key: "test" }, move google),
+        (Model { provider: .Anthropic, id: "claude-test", api_key: "test" }, move claude),
+    ]
+    for (model, frames) in cases {
+        for at in 0..frames.len() + 1 {
+            let sent = frames.clone()
+            sent.insert(at, "[DONE]")?
+            let reply = done_reply(model, sent)?
+            assert reply.text == "Hi" && reply.finish == .Stop && reply.stream_error.is_none()
+            if model.provider is .OpenAI { assert reply.output_tokens == .Some(2) }
+        }
+    }
+}
+
+priv layer EveryPart: Observer {
+    fn model_parts() -> bool { true }
+    fn on_event(_event: Event) {}
+}
+
+test "a Claude stream without events ended without a finish chunk" {
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let bodies: Vec<Vec<str>> = [[], ["[DONE]"]]
+    for frames in bodies {
+        provide { ClaudeFrames(frames.clone()), EveryPart } {
+            assert stream_text(model, [Message { role: .User, text: "hi" }], Options.sdk())?.stream_error is .Some(issue) &&
+                issue.message == "No output generated. The model stream ended without a finish chunk."
+        }
+    }
+}
+
+test "a compatible stream without a finish reason reports its calls before the error" {
+    let model = Model { provider: .Compatible { base_url: "https://example.test/v1" }, id: "test", api_key: "test" }
+    let config = AgentOptions { options: Options.sdk() }
+    config.options.max_retries = 0
+    config.options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+    let chunks: Vec<str> = [r#"{"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}"#]
+    let frames = std.sync.Channel.new<str>(64)
+    provide { GapsFrames(frames), AgentUI, ClaudeFrames(move chunks), GapsTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        assert (try stream_agent_ui("r", model, gaps_history(), config)).is_ok()
+    }
+    let joined = ""
+    let next = frames.try_recv().ok()
+    while next is .Some(frame) {
+        joined.push(frame)
+        next = frames.try_recv().ok()
+    }
+    std.sync.Channel.release(move frames)
+    let around = joined.split("\"type\":\"tool-input-available\"")
+    assert around.len() == 2 && !around[0].contains("\"type\":\"error\"") && around[1].contains("\"type\":\"error\"")
+}
+
+priv layer NoRepair: Tools {
+    fn repair_call(_call: ToolCall, _issue: SDKError, _history: Vec<Message>) -> ToolRepair { .Failed(.Exception { name: "Error", message: "repaired" }) }
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+}
+
+test "a call without any tools fails without a repair" {
+    let asked: Vec<Message> = [Message { role: .User, text: "hi" }]
+    provide { NoRepair } {
+        for arguments in ["{}", "oops", ""] {
+            let call = ToolCall { id: "a", name: "lookup", arguments: arguments.clone() }
+            assert recover_agent_call([], call, asked).call.input_error is .Some(issue) && issue.kind == .Some(.NoSuchTool) &&
+                (try issue.fields().get("availableTools")).is_err() && issue.message == SDKError.no_such_tool("lookup", .None).message
+            let other = Tool { name: "other", schema: r#"{"type":"object"}"# }
+            assert recover_agent_call([other], call, asked).call.input_error is .Some(failed) && failed.message.contains("repaired")
+        }
+    }
+}

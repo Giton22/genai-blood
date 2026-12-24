@@ -1,8 +1,9 @@
 import {anthropic} from '@ai-sdk/anthropic';
-import {generateText} from 'ai';
+import {generateText,jsonSchema,stepCountIs,streamText,tool} from 'ai';
 import {run,project} from './replay-agent.mjs';
 import {compareRequests} from './provider-options.mjs';
 import {fixtureModel} from './provider-http.mjs';
+import {capture,project as partsOnly} from './agent-parts.mjs';
 
 const user=content=>({role:'user',content}),assistant=content=>({role:'assistant',content}),toolTurn=content=>({role:'tool',content});
 const text=(value,openai)=>({type:'text',text:value,...(openai&&{providerOptions:{openai}})});
@@ -235,10 +236,107 @@ export async function testNesting(compare){
   await compareRequests(compare,[1,20,50].flatMap(n=>['chat','responses','anthropic','gemini','compatible'].map(provider=>({provider,output:{kind:'object',schema:schema(n)}}))));
 }
 
+// Streamed replies per provider: the frames around the text, one text delta, and a tool call.
+const wires={
+  chat:{open:[{id:'r',choices:[{index:0,delta:{role:'assistant'},finish_reason:null}]}],text:t=>[{id:'r',choices:[{index:0,delta:{content:t},finish_reason:null}]}],
+    call:[{id:'r',choices:[{index:0,delta:{tool_calls:[{index:0,id:'a',type:'function',function:{name:'lookup',arguments:'{"city":'}}]},finish_reason:null}]},{id:'r',choices:[{index:0,delta:{tool_calls:[{index:0,function:{arguments:'"Rome"}'}}]},finish_reason:null}]}],
+    think:t=>[{id:'r',choices:[{index:0,delta:{reasoning_content:t},finish_reason:null}]}],
+    close:tools=>[{id:'r',choices:[{index:0,delta:{},finish_reason:tools?'tool_calls':'stop'}]},{id:'r',choices:[],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}}]},
+  responses:{open:[{type:'response.created',response:{id:'r',created_at:1,model:'m'}}],
+    text:t=>[{type:'response.output_text.delta',item_id:'m',delta:t}],before:[{type:'response.output_item.added',output_index:0,item:{type:'message',id:'m'}}],after:[{type:'response.output_item.done',output_index:0,item:{type:'message',id:'m'}}],
+    call:[{type:'response.output_item.added',output_index:1,item:{type:'function_call',id:'f',call_id:'a',name:'lookup',arguments:''}},{type:'response.function_call_arguments.delta',item_id:'f',output_index:1,delta:'{"city":"Rome"}'},
+      {type:'response.output_item.done',output_index:1,item:{type:'function_call',id:'f',call_id:'a',name:'lookup',arguments:'{"city":"Rome"}',status:'completed'}}],
+    close:()=>[{type:'response.completed',response:{id:'r',usage:{input_tokens:1,output_tokens:1}}}]},
+  anthropic:{open:[{type:'message_start',message:{id:'r',type:'message',role:'assistant',model:'claude',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:1,output_tokens:1}}}],
+    before:[{type:'content_block_start',index:0,content_block:{type:'text',text:''}}],after:[{type:'content_block_stop',index:0}],text:t=>[{type:'content_block_delta',index:0,delta:{type:'text_delta',text:t}}],
+    call:[{type:'content_block_start',index:1,content_block:{type:'tool_use',id:'a',name:'lookup',input:{}}},{type:'content_block_delta',index:1,delta:{type:'input_json_delta',partial_json:'{"city":"Rome"}'}},{type:'content_block_stop',index:1}],
+    thinking:t=>[{type:'content_block_start',index:2,content_block:{type:'thinking',thinking:''}},...t.map(thinking=>({type:'content_block_delta',index:2,delta:{type:'thinking_delta',thinking}})),{type:'content_block_stop',index:2}],
+    close:tools=>[{type:'message_delta',delta:{stop_reason:tools?'tool_use':'end_turn',stop_sequence:null},usage:{output_tokens:2}},{type:'message_stop'}]},
+  gemini:{open:[],text:t=>[{candidates:[{index:0,content:{role:'model',parts:[{text:t}]}}]}],think:t=>[{candidates:[{index:0,content:{role:'model',parts:[{text:t,thought:true}]}}]}],
+    call:[{candidates:[{index:0,content:{role:'model',parts:[{functionCall:{id:'a',name:'lookup',args:{city:'Rome'}}}]}}]}],
+    close:()=>[{candidates:[{index:0,content:{role:'model',parts:[]},finishReason:'STOP'}],usageMetadata:{promptTokenCount:1,candidatesTokenCount:1,totalTokenCount:2}}]},
+};
+wires.compatible=wires.chat;
+const models={chat:'gpt-4.1-mini',compatible:'test',responses:'gpt-4.1-mini',anthropic:'claude-opus-4-6',gemini:'gemini-2.5-flash'};
+const lines=frames=>({status:200,headers:{'content-type':'text/event-stream'},body:frames.map(frame=>'data: '+(typeof frame==='string'?frame:JSON.stringify(frame))+'\n\n').join('')});
+const answers=provider=>{const wire=wires[provider];return lines([...wire.open,...(wire.before??[]),...wire.text('ok'),...(wire.after??[]),...wire.close(false)]);};
+
+/** A `[DONE]` event at any point of a stream, for every provider. */
+export async function testDoneEvents(compare){
+  const ui=[],parts=[];
+  for(const [provider,wire] of Object.entries(wires))for(const tools of [false,true]){
+    const frames=[...wire.open,...(wire.before??[]),...wire.text('Hi'),...(wire.after??[]),...(tools?wire.call:[]),...wire.close(tools)];
+    const base={provider,id:models[provider],second:{attempts:[answers(provider)]}};
+    for(let at=0;at<=frames.length;at++)for(const extra of [['[DONE]'],['[DONE]','[DONE]'],[' [DONE]'],['[DONE] '],['"[DONE]"']]){
+      // Not covered: an unreadable event after the last one. The native stream has ended by then, except in Chat and for Claude text.
+      if(at===frames.length&&extra[0]!=='[DONE]'&&(provider==='responses'||provider==='gemini'||(provider==='anthropic'&&tools)))continue;
+      const row={...base,first:{attempts:[lines([...frames.slice(0,at),...extra,...frames.slice(at)])]}};
+      ui.push({...row,noReplay:true});
+      if(extra.length===1&&extra[0]==='[DONE]')parts.push(row,{...row,include:{rawChunks:true}});
+    }
+    for(const only of [[],['[DONE]'],[...wire.open],[...wire.open,'[DONE]']])ui.push({...base,noReplay:true,first:{attempts:[lines(only)]}});
+  }
+  await inPages(compare,'replay-agent',ui);
+  for(let i=0;i<parts.length;i+=100)await compare('agent-parts',parts.slice(i,i+100),capture,partsOnly);
+}
+
+/** Text and reasoning deltas that are empty, for every provider. */
+export async function testEmptyDeltas(compare){
+  const rows=[],spreads=[[],['a'],[''],['',''],['','a'],['a',''],['a','','b'],['','a','','b','']];
+  for(const [provider,wire] of Object.entries(wires))for(const texts of spreads){
+    const said=[...(wire.before??[]),...texts.flatMap(wire.text),...(wire.after??[])],thoughts=wire.think?texts.flatMap(wire.think):wire.thinking?.(texts);
+    const bodies=[[...said],[...said,...wire.call],[...wire.call,...said],...(thoughts?[[...thoughts,...said],[...said,...thoughts],[...thoughts],[...thoughts,...wire.call]]:[])];
+    for(const body of bodies){
+      const tools=body.includes(wire.call[0]);
+      for(const finish of [true,false])rows.push({provider,id:models[provider],first:{attempts:[lines([...wire.open,...body,...(finish?wire.close(tools):[])]),answers(provider)]},second:{attempts:[answers(provider),answers(provider)]}});
+    }
+  }
+  await inPages(compare,'replay-agent',rows.flatMap(row=>[{...row,noReplay:true},{...row,inspectReasoning:true}]));
+  for(let i=0;i<rows.length;i+=100)await compare('agent-parts',rows.slice(i,i+100),capture,partsOnly);
+}
+
+async function repairs(input){
+  const trace=[];let step=0;
+  const model=fixtureModel(input.provider,input.id,async(url,init)=>{
+    trace.push(['post',{url:String(url),body:JSON.parse(init.body)}]);
+    const {body,...rest}=input[step++?'second':'first'].attempts[0];
+    return new Response(body,rest);
+  });
+  // A native repair error keeps the fields of the first error, but not its message.
+  const fields=error=>({name:error.name,toolName:error.toolName??null,availableTools:error.availableTools??null});
+  const shown=error=>({message:error.message,...fields(error),...(error.originalError&&{original:fields(error.originalError)})});
+  const settings={model,prompt:'Hi',maxRetries:0,stopWhen:stepCountIs(2),onError(){},
+    tools:input.tools&&Object.fromEntries(input.tools.map(name=>[name,tool({inputSchema:jsonSchema({type:'object',properties:{city:{type:'string'}},required:['city']},{validate:value=>typeof value?.city==='string'?{success:true,value}:{success:false,error:new Error('Input does not match the tool schema.')}}),execute:()=>'done'})])),
+    repairToolCall:async({toolCall,error})=>{
+      trace.push(['repair',{id:toolCall.toolCallId,name:toolCall.toolName,input:toolCall.input,error:shown(error)}]);
+      if(input.repair==='fail')throw new Error('no repair');
+      return input.repair==='replace'?{...toolCall,toolName:'lookup',input:'{"city":"Rome"}'}:null;
+    }};
+  const result=input.stream?streamText(settings):await generateText(settings);
+  if(input.stream)await result.consumeStream();
+  for(const {toolCalls} of await result.steps)for(const {toolCallId,toolName,input:value,invalid=false,dynamic=false,error} of toolCalls)
+    trace.push(['call',{toolCallId,toolName,input:value,invalid,dynamic,error:error?shown(error):null}]);
+  return ['repairs',...trace];
+}
+
+/** Calls that an application without that tool, or without any tool, cannot run. */
+export async function testUndeclaredCalls(compare){
+  const rows=[],wire=wires.chat,call=(name,args)=>({id:'a',type:'function',function:{name,arguments:args}});
+  const plain=(message,finish_reason)=>json({id:'r',created:1,model:'m',choices:[{index:0,message:{role:'assistant',...message},finish_reason}]});
+  const streamed=(name,args)=>lines([{id:'r',choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,...call(name,args)}]},finish_reason:null}]},...wire.close(true)]);
+  for(const tools of [undefined,['lookup'],['lookup','other']])for(const stream of [false,true])for(const repair of ['none','replace','fail'])
+    for(const [name,args] of [['gone','{"city":"Rome"}'],['gone','{bad'],['gone',''],['lookup','{"city":"Rome"}'],['lookup','{}']])rows.push({provider:'chat',id:models.chat,tools,stream,repair,
+      first:{attempts:[stream?streamed(name,args):plain({content:null,tool_calls:[call(name,args)]},'tool_calls')]},second:{attempts:[stream?answers('chat'):plain({content:'ok'},'stop')]}});
+  await compare('repairs',rows,repairs);
+}
+
 export async function testWireGaps(compare){
   await testResponsesGaps(compare);
   await testClaudeGaps(compare);
   await testHistoryGaps(compare);
   await testCompatibleQuery(compare);
   await testNesting(compare);
+  await testDoneEvents(compare);
+  await testEmptyDeltas(compare);
+  await testUndeclaredCalls(compare);
 }

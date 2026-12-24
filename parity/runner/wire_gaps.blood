@@ -69,3 +69,69 @@ priv fn test_saved_history(input: std.json.Value) needs { std.sys.Stdio } fails 
     }
     print_line("[\"saved-history\",${report.encode()}]")?
 }
+
+priv layer RepairTools(move mode: str): genai.Tools needs { std.sys.Stdio } {
+    fn repair_call(call: genai.ToolCall, issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
+        let seen = std.json.object()
+        seen.push("id", .Str(call.id.clone()))
+        seen.push("name", .Str(call.name.clone()))
+        seen.push("input", .Str(call.arguments.clone()))
+        seen.push("error", shown_error(issue))
+        completion_event("repair", seen.finish())
+        match mode {
+            "replace" => .Replace { name: "lookup", arguments: r#"{"city":"Rome"}"# },
+            "fail" => .Failed(.Exception { name: "Error", message: "no repair" }),
+            _ => .Default,
+        }
+    }
+    fn execute(_call: genai.ToolCall) -> str { std.json.encode("done") }
+}
+
+priv layer RepairEvents: genai.Observer {
+    fn on_event(_event: genai.Event) {}
+}
+
+// An original error keeps its fields, but not its message.
+priv fn shown_error(issue: genai.SDKError) -> std.json.Value {
+    let out = std.json.object()
+    out.push("message", .Str(issue.message.clone()))
+    let fields = issue.fields()
+    for key in ["name", "toolName", "availableTools"] { out.push(key, fields.get(key) ?? .Null) }
+    let original = fields.get("originalError") ?? .Null
+    if !original.is_null() {
+        let inner = std.json.object()
+        for key in ["name", "toolName", "availableTools"] { inner.push(key, original.get(key) ?? .Null) }
+        out.push("original", inner.finish())
+    }
+    out.finish()
+}
+
+priv fn test_repairs(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError } {
+    let options = genai.Options.sdk()
+    let names = input.get("tools") ?? .Null
+    for i in 0..names.len() {
+        options.tools.push(genai.Tool { name: (names.at(i) ?? .Null).as_str() ?? "", description: "",
+            schema: r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"# })
+    }
+    let config = genai.AgentOptions { options, recover_invalid_tools: true, max_steps: 2 }
+    let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
+    std.sys.Stdio.write_out("[\"repairs\"")?
+    provide { AgentBufferedTape(input.clone(), std.sync.Atomic.new<u64>(0)), RepairEvents, AgentReplayTape(input.clone(), std.sync.Atomic.new<u64>(0)),
+        RepairTools((input.get("repair") ?? .Null).as_str() ?? ""), genai.DefaultMiddleware } {
+        let run = if fixture_flag(input, "stream") { genai.stream_agent(fixture_model(input), messages, config)? }
+            else { genai.run_agent(fixture_model(input), messages, config)? }
+        for step in run.steps {
+            for call in step.calls {
+                let out = std.json.object()
+                out.push("toolCallId", .Str(call.id.clone()))
+                out.push("toolName", .Str(call.name.clone()))
+                out.push("input", std.json.Value.parse(call.arguments) ?? .Str(call.arguments.clone()))
+                out.push("invalid", .Bool(call.input_error.is_some()))
+                out.push("dynamic", call.part()?.get("dynamic") ?? .Bool(false))
+                out.push("error", if call.input_error is .Some(issue) { shown_error(issue) } else { .Null })
+                completion_event("call", out.finish())
+            }
+        }
+    }
+    print_line("]")?
+}

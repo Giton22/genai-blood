@@ -156,6 +156,7 @@ pub struct Stream {
     priv message_started: bool = false,
     /// Claude's last complete message. The connection can carry more events.
     priv stopped: Option<StoppedMessage> = .None,
+    priv chat_ended: bool = false,
     priv claude: ClaudeReply = ClaudeReply {},
     /// Claude text blocks that started and did not end.
     priv open_texts: Vec<u64> = [],
@@ -163,7 +164,6 @@ pub struct Stream {
     priv holds_calls: bool = false,
     priv reports_pings: bool = false,
     priv ping: bool = false,
-    priv pinged: bool = false,
     priv report_errors: bool = false,
     priv retain_text: bool = true,
     priv saw_text: bool = false,
@@ -330,7 +330,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let opened_ms = if previews.agent_parts { StreamTransport.wall_ms() } else { 0 }
         if previews.agent_parts { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
-        let complete = settle_stopped(mut stream)
+        if stream.chat_ended && stream.result.finish_reason.is_some() { stream.done = true }
+        let complete = settle_stopped(mut stream) || (stream.sdk && format == .Chat && stream.done)
         // A server that keeps the connection open does not undo a complete message.
         if complete && outcome is .Err(.Timeout) { outcome = .Ok(()) }
         if outcome.is_ok() { stream.release_frames()? }
@@ -382,9 +383,9 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.close_text()?
                 // The compatible adapter closes pending calls before its
                 // missing-finish error. Provider error frames arrive earlier.
-                if previews.agent_parts { stream.closed_inputs = stream.pending.len() }
+                if previews.agent_parts || (stream.sdk && Observer.ordered_errors()) { stream.closed_inputs = stream.pending.len() }
             }
-            report_stream_error(mut stream,terminal)?
+            report_error_in_order(mut stream,terminal,missing_finish || format != .Chat)?
             stream.flush_responses_sources()?
             stream.flush_parallel_inputs()?
             if !stream.response_failed {
@@ -404,10 +405,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if stream.parts && format == .Anthropic && !stream.done && stream.result.stream_error.is_none() &&
                 ((!stream.message_started && !stream.emitted) || !stream.saw_output) {
                 if !stream.raw_prefix.is_empty() { stream.begin_step()? }
-                let message = if !stream.message_started && !stream.emitted && !stream.pinged {
-                    "No output generated. Check the stream for errors."
-                } else { "No output generated. The model stream ended without a finish chunk." }
-                let issue = SDKError.no_output_generated(.Some(message))
+                let issue = SDKError.no_output_generated(.Some("No output generated. The model stream ended without a finish chunk."))
                 report_stream_error(mut stream,issue)?
                 stream.result.step_started = false
                 stream.result.stream_error = .Some(move issue)
@@ -697,7 +695,8 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         }
     }
     if data == "[DONE]" && (stream.format == .Chat || stream.sdk) {
-        if stream.format == .Chat { stream.done = true }
+        // The SDK skips this event and reads on, for example to usage that a server sends later.
+        if stream.sdk { stream.chat_ended = stream.format == .Chat } else { stream.done = true }
         return
     }
     let parsed: Result<std.json.Value,SDKError> = if stream.event_provider.is_some() || stream.raw_chunks {
@@ -1233,8 +1232,12 @@ priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
 pub struct AfterInput { pub count: u64, pub part: std.json.Value }
 
 priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observer } fails { Error } {
-    let deferred = stream.closed_inputs > 0 && Observer.ordered_errors() && stream.sdk &&
-        stream.format != .Chat
+    let after_inputs = stream.format != .Chat
+    report_error_in_order(mut stream,issue,after_inputs)?
+}
+
+priv fn report_error_in_order(mut stream: Stream, issue: SDKError, after_inputs: bool) needs { Observer } fails { Error } {
+    let deferred = after_inputs && stream.closed_inputs > 0 && Observer.ordered_errors() && stream.sdk
     if !deferred { Observer.on_stream_error(issue)? }
     if stream.agent_start.is_some() || deferred {
         if Observer.cancelled() { fail .Cancelled }
