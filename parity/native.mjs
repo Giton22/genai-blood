@@ -299,3 +299,19 @@ for (const sdk of [ai,ui]) {
     {type:'finish',finishReason:'unsupported'},{type:'text-delta',id:'x'},{type:'data-a',transient:1}],
     async value=>(await sdk.uiMessageChunkSchema().validate(value)).success);
 }
+
+const malformed = [null,{},[{}],[null],[{role:'unrecognized'}],[{role:'system',content:[]}],
+  [assistant(call,call)],[assistant(call,approval),outputs(response,response,result,result)],
+  [assistant(call),user],[assistant(call),system],[assistant(call,result)],[assistant(approval)],
+  [assistant(call),outputs({...result,toolName:'other'})],[outputs(response)],[outputs({...response,providerExecuted:true})],
+  [assistant({type:'file',data:'x'})],[outputs({type:'text',text:'Hi'})],[assistant({type:'image',image:'x'})],
+  [assistant({...call,toolCallId:''})],[assistant({...call,input:{x:1}})],[assistant({...call,providerExecuted:true},result)],
+  [{role:'user',content:[{type:'file',mediaType:'image/png',data:'example'}]}]];
+const validation = [];
+for(const messages of [...histories,...malformed]) {
+  validation.push([messages,true,true],[messages,false,false]);
+  if(Array.isArray(messages)) validation.push([messages,true,false,[assistant(call)]]);
+}
+compare('validate',validation,([messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages])=>
+  ai.validateModelMessages({messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages})
+    .issues.map(({message,...issue})=>issue));

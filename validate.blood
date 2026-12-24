@@ -1,0 +1,211 @@
+namespace genai
+
+pub struct ValidationOptions {
+    pub allow_system: bool = true,
+    pub allow_trailing: bool = true,
+    pub previous: Option<Vec<std.json.Value>> = .None,
+}
+
+pub struct MessageIssue {
+    pub code: str,
+    pub message_index: Option<u64> = .None,
+    pub part_index: Option<u64> = .None,
+    pub tool_call_id: Option<str> = .None,
+    pub approval_id: Option<str> = .None,
+}
+
+pub fn MessageIssue.json(issue: MessageIssue) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("code", issue.code)
+    w.field_opt("messageIndex", issue.message_index)
+    w.field_opt("partIndex", issue.part_index)
+    w.field_opt("toolCallId", issue.tool_call_id)
+    w.field_opt("approvalId", issue.approval_id)
+    w.end_object()
+    w.finish()
+}
+
+priv fn valid_model_part(role: str, part: std.json.Value) -> bool {
+    let kind = json_text(part, "type")
+    let assistant = role == "assistant"
+    let has_call = !json_text(part, "toolCallId").is_empty()
+    let named = !json_text(part, "toolName").is_empty()
+    let approval = !json_text(part, "approvalId").is_empty()
+    match kind {
+        "text" => role != "tool" && string_fields(part, ["text"]),
+        "image" => role == "user" && part.get_view("image").is_some(),
+        "reasoning" => assistant && string_fields(part, ["text"]),
+        "custom" => assistant && !json_text(part, "kind").is_empty(),
+        "file" | "reasoning-file" => (assistant || (role == "user" && kind == "file")) &&
+            part.get_view("data").is_some() && string_fields(part, ["mediaType"]),
+        "tool-call" => assistant && has_call && named,
+        "tool-approval-request" => assistant && approval && has_call,
+        "tool-approval-response" => role == "tool" && approval && (part.get("approved") ?? .Null).is_bool(),
+        "tool-result" => {
+            if role == "user" || !has_call || !named { return false }
+            let .Some(output) = part.get_view("output") else { return false }
+            match json_text(output, "type") {
+                "json" | "text" | "execution-denied" | "error-text" | "error-json" | "content" => true,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv struct ModelChecks {
+    issues: Vec<MessageIssue> = [],
+    calls: Map<str, std.json.Value>,
+    pending: Map<str, u64>,
+    results: Set<str>,
+    requests: Set<str>,
+    responses: Set<str>,
+}
+
+priv fn ModelChecks.accept(mut checks: ModelChecks, role: str, part: std.json.Value, i: u64, j: u64) {
+    let location = MessageIssue { code: "invalid-schema", message_index: .Some(i), part_index: .Some(j) }
+    if !valid_model_part(role, part) {
+        checks.issues.push(move location)
+        return
+    }
+    let id = json_text(part, "toolCallId")
+    let approval = json_text(part, "approvalId")
+    if !id.is_empty() { location.tool_call_id = .Some(id.clone()) }
+    match json_text(part, "type") {
+        "tool-call" => {
+            if checks.pending.contains(id) {
+                checks.issues.push(MessageIssue { code: "duplicate-tool-call", ..location.clone() })
+                return
+            }
+            let _ = checks.results.remove(id)
+            checks.calls.insert(id.clone(), part.clone())
+            if !json_flag(part, "providerExecuted") { checks.pending.insert(id.clone(), i) }
+        },
+        "tool-result" => {
+            let .Some(call) = checks.calls.get_view(id) else {
+                checks.issues.push(MessageIssue { code: "orphaned-tool-result", ..location.clone() })
+                return
+            }
+            if json_text(call, "toolName") != json_text(part, "toolName") {
+                checks.issues.push(MessageIssue { code: "tool-name-mismatch", ..location.clone() })
+            }
+            if role == "assistant" && !json_flag(call, "providerExecuted") {
+                checks.issues.push(MessageIssue { code: "orphaned-tool-result", ..location.clone() })
+            }
+            if !checks.results.insert(id.clone()) {
+                checks.issues.push(MessageIssue { code: "duplicate-tool-result", ..location.clone() })
+            }
+            let _ = checks.pending.shift_remove(id)
+        },
+        "tool-approval-request" => {
+            if !checks.calls.contains(id) {
+                checks.issues.push(MessageIssue { code: "orphaned-approval-request", approval_id: .Some(approval.clone()), ..location.clone() })
+            } else {
+                let _ = checks.responses.remove(approval)
+                let _ = checks.requests.insert(approval.clone())
+            }
+        },
+        "tool-approval-response" => {
+            location.approval_id = .Some(approval.clone())
+            location.tool_call_id = .None
+            if !checks.requests.contains(approval) && !json_flag(part, "providerExecuted") {
+                checks.issues.push(MessageIssue { code: "orphaned-approval-response", ..location.clone() })
+            } else if !checks.responses.insert(approval.clone()) {
+                checks.issues.push(MessageIssue { code: "duplicate-approval-response", ..location.clone() })
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn ModelChecks.missing(mut checks: ModelChecks, boundary: Option<u64>) {
+    for id in checks.pending.keys_view() {
+        let index = boundary ?? (checks.pending.get(id) ?? 0)
+        checks.issues.push(MessageIssue { code: "missing-tool-result", tool_call_id: .Some(id.clone()), message_index: .Some(index) })
+    }
+}
+
+priv fn ModelChecks.compare_pending(mut checks: ModelChecks, previous: Vec<std.json.Value>) {
+    let before: Map<str, std.json.Value> = Map.new()
+    for msg in previous {
+        for part in history_parts(msg) {
+            let id = json_text(part, "toolCallId")
+            if json_text(part, "type") == "tool-call" && !json_flag(part, "providerExecuted") {
+                before.insert(id.clone(), part.clone())
+            } else if json_text(part, "type") == "tool-result" {
+                let _ = before.shift_remove(id)
+            }
+        }
+    }
+    for id in before.keys_view() {
+        let old = before.get(id) ?? .Null
+        let now = checks.calls.get(id) ?? .Null
+        let index = checks.pending.lookup(id)
+        if index.is_none() || json_text(old, "toolName") != json_text(now, "toolName") ||
+            old.get_view("input").is_some() != now.get_view("input").is_some() ||
+            !is_deep_equal_data(old.get("input") ?? .Null, now.get("input") ?? .Null) {
+            checks.issues.push(MessageIssue { code: "pending-tool-call-changed", message_index: index, tool_call_id: .Some(id.clone()) })
+        }
+    }
+    for id in checks.pending.keys_view() {
+        if !before.contains(id) {
+            checks.issues.push(MessageIssue { code: "pending-tool-call-changed", message_index: checks.pending.lookup(id), tool_call_id: .Some(id.clone()) })
+        }
+    }
+}
+
+/// Validate SDK model-message JSON and return every issue in encounter order.
+pub fn validate_model_messages(messages: std.json.Value, options: ValidationOptions) -> Vec<MessageIssue> {
+    let .List(items) = messages else { return [MessageIssue { code: "invalid-schema" }] }
+    let checks = ModelChecks { calls: Map.new(), pending: Map.new(), results: Set.new(), requests: Set.new(), responses: Set.new() }
+    if options.previous is .Some(history) {
+        if !history.is_empty() && items.len() == 0 { checks.issues.push(MessageIssue { code: "empty-history" }) }
+    }
+    for i in 0..items.len() {
+        let message = items.get(i)
+        let role = json_text(message, "role")
+        let content = message.get("content") ?? .Null
+        let invalid = MessageIssue { code: "invalid-schema", message_index: .Some(i) }
+        if role == "system" {
+            if !options.allow_system { checks.issues.push(MessageIssue { code: "system-message-disallowed", message_index: .Some(i) }) }
+            if !content.is_str() { checks.issues.push(invalid.clone()) }
+        } else if !(role == "assistant" || role == "user" || role == "tool") {
+            checks.issues.push(invalid.clone())
+            continue
+        }
+        if (role == "system" || role == "user") && checks.pending.len() > 0 {
+            checks.missing(.Some(i))
+            checks.pending = Map.new()
+        }
+        if role == "system" || (role != "tool" && content.is_str()) { continue }
+        let .List(parts) = content else {
+            checks.issues.push(invalid.clone())
+            continue
+        }
+        if parts.len() == 0 { checks.issues.push(MessageIssue { code: "empty-message", message_index: .Some(i) }) }
+        for j in 0..parts.len() { checks.accept(role, parts.get(j), i, j) }
+    }
+    if !options.allow_trailing { checks.missing(.None) }
+    if options.previous is .Some(history) { checks.compare_pending(history) }
+    checks.issues
+}
+
+/// Native model messages represent local results as a user turn. Check the
+/// pairing before dispatch without converting images or copying prompt text.
+priv fn validate_exchanges(messages: Vec<Message>) fails { Error } {
+    let pending: Map<str, str> = Map.new()
+    for message in messages {
+        validate_message(message)?
+        if message.role == .User && message.results.is_empty() && pending.len() != 0 { fail .MissingToolResults }
+        for call in message.calls {
+            if call.id.is_empty() || call.name.is_empty() || pending.contains(call.id) { fail .InvalidInput("tool call") }
+            pending.insert(call.id.clone(), call.name.clone())
+        }
+        for result in message.results {
+            if pending.remove(result.id) != .Some(result.name.clone()) { fail .InvalidInput("tool result") }
+            if (try std.json.Value.parse(result.json)).is_err() { fail .InvalidInput("tool result json") }
+        }
+    }
+    if pending.len() != 0 { fail .MissingToolResults }
+}
