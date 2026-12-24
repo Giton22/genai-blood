@@ -129,11 +129,8 @@ export async function testClaudeGaps(compare){
     stray:[delta(0,'late')],tool:uses(5,'b'),think:thinks(5),message:[next,...says(0,'more'),...end('end_turn',4)],reopened:[next,...says(0,'more')],begun:[next],calls:[next,...uses(0,'b'),...end('tool_use',4)],
     same:[head,...says(0,'more'),...end()],failed:[next,failure],unknown:[{type:'future'}]};
   const rows=[];
-  // The SDK starts a tool as soon as its message stops. Blood starts it when the stream has ended, so after a
-  // tool call only the tails that leave the reply as it is are the same on both sides.
-  const calm=[tails.ping,tails.stop,tails.delta];
-  for(const body of first)for(const tail of body===first[1]?calm:Object.values(tails))for(const noReplay of body===first[1]?[true]:[true,undefined])rows.push({...base,noReplay,first:{attempts:[sse([...body,...tail]),sse([head,...says(0,'ok'),...end()])]},second});
-  for(const body of first)for(const extra of ['data: {bad\n\n','data: [DONE]\n\n',': note\n\n'].slice(body===first[1]?1:0)){const reply=sse(body);rows.push({...base,noReplay:true,first:{attempts:[{...reply,body:reply.body+extra}]},second});}
+  for(const body of first)for(const tail of Object.values(tails))for(const noReplay of body===first[1]?[true]:[true,undefined])rows.push({...base,noReplay,first:{attempts:[sse([...body,...tail]),sse([head,...says(0,'ok'),...end()])]},second});
+  for(const body of first)for(const extra of ['data: {bad\n\n','data: [DONE]\n\n',': note\n\n']){const reply=sse(body);rows.push({...base,noReplay:true,first:{attempts:[{...reply,body:reply.body+extra}]},second});}
   // Metadata that a stream reports in pieces and a buffered reply reports at once.
   const until={id:'c',expires_at:'2030-01-01T00:00:00Z'},edits=[{type:'clear_tool_uses_20250919',cleared_tool_uses:1,cleared_input_tokens:2,x:1},{type:'clear_thinking_20251015',cleared_thinking_turns:1,cleared_input_tokens:2},{type:'compact_20260112'}];
   const guard=[{type:'g',status:{type:'done',tool_uses:{a:{type:'t',outcome:null,explanation:'e',x:1},b:{type:'t'}}},x:1},{type:'g',status:{type:'done'}}],changed=[{type:'t',path:'p',reason:'r',x:1}];
@@ -268,8 +265,8 @@ export async function testDoneEvents(compare){
     const frames=[...wire.open,...(wire.before??[]),...wire.text('Hi'),...(wire.after??[]),...(tools?wire.call:[]),...wire.close(tools)];
     const base={provider,id:models[provider],second:{attempts:[answers(provider)]}};
     for(let at=0;at<=frames.length;at++)for(const extra of [['[DONE]'],['[DONE]','[DONE]'],[' [DONE]'],['[DONE] '],['"[DONE]"']]){
-      // Not covered: an unreadable event after the last one. The native stream has ended by then, except in Chat and for Claude text.
-      if(at===frames.length&&extra[0]!=='[DONE]'&&(provider==='responses'||provider==='gemini'||(provider==='anthropic'&&tools)))continue;
+      // Not covered: an unreadable event after the last one. The native stream has ended by then, except in Chat and for Claude.
+      if(at===frames.length&&extra[0]!=='[DONE]'&&(provider==='responses'||provider==='gemini'))continue;
       const row={...base,first:{attempts:[lines([...frames.slice(0,at),...extra,...frames.slice(at)])]}};
       ui.push({...row,noReplay:true});
       if(extra.length===1&&extra[0]==='[DONE]')parts.push(row,{...row,include:{rawChunks:true}});
@@ -330,6 +327,39 @@ export async function testUndeclaredCalls(compare){
   await compare('repairs',rows,repairs);
 }
 
+/** Claude tool calls whose message is followed by more events. The tool runs in both libraries. */
+export async function testLateClaudeTools(compare){
+  const head=(id,usage={input_tokens:3,output_tokens:1})=>({type:'message_start',message:{id,type:'message',role:'assistant',model:'claude',content:[],stop_reason:null,stop_sequence:null,usage}});
+  const end=(stop_reason='end_turn',output_tokens=2)=>[{type:'message_delta',delta:{stop_reason,stop_sequence:null},usage:{output_tokens}},{type:'message_stop'}];
+  const block=(index,content_block,...deltas)=>[{type:'content_block_start',index,content_block},...deltas.map(delta=>({type:'content_block_delta',index,delta})),{type:'content_block_stop',index}];
+  const says=(index,text)=>block(index,{type:'text',text:''},{type:'text_delta',text}),thinks=index=>block(index,{type:'thinking',thinking:''},{type:'thinking_delta',thinking:'plan'});
+  const uses=(index,id,input='{"city":"Rome"}',name='lookup')=>block(index,{type:'tool_use',id,name,input:{}},{type:'input_json_delta',partial_json:input});
+  const failure={type:'error',error:{type:'overloaded_error',message:'Overloaded'}},next=head('m2',{input_tokens:7,output_tokens:0});
+  const bodies={call:uses(0,'a'),said:[...says(0,'Hi'),...uses(1,'a')],thought:[...thinks(0),...uses(1,'a')],two:[...uses(0,'a'),...uses(1,'b')],bad:uses(0,'a','{"city":'),unknown:uses(0,'a','{}','gone')};
+  const tails={none:[],ping:[{type:'ping'}],error:[failure],stop:[{type:'message_stop'}],delta:end('max_tokens',9).slice(0,1),again:end('max_tokens',9),ended:end('end_turn',9),text:says(5,'late'),
+    open:says(5,'late').slice(0,2),stray:[{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'late'}}],tool:uses(5,'c'),half:uses(5,'c').slice(0,2),think:thinks(5),message:[next,...says(0,'more'),...end('end_turn',4)],
+    reopened:[next,...says(0,'more')],begun:[next],calls:[next,...uses(0,'c'),...end('tool_use',4)],same:[head('m1'),...says(0,'more'),...end()],failed:[next,failure],torn:[next,...says(0,'more'),failure],unknown:[{type:'future'}]};
+  const base={provider:'anthropic',id:'claude-opus-4-6'},ok=sse([head('m3'),...says(0,'ok'),...end()]),rows=[];
+  // With another attempt left, the SDK runs the tool of the failed attempt, discards its result and still asks once more for it.
+  // Blood discards that attempt before it runs anything, so late errors are only compared without another attempt.
+  const errors=['error','failed','torn','unknown'];
+  for(const [body,blocks] of Object.entries(bodies))for(const reason of ['tool_use','end_turn','max_tokens'])for(const tail of reason==='tool_use'?Object.keys(tails):['none','error','message'])for(const noReplay of errors.includes(tail)?[true]:[true,undefined])
+    rows.push({...base,note:[body,reason,tail].join(' '),noReplay,first:{attempts:[sse([head('m1'),...blocks,...end(reason),...tails[tail]]),ok]},second:{attempts:[ok,ok]}});
+  for(const extra of ['data: {bad\n\n','data: [DONE]\n\n',': note\n\n']){const reply=sse([head('m1'),...bodies.call,...end('tool_use')]);rows.push({...base,noReplay:true,first:{attempts:[{...reply,body:reply.body+extra}]},second:{attempts:[ok]}});}
+  // Without a stream there is one message, whose calls run for every stop reason.
+  const reply=(content,stop_reason)=>json({...head('m1').message,content,stop_reason,usage:{input_tokens:3,output_tokens:2}}),call={type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}};
+  for(const content of [[call],[{type:'text',text:'Hi'},call],[call,{type:'text',text:'late'}],[call,{...call,id:'b'}]])for(const reason of ['tool_use','end_turn','max_tokens','stop_sequence','pause_turn','refusal',null,'future'])
+    rows.push({...base,buffered:true,first:{attempts:[reply(content,reason)]},second:{attempts:[reply([{type:'text',text:'ok'}],'end_turn')]}});
+  await inPages(compare,'replay-agent',rows);
+  // The SDK runs a tool while the rest of the stream waits, and Blood runs it after the stream. Only the measured times show that,
+  // so they are left out where a tool runs before later events.
+  const parts=rows.filter(row=>row.noReplay&&row.note).map(({noReplay:_,...row})=>row);
+  const early=({note})=>!/^(bad|unknown) | max_tokens | (none|ping|error|stop|delta|unknown)$/.test(note);
+  const untimed=trace=>JSON.parse(JSON.stringify(partsOnly(trace),(key,value)=>key==='performance'?undefined:value));
+  for(const [chosen,view] of [[parts.filter(row=>!early(row)),partsOnly],[parts.filter(early),untimed]])
+    for(let i=0;i<chosen.length;i+=100)await compare('agent-parts',chosen.slice(i,i+100),capture,view);
+}
+
 export async function testWireGaps(compare){
   await testResponsesGaps(compare);
   await testClaudeGaps(compare);
@@ -339,4 +369,5 @@ export async function testWireGaps(compare){
   await testDoneEvents(compare);
   await testEmptyDeltas(compare);
   await testUndeclaredCalls(compare);
+  await testLateClaudeTools(compare);
 }

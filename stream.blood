@@ -472,7 +472,10 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 for _ in stream.result.calls { record_output(mut stream.timing) }
             }
             // An Anthropic error frame closes the step without a model-call-end.
-            if format == .Anthropic && stream.result.stream_error.is_some() && !stream.done {
+            if !stream.result.interrupted && stream.stopped is .Some(stop) {
+                let timing = stop.timing.clone()
+                stream.result.performance = response_performance(mut timing,stream.result,model.provider,stop.ended)?
+            } else if format == .Anthropic && stream.result.stream_error.is_some() && !stream.done {
                 stream.timing = ModelTiming {}
                 stream.result.performance = response_performance(mut stream.timing,stream.result,model.provider,0)?
             } else {
@@ -508,8 +511,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         // A visible proposal cannot turn a failed step into a tool finish.
         if proposals && !result.calls.is_empty() && result.stream_error.is_some() { result.finish = .Error }
         if stream.sdk && !incomplete { result = sdk_finish(model.provider, move result) }
-        // The agent runs no tools after an error finish, but these calls were complete.
-        if result.calls.is_empty() && failed_late(stream) { result.finish = .Error }
+        if failed_late(stream) { result.finish = .Error }
+        settle_stages(mut result, incomplete)
         result.request_metadata = metadata.clone()
         if stream.output_from_tool && result.finish == .ToolCalls && (format == .Anthropic || result.calls.is_empty()) {
             result.finish = .Stop
@@ -860,6 +863,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
 priv enum TextBoundary { None, Start, End }
 
 priv enum DeferredPart {
+    Stopped,
     Raw { part: std.json.Value },
     Custom { block: ResponseText },
     ReasonStart { id: str, metadata: std.json.Value },
@@ -997,6 +1001,7 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                 if fresh && empty { stream.close_text()? }
             },
             .InputEnd => stream.closed_inputs += 1,
+            .Stopped => add_call_stage(mut stream),
             .Boundary { boundary, id, phase, annotations, metadata } => {
                 if boundary == .Start && stream.format == .Gemini {
                     stream.google.signature = google_text_field(metadata.get("google") ?? .Null, "thoughtSignature")

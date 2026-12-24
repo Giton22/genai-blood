@@ -247,3 +247,86 @@ test "a call without any tools fails without a repair" {
         }
     }
 }
+
+priv fn claude_uses(id: str) -> Vec<str> {
+    ["{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"lookup\",\"input\":{}}}",
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Rome\"}"}}"#, r#"{"type":"content_block_stop","index":0}"#]
+}
+
+priv const uses_stop: str = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#
+priv const ends_stop: str = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#
+priv const long_stop: str = r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":2}}"#
+
+priv fn claude_frames_text(frames: Vec<str>) -> str {
+    let body = ""
+    for frame in frames { body.push("data: $frame\n\n") }
+    body
+}
+
+priv layer LateClaude(move first: str): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        stream.feed(if request.body.contains("tool_result") { claude_frames_text(claude_frames(claude_says("ok"), ends_stop, [])) } else { first })?
+    }
+}
+
+priv fn late_claude_run(frames: Vec<str>, settings: AgentOptions = AgentOptions {}) -> AgentRun needs { std.tasks.Tasks } fails { Error } {
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let config = settings.clone()
+    config.options = Options.sdk()
+    config.options.max_retries = 0
+    config.options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+    provide { Silent, LateClaude(claude_frames_text(frames)), GapsTools, DefaultMiddleware } { stream_agent(model, gaps_history(), config)? }
+}
+
+test "Claude tools run when their message stopped, whatever follows" {
+    provide { std.tasks.PoolTasks } {
+        let failure = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+        let failed = late_claude_run(claude_frames(claude_uses("a"), uses_stop, [failure]))?
+        assert failed.steps.len() == 2 && failed.steps[0].finish == .Error && failed.steps[0].tool_outputs.len() == 1
+        assert failed.steps.len() == 2 && failed.steps[0].finish == .Error && failed.steps[0].tool_outputs.len() == 1
+        let shortened = late_claude_run(claude_frames(claude_uses("a"), uses_stop, [long_stop, r#"{"type":"message_stop"}"#]))?
+        assert shortened.steps.len() == 2 && shortened.steps[0].finish == .Length && shortened.steps[0].tool_outputs.len() == 1
+        let unfinished = late_claude_run(claude_frames(claude_uses("a"), uses_stop, claude_says("late")))?
+        assert unfinished.steps.len() == 1 && unfinished.steps[0].interrupted && unfinished.steps[0].tool_outputs.len() == 1
+    }
+}
+
+test "Claude tools of a message that did not stop normally stay unanswered" {
+    provide { std.tasks.PoolTasks } {
+        for frames in [claude_frames(claude_uses("a"), long_stop, []), claude_frames(claude_says("Hi"), ends_stop, claude_uses("a"))] {
+            let run = late_claude_run(frames)?
+            assert run.steps.len() == 1 && run.steps[0].calls.len() == 1 && run.steps[0].tool_outputs.is_empty()
+        }
+    }
+}
+
+test "Claude tools of two messages in one reply keep their own inputs" {
+    provide { std.tasks.PoolTasks } {
+        let later: Vec<str> = [r#"{"type":"message_start","message":{"id":"n","model":"claude-test","usage":{"input_tokens":3,"output_tokens":1}}}"#]
+        for frame in claude_uses("b") { later.push(frame.clone()) }
+        later.push(uses_stop.clone())
+        later.push(r#"{"type":"message_stop"}"#)
+        let run = late_claude_run(claude_frames(claude_uses("a"), uses_stop, later))?
+        let calls = run.steps[0].calls
+        assert run.steps.len() == 2 && calls.len() == 2 && calls[0].id == "a" && calls[1].id == "b" && calls[1].name == "lookup"
+        assert calls[1].arguments == calls[0].arguments && run.steps[0].tool_outputs.len() == 2 && run.steps[0].finish == .ToolCalls
+    }
+}
+
+test "a Claude tool that needs approval waits for it when late events follow" {
+    let settings = AgentOptions { approvals: .Some(AgentApprovals {}) }
+    provide { ApprovalHost } {
+        let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+        settings.options = Options.sdk()
+        settings.options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"#, approval: true }]
+        let frames = claude_frames(claude_uses("a"), uses_stop, claude_frames(claude_says("more"), ends_stop, []))
+        provide { Silent, MockStream([claude_frames_text(frames)]), DefaultMiddleware, std.tasks.PoolTasks } {
+            let run = stream_agent(model, gaps_history(), settings)?
+            assert run.steps.len() == 1 && run.pending.len() == 1 && run.pending[0].call_id == "a" && run.steps[0].tool_outputs.is_empty()
+        }
+    }
+}
+
+priv layer ApprovalHost: Tools {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+}

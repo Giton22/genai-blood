@@ -413,10 +413,14 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         if options.sdk_defaults && AgentDriver.operation() == "generateText" {
             check_result_calls(config.options.tools, step.calls, step.provider_results)?
         }
+        let staged = run_stages(mut step, mut session, mut tools, run.history, context, previews.bindings, mut background, mut steering, options, config, i)?
         let batch = agent_batch(mut session, tools.authorized, step.calls, run.history, config.approvals,
             config.recover_invalid_tools, if options.sdk_tool_choice { .Auto } else { options.tool_choice.clone() },
             AgentDriver.operation() == "streamText", step.following_previews, context, previews.bindings, tools.declared)?
         step.following_previews.clear()
+        let last_calls = batch.calls.clone()
+        let events = batch.approvals.clone()
+        lead_batch(staged, mut batch)
         let calls = batch.calls
         let local_calls = calls.filter { call => !call.provider_executed }
         step.approvals = batch.approvals.clone()
@@ -434,25 +438,24 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             provider_results: step.provider_results.clone(),
             text_block_ends: if step.text_block_ends.len() > 1 { step.text_block_ends.clone() } else { [] },
             calls: calls.map { item => history_call(item) } }
-        let events = batch.approvals.clone()
         for request in step.provider_approval_requests {
             events.push(ApprovalEvent {
                 request: ToolApproval { id: request.approval_id.clone(), call_id: request.call_id.clone() },
                 decision: ApprovalDecision { status: .UserApproval, reason: .None } })
         }
-        AgentDriver.inputs(calls, events, config.redact_tool_errors, step.following_inputs)?
+        AgentDriver.inputs(last_calls, events, config.redact_tool_errors, step.following_inputs)?
         step.following_inputs.clear()
         let rejected = (options.sdk_defaults || options.stream_retries.is_some()) && !(step.finish is .ToolCalls | .Stop)
         // A proposed input is visible, but a truncated or rejected model call
         // cannot authorize an execution. Invalid and denied calls still have
         // answers, and the run continues once every local call has one.
         let failed = step.stream_error.is_some() && !step.stream_recovered
-        let refused = !calls.is_empty() && (failed || step.interrupted || rejected)
+        let refused = !last_calls.is_empty() && (failed || step.interrupted || rejected)
         if refused {
             batch.execute.clear()
-            run.pending.clear()
+            run.pending = staged.batch.pending.clone()
         }
-        let held = hold_unexecuted(mut batch.execute, tools.authorized)
+        let held = hold_unexecuted(mut batch.execute, tools.authorized) || staged.held
         let completed = StepDelivery {}
         let dispatch = !refused && (!local_calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty())
         note_late_calls(mut waiting, tools.authorized, calls, step.provider_results)
@@ -465,9 +468,10 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             completed = step_execution(mut background, mut steering, batch.execute, step, tools, config, options.descriptions, i)?
             run.history = std.mem.take(mut tools.execution.messages)
         }
+        lead_results(staged, mut completed)
         run.history.push(move assistant)
         let results: Vec<ToolResult> = []
-        if dispatch {
+        if dispatch || staged.ran {
             let executed = completed.current
             // A successful search survives a later Middleware.prepare that
             // prunes history. This step's execution bindings stay unchanged.
@@ -486,7 +490,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
                 results.push(item.clone())
             }
         }
-        if refused {
+        if refused && !staged.ran {
             results = ordered_results(local_calls, [], batch.synthetic)
             for part in tool_output_parts(local_calls, results, streaming)? { step.tool_outputs.push(part.clone()) }
         }
@@ -513,7 +517,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         Middleware.observe(info)
         // An interrupted response ends the run even when its calls have answers.
         let waits = local_calls.is_empty() && waiting.len() > 0
-        let ended = refused && ((!answered && !waits) || (step.interrupted && step.stream_error.is_none()))
+        let ended = (refused && !answered && !waits) || ((refused || staged.ran) && step.interrupted && step.stream_error.is_none())
         let interrupted = step.interrupted
         run.steps.push(move step)
         if ended {

@@ -1,0 +1,114 @@
+namespace genai
+
+/// The calls and held parts that came before a completed message.
+@derive(Copy)
+pub struct CallStage { pub calls: u64, pub parts: u64, pub previews: u64 }
+
+// The SDK runs the calls so far when a message stops for one of these reasons.
+priv fn runs_calls(reason: Option<str>) -> bool {
+    let ended = finish_endpoint("anthropic", Generation { text: "", finish_reason: reason.clone() })
+    ended.finish is .Stop | .ToolCalls
+}
+
+priv fn add_call_stage(mut stream: Stream) {
+    let before = if stream.result.call_stages.is_empty() { 0 } else { stream.result.call_stages[stream.result.call_stages.len() - 1].calls }
+    if stream.closed_inputs == before { return }
+    stream.result.call_stages.push(CallStage { calls: stream.closed_inputs, parts: stream.result.following_inputs.len(),
+        previews: stream.result.following_previews.len() })
+}
+
+// A reply that ends with its only stop needs no stages.
+priv fn settle_stages(mut result: Generation, incomplete: bool) {
+    if result.call_stages.is_empty() { return }
+    let last = result.call_stages[result.call_stages.len() - 1]
+    let plain = result.call_stages.len() == 1 && !incomplete && (result.finish is .Stop | .ToolCalls) && last.calls == result.calls.len() &&
+        last.parts == result.following_inputs.len() && last.previews == result.following_previews.len()
+    if plain || last.calls > result.calls.len() || !result.calls.any({ call => !call.provider_executed }) { result.call_stages.clear() }
+}
+
+/// Calls that ran before the last events of their step arrived.
+priv struct StagedCalls {
+    priv batch: AgentBatch = AgentBatch {},
+    priv delivery: StepDelivery = StepDelivery {},
+    priv ran: bool = false,
+    priv held: bool = false,
+}
+
+// Removes the first calls and held parts of a step and counts the rest from there.
+priv fn take_stage(mut step: Generation, stage: CallStage, taken: CallStage) -> Generation {
+    let calls = stage.calls - taken.calls
+    let parts = stage.parts - taken.parts
+    let previews = stage.previews - taken.previews
+    let first = Generation { text: "", finish: step.finish, finish_reason: step.finish_reason.clone(), calls: step.calls[0..calls].to_vec(),
+        following_inputs: step.following_inputs[0..parts].to_vec(), following_previews: step.following_previews[0..previews].to_vec() }
+    step.calls = step.calls[calls..step.calls.len()].to_vec()
+    let later: Vec<AfterInput> = []
+    for item in step.following_inputs[parts..step.following_inputs.len()] {
+        later.push(AfterInput { count: item.count - calls, part: item.part.clone() })
+    }
+    step.following_inputs = move later
+    let held: Vec<ToolInputPreview> = []
+    for item in step.following_previews[previews..step.following_previews.len()] {
+        let next = item.clone()
+        next.after_calls -= calls
+        held.push(move next)
+    }
+    step.following_previews = move held
+    first
+}
+
+// Runs the calls of each completed message before the parts that follow it.
+priv fn run_stages(mut step: Generation, mut session: ToolSession, mut tools: AgentTools, history: Vec<Message>, context: AgentContext,
+    bindings: Map<str,PreviewBinding>, mut background: BackgroundState, mut steering: Steering, options: Options, config: AgentOptions, index: u64) -> StagedCalls
+    needs { AgentDriver, Tools, Middleware, std.tasks.Tasks, BackgroundQueue } fails { Error }
+{
+    let staged = StagedCalls {}
+    let choice: ToolChoice = if options.sdk_tool_choice { .Auto } else { options.tool_choice.clone() }
+    let taken = CallStage { calls: 0, parts: 0, previews: 0 }
+    for stage in std.mem.take(mut step.call_stages) {
+        let part = take_stage(mut step, stage, taken)
+        taken = stage
+        let batch = agent_batch(mut session, tools.authorized, part.calls, history, config.approvals, config.recover_invalid_tools,
+            choice, true, part.following_previews, context, bindings)?
+        AgentDriver.inputs(batch.calls, batch.approvals, config.redact_tool_errors, part.following_inputs)?
+        if hold_unexecuted(mut batch.execute, tools.authorized) { staged.held = true }
+        bind_execution_contexts(mut batch.execute, tools.authorized, context)?
+        tools.execution.messages = history.clone()
+        let delivery = step_execution(mut background, mut steering, batch.execute, part, tools, config, options.descriptions, index)?
+        staged.ran = true
+        staged.join(move batch, move delivery)
+    }
+    staged
+}
+
+priv fn StagedCalls.join(mut staged: StagedCalls, move batch: AgentBatch, move delivery: StepDelivery) {
+    for call in move batch.calls { staged.batch.calls.push(move call) }
+    for event in move batch.approvals { staged.batch.approvals.push(move event) }
+    for result in move batch.synthetic { staged.batch.synthetic.push(move result) }
+    for request in move batch.pending { staged.batch.pending.push(move request) }
+    for result in move delivery.current { staged.delivery.current.push(move result) }
+    for answer in move delivery.late { staged.delivery.late.push(move answer) }
+    for id in move delivery.finished { staged.delivery.finished.push(move id) }
+}
+
+// Puts what the stages collected before the rest of the step.
+priv fn lead_batch(staged: StagedCalls, mut batch: AgentBatch) {
+    if !staged.ran { return }
+    batch.calls = joined(staged.batch.calls, batch.calls)
+    batch.approvals = joined(staged.batch.approvals, batch.approvals)
+    batch.synthetic = joined(staged.batch.synthetic, batch.synthetic)
+    batch.pending = joined(staged.batch.pending, batch.pending)
+}
+
+priv fn lead_results(staged: StagedCalls, mut delivery: StepDelivery) {
+    if !staged.ran { return }
+    delivery.current = joined(staged.delivery.current, delivery.current)
+    delivery.late = joined(staged.delivery.late, delivery.late)
+    delivery.finished = joined(staged.delivery.finished, delivery.finished)
+}
+
+priv fn joined<T: Clone>(first: Vec<T>, second: Vec<T>) -> Vec<T> {
+    let all = first.clone()
+    for item in second { all.push(item.clone()) }
+    all
+}
