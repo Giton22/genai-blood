@@ -80,16 +80,16 @@ pub fn ToolSearch.find(search: ToolSearch, query: str, active: Vec<Tool>) -> Too
 pub fn ToolSearch.find_with_context(search: ToolSearch, query: str, active: Vec<Tool>,
     descriptions: ToolDescriptions) -> ToolMatches fails { Error } {
     if search.host_rank { fail .Unsupported("host ranking requires an agent") }
-    let available = search_summaries(search, query, active, descriptions)?
+    if query.is_empty() { fail .InvalidInput("query") }
+    let available = search_summaries(search, active, descriptions)?
     let rank = search.rank ?? keyword_rank
     ranked_matches(available, rank(query, available), search.max_results)
 }
 
-priv fn search_summaries(search: ToolSearch, query: str, active: Vec<Tool>, descriptions: ToolDescriptions)
+priv fn search_summaries(search: ToolSearch, active: Vec<Tool>, descriptions: ToolDescriptions)
     -> Vec<ToolSummary> fails { Error }
 {
     let _ = search.definition()?
-    if query.is_empty() { fail .InvalidInput("query") }
     let available: Vec<ToolSummary> = []
     let names = active.map { tool => tool.name.clone() }
     for position in property_positions(names) {
@@ -197,6 +197,7 @@ priv struct SearchTask {
     limit: u64,
     host: bool,
     ranked: Option<Vec<str>> = .None,
+    argument_error: Option<str> = .None,
 }
 
 priv fn prepare_search(call: ToolCall, active: Vec<Tool>, config: AgentOptions, descriptions: ToolDescriptions)
@@ -217,15 +218,31 @@ priv fn bind_search(call: ToolCall, active: Vec<Tool>, search: ToolSearch, calle
     let args = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => fail .InvalidTool(call.name.clone()) }
     let query = json_text(args, "query")
     let available = if callers is .Some(plan) {
-        search_summaries(search, query, search_candidates(plan, active, search), descriptions)?
-    } else { search_summaries(search, query, active, descriptions)? }
+        search_summaries(search, search_candidates(plan, active, search), descriptions)?
+    } else { search_summaries(search, active, descriptions)? }
     let task = SearchTask { call: call.clone(), query, available, limit: search.max_results, host: search.host_rank }
+    if args.is_null() {
+        task.argument_error = .Some("TypeError: Cannot destructure property 'query' of 'object null' as it is null.")
+    } else if args.get_view("query").is_none() {
+        task.argument_error = .Some("TypeError: Cannot read properties of undefined (reading 'replace')")
+    } else if (args.get("query") ?? .Null).is_null() {
+        task.argument_error = .Some("TypeError: Cannot read properties of null (reading 'replace')")
+    } else if !(args.get("query") ?? .Null).is_str() {
+        task.argument_error = .Some("TypeError: text.replace is not a function")
+    }
+    if task.argument_error.is_some() { return task }
     if search.rank is .Some(rank) { task.ranked = .Some(rank(task.query, task.available).clone()) }
     task
 }
 
 priv fn execute_search(task: SearchTask) -> ToolResult needs { Tools } fails { Error } {
     let call = task.call
+    if task.argument_error is .Some(message) {
+        // JavaScript TypeError serializes as {} in step parts. Its text goes
+        // to the provider and to non-redacted UI consumers.
+        return ToolResult { id: call.id.clone(), name: call.name.clone(), json: std.json.encode(message),
+            kind: .ErrorText, execution_error: .Some(std.json.object().finish()) }
+    }
     let ranked = if task.host {
         Tools.rank_tools(call.name, task.query, task.available) catch { err => return tool_failure(call, err)? }
     } else { task.ranked ?? keyword_rank(task.query, task.available) }

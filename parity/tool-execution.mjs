@@ -113,6 +113,13 @@ function mixedCalls() {
       cases.push({searches,calls,toolCallConcurrency});
     }
   }
+  for(const toolCallConcurrency of [1,2]) {
+    const searches=[{name:'discover',maxResults:2}];
+    const sample=(id,args)=>({id,type:'function',function:{name:'discover',arguments:JSON.stringify(args)}});
+    for(const input of [{query:''},{query:'find',extra:1},{query:1},{query:false},{query:null},{},null,[],{query:[]}]) {
+      cases.push({searches,calls:[sample('test',input),sample('next',{query:'beta'})],toolCallConcurrency,sdk:true});
+    }
+  }
   return cases;
 }
 
@@ -187,9 +194,10 @@ export async function testExecution(compareAsync,cwd,runner) {
     const fixture = repair ? {...style,redact,repair} : {...style,redact,...source,parallel};
     if(toolCallConcurrency!=null) fixture.toolCallConcurrency=toolCallConcurrency;
     if(entry.searches) fixture.searches=entry.searches;
+    if(entry.sdk) fixture.sdk=true;
     const calls=entry.calls??ids.map(key=>({...call(key),function:{name:toolName,arguments:input}}));
     const tool_calls=calls.map((item,index)=>({index,...item}));
-    const first = {choices:[{delta:{tool_calls},finish_reason:'tool_calls'}]};
+    const first = {choices:[{index:0,delta:{tool_calls},finish_reason:'tool_calls'}]};
     const frames = execFileSync(runner,['execution-ui',JSON.stringify({...fixture,first})],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);
     assert.equal(frames.pop(),'data: [DONE]');
     const actual = frames.map(frame=>JSON.parse(frame.slice(6)));
@@ -202,7 +210,12 @@ export async function testExecution(compareAsync,cwd,runner) {
         usage:{inputTokens:{},outputTokens:{}}});
       return {stream:ReadableStream.from(parts)};
     }});
-    const result = await agent(model,fixture).stream({prompt:'hello'});
+    const provider=fixture.sdk?createOpenAI({apiKey:'fixture',fetch:async ()=>{
+      const event=step++===0?first:{choices:[{index:0,delta:{content:'Done'},finish_reason:'stop'}]};
+      return new Response('data: '+JSON.stringify(event)+'\n\ndata: [DONE]\n\n',
+        {headers:{'content-type':'text/event-stream'}});
+    }}).chat('gpt-4.1-mini'):model;
+    const result = await agent(provider,fixture).stream({prompt:'hello'});
     const expected = [];
     for await (const chunk of result.toUIMessageStream({generateMessageId:()=> 'msg',redactToolErrors:redact})) expected.push(chunk);
     const ordered=frames=>{

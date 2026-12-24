@@ -425,6 +425,8 @@ Use `AgentOptions.searches` to register several search tools. If you also set `s
 
 For ranking that may block on I/O, set `host_rank: true` on a search and implement `Tools.rank_tools(name, query, candidates)` on your shareable layer. Return a vector of names. The agent ignores unknown names and duplicates before applying the limit. The [worker test](../tool_progress_tests.blood) shows overlapping searches. Each receives only eligible names and descriptions. Use `Tools.execution_error` to return a recoverable failure to the model. The `rank` function field remains available for local callbacks. Use one ranking method per search. Standalone `find` takes local callbacks only.
 
+When using `Options.sdk()`, built-in searches keep the declared provider schema and follow the SDK's runtime handling of parsed arguments. They accept empty query strings and extra fields. A missing or non-string query returns a tool error. `Options {}` retains strict schema validation. This compatibility behavior applies only to registered searches. Host tools retain their own schemas.
+
 Search results become available on the following step. During the run they survive history pruning. A new run can restore names from JSON search results and successful direct calls in trusted history. Error outputs and denials do not load a tool. Continue to restrict each step with `Options.active_tools` and use approvals for sensitive actions.
 
 Set `Options.tool_order` to `.Some(["lookup", "discover"])` to put those declarations first. Other declarations follow in UTF-16 name order. An empty list sorts all declarations. Leaving it unset keeps registration order. This option does not change ranking or grant execution permissions.
