@@ -513,6 +513,19 @@ let result = client.dispatch(mut session, page.tools, call)?
 
 Pass `page.next` to subsequent discovery calls while a cursor is present. Discovered tools require local approval. Dispatch a completed model call through the same session and approval layer. Low-level `list` and `call` return raw result JSON and bypass local policy. See the [MCP tests](../mcp_tests.blood).
 
+## Generated files
+
+Use `DefaultGeneratedFile.new(data, media_type, metadata)` for the SDK's lazy file accessors. Pass `DataContent.Bytes` for an owned byte array or `DataContent.Base64` for an encoded string. The optional third argument carries provider metadata. Convert a file returned by an existing API with `GeneratedFile.into_default(move file)`.
+
+```blood
+let file = genai.DefaultGeneratedFile.new(.Base64("8J+Mjg=="), "text/plain")
+assert file.text()? == "🌎"
+assert file.uint8_array()?.len() == 4
+assert file.base64() == "8J+Mjg=="
+```
+
+The original base64 string is retained. An invalid string fails on the first byte or text read with an `InvalidCharacterError`. Text uses UTF-8 with initial BOM removal and replacement of malformed sequences. Each representation is cached separately. Use `set_byte` to edit the owned bytes. Previously cached text and base64 keep their values. The [native tests](../data_tests.blood) demonstrate these rules. `json()` serializes the cache as it stands, including an indexed object for bytes when available.
+
 ## Native model families
 
 See the [native guide](native.md) for the provider matrix, uploads, agent controls and host interfaces.

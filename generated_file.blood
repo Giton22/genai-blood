@@ -1,0 +1,127 @@
+namespace genai
+
+priv fn invalid_character(truncated: bool) -> SDKError {
+    let message = if truncated { "The string to be decoded is not correctly encoded." } else { "Invalid character" }
+    SDKError { name: "InvalidCharacterError", message, details: with_field(.Null, "code", .Number(std.json.Number { text: "5" })) }
+}
+
+// atob accepts missing padding and ignores unused low bits of the final
+// sextet. URL-safe substitution belongs to provider data, never to data URLs.
+priv fn sdk_atob(text: str, url_safe: bool) -> Vec<u8> fails { SDKError } {
+    let bytes = Vec.with_capacity_u8(text.len() / 4 * 3 + 2)
+    let padding: u64 = 0
+    let bits: u32 = 0
+    let remainder: u32 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 9 || c == 10 || c == 12 || c == 13 || c == 32 { continue }
+        if c == 61 {
+            padding += 1
+            if padding > 2 { fail invalid_character(false) }
+            continue
+        }
+        if padding > 0 { fail invalid_character(false) }
+        let value: u32 = if c >= 65 && c <= 90 { c.to_u32() - 65 }
+            else if c >= 97 && c <= 122 { c.to_u32() - 71 }
+            else if c >= 48 && c <= 57 { c.to_u32() + 4 }
+            else if c == 43 || (url_safe && c == 45) { 62 }
+            else if c == 47 || (url_safe && c == 95) { 63 }
+            else { fail invalid_character(false) }
+        remainder = (remainder << 6) | value
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            bytes.push((remainder >> bits).to_u8())
+            remainder &= (1 << bits) - 1
+        }
+    }
+    if bits == 6 { fail invalid_character(true) }
+    if padding > 0 && padding * 2 != bits.to_u64() { fail invalid_character(false) }
+    bytes
+}
+
+priv fn decode_file_text(bytes: [u8]) -> str {
+    let decoder = WireTextDecoder {}
+    let text = wire_decode(mut decoder, bytes)
+    text.push(wire_finish(mut decoder))
+    text
+}
+
+/// Lazy provider data. Each accessor caches its value independently. Retain
+/// the original base64 spelling, including whitespace and URL-safe symbols.
+pub struct DefaultGeneratedFile {
+    pub media_type: str,
+    pub provider_metadata: Option<std.json.Value>,
+    priv encoded: str = "",
+    priv raw: Vec<u8> = [],
+    priv decoded: str = "",
+    priv has_base64: bool = false,
+    priv has_bytes: bool = false,
+    priv has_text: bool = false,
+}
+
+pub fn DefaultGeneratedFile.new(move data: DataContent, move media_type: str,
+    move provider_metadata: Option<std.json.Value> = .None) -> DefaultGeneratedFile
+{
+    let file = DefaultGeneratedFile { media_type, provider_metadata }
+    match move data {
+        .Bytes(bytes) => { file.raw = move bytes; file.has_bytes = true },
+        .Base64(text) => { file.encoded = move text; file.has_base64 = true },
+    }
+    file
+}
+
+pub fn GeneratedFile.into_default(move file: GeneratedFile) -> DefaultGeneratedFile {
+    let GeneratedFile { data, media_type, provider_metadata } = move file
+    DefaultGeneratedFile.new(move data, move media_type, move provider_metadata)
+}
+
+pub fn DefaultGeneratedFile.base64(mut file: DefaultGeneratedFile) -> view str from { file } {
+    if !file.has_base64 {
+        file.encoded = std.enc.base64_str(file.raw, .Standard)
+        file.has_base64 = true
+    }
+    file.encoded
+}
+
+priv fn ensure_bytes(mut file: DefaultGeneratedFile) fails { SDKError } {
+    if !file.has_bytes {
+        file.raw = sdk_atob(file.encoded, true)?
+        file.has_bytes = true
+    }
+}
+
+pub fn DefaultGeneratedFile.uint8_array(mut file: DefaultGeneratedFile) -> [u8] from { file } fails { SDKError } {
+    ensure_bytes(mut file)?
+    file.raw.view_of()
+}
+
+/// Mutation is visible to future byte reads and any as-yet uncached accessor.
+pub fn DefaultGeneratedFile.set_byte(mut file: DefaultGeneratedFile, index: u64, byte: u8) fails { SDKError } {
+    ensure_bytes(mut file)?
+    if index < file.raw.len() { file.raw[index] = byte }
+}
+
+pub fn DefaultGeneratedFile.text(mut file: DefaultGeneratedFile) -> view str from { file } fails { SDKError } {
+    if !file.has_text {
+        ensure_bytes(mut file)?
+        file.decoded = decode_file_text(file.raw.view_of())
+        file.has_text = true
+    }
+    file.decoded
+}
+
+/// Match the enumerable fields of the pinned SDK without forcing conversion.
+pub fn DefaultGeneratedFile.json(file: DefaultGeneratedFile) -> std.json.Value {
+    let out = std.json.object()
+    if file.has_base64 { out.push("base64Data", .Str(file.encoded.clone())) }
+    if file.has_bytes {
+        let bytes = std.json.object()
+        for i in 0..file.raw.len() { bytes.push("$i", .Number(std.json.Number { text: "${file.raw[i]}" })) }
+        out.push("uint8ArrayData", bytes.finish())
+    }
+    out.push("mediaType", .Str(file.media_type.clone()))
+    if file.provider_metadata is .Some(metadata) { out.push("providerMetadata", metadata) }
+    if file.has_text { out.push("textData", .Str(file.decoded.clone())) }
+    out.finish()
+}

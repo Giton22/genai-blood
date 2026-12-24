@@ -269,6 +269,7 @@ await compareAsync('mocks',mockCases,async input=>{
     calls:model[method+'Calls']??calls,ids:Array.from({length:5},nextId),sequence:Array.from({length:5},next)};
 });
 
+(await import('./generated-files.mjs')).testGeneratedFiles(compare);
 compare('files',['','YWJj','AP8=','8J+Mjg==','77u/YWJj'],data=>{
   const file = new ai.DefaultGeneratedFile({data,mediaType:'text/plain'});
   return {encoded:ai.convertDataContentToBase64String(file.uint8Array),
