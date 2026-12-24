@@ -20,6 +20,9 @@ pub service Observer {
     /// and step starts. on_model_start/finish replace Start and Finish,
     /// on_model_part replaces text callbacks and Delta / Arguments.
     fn model_parts() -> bool { false }
+    /// For agent runs, route the whole run through on_model_part, including
+    /// start/finish, validated tool calls, approvals, execution and step usage.
+    fn agent_parts() -> bool { false }
     fn ordered_inputs() -> bool { false }
     fn input_previews() -> bool { false }
     fn bind_input_context(_tool: Tool, raw: Option<std.json.Value>) -> Option<std.json.Value> fails { Error } { raw.clone() }
@@ -72,6 +75,8 @@ priv fn wire(provider: Provider) -> Wire fails { Error } {
 pub struct Stream {
     priv format: Wire,
     priv parts: bool = false,
+    priv agent_start: Option<std.json.Value> = .None,
+    priv input_tools: Vec<Tool> = [],
     priv started_step: bool = false,
     priv input_closed: bool = false,
     priv closed_inputs: u64 = 0,
@@ -155,17 +160,19 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
     mut previews: InputPreviews, steering: Vec<SteeringMessage>, move request: Request, object_api: bool)
     -> Generation needs { StreamTransport, Observer } fails { Error }
 {
-    request.capture_headers = options.sdk_defaults || options.stream_retries.is_some() || options.output.is_some()
+    request.capture_headers = previews.agent_parts || options.sdk_defaults || options.stream_retries.is_some() || options.output.is_some()
     let retry = StreamRetries { call: RetryState.new(options.max_retries) }
     let format = wire(model.provider)?
     if Observer.cancelled() { fail .Cancelled }
-    let parts = !object_api && request.capture_headers && Observer.model_parts()
+    let parts = !object_api && request.capture_headers && (previews.agent_parts || Observer.model_parts())
     if !previews.agent && !(options.tool_choice is .None) && Observer.input_previews() {
         previews.allowed = filter_active_tools(options.tools, options.active_tools)
     }
     let started_step = false
     if parts {
-        if !previews.started { Observer.on_model_start()? }
+        if !previews.started {
+            if previews.agent_parts { start_agent_parts()? } else { Observer.on_model_start()? }
+        }
         for denial in options.prompt_denials {
             if Observer.cancelled() { fail .Cancelled }
             Observer.on_model_part(prompt_denial_part(denial))?
@@ -179,6 +186,10 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.sdk = request.capture_headers
         stream.summary.stored = options.provider_options is .OpenAI(true)
         stream.parts = parts
+        if previews.agent_parts {
+            stream.agent_start = .Some(agent_step_start(request,model.provider))
+            stream.input_tools = options.tools.clone()
+        }
         if !previews.allowed.is_empty() {
             stream.previews.agent = previews.agent
             stream.previews.history = messages.clone()
@@ -322,7 +333,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 result.following_inputs.clear()
             }
             ids = move stream.used_ids
-            Observer.on_model_finish(result, stream.started_step)?
+            if previews.agent_parts { generation_metadata(mut result,model.provider,options.compatible_name) }
+            else { Observer.on_model_finish(result, stream.started_step)? }
         } else { Observer.on_event(.Finish(result.clone()))? }
         previews.bindings = move stream.previews.bindings
         return result
@@ -665,7 +677,7 @@ priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
 pub struct AfterInput { pub count: u64, pub part: std.json.Value }
 
 priv fn Stream.emit_part(mut stream: Stream, move part: std.json.Value) needs { Observer } fails { Error } {
-    if stream.closed_inputs > 0 && Observer.ordered_inputs() {
+    if stream.closed_inputs > 0 && (stream.agent_start.is_some() || Observer.ordered_inputs()) {
         stream.result.following_inputs.push(AfterInput { count: stream.closed_inputs, part: move part })
     } else { Observer.on_model_part(part)? }
 }
@@ -702,6 +714,7 @@ priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { 
     if !fragment.name.is_empty() {
         let part = v4_boundary("tool-input-start", fragment.id)
         if !fragment.metadata.is_null() { part = with_field(part, "providerMetadata", fragment.metadata) }
+        if stream.agent_start.is_some() { decorate_input_start(mut part,stream.input_tools,fragment.name) }
         stream.emit_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
     }
     if !fragment.delta.is_empty() {
@@ -724,7 +737,8 @@ priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error }
     if !stream.started_step {
         if stream.parts {
             for item in stream.steering { Observer.on_model_part(steering_part(item))? }
-            Observer.on_model_part(with_field(.Null, "type", .Str("start-step")))?
+            if stream.agent_start is .Some(part) { Observer.on_model_part(part)? }
+            else { Observer.on_model_part(with_field(.Null, "type", .Str("start-step")))? }
         }
         stream.started_step = true
     }

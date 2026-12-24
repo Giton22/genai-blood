@@ -396,6 +396,25 @@ Implement these optional methods on your `Tools` layer. Each receives the messag
 
 For streaming starts and deltas, include `genai.ToolInputObserver` after your observer in the same `provide` block as your tool layer and stream transport. For example, use `genai.AgentUI, genai.ToolInputObserver` with a UI sink and `stream_agent_ui`. Existing observers keep their normal events. The wrapper retains the step messages while decoding and discards buffered fragments from retried attempts. When one tool input closes before the next starts, later previews wait until the preceding input is validated. The [callback tests](../tool_input_observer_tests.blood) show how to stop a stream from a callback.
 
+### Native agent stream parts
+
+Implement `Observer.agent_parts()` to receive the run through `on_model_part`. Use it with `stream_agent`, `Agent.stream_prompt`, `stream_text_with_tools` or `resume_stream_agent`. Existing observers keep their per-model callbacks by default. UI clients can continue using `stream_agent_ui`.
+
+```blood
+layer AgentEvents: genai.Observer needs { std.sys.Stdio } {
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: genai.Event) {}
+    fn on_model_part(part: std.json.Value) fails { genai.Error } {
+        let data = part.encode()
+        std.sys.Stdio.write_out("$data\n") catch { _ => fail .ConsumerFailed }
+    }
+}
+```
+
+With `Options.sdk()`, a successful run emits one `start`, then one or more steps, then `finish` with total usage and the stop cause. A step includes `start-step`, provider content, tool inputs and calls, approval decisions, progress, results or tool errors, and `finish-step`. A tool may finish after another call even if it appeared first. Failing the observer stops further dispatch. Work already started by parallel workers may still finish.
+
+Treat these events as application data. They can include unredacted tool inputs, outputs, errors, approval signatures and provider response headers. The step request omits request bodies and credentials. Performance measurements, generated response IDs and fallback timestamps are outside the current comparison.
+
 Streaming can start the global approval policy or validate per-tool policy context before `on_input_available`. A per-tool decision sees the completed input. Execution validates context again. Keep context validators deterministic and avoid side effects in preview handlers.
 
 ### Refining tool inputs

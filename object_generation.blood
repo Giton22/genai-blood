@@ -144,25 +144,6 @@ priv fn object_start(model: Model, input: std.json.Value, spec: Output, mut conf
     ObjectStep { event: without_fields(step,["headers"]), messages }
 }
 
-priv fn object_request(req: Request, provider: Provider) -> std.json.Value {
-    let parts = req.url.split("/")
-    let record = std.json.object()
-    if provider is .OpenAI && parts.len() >= 3 && (parts[0] == "https:" || parts[0] == "http:") && !parts[2].contains("@") {
-        record.push("url",.Str("${parts[0]}//${parts[2]}"))
-    }
-    if !req.body.is_empty() && !(provider is .Custom { .. }) {
-        let body = std.json.Value.parse(req.body) ?? .Str(req.body.clone())
-        if provider is .Responses { body = without_fields(body,["stream"]) }
-        if provider is .Compatible { .. } && !json_flag(body,"stream") {
-            // The buffered compatible adapter exposes its request as a serialized string.
-            let sorted = project_fields(body,["model","user","max_tokens","temperature","top_p","frequency_penalty",
-                "presence_penalty","response_format","stop","seed","reasoning_effort","verbosity","messages","stream","stream_options"])
-            record.push("body",.Str(sorted.encode()))
-        } else { record.push("body",body) }
-    }
-    record.finish()
-}
-
 priv fn object_result(model: Model, move generation: Generation, metadata: std.json.Value, now: i64, streamed: bool)
     -> ObjectResult needs { ObjectHooks, std.sys.Random } fails { Error }
 {
@@ -178,29 +159,6 @@ priv fn object_result(model: Model, move generation: Generation, metadata: std.j
         let parts = generation.sdk_reasoning()
         if !parts.is_empty() { reasoning = .Some(std.text.join(parts.map { part => json_text(part,"text") },"\n")) }
         else { reasoning = generation.reasoning.clone() }
-    }
-    if model.provider is .OpenAI && generation.provider_metadata.is_null() {
-        generation.provider_metadata = with_field(.Null,"openai",std.json.object().finish())
-    }
-    if model.provider is .Responses {
-        let openai = std.json.object()
-        if generation.response_id is .Some(id) { openai.push("responseId",.Str(id.clone())) }
-        let body = generation.response_body
-        if (body.get("service_tier") ?? .Null).as_str() is .Some(tier) { openai.push("serviceTier",.Str(tier.clone())) }
-        if (body.get("reasoning") ?? .Null).get_view("context") is .Some(value) { openai.push("reasoningContext",value) }
-        if body.get_view("prompt_cache_diagnostics") is .Some(value) { openai.push("promptCacheDiagnostics",value) }
-        generation.provider_metadata = with_field(.Null,"openai",openai.finish())
-    }
-    if model.provider is .Anthropic && generation.provider_metadata.is_null() {
-        let body = generation.response_body
-        let usage = std.json.Value.parse(generation.raw_usage ?? "null") ?? .Null
-        let data = std.json.object()
-        data.push("usage",usage)
-        data.push("stopSequence",body.get("stop_sequence") ?? .Null)
-        data.push("iterations",usage.get("iterations") ?? .Null)
-        data.push("container",body.get("container") ?? .Null)
-        data.push("contextManagement",body.get("context_management") ?? .Null)
-        generation.provider_metadata = with_field(.Null,"anthropic",data.finish())
     }
     let usage = generation.sdk_usage(model.provider)?
     ObjectResult { generation: move generation, usage, reasoning, request: metadata.clone(), response: response.finish() }
@@ -266,11 +224,9 @@ pub fn generate_object_prompt(model: Model, input: std.json.Value, spec: Output,
     let messages = move start.messages
     let req = prepare(model,messages,config)?
     req.capture_body = true
-    let metadata = object_request(req,model.provider)
+    let metadata = generation_request(req,model.provider)
     let generation = run_checked_request(model,messages,config,move req,true)?
-    if model.provider is .Compatible { .. } && generation.provider_metadata.is_null() {
-        generation.provider_metadata = with_field(.Null,config.compatible_name,std.json.object().finish())
-    }
+    generation_metadata(mut generation,model.provider,config.compatible_name,false)
     let result = object_result(model,move generation,metadata,Transport.wall_ms(),false)?
     let context = object_context(result,false)
     if result.generation.text.is_empty() {

@@ -1,0 +1,50 @@
+namespace genai
+
+priv fn generation_request(req: Request, provider: Provider, include_body: bool = true) -> std.json.Value {
+    let parts = req.url.split("/")
+    let record = std.json.object()
+    if provider is .OpenAI && parts.len() >= 3 && (parts[0] == "https:" || parts[0] == "http:") && !parts[2].contains("@") {
+        record.push("url",.Str("${parts[0]}//${parts[2]}"))
+    }
+    if include_body && !req.body.is_empty() && !(provider is .Custom { .. }) {
+        let body = std.json.Value.parse(req.body) ?? .Str(req.body.clone())
+        if provider is .Responses { body = without_fields(body,["stream"]) }
+        if provider is .Compatible { .. } && !json_flag(body,"stream") {
+            // The buffered compatible adapter exposes its request as a serialized string.
+            let sorted = project_fields(body,["model","user","max_tokens","temperature","top_p","frequency_penalty",
+                "presence_penalty","response_format","stop","seed","reasoning_effort","verbosity","messages","stream","stream_options"])
+            record.push("body",.Str(sorted.encode()))
+        } else { record.push("body",body) }
+    }
+    record.finish()
+}
+
+priv fn generation_metadata(mut generation: Generation, provider: Provider, compatible_name: str, streamed: bool = true) {
+    if provider is .Compatible { .. } && generation.provider_metadata.is_null() {
+        generation.provider_metadata = with_field(.Null,compatible_name,std.json.object().finish())
+    }
+    if provider is .OpenAI && generation.provider_metadata.is_null() {
+        generation.provider_metadata = with_field(.Null,"openai",std.json.object().finish())
+    }
+    if provider is .Responses {
+        let openai = std.json.object()
+        if generation.response_id is .Some(id) { openai.push("responseId",.Str(id.clone())) }
+        else if streamed { openai.push("responseId",.Null) }
+        let body = generation.response_body
+        if (body.get("service_tier") ?? .Null).as_str() is .Some(tier) { openai.push("serviceTier",.Str(tier.clone())) }
+        if (body.get("reasoning") ?? .Null).get_view("context") is .Some(value) { openai.push("reasoningContext",value) }
+        if body.get_view("prompt_cache_diagnostics") is .Some(value) { openai.push("promptCacheDiagnostics",value) }
+        generation.provider_metadata = with_field(.Null,"openai",openai.finish())
+    }
+    if provider is .Anthropic && generation.provider_metadata.is_null() {
+        let body = generation.response_body
+        let usage = std.json.Value.parse(generation.raw_usage ?? "null") ?? .Null
+        let data = std.json.object()
+        data.push("usage",usage)
+        data.push("stopSequence",body.get("stop_sequence") ?? .Null)
+        data.push("iterations",usage.get("iterations") ?? .Null)
+        data.push("container",body.get("container") ?? .Null)
+        data.push("contextManagement",body.get("context_management") ?? .Null)
+        generation.provider_metadata = with_field(.Null,"anthropic",data.finish())
+    }
+}

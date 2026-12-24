@@ -4,24 +4,27 @@ namespace genai
 pub fn stream_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
-    provide { StreamDriver(false,.None) } { agent_loop(model, history, config)? }
+    provide { StreamDriver(false,false) } { agent_loop(model, history, config)? }
 }
 
-priv layer StreamDriver(move started: bool, move approved: Option<Vec<ToolCall>>): AgentDriver needs { StreamTransport, Observer } {
+priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer } {
     fn operation() -> str { "streamText" }
     fn input_previews() -> bool { Observer.input_previews() }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
-        previews.started = started && previews.first_step
+        previews.agent_parts = Observer.agent_parts()
+        previews.started = if previews.first_step { started } else { previews.agent_parts }
         stream_call(model, history, options, true, mut ids, mut previews, steering)?
     }
 
+    fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, _redact: bool, following: Vec<AfterInput>) fails { Error } {
+        if Observer.agent_parts() { agent_input_parts(calls, events, following)? }
+    }
     fn progress(part: std.json.Value) fails { Error } {
         Observer.on_preliminary_tool_result(part)?
-        if approved.is_some() && Observer.model_parts() { Observer.on_model_part(part)? }
+        if approvals || Observer.agent_parts() { Observer.on_model_part(part)? }
     }
-    fn result(output: ToolResult, _redact: bool) fails { Error } {
-        let .Some(calls) = approved else { return }
-        if !Observer.model_parts() { return }
+    fn result(output: ToolResult, _redact: bool, calls: Vec<ToolCall>) fails { Error } {
+        if !approvals && !Observer.agent_parts() { return }
         if Observer.cancelled() { fail .Cancelled }
         if output.kind == .Denied {
             Observer.on_model_part(prompt_denial_part(PromptDenial { id:output.id.clone(), name:output.name.clone() }))?
@@ -32,7 +35,13 @@ priv layer StreamDriver(move started: bool, move approved: Option<Vec<ToolCall>>
             Observer.on_model_part(approval_output_part(output,call)?)?
             return
         }
-        fail .InvalidInput("approval result")
+        fail .InvalidInput("tool result")
+    }
+    fn finish_tools(delivery: StepDelivery, step: Generation, model: Model) fails { Error } {
+        if Observer.agent_parts() { agent_step_finish(delivery,step,model)? }
+    }
+    fn finish_run(run: AgentRun, model: Model) fails { Error } {
+        if Observer.agent_parts() { agent_run_finish(run,model.provider)? }
     }
     fn cancelled() -> bool { Observer.cancelled() }
 }
@@ -132,7 +141,7 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink } {
         write_agent_chunk(ui_tool_chunk(part, UIChunkOptions {}))?
     }
 
-    fn result(output: ToolResult, redact: bool) fails { Error } {
+    fn result(output: ToolResult, redact: bool, _calls: Vec<ToolCall>) fails { Error } {
         if output.kind == .Denied {
             let denied = with_field(.Null, "type", .Str("tool-output-denied"))
             write_agent_chunk(with_field(denied, "toolCallId", .Str(output.id.clone())))?
@@ -141,30 +150,34 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink } {
         }
     }
 
-    fn finish_tools(delivery: StepDelivery) fails { Error } {
-        let chunk = with_field(.Null, "type", .Str("finish-step"))
-        let running: Vec<std.json.Value> = []
-        for result in delivery.current {
-            if !running_result(result) { continue }
-            let part = std.json.object()
-            part.push("type", .Str("tool-result"))
-            part.push("toolCallId", .Str(result.id.clone()))
-            part.push("toolName", .Str(result.name.clone()))
-            part.push("output", result.output()?)
-            let status = with_field(.Null, "status", .Str("running"))
-            part.push("providerOptions", with_field(.Null, "anthropic", status))
-            running.push(part.finish())
-        }
-        if !running.is_empty() { chunk = with_field(chunk, "runningToolResults", .List(running.items)) }
-        if !delivery.late.is_empty() {
-            let ids: Vec<std.json.Value> = []
-            for item in delivery.late { ids.push(.Str(item.call.id.clone())) }
-            chunk = with_field(chunk, "lateToolCallIds", .List(ids.items))
-        }
-        write_agent_chunk(chunk)?
+    fn finish_tools(delivery: StepDelivery, _step: Generation, _model: Model) fails { Error } {
+        write_agent_chunk(step_delivery_part(delivery))?
     }
 
     fn cancelled() -> bool { UISink.cancelled() || Observer.cancelled() }
+}
+
+priv fn step_delivery_part(delivery: StepDelivery) -> std.json.Value fails { Error } {
+    let chunk = with_field(.Null, "type", .Str("finish-step"))
+    let running: Vec<std.json.Value> = []
+    for result in delivery.current {
+        if !running_result(result) { continue }
+        let part = std.json.object()
+        part.push("type", .Str("tool-result"))
+        part.push("toolCallId", .Str(result.id.clone()))
+        part.push("toolName", .Str(result.name.clone()))
+        part.push("output", result.output()?)
+        let status = with_field(.Null, "status", .Str("running"))
+        part.push("providerOptions", with_field(.Null, "anthropic", status))
+        running.push(part.finish())
+    }
+    if !running.is_empty() { chunk = with_field(chunk, "runningToolResults", .List(running.items)) }
+    if !delivery.late.is_empty() {
+        let ids: Vec<std.json.Value> = []
+        for item in delivery.late { ids.push(.Str(item.call.id.clone())) }
+        chunk = with_field(chunk, "lateToolCallIds", .List(ids.items))
+    }
+    chunk
 }
 
 pub fn stream_agent_ui(id: str, model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun

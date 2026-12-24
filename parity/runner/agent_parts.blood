@@ -1,0 +1,62 @@
+namespace parity
+
+priv layer PartsObserver: genai.Observer needs { std.sys.Stdio } {
+    fn agent_parts() -> bool { true }
+    fn on_model_part(part: std.json.Value) { completion_event("part",part) }
+    fn on_event(_event: genai.Event) {}
+}
+
+priv layer PartsTools(move decision_mode: str): genai.Tools {
+    fn decision(_call: genai.ToolCall, _history: Vec<genai.Message>) -> genai.ApprovalDecision {
+        let status: genai.ApprovalStatus = match decision_mode {
+            "approved" => .Approved,
+            "denied" => .Denied,
+            "user-approval" => .UserApproval,
+            _ => .NotApplicable,
+        }
+        genai.ApprovalDecision { status, reason:.Some("policy") }
+    }
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
+        if call.id == "failed" { fail .InvalidOutput }
+        std.json.encode(call.id)
+    }
+    fn execution_error(_call: genai.ToolCall, issue: genai.Error) -> Option<std.json.Value> {
+        assert issue == .InvalidOutput
+        .Some(.Str("work failed"))
+    }
+}
+
+priv fn run_parts(input: std.json.Value, config: genai.AgentOptions)
+    needs { std.sys.Stdio, std.tasks.Tasks, genai.Tools, genai.Middleware } fails { genai.Error }
+{
+    provide { PartsObserver, genai.ToolInputObserver, AgentReplayTape(input.clone()) } {
+        let _ = genai.stream_agent(fixture_model(input), [genai.Message { role:.User, text:"Hi" }], config)?
+    }
+}
+
+priv fn test_agent_parts(input: std.json.Value)
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError }
+{
+    let tool = replay_tool()
+    if fixture_flag(input,"dynamic") {
+        tool.dynamic = true
+        tool.title = .Some("City")
+        tool.metadata = std.json.Value.parse(r#"{"origin":"host"}"#) ?? .Null
+    }
+    let options = genai.Options.sdk()
+    options.compatible_name = "test"
+    options.tools = [move tool]
+    let config = genai.AgentOptions { options, max_steps:(input.get("limit") ?? .Null).as_u64() ?? 20 }
+    let decision = (input.get("decision") ?? .Null).as_str() ?? ""
+    if !decision.is_empty() { config.approvals = .Some(genai.AgentApprovals {}) }
+    std.sys.Stdio.write_out("[\"parts\"")?
+    if (input.get("releaseAfter") ?? .Null).as_u64() is .Some(remaining) {
+        assert std.tasks.Tasks.width() >= 2
+        config.tool_call_concurrency = .Some(2)
+        provide { Gate(std.sync.Channel.new<bool>(0),std.sync.Channel.new<bool>(0)), OrderedApprovalTools,
+            OrderedApprovalPolicy(std.sync.Atomic.new<u64>(remaining)) } { run_parts(input,config)? }
+    } else {
+        provide { PartsTools(decision.clone()), genai.DefaultMiddleware } { run_parts(input,config)? }
+    }
+    print_line("]")?
+}

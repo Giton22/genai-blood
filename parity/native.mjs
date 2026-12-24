@@ -442,6 +442,7 @@ await (await import('./retry-stream.mjs')).testStreamRetry(compareAsync);
 await (await import('./retry-stream.mjs')).testStreamReplay(compareAsync);
 await (await import('./replay-agent.mjs')).testReplayAgent(compareAsync);
 await (await import('./tool-order.mjs')).testToolOrder(compareAsync);
+await (await import('./agent-parts.mjs')).testAgentParts(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testResponsesAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testFinishGuards(compareAsync);

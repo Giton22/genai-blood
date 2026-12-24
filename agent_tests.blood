@@ -69,3 +69,53 @@ test "UI agent stops on a failed sink before requesting a model turn" {
         assert (try stream_agent_ui("r", model, history(), AgentOptions {})).err() == .Some(Error.ConsumerFailed)
     }
 }
+
+priv layer AgentPartsTape: StreamTransport needs { Observer } {
+    fn send(req: Request, mut stream: Stream) fails { Error } {
+        assert !req.body.contains("tool_call_id")
+        let first = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}},{"index":1,"id":"b","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"#
+        stream.feed("data: $first\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv layer AgentPartDisconnect(move stop: str): Observer {
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: Event) { assert false }
+    fn on_model_finish(_generation: Generation, _started_step: bool) { assert false }
+    fn on_model_part(part: std.json.Value) fails { Error } {
+        let kind = json_text(part,"type")
+        if kind == "start-step" {
+            let metadata = part.get("request") ?? .Null
+            assert metadata.get_view("body").is_none() && metadata.get_view("headers").is_none()
+        }
+        if kind == stop {
+            assert json_text(part,"toolCallId") == "a"
+            fail .ConsumerFailed
+        }
+    }
+}
+
+priv layer CountAgentCalls: Tools needs { OutputAudit } {
+    fn approve(_call: ToolCall) -> bool { true }
+    fn execute(call: ToolCall) -> str {
+        assert call.id == "a"
+        OutputAudit.delivered()
+        "42"
+    }
+}
+
+test "agent parts disconnect before execution or after the first result prevents the next dispatch" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    let options = Options.sdk()
+    options.tools = [lookup_tool()]
+    let config = AgentOptions { options }
+    for stop in ["tool-call","tool-result"] {
+        provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),
+            AgentPartDisconnect(stop.clone()), AgentPartsTape, CountAgentCalls, DefaultMiddleware, std.tasks.PoolTasks } {
+            let result = try stream_agent(model, history(), config)
+            assert result.err() == .Some(Error.ConsumerFailed)
+            let expected: u64 = if stop == "tool-call" { 0 } else { 1 }
+            assert OutputAudit.count() == expected
+        }
+    }
+}

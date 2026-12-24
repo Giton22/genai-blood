@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {ids} from './provider-http.mjs';
 import {buffered,claude,events,google,project,responses,run} from './replay-agent.mjs';
 
-function stream(provider,blocks) {
+export function stream(provider,blocks) {
   if(provider==='anthropic')return events(claude(blocks));
   if(provider==='responses')return events(responses(blocks));
   if(provider==='gemini')return events(google(blocks.map(block=>typeof block==='string'?{text:block}:

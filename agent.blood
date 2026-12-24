@@ -121,12 +121,12 @@ priv fn run_tool_batch(calls: Vec<ToolCall>, tools: AgentTools, config: AgentOpt
         check_cancel()?
         if is_search(config, call.name) {
             let output = run_search(call, tools.eligible, config, descriptions, tools.execution)?
-            AgentDriver.result(output, config.redact_tool_errors)?
+            AgentDriver.result(output, config.redact_tool_errors, calls)?
             results.push(move output)
             continue
         }
         let output = traced_tool(call, tools.bindings, tools.execution)?
-        AgentDriver.result(output, config.redact_tool_errors)?
+        AgentDriver.result(output, config.redact_tool_errors, calls)?
         results.push(move output)
     }
     StepDelivery { current:move results }
@@ -144,8 +144,9 @@ priv service AgentDriver {
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error }
     fn inputs(_calls: Vec<ToolCall>, _events: Vec<ApprovalEvent>, _redact: bool, _following: Vec<AfterInput>) fails { Error } {}
     fn progress(_part: std.json.Value) fails { Error } {}
-    fn result(_output: ToolResult, _redact: bool) fails { Error } {}
-    fn finish_tools(_delivery: StepDelivery) fails { Error } {}
+    fn result(_output: ToolResult, _redact: bool, _calls: Vec<ToolCall>) fails { Error } {}
+    fn finish_tools(_delivery: StepDelivery, _step: Generation, _model: Model) fails { Error } {}
+    fn finish_run(_run: AgentRun, _model: Model) fails { Error } {}
     fn cancelled() -> bool { false }
 }
 
@@ -174,6 +175,7 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
             let run = move result
             let last = if run.start_error.is_some() || run.steps.is_empty() { Finish.Error } else { run.steps[run.steps.len() - 1].finish }
             run.deliveries = steering_end(mut steering, if run.stop != .Complete { "stop-condition" } else if last == .Error { "error" } else { "finished" })
+            AgentDriver.finish_run(run, model)?
             run
         },
     }
@@ -284,7 +286,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             // A proposed input is visible, but a truncated or rejected
             // model call cannot authorize an execution or a continuation.
             run.history.push(move assistant)
-            AgentDriver.finish_tools(StepDelivery {})?
+            AgentDriver.finish_tools(StepDelivery {}, step, model)?
             run.steps.push(move step)
             run.pending.clear()
             return run
@@ -312,7 +314,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             }
             for answer in completed.late {
                 let item = answer.result
-                AgentDriver.result(item, config.redact_tool_errors)?
+                AgentDriver.result(item, config.redact_tool_errors, [answer.call.clone()])?
                 let parts = tool_output_parts([answer.call.clone()], [item.clone()])?
                 for part in move parts { step.tool_outputs.push(move part) }
                 results.push(item.clone())
@@ -323,7 +325,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
                 assert (try run.history.pop()).is_ok()
             }
         }
-        AgentDriver.finish_tools(completed)?
+        AgentDriver.finish_tools(completed, step, model)?
         run.steps.push(move step)
         if !run.pending.is_empty() {
             run.stop = .Tool

@@ -1,0 +1,90 @@
+namespace genai
+
+priv fn emit_agent_part(part: std.json.Value) needs { Observer } fails { Error } {
+    if Observer.cancelled() { fail .Cancelled }
+    Observer.on_model_part(part)?
+}
+
+priv fn start_agent_parts() needs { Observer } fails { Error } {
+    if Observer.agent_parts() { emit_agent_part(with_field(.Null,"type",.Str("start")))? }
+    else { Observer.on_model_start()? }
+}
+
+priv fn agent_step_start(request: Request, provider: Provider) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type",.Str("start-step"))
+    part.push("request",generation_request(request,provider,false))
+    part.push("warnings",.List(request.sdk_warnings.clone().items))
+    part.finish()
+}
+
+priv fn decorate_input_start(mut part: std.json.Value, tools: Vec<Tool>, name: str) {
+    for tool in tools {
+        if tool.name != name { continue }
+        part = with_field(part,"dynamic",.Bool(tool.dynamic))
+        if tool.title is .Some(title) { part = with_field(part,"title",.Str(title.clone())) }
+        if !tool.metadata.is_null() { part = with_field(part,"toolMetadata",tool.metadata) }
+        return
+    }
+}
+
+priv fn agent_input_parts(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, following: Vec<AfterInput>)
+    needs { Observer } fails { Error }
+{
+    let cursor: u64 = 0
+    for i in 0..calls.len() {
+        let call = calls[i]
+        emit_agent_part(v4_boundary("tool-input-end",call.id))?
+        let part = call.part()?
+        emit_agent_part(part)?
+        for event in events {
+            if event.request.call_id != call.id { continue }
+            let request = without_fields(event.request_chunk(),["toolCallId"])
+            emit_agent_part(with_field(request,"toolCall",part))?
+            if event.response_chunk() is .Some(response) {
+                emit_agent_part(with_field(response,"toolCall",part))?
+            }
+            if event.decision.status == .Denied {
+                emit_agent_part(prompt_denial_part(PromptDenial { id:call.id.clone(), name:call.name.clone() }))?
+            }
+        }
+        while cursor < following.len() && following[cursor].count == i + 1 {
+            emit_agent_part(following[cursor].part)?
+            cursor += 1
+        }
+    }
+    for call in calls {
+        if call.input_error is .Some(issue) { emit_agent_part(invalid_result(call,issue).part(call)?)? }
+    }
+}
+
+priv fn finish_fields(mut part: std.json.Value, step: Generation) {
+    part = with_field(part,"finishReason",.Str(step.finish_reason_label()))
+    if step.finish_reason is .Some(reason) { part = with_field(part,"rawFinishReason",.Str(reason.clone())) }
+}
+
+priv fn agent_step_finish(delivery: StepDelivery, step: Generation, model: Model)
+    needs { Observer } fails { Error }
+{
+    if !step.step_started { return }
+    let part = step_delivery_part(delivery)?
+    finish_fields(mut part,step)
+    part = with_field(part,"usage",step.sdk_usage(model.provider)?)
+    if !step.provider_metadata.is_null() { part = with_field(part,"providerMetadata",step.provider_metadata) }
+    let response = std.json.object()
+    response.push("modelId",.Str(step.model_id.clone() ?? model.id.clone()))
+    if step.response_id is .Some(id) { response.push("id",.Str(id.clone())) }
+    if step.response_timestamp is .Some(time) { response.push("timestamp",.Str(time.clone())) }
+    if !step.response_headers.is_null() { response.push("headers",step.response_headers) }
+    emit_agent_part(with_field(part,"response",response.finish()))?
+}
+
+priv fn agent_run_finish(run: AgentRun, provider: Provider) needs { Observer } fails { Error } {
+    if run.steps.is_empty() || run.start_error.is_some() { return }
+    let part = with_field(.Null,"type",.Str("finish"))
+    finish_fields(mut part,run.steps[run.steps.len()-1])
+    let reason = if !run.pending.is_empty() { "approval" } else if run.stop == .Complete { "model" } else { "stop-condition" }
+    part = with_field(part,"stoppedBy",.Str(reason))
+    let total = run.sdk_total_usage(provider) catch { SDKError { .. } => fail .InvalidOutput, _ => ? }
+    emit_agent_part(with_field(part,"totalUsage",total))?
+}
