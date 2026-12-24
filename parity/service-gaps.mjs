@@ -1,22 +1,44 @@
 import * as ai from 'ai';
-import * as mocks from 'ai/test';
+import { createOpenAI } from '@ai-sdk/openai';
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { createGoogle } from '@ai-sdk/google';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGateway } from '@ai-sdk/gateway';
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
 
 const opt = value => value ?? null;
 
+const telemetryModels = {
+  chat: fetch => createOpenAI({ apiKey: 'test', fetch }).chat('demo'),
+  responses: fetch => createOpenAI({ apiKey: 'test', fetch }).responses('demo'),
+  anthropic: fetch => createAnthropic({ apiKey: 'test', fetch })('demo'),
+  google: fetch => createGoogle({ apiKey: 'test', fetch })('demo'),
+  compatible: fetch => createOpenAICompatible({
+    name: 'compatible', apiKey: 'test', baseURL: 'https://example.test/v1', fetch,
+  })('demo'),
+};
+
+// Both sides receive the same HTTP replies. Aborting happens inside the named callback.
 async function telemetryReference(input) {
-  const behavior = input.behavior ?? 'ok';
-  const callId = input.callId ?? 'call_fixed';
   const events = [];
+  const abort = new AbortController();
+  if (input.abort === 'start') abort.abort();
+  let replies = 0;
+  const fetch = async (_url, init) => {
+    init.signal?.throwIfAborted();
+    const reply = input.replies[replies++];
+    if (input.abort === 'request') abort.abort();
+    return new Response(reply.body, { status: reply.status, headers: {
+      'content-type': input.stream && reply.status === 200 ? 'text/event-stream' : 'application/json' } });
+  };
   let failed = false;
-  const run = async () => {
+  await withRetryClock(Date.parse('2026-01-01T00:00:00Z'), async () => {
     const diagnostics = tracingChannel(ai.AI_SDK_TELEMETRY_TRACING_CHANNEL);
     const record = (context, phase) => {
-      const event = context.event;
-      events.push(['trace', context.type, phase, opt(event?.stepNumber), opt(event?.callId),
-        opt(event?.operationId), opt(event?.provider), opt(event?.modelId)]);
+      const { stepNumber, callId, operationId, provider, modelId } = context.event;
+      events.push(['trace', context.type, phase, opt(stepNumber), opt(callId), opt(operationId),
+        opt(provider), opt(modelId), phase === 'finish' && context.error !== undefined]);
     };
     const hooks = {
       start: context => record(context, 'start'),
@@ -24,74 +46,137 @@ async function telemetryReference(input) {
     };
     diagnostics.subscribe(hooks);
     try {
-      let calls = 0;
-      const model = new mocks.MockLanguageModelV4({
-        provider: 'openai.chat', modelId: 'demo',
-        doGenerate: async options => {
-          if (behavior === 'abort') options.abortSignal?.throwIfAborted();
-          if (behavior === 'error') throw new ai.APICallError({ message: 'boom', statusCode: 500, isRetryable: true });
-          if (behavior === 'invalid') throw new Error('boom');
-          if (behavior === 'retry' && calls++ === 0) {
-            throw new ai.APICallError({ message: 'boom', statusCode: 500, isRetryable: true });
-          }
-          const hasResult = options.prompt.some(message => message.role === 'tool');
-          if ((behavior === 'tool' || behavior === 'tool-error') && !hasResult) {
-            return {
-              content: [{ type: 'tool-call', toolCallId: 'c', toolName: 't', input: '{}' }],
-              finishReason: { unified: 'tool-calls' }, warnings: [],
-              usage: { inputTokens: { total: 2 }, outputTokens: { total: 1 } },
-            };
-          }
-          return {
-            content: [{ type: 'text', text: 'done' }],
-            finishReason: { unified: 'stop' }, warnings: [],
-            usage: { inputTokens: { total: 2 }, outputTokens: { total: 1 } },
-          };
-        },
-      });
-      await ai.generateText({
-        model, prompt: 'hi', maxRetries: input.maxRetries ?? 0,
-        stopWhen: ai.stepCountIs(input.limit ?? 20),
-        _internal: { generateCallId: () => callId },
-        ...(behavior === 'abort' && { abortSignal: AbortSignal.abort() }),
-        tools: {
-          t: {
-            type: 'function', description: '', inputSchema: ai.jsonSchema({ type: 'object' }),
-            execute: async () => {
-              if (behavior === 'tool-error') throw new Error('tool failed');
-              return '42';
-            },
+      const settings = {
+        model: telemetryModels[input.provider](fetch), prompt: 'hi', maxRetries: input.maxRetries ?? 0,
+        stopWhen: ai.isStepCount(input.limit ?? 20), abortSignal: abort.signal, toolCallConcurrency: 1,
+        _internal: { generateCallId: () => 'call_fixed' },
+        ...(input.streamRetries && { streamRetries: input.streamRetries }),
+        tools: { t: ai.tool({
+          inputSchema: ai.jsonSchema({ type: 'object' }),
+          execute: async () => {
+            if (input.abort === 'tool') abort.abort();
+            if (input.toolError) throw new Error('tool failed');
+            return '42';
           },
-        },
-        ...(input.observe !== false && {
-          onStepEnd: step => events.push(['observe', step.stepNumber, step.finishReason,
-            opt(step.usage.inputTokens), opt(step.usage.outputTokens), step.toolCalls.length]),
-        }),
-      });
+        }) },
+        onStepEnd: step => { events.push(['observe', step.stepNumber, step.finishReason,
+          opt(step.usage.inputTokens), opt(step.usage.outputTokens), step.toolCalls.length]); },
+      };
+      if (input.stream) {
+        const result = ai.streamText({ ...settings, onError: () => {} });
+        await result.consumeStream({ onError: () => {} });
+        await result.finishReason;
+      } else await ai.generateText(settings);
     } catch {
       failed = true;
     } finally {
+      // Stream spans end when their completion promises settle.
+      for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
       diagnostics.unsubscribe(hooks);
     }
-  };
-  if (behavior === 'retry') await withRetryClock(Date.parse('2026-01-01T00:00:00Z'), run);
-  else await run();
+  });
   return { events, failed };
 }
 
+const telemetryUsage = { prompt_tokens: 2, completion_tokens: 1 };
+const chatReply = message => ({ status: 200, body: JSON.stringify({
+  choices: [{ index: 0, message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }], usage: telemetryUsage }) });
+const chatCall = (id, name = 't') => ({ id, type: 'function', function: { name, arguments: '{}' } });
+const sse = rows => ({ status: 200, body: rows.map(row => `data: ${JSON.stringify(row)}\n\n`).join('') + 'data: [DONE]\n\n' });
+const chatStream = (delta, finish) => sse([
+  { choices: [{ index: 0, delta }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: finish }] },
+  { choices: [], usage: telemetryUsage },
+]);
+const refusal = { status: 400, body: JSON.stringify({ error: { message: 'bad', type: 'invalid_request_error' } }) };
+const overload = { status: 500, body: JSON.stringify({ error: { message: 'busy', type: 'server_error' } }) };
+
+const providerReplies = {
+  responses: [
+    { status: 200, body: JSON.stringify({ id: 'r', created_at: 1, model: 'demo', status: 'completed',
+      output: [{ type: 'message', id: 'm', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', text: 'done', annotations: [] }] }],
+      usage: { input_tokens: 2, output_tokens: 1 } }) },
+    sse([
+      { type: 'response.created', response: { id: 'r', created_at: 1, model: 'demo' } },
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'm' } },
+      { type: 'response.output_text.delta', item_id: 'm', output_index: 0, content_index: 0, delta: 'done' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'm' } },
+      { type: 'response.completed', response: { usage: { input_tokens: 2, output_tokens: 1 } } },
+    ]),
+  ],
+  anthropic: [
+    { status: 200, body: JSON.stringify({ id: 'm', type: 'message', role: 'assistant', model: 'demo',
+      content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 2, output_tokens: 1 } }) },
+    sse([
+      { type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', model: 'demo', content: [],
+        stop_reason: null, stop_sequence: null, usage: { input_tokens: 2, output_tokens: 0 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
+    ]),
+  ],
+  google: [
+    { status: 200, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, totalTokenCount: 3 } }) },
+    sse([{ candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, totalTokenCount: 3 } }]),
+  ],
+  compatible: [chatReply({ content: 'done' }), chatStream({ content: 'done' }, 'stop')],
+};
+
 function telemetryCases() {
-  const base = { kind: 'telemetry', callId: 'call_fixed' };
-  return [
-    { ...base, behavior: 'ok', observe: true, limit: 1 },
-    { ...base, behavior: 'ok', observe: false, limit: 1 },
-    { ...base, behavior: 'tool', observe: true, limit: 2 },
-    { ...base, behavior: 'tool', observe: false, limit: 1 },
-    { ...base, behavior: 'tool-error', observe: true, limit: 2 },
-    { ...base, behavior: 'error', observe: true, limit: 1 },
-    { ...base, behavior: 'invalid', observe: true, limit: 1 },
-    { ...base, behavior: 'abort', observe: true, limit: 1 },
-    { ...base, behavior: 'abort', observe: false, limit: 2 },
-  ];
+  const cases = [];
+  for (const stream of [false, true]) {
+    const text = stream ? chatStream({ content: 'done' }, 'stop') : chatReply({ content: 'done' });
+    const calls = (...items) => stream
+      ? chatStream({ tool_calls: items.map((item, index) => ({ index, ...item })) }, 'tool_calls')
+      : chatReply({ content: null, tool_calls: items });
+    const once = calls(chatCall('a'));
+    const add = (replies, fields = {}) => cases.push({ kind: 'telemetry', provider: 'chat', stream, replies, ...fields });
+    add([text]);
+    add([text], { limit: 1 });
+    add([once, text]);
+    add([once, text], { limit: 1 });
+    add([once, text], { toolError: true });
+    add([calls(chatCall('a'), chatCall('b')), text]);
+    add([calls(chatCall('a'), chatCall('b')), text], { toolError: true });
+    add([once, calls(chatCall('b')), text]);
+    add([overload, text], { maxRetries: 1 });
+    add([overload, overload, text], { maxRetries: 2 });
+    add([once, overload, text], { maxRetries: 2 });
+    add([overload, once, overload, text], { maxRetries: 1 });
+    for (const [provider, replies] of Object.entries(providerReplies)) {
+      add([replies[stream ? 1 : 0]], { provider });
+      add([overload, replies[stream ? 1 : 0]], { provider, maxRetries: 1 });
+    }
+    if (stream) {
+      const partial = sse([{ choices: [{ index: 0, delta: { content: 'do' } }] },
+        { error: { message: 'busy', type: 'server_error', code: null, param: null } }]);
+      const early = sse([{ error: { message: 'busy', type: 'server_error', code: null, param: null } }]);
+      add([partial, text], { streamRetries: 1 });
+      add([partial, overload, text], { streamRetries: 1, maxRetries: 1 });
+      add([early, text], { maxRetries: 1 });
+      // The SDK never ends the step span of a stream whose request fails or aborts.
+      // Blood ends it, so those runs have no comparison here.
+      continue;
+    }
+    add([{ status: 200, body: '{' }]);
+    add([refusal]);
+    add([overload, text]);
+    add([overload, overload, overload], { maxRetries: 2 });
+    add([overload, refusal], { maxRetries: 2 });
+    add([once, refusal], { maxRetries: 2 });
+    add([text], { abort: 'start' });
+    add([text], { abort: 'start', limit: 1 });
+    add([overload, text], { abort: 'request', maxRetries: 2 });
+    add([once, text], { abort: 'tool' });
+    add([once, text], { abort: 'tool', toolError: true });
+  }
+  return cases;
 }
 
 const parseRequestHeaders = raw => {

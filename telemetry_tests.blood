@@ -92,3 +92,99 @@ test "telemetry aborts inside an open step and model call" {
     assert outcome.err() == .Some(Error.Cancelled)
     assert std.text.join(rows, ",") == "generateText/start,step/start,languageModelCall/start,languageModelCall/finish,step/finish,generateText/finish"
 }
+
+priv layer TraceLog(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move stopped: bool): Middleware {
+    fn trace(_channel: str, event: TraceEvent) {
+        let mark = if event.phase == .Start { "(" } else if event.failed { "!)" } else { ")" }
+        let row = "${event.kind}$mark${event.call_id ?? "none"}"
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+    }
+    fn cancelled() -> bool { stopped }
+}
+
+priv fn next_attempt(count: std.sync.Atomic<u64>) -> u64 {
+    let attempt = count.load(.Acquire)
+    count.store(attempt + 1, .Release)
+    attempt
+}
+
+priv layer TraceBusy(count: view std.sync.Atomic<u64>, limit: u64): Transport {
+    fn post(request: Request) -> Response {
+        if next_attempt(count) < limit { return Response { status: 503, body: "{}" } }
+        if request.body.contains("tool_call_id") { return Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":"done"},"finish_reason":"stop"}]}"# } }
+        Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"tool_calls":[{"id":"a","type":"function","function":{"name":"t","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"t","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"# }
+    }
+}
+
+priv layer TraceStream(count: view std.sync.Atomic<u64>, limit: u64): StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        if next_attempt(count) < limit { stream.begin(Response { status: 503, body: "{}" })? }
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv layer TraceIgnore: Observer { fn on_event(_event: Event) {} }
+
+priv fn trace_rows(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str {
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
+    std.sync.Shared.release_mutex(move log)
+    std.text.join(rows, " ")
+}
+
+priv fn traced_config(sdk: bool) -> AgentOptions {
+    let options = if sdk { Options.sdk() } else { Options { max_retries: 2 } }
+    options.tools = [Tool { name: "t", schema: r#"{"type":"object"}"# }]
+    AgentOptions { max_steps: 1, tool_call_concurrency: .Some(2), options }
+}
+
+test "each retry has its own model span in both request modes" {
+    for sdk in [true, false] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+        let handle = log.share()
+        let count = std.sync.Atomic.new<u64>(0)
+        let config = traced_config(sdk)
+        config.options.tools = []
+        config.options.max_retries = 1
+        let outcome: Result<AgentRun, Error> = provide { TraceBusy(count, 9), TelemetryTools, TraceLog(handle, false), std.tasks.PoolTasks } {
+            try run_agent(Model { provider: .OpenAI, id: "demo", api_key: "test" }, [Message { role: .User, text: "hi" }], config)
+        }
+        assert outcome.is_err()
+        assert trace_rows(move log) == "generateText(none step(none languageModelCall(none languageModelCall!)none languageModelCall(none languageModelCall!)none step!)none generateText!)none"
+    }
+}
+
+test "parallel tools carry the call ID of their run" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let handle = log.share()
+    let count = std.sync.Atomic.new<u64>(0)
+    let config = traced_config(true)
+    config.call_id = .Some("c")
+    let outcome: Result<AgentRun, Error> = provide { TraceBusy(count, 0), TelemetryTools, TraceLog(handle, false), std.tasks.PoolTasks } {
+        try run_agent(Model { provider: .OpenAI, id: "demo", api_key: "test" }, [Message { role: .User, text: "hi" }], config)
+    }
+    assert outcome.is_ok()
+    // Workers can start in either order, so check the set and not the sequence.
+    let rows = trace_rows(move log)
+    assert !rows.contains("none")
+    let starts: u64 = 0
+    for row in rows.split(" ") { if row == "executeTool(c" { starts += 1 } }
+    assert starts == 2
+}
+
+test "every stream span ends when the request fails or never starts" {
+    for stopped in [false, true] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+        let handle = log.share()
+        let count = std.sync.Atomic.new<u64>(0)
+        let config = traced_config(true)
+        config.options.max_retries = 0
+        config.call_id = .Some("c")
+        let outcome: Result<AgentRun, Error> = provide { TraceStream(count, 9), TraceIgnore, TelemetryTools, TraceLog(handle, stopped), std.tasks.PoolTasks } {
+            try stream_agent(Model { provider: .OpenAI, id: "demo", api_key: "test" }, [Message { role: .User, text: "hi" }], config)
+        }
+        if stopped { assert outcome.err() == .Some(Error.Cancelled) }
+        assert count.load(.Acquire) == if stopped { 0 } else { 1 }
+        assert trace_rows(move log) == "streamText(c step(c languageModelCall(c languageModelCall!)c step!)c streamText!)c"
+    }
+}

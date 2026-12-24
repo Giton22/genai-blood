@@ -165,28 +165,17 @@ priv service AgentDriver {
     fn cancelled() -> bool { false }
 }
 
-priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentDriver needs { Transport } {
+priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentDriver needs { Transport, Middleware } {
     fn clock_ns() -> Option<u64> {
         if timed { .Some(Transport.monotonic_ns()) } else { .None }
     }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, _steering: Vec<SteeringMessage>, mut _previews: InputPreviews) -> Generation fails { Error } {
-        if !options.sdk_defaults { return chat(model,history,options)? }
-        let request = prepare(model,history,options)?
-        // An output that Middleware.prepare adds applies to its own step.
-        let step = run_checked_request(model,history,options,move request,output.is_some()) catch {
-            SDKError { name, details, .. } => fail generation_error_code(name,details),
-            _ => ?,
-        }
-        if !(model.provider is .Custom { .. }) {
-            for source in mut step.sources { identify_source(mut source,mut ids,.None,ids.len()) }
-        }
-        if model.provider is .Gemini { step.model_id = .None }
-        if step.response_id.is_none() {
-            let fresh = Transport.new_response_id(ids.len())?
-            set_response_id(mut step,mut ids,move fresh)?
-        }
-        if step.response_timestamp.is_none() { step.response_timestamp = .Some(image_response_date(Transport.wall_ms())) }
-        if step.model_id.is_none() { step.model_id = .Some(model.id.clone()) }
+        let span = model_span(model, options)
+        open_span(span)
+        defer close_span(span)
+        if Transport.cancelled() || Middleware.cancelled() { fail .Cancelled }
+        let step = provide { AttemptTrace(span) } { buffered_step(model, history, options, output, mut ids)? }
+        accept_span(span)
         step
     }
     // Only the last step holds the answer. Text of earlier steps need not parse.
@@ -200,14 +189,44 @@ priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentD
     }
 }
 
+priv fn buffered_step(model: Model, history: Vec<Message>, options: Options, output: Option<Output>, mut ids: Set<str>)
+    -> Generation needs { Transport } fails { Error }
+{
+    if !options.sdk_defaults { return chat(model,history,options)? }
+    let request = prepare(model,history,options)?
+    // An output that Middleware.prepare adds applies to its own step.
+    let step = run_checked_request(model,history,options,move request,output.is_some()) catch {
+        SDKError { name, details, .. } => fail generation_error_code(name,details),
+        _ => ?,
+    }
+    if !(model.provider is .Custom { .. }) {
+        for source in mut step.sources { identify_source(mut source,mut ids,.None,ids.len()) }
+    }
+    if model.provider is .Gemini { step.model_id = .None }
+    if step.response_id.is_none() {
+        let fresh = Transport.new_response_id(ids.len())?
+        set_response_id(mut step,mut ids,move fresh)?
+    }
+    if step.response_timestamp.is_none() { step.response_timestamp = .Some(image_response_date(Transport.wall_ms())) }
+    if step.model_id.is_none() { step.model_id = .Some(model.id.clone()) }
+    step
+}
+
 priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     if config.tool_call_concurrency == .Some(0) { fail .InvalidInput("toolCallConcurrency") }
     if config.max_steps == 0 { fail .InvalidInput("max_steps") }
     let operation = AgentDriver.operation()
-    trace_run_event(operation, .Start, model, config.options, config.call_id)
-    defer trace_run_event(operation, .Finish, model, config.options, config.call_id)
+    provide { RunTrace(config.call_id.clone()) } { traced_loop(operation, model, history, config)? }
+}
+
+priv fn traced_loop(operation: str, model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
+    needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    let failed = true
+    trace_run(operation, .Start, model, config.options)
+    defer trace_run(operation, .Finish, model, config.options, failed)
     let steering = Steering.new()
     for message in config.steering { steering.add(message) }
     match (try schedule_steps(model, history, config, mut steering)) {
@@ -220,6 +239,7 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
             let last = if run.start_error.is_some() || run.steps.is_empty() { Finish.Error } else { run.steps[run.steps.len() - 1].finish }
             run.deliveries = steering_end(mut steering, if run.unanswered { "waiting-for-tool-results" } else if run.stop != .Complete { "stop-condition" } else if last == .Error { "error" } else { "finished" })
             AgentDriver.finish_run(mut run, model)?
+            failed = run.start_error.is_some() && run.steps.is_empty()
             run
         },
     }
@@ -277,11 +297,11 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
     let waiting: Set<str> = Set.new()
     let run = AgentRun { history: history.clone() }
     let context = initial_context(config)
-    let trace_id: Option<str> = .Some(trace_call_id(config.call_id))
     for i in 0..config.max_steps {
         if i > 0 { check_cancel()? }
-        trace_step_event(.Start, i, trace_id)
-        defer trace_step_event(.Finish, i, trace_id)
+        let step_failed = true
+        trace_event("step", .Start, .Some(i))
+        defer trace_event("step", .Finish, .Some(i), step_failed)
         let options = config.options.clone()
         if i > 0 { options.prompt_denials.clear() }
         steering_append(steering, mut run.history)
@@ -297,7 +317,8 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         }
         let history_start = run.history.len()
         let step_start = AgentDriver.clock_ns()
-        let step = traced_model(model, run.history, options, i, mut text_ids, delivered, mut previews, trace_id)?
+        options.trace_call_id = config.call_id.clone()
+        let step = AgentDriver.generate(model, run.history, options, mut text_ids, delivered, mut previews)?
         if AgentDriver.operation() == "generateText" && step_start is .Some(before) && AgentDriver.clock_ns() is .Some(end) {
             let timing = ModelTiming { start:before }
             step.performance = response_performance(mut timing,step,model.provider,end)?
@@ -407,6 +428,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         }
         finish_step_performance(mut step,completed,step_start)
         AgentDriver.finish_tools(completed, step, model)?
+        step_failed = false
         Middleware.observe(info)
         // An interrupted response ends the run even when its calls have answers.
         let waits = local_calls.is_empty() && waiting.len() > 0
