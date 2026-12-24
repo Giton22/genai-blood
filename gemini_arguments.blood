@@ -1,0 +1,147 @@
+namespace genai
+
+// Keep the final argument object separate from the open JSON preview.
+// Each indexed child must be contiguous. A sparse path must never allocate
+// an array proportional to an untrusted index.
+priv struct ArgumentNode {
+    array: bool = false,
+    children: Map<str,u64> = Map.new(),
+    order: Vec<str> = [],
+    value: Option<std.json.Value> = .None,
+    emitted: bool = false,
+}
+
+priv struct GoogleArguments {
+    nodes: Vec<ArgumentNode> = [ArgumentNode {}],
+    stack: Vec<u64> = [],
+    quoted: bool = false,
+    bytes: u64 = 0,
+}
+
+priv struct ArgumentKey { key: str, index: bool = false }
+
+priv fn argument_path(raw: str) -> Vec<ArgumentKey> fails { Error } {
+    let path: Vec<ArgumentKey> = []
+    let value = if raw.starts_with("$.") { raw[2..raw.len()].clone() } else { raw.clone() }
+    if value.is_empty() || value == "$" { return path }
+    for piece in value.split(".") {
+        let terms = piece.split("[")
+        if terms.len() == 1 || !terms[0].is_empty() { path.push(ArgumentKey { key: terms[0].clone() }) }
+        for i in 1..terms.len() {
+            if !terms[i].ends_with("]") { fail .InvalidResponse }
+            let .Some(n) = (try std.num.parse_u64(terms[i][0..terms[i].len()-1])).ok() else { return [] }
+            path.push(ArgumentKey { key: "$n", index: true })
+        }
+    }
+    if path.len() > 128 { fail .InvalidResponse }
+    path
+}
+
+priv fn argument_json(nodes: Vec<ArgumentNode>, id: u64) -> std.json.Value {
+    let node = nodes[id]
+    if node.value is .Some(value) { return value.clone() }
+    let obj = std.json.object()
+    let items: Vec<std.json.Value> = []
+    for key in node.order {
+        let child = node.children.get(key) ?? 0
+        if child == 0 { continue }
+        let value = argument_json(nodes, child)
+        if node.array { items.push(move value) } else { obj.push(key, value) }
+    }
+    if node.array { .List(items.items) } else { obj.finish() }
+}
+
+priv fn close_argument_string(mut state: GoogleArguments, mut out: str) {
+    if state.quoted { out.push("\""); state.quoted = false }
+}
+
+priv fn argument_prefix(mut state: GoogleArguments, parent: u64, key: str, mut out: str) {
+    if state.nodes[parent].emitted { out.push(",") }
+    state.nodes[parent].emitted = true
+    if !state.nodes[parent].array {
+        out.push(std.json.encode(key))
+        out.push(":")
+    }
+}
+
+priv fn append_argument(mut state: GoogleArguments, arg: std.json.Value, mut out: str) fails { Error } {
+    let path = json_text(arg, "jsonPath")
+    let value: Option<std.json.Value> = .None
+    for field in ["stringValue","numberValue","boolValue"] {
+        if arg.get_view(field) is .Some(v) && !v.is_null() {
+            if (field == "stringValue" && !v.is_str()) || (field == "numberValue" && v.as_f64().is_none()) ||
+                (field == "boolValue" && !v.is_bool()) { fail .InvalidResponse }
+            value = .Some(v.to_owned())
+            break
+        }
+    }
+    if value.is_none() && arg.get_view("nullValue").is_some() { value = .Some(.Null) }
+    let array = value.is_none() && path.ends_with("[]")
+    if array || (value.is_none() && path.ends_with("{}")) { path = path[0..path.len()-2].clone() }
+    let keys = argument_path(path)?
+    if keys.is_empty() { return }
+    let more = json_flag(arg, "willContinue")
+    let ids: Vec<u64> = [0]
+    let parent: u64 = 0
+    let existing = true
+    // Reject gaps before creating any intermediate objects.
+    for i in 0..keys.len() {
+        let key = keys[i].key
+        if existing && state.nodes[parent].array {
+            let .Some(n) = (try std.num.parse_u64(key)).ok() else { return }
+            if "$n" != key || n > state.nodes[parent].order.len() { return }
+        }
+        if !existing && keys[i].index && key != "0" { return }
+        if existing && (try state.nodes[parent].children.get(key)).ok() is .Some(child) {
+            parent = child
+            ids.push(child)
+        } else { existing = false }
+    }
+    if existing && value.is_none() {
+        if !more && state.nodes[parent].value is .Some(current) && current.is_str() { close_argument_string(mut state, mut out) }
+        return
+    }
+    if value.is_none() && more { return }
+    if existing && value is .Some(piece) && piece.as_str() is .Some(text) {
+        let previous = (state.nodes[parent].value ?? .Null).as_str() ?? ""
+        state.nodes[parent].value = .Some(.Str("$previous$text"))
+        let quoted = std.json.encode(text)
+        out.push(quoted[1..quoted.len()-1])
+        if !more { close_argument_string(mut state, mut out) }
+        return
+    }
+    for i in ids.len()-1..keys.len() {
+        if state.nodes[parent].value.is_some() { fail .InvalidResponse }
+        let key = keys[i].key
+        let child = state.nodes.len()
+        state.nodes[parent].children.insert(key.clone(), child)
+        state.nodes[parent].order.push(key.clone())
+        let list = if i+1 < keys.len() { keys[i+1].index } else { array }
+        state.nodes.push(ArgumentNode { array: list })
+        ids.push(child)
+        parent = child
+    }
+    close_argument_string(mut state, mut out)
+    if state.stack.is_empty() { state.stack.push(0); out.push("{") }
+    let depth = if value.is_none() { ids.len() } else { ids.len()-1 }
+    let keep: u64 = 1
+    while keep < depth && keep < state.stack.len() && state.stack[keep] == ids[keep] { keep += 1 }
+    while state.stack.len() > keep {
+        let node = state.stack.pop() ?? 0
+        out.push(if state.nodes[node].array { "]" } else { "}" })
+    }
+    for i in keep..depth {
+        argument_prefix(mut state, ids[i-1], keys[i-1].key, mut out)
+        out.push(if state.nodes[ids[i]].array { "[" } else { "{" })
+        state.stack.push(ids[i])
+    }
+    if value is .Some(leaf) {
+        argument_prefix(mut state, ids[depth-1], keys[depth-1].key, mut out)
+        let encoded = leaf.encode()
+        if more && leaf.is_str() {
+            out.push(encoded[0..encoded.len()-1])
+            state.quoted = true
+        } else { out.push(encoded) }
+        state.nodes[parent].value = .Some(leaf.clone())
+    }
+}

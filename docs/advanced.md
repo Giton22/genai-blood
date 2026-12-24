@@ -54,11 +54,17 @@ SDK streaming uses the function arguments from the completed Responses item. A f
 
 Across providers, SDK mode executes tools only when the model finishes with `stop` or `tool-calls`. A truncated or filtered step can expose proposed inputs without producing results. Check the step finish reason before reusing such history.
 
+### Gemini streaming tools
+
+SDK streaming preserves text and function calls in their original order, including multiple parts in one frame. Signed calls carry Google thought signatures through UI events, results and the next request. If the provider omits a call ID, Blood assigns a local ID and checks it against earlier calls.
+
+The [incremental argument decoder](../gemini_arguments.blood) handles incoming `partialArgs`, including nested fields, contiguous array indices, continued strings and empty containers. Only completed calls enter validation. The standard Google endpoint does not request Vertex-only streaming features.
+
 ### Agent results on startup failure
 
 If the SDK stream fails before a step starts, `run.start_error` holds the failure. No assistant message or step is added for that request. Check for an empty `run.steps` before indexing it. Like awaiting the SDK steps promise, `run.completed_steps()?` returns earlier steps or raises `AI_NoOutputGeneratedError` when none were recorded.
 
-Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps. The [agent comparison](../parity/replay-agent.mjs) covers buffered Chat, compatible, Responses, Anthropic and Gemini calls. Stream comparisons include Chat, compatible, Responses and Anthropic.
+Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps. The [agent comparison](../parity/replay-agent.mjs) covers buffered and streamed Chat, compatible, Responses, Anthropic and Gemini calls.
 
 ## Reranking results
 

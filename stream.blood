@@ -67,6 +67,7 @@ pub struct Stream {
     priv used_ids: Set<str>,
     priv provider_id: str = "0",
     priv response_phase: Option<str> = .None,
+    priv google: GoogleStream = GoogleStream {},
     priv text_offset: u64 = 0,
     priv text_id: str = "",
     priv source_keys: Set<str>,
@@ -136,6 +137,11 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         stream.retain_text = collect
         stream.sdk = request.capture_headers
         stream.parts = parts
+        if stream.sdk && format == .Gemini {
+            for message in messages {
+                for call in message.calls { let _ = stream.google.ids.insert(call.id.clone()) }
+            }
+        }
         stream.started_step = started_step
         if stream.parts {
             stream.used_ids = move ids
@@ -215,11 +221,11 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             if pending.call.name.is_empty() || pending.call.id.is_empty() { fail .InvalidResponse }
             stream.result.calls.push(pending.call.clone())
         }
-        if format == .Gemini { assign_google_ids(mut stream.result, messages) }
+        if format == .Gemini && !stream.sdk { assign_google_ids(mut stream.result, messages) }
         // Chat and Google close open text on provider failure. Anthropic
         // and Responses only close it on the provider's end frame or replay.
         let close = !stream.sdk || stream.result.stream_error.is_none() || format == .Chat || format == .Gemini
-        if close && !stream.pipeline.stages.is_empty() { stream.close_text()? }
+        if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini)) { stream.close_text()? }
         if !stream.extracted_reasoning.is_empty() {
             stream.result.reasoning = .Some(move stream.extracted_reasoning)
             stream.extracted_reasoning = ""
@@ -304,6 +310,13 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         stream.begin_step()?
         if stream.parts { Observer.on_model_part(anthropic_message_start(stream.result))? }
     }
+    if stream.sdk && stream.format == .Gemini && (!stream.google.ready.is_empty() || !stream.pending.is_empty() || !stream.google.active.is_empty()) {
+        stream.emitted = true
+        stream.begin_step()?
+        let ready = move stream.google.ready
+        stream.google.ready = []
+        stream.deliver(move ready)?
+    }
     // Chat adapters emit text before tool input within a single frame.
     // Earlier buffered tool calls still hold back all subsequent text.
     if !delta.is_empty() || stream.boundary != .None || !stream.fragments.is_empty() || stream.result.sources.len() > first_source {
@@ -354,6 +367,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
 priv enum TextBoundary { None, Start, End }
 
 priv enum DeferredPart {
+    GoogleText { text: str, signature: Option<str> }, GoogleEnd,
     InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str> }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
 }
@@ -361,9 +375,27 @@ priv enum DeferredPart {
 priv fn Stream.flush_deferred(mut stream: Stream) needs { Observer } fails { Error } {
     let parts = move stream.deferred
     stream.deferred = []
+    stream.deliver(move parts)?
+}
+
+priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs { Observer } fails { Error } {
     for part in move parts {
         if Observer.cancelled() { fail .Cancelled }
         match move part {
+            .GoogleEnd => stream.close_text()?,
+            .GoogleText { text, signature } => {
+                let fresh = !stream.text_open
+                if fresh {
+                    stream.provider_id = "${stream.google.next_text}"
+                    stream.google.next_text += 1
+                    stream.google.signature = .None
+                }
+                stream.google.delta_metadata = google_signature_metadata(signature)
+                if !stream.google.delta_metadata.is_null() { stream.google.signature = move signature }
+                let empty = text.is_empty()
+                stream.accept_text(move text)?
+                if fresh && empty { stream.close_text()? }
+            },
             .InputEnd => stream.closed_inputs += 1,
             .Boundary { boundary, id, phase } => {
                 stream.provider_id = move id
@@ -394,6 +426,11 @@ priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error }
         stream.result.response_text.push(ResponseText { item_id: stream.provider_id.clone(),
             phase: stream.response_phase.clone(), after_calls: stream.closed_inputs,
             text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
+    }
+    if stream.sdk && stream.format == .Gemini && stream.retain_text && stream.pipeline.stages.is_empty() &&
+        (stream.text_offset < stream.result.text.len() || stream.google.signature.is_some()) {
+        stream.result.response_text.push(ResponseText { thought_signature: stream.google.signature.clone(),
+            after_calls: stream.closed_inputs, text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
     }
     if stream.sdk && stream.format == .Anthropic && stream.retain_text && stream.pipeline.stages.is_empty() {
         let size = stream.result.text.len()
@@ -470,6 +507,9 @@ priv fn Stream.start_output(mut stream: Stream) needs { Observer } fails { Error
 
 priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
     let edge = v4_boundary(kind, stream.text_id)
+    if stream.format == .Gemini && kind == "text-start" && !stream.google.delta_metadata.is_null() {
+        return with_field(edge, "providerMetadata", stream.google.delta_metadata)
+    }
     if stream.format != .Responses { return edge }
     let metadata = with_field(.Null, "itemId", .Str(stream.provider_id.clone()))
     if stream.response_phase is .Some(phase) { metadata = with_field(metadata, "phase", .Str(phase.clone())) }
@@ -488,6 +528,9 @@ priv fn Stream.emit_part(mut stream: Stream, move part: std.json.Value) needs { 
 priv fn Stream.output_delta(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {
     if !stream.parts { return Observer.on_event(.Delta(move delta))? }
     let part = v4_boundary("text-delta", stream.text_id)
+    if stream.format == .Gemini && !stream.google.delta_metadata.is_null() {
+        part = with_field(part, "providerMetadata", stream.google.delta_metadata)
+    }
     stream.emit_part(with_field(part, "text", .Str(move delta)))?
 }
 
@@ -500,10 +543,13 @@ priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { 
     if !stream.parts { return Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })? }
     if !fragment.name.is_empty() {
         let part = v4_boundary("tool-input-start", fragment.id)
+        if !fragment.metadata.is_null() { part = with_field(part, "providerMetadata", fragment.metadata) }
         stream.emit_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
     }
     if !fragment.delta.is_empty() {
-        stream.emit_part(v4_delta("tool-input-delta", fragment.id, fragment.delta))?
+        let part = v4_delta("tool-input-delta", fragment.id, fragment.delta)
+        if !fragment.metadata.is_null() { part = with_field(part, "providerMetadata", fragment.metadata) }
+        stream.emit_part(move part)?
     }
 }
 

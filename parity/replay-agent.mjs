@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {ToolLoopAgent, streamText, tool} from 'ai';
+import {ToolLoopAgent, streamText, tool, jsonSchema} from 'ai';
 import {z} from 'zod';
 import {fixtureModel,ids} from './provider-http.mjs';
 import {withRetryClock} from './retry.mjs';
@@ -20,7 +20,8 @@ async function run(input) {
     });
     const agent = new ToolLoopAgent({model,streamRetries:input.noReplay?undefined:1,onError(){},
       providerOptions:input.store!=null?{openai:{store:input.store}}:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}},
-      tools:{lookup:tool({inputSchema:z.object({city:z.string()}),
+      tools:{lookup:tool({inputSchema:input.wide?jsonSchema({$schema:'http://json-schema.org/draft-07/schema#',
+          type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:true}):z.object({city:z.string()}),
         providerOptions:input.eager==null?undefined:{anthropic:{eagerInputStreaming:input.eager}},
         execute:async ({city},{toolCallId})=>{
         assert.equal(city,'Rome');
@@ -369,6 +370,78 @@ export async function testBufferedAgents(compare) {
     for(const reason of reasons) add([a],reason);
     if(provider==='responses') for(const store of [false,true]) add(['hello',{...a,fields:{async:true,caller:{type:'direct'}}},'done'],undefined,{store});
     if(provider==='gemini') add([{...a,fields:{thoughtSignature:'c2ln'}}]);
+  }
+  await compare('replay-agent',cases,run,project);
+}
+
+function google(parts,reason='STOP',usage={promptTokenCount:2,candidatesTokenCount:1,totalTokenCount:3},split=false) {
+  const frames=(split?parts.map(part=>[part]):[parts]).map(group=>({candidates:[{index:0,content:{role:'model',parts:group}}]}));
+  frames.at(-1).candidates[0].finishReason=reason;
+  frames.at(-1).usageMetadata=usage;
+  return frames;
+}
+
+export async function testGeminiAgents(compare) {
+  const cases=[];
+  const provider='gemini';
+  const a={functionCall:{id:'a',name:'lookup',args:{city:'Rome'}}};
+  const b={functionCall:{...a.functionCall,id:'b'},thoughtSignature:'c2ln'};
+  const x={text:'before'},y={text:'after'},z={text:'!'},signed={...x,thoughtSignature:'c2ln'};
+  const success=events(google([{text:'ok'}]));
+  function add(first,second=[success],extra={}) {
+    cases.push({provider,id:ids[provider],first:{attempts:first},second:{attempts:second},...extra});
+  }
+  add([success]);
+  for (const split of [false,true]) for(const noReplay of [false,true]) {
+    for(const parts of [[a],[b],[x,a],[a,b],[a,y],[x,y,a],[x,a,y,b,z],[signed,a],[x,{text:'',thoughtSignature:'c2ln'},a]]) {
+      add([events(google(parts,'STOP',undefined,split))],[success],{noReplay});
+    }
+  }
+  for(const reason of ['MAX_TOKENS','SAFETY','OTHER','MALFORMED_FUNCTION_CALL']) add([events(google([a],reason))]);
+  const sig='c2ln';
+  const arg=(path,fields={})=>({jsonPath:'$.'+path,...fields});
+  const city=(stringValue,willContinue)=>arg('city',{stringValue,willContinue});
+  const start=(args,more)=>({functionCall:{id:'a',name:'lookup',partialArgs:args,willContinue:more},thoughtSignature:sig});
+  const next=(args,more)=>({functionCall:{partialArgs:args,willContinue:more}});
+  const stop={functionCall:{}};
+  const items=[arg('list[0].label',{stringValue:'雪"yes'}),arg('list[0].n',{numberValue:0}),
+    arg('list[1].empty[]'),arg('list[1].nested{}'),arg('end',{boolValue:false}),arg('nil',{nullValue:null})];
+  const variants=[
+    [start([city('Rome')])],
+    [start(undefined,true),next([city('Ro',true)]),next([city('me')])],
+    [start([city('Rome',true)]),stop],
+    [start([city('Rome')],true),stop],
+    [start([city('Ro',true)]),next([city('me',true)]),next([arg('city')])],
+    [start([city('Rome')],true),next(items)],
+    [start([city('Rome'),...items])],
+    [start([city('Rome')],true),next([arg('tags[3]',{stringValue:'gap'}),arg('tags[]')])],
+    [start([city('Rome')],true),next([arg('list[0]',{numberValue:3}),arg('list.1',{numberValue:4})])],
+    [start([city('Rome')],true),next([arg('list[0]',{stringValue:'x'}),arg('list[]')])],
+  ];
+  for(const parts of variants) for(const split of [false,true]) for(const noReplay of [false,true]) {
+    add([events(google([x,...parts,y],'STOP',undefined,split))],[success],{noReplay,wide:true});
+  }
+  for(const partial of [[start(undefined,true)],[start([city('Ro',true)])]]) {
+    add([events(google(partial,'MAX_TOKENS'))]);
+    add([events(google(partial,'STOP'))]);
+  }
+  const fail={error:{message:'failure',status:'INVALID_ARGUMENT',code:400}};
+  for(const parts of [[x],[a],[x,a,y],[start([city('Ro',true)])],[x,...variants[1],y]]) {
+    const interrupted=google(parts);
+    delete interrupted[0].candidates[0].finishReason;
+    delete interrupted[0].usageMetadata;
+    const rejected=events([...interrupted,fail]);
+    add([rejected,success]);
+    add([rejected,events(google([b]))]);
+    add([events(google([a]))],[rejected,success]);
+  }
+  for(const usage of [null,{promptTokenCount:2,candidatesTokenCount:1,thoughtsTokenCount:2,cachedContentTokenCount:1},
+    {promptTokenCount:4,candidatesTokenCount:0,toolUsePromptTokenCount:3}]) {
+    add([events(google([a],'STOP',usage))]);
+  }
+  for(const parts of [[{functionCall:{...a.functionCall,args:'{"city":"Rome"}'}}],
+    [start([city('Ro',true)]),{functionCall:{id:'b',name:'lookup',partialArgs:[city('Rome')]}},next([city('me')])]]) {
+    add([events(google(parts))]);
   }
   await compare('replay-agent',cases,run,project);
 }
