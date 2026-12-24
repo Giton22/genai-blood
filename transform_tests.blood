@@ -63,3 +63,43 @@ test "split JSON fences release structured text before the last frame and respec
         assert (try stream_text(model, history(), options)).err() == .Some(Error.ConsumerFailed)
     }
 }
+
+priv layer TaggedChunks: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        for piece in ["<th", "ink>note</th", "ink>```json\n{\"ok\":true}\n```"] {
+            let json = std.json.encode(piece)
+            stream.feed("data: {\"choices\":[{\"delta\":{\"content\":$json}}]}\n\n")?
+        }
+        assert stream.extracted_reasoning == "note"
+        assert stream.result.text == r#"{"ok":true}"#
+        assert stream.preview == stream.result.text
+        stream.feed("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv layer RejectReasoning: Observer {
+    fn on_event(_event: Event) {}
+    fn on_reasoning(part: std.json.Value) fails { Error } {
+        if json_text(part, "type") == "reasoning-delta" {
+            assert json_text(part, "delta") == "note"
+            fail .ConsumerFailed
+        }
+    }
+}
+
+test "split reasoning tags precede JSON extraction and callbacks can stop the transport" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let options = Options {
+        output_schema: r#"{"type":"object","required":["ok"]}"#,
+        transforms: [.ExtractReasoning(ReasoningTags.from_tag("think")), .ExtractJson],
+    }
+    provide { Silent, TaggedChunks } {
+        let answer = stream_text(model, history(), options)?
+        assert answer.output.is_some()
+        assert answer.reasoning == .Some("note")
+        assert answer.text == r#"{"ok":true}"#
+    }
+    provide { RejectReasoning, TaggedChunks } {
+        assert (try stream_text(model, history(), options)).err() == .Some(Error.ConsumerFailed)
+    }
+}

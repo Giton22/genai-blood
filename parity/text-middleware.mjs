@@ -101,7 +101,7 @@ export async function testJsonExtraction(compareAsync) {
 }
 
 async function expectedStream({pieces,transforms}) {
-  const handlers = {json:ai.extractJsonMiddleware(),custom:ai.extractJsonMiddleware({transform:t=>'['+t+']'})};
+  const handlers = {reason:ai.extractReasoningMiddleware({tagName:'think'}),json:ai.extractJsonMiddleware(),custom:ai.extractJsonMiddleware({transform:t=>'['+t+']'})};
   const source = new MockLanguageModelV4({
     doStream:async()=>({stream:ReadableStream.from([
       {type:'stream-start',warnings:[]}, ...block('t0',pieces), {type:'finish',finishReason,usage},
@@ -119,4 +119,37 @@ export async function testTransformStream(compareAsync) {
     }
   }
   await compareAsync('transform-stream',cases,expectedStream);
+  const tagged = [];
+  for (const text of ['<think>note</think>```json\n{"x":1}\n```','a<think>x</think>b<think>y</think>c',
+    '<think></think>','<think>🌻</think>','start<thi','<think>open','</think>ok']) {
+    for (const pieces of divide(text)) for (const transforms of [['reason'],['reason','json'],['json','reason'],['reason','custom']]) {
+      tagged.push({pieces,transforms});
+    }
+  }
+  await compareAsync('transform-stream',tagged,expectedStream);
+}
+
+export async function testReasoningExtraction(compareAsync) {
+  function expected(input) {
+    try {
+      return expectedTransform(input,ai.extractReasoningMiddleware(input));
+    } catch (error) {
+      return {name:error.name,message:error.message,parameter:error.parameter,value:error.value};
+    }
+  }
+  await compareAsync('reasoning-middleware',[{opening:'',closing:'a'},{opening:'a',closing:''},{opening:'',closing:''}]
+    .map(tagName=>({tagName,chunks:[]})),expected);
+  for (const [tagName,separator] of [['think',undefined],[{opening:'[x]|',closing:'|[/x]'},' ~ '],
+    [{opening:'🌺[',closing:']🌺'},''],['a.b*','\r\n'],[{opening:'ababa',closing:'bab'},'!']]) {
+    const [a,b] = typeof tagName === 'string' ? ['<'+tagName+'>','</'+tagName+'>'] : [tagName.opening,tagName.closing];
+    const texts = [a+'r'+b+'answer','a'+a+'x'+b+'b'+a+'y'+b+'c','', 'plain','\n🌺\n',a+b,b,a,
+      a+'open',a+'r\n2'+b+a+'z'+b,'start'+a+b+a+b+'end',a+'abc'+b+a+b+'tail',b+a+'x'+b+'y',
+      a+a+'z'+b+b,Array.from(a).slice(0,-1).join(''),a+'x'+Array.from(b).slice(0,-1).join('')];
+    for (const startWithReasoning of [false,true]) {
+      const options = {tagName,separator,startWithReasoning};
+      const cases = [...streams(texts).map(chunks=>({...options,chunks})),
+        ...generated(texts).map(result=>({...options,result}))];
+      await compareAsync('reasoning-middleware',cases,expected);
+    }
+  }
 }

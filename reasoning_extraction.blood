@@ -1,0 +1,156 @@
+namespace genai
+
+/// Use a tag name without angle brackets, or construct ReasoningTags directly
+/// for literal delimiters. Neither form interprets regular expressions.
+pub fn ReasoningTags.from_tag(name: str, separator: str = "\n", start_with_reasoning: bool = false) -> ReasoningTags {
+    ReasoningTags { opening: "<$name>", closing: "</$name>", separator: separator.clone(), start_with_reasoning }
+}
+
+pub fn ReasoningTags.check(tags: ReasoningTags) fails { SDKError } {
+    if !tags.opening.is_empty() && !tags.closing.is_empty() { return }
+    let value = std.json.object()
+    value.push("opening", .Str(tags.opening.clone()))
+    value.push("closing", .Str(tags.closing.clone()))
+    fail SDKError.invalid_argument("tagName", value.finish(), "Reasoning delimiters must not be empty.")
+}
+
+priv fn extracted_part(kind: str, text: str) -> std.json.Value {
+    let item = std.json.object()
+    item.push("type", .Str(kind.clone()))
+    item.push("text", .Str(text.clone()))
+    item.finish()
+}
+
+pub fn ReasoningTags.generate(tags: ReasoningTags, result: std.json.Value) -> std.json.Value fails { SDKError, Error } {
+    tags.check()?
+    let .Some(content) = result.get_view("content") else { fail .InvalidInput("content") }
+    let .List(items) = content else { fail .InvalidInput("content") }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if json_text(item, "type") == "text" {
+            let extracted = extract_reasoning(json_text(item, "text"), tags)?
+            if extracted.reasoning is .Some(reasoning) {
+                parts.push(extracted_part("reasoning", reasoning))
+                parts.push(extracted_part("text", extracted.text))
+                continue
+            }
+        }
+        parts.push(item.clone())
+    }
+    let output = with_field(without_fields(result, ["structuredOutputText"]), "content", .List(parts.items))
+    if (result.get("structuredOutputText") ?? .Null).as_str() is .Some(text) {
+        let extracted = extract_reasoning(text, tags)?
+        output = with_field(output, "structuredOutputText", .Str(extracted.text.clone()))
+    }
+    output
+}
+
+priv struct ReasonBlock {
+    priv reasoning: bool,
+    priv first_reason: bool = true,
+    priv first_text: bool = true,
+    priv switched: bool = false,
+    priv reasoning_id: str = "",
+    priv buffer: str = "",
+}
+
+pub struct ReasoningExtractionStream {
+    priv tags: ReasoningTags,
+    priv blocks: Map<str,ReasonBlock>,
+    priv starts: Map<str,std.json.Value>,
+    priv counter: u64 = 0,
+}
+
+pub fn ReasoningTags.stream(tags: ReasoningTags) -> ReasoningExtractionStream fails { SDKError } {
+    tags.check()?
+    ReasoningExtractionStream { tags: tags.clone(), blocks: Map.new(), starts: Map.new() }
+}
+
+// Retain only a suffix that can still grow into the next delimiter.
+priv fn tag_position(text: str, tag: str, offset: u64) -> u64 {
+    if (try text.find_from(tag, offset)) is .Ok(index) { return index }
+    let start = if text.len() - offset >= tag.len() { text.len() - tag.len() + 1 } else { offset }
+    for i in start..text.len() {
+        if text.is_char_boundary(i) && tag.starts_with(text[i..text.len()]) { return i }
+    }
+    text.len()
+}
+
+priv fn v4_boundary(kind: str, id: str) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type", .Str(kind.clone()))
+    part.push("id", .Str(id.clone()))
+    part.finish()
+}
+
+priv fn reason_id(mut stream: ReasoningExtractionStream, mut block: ReasonBlock) {
+    if !block.reasoning_id.is_empty() { return }
+    block.reasoning_id = "reasoning-${stream.counter}"
+    stream.counter += 1
+}
+
+priv fn publish_section(mut stream: ReasoningExtractionStream, mut block: ReasonBlock, id: str, text: str, mut events: Vec<std.json.Value>) {
+    if text.is_empty() { return }
+    let first = if block.reasoning { block.first_reason } else { block.first_text }
+    let delta = if block.switched && !first { "${stream.tags.separator}$text" } else { text.clone() }
+    if block.reasoning {
+        reason_id(mut stream, mut block)
+        if block.switched || first { events.push(v4_boundary("reasoning-start", block.reasoning_id)) }
+        events.push(v4_delta("reasoning-delta", block.reasoning_id, delta))
+        block.first_reason = false
+    } else {
+        if stream.starts.remove(id) is .Some(start) { events.push(move start) }
+        events.push(v4_delta("text-delta", id, delta))
+        block.first_text = false
+    }
+    block.switched = false
+}
+
+priv fn switch_section(mut stream: ReasoningExtractionStream, mut block: ReasonBlock, mut events: Vec<std.json.Value>) {
+    if block.reasoning {
+        reason_id(mut stream, mut block)
+        if block.first_reason { events.push(v4_boundary("reasoning-start", block.reasoning_id)) }
+        events.push(v4_boundary("reasoning-end", block.reasoning_id))
+        block.reasoning_id = ""
+    }
+    block.reasoning = !block.reasoning
+    block.switched = true
+}
+
+/// Accept V4 model parts. A delayed text-start can follow reasoning parts.
+/// A partial delimiter at text-end is literal text in the current channel.
+pub fn ReasoningExtractionStream.push(mut stream: ReasoningExtractionStream, part: std.json.Value) -> Vec<std.json.Value> {
+    let kind = json_text(part, "type")
+    let id = json_text(part, "id")
+    if kind == "text-start" {
+        stream.starts.insert(id, part.clone())
+        return []
+    }
+    if kind != "text-delta" && kind != "text-end" { return [part.clone()] }
+    let events: Vec<std.json.Value> = []
+    let block = stream.blocks.remove(id) ?? ReasonBlock { reasoning: stream.tags.start_with_reasoning }
+    let text = move block.buffer
+    block.buffer = ""
+    if kind == "text-end" {
+        publish_section(mut stream, mut block, id, text, mut events)
+        if stream.starts.remove(id) is .Some(start) { events.push(move start) }
+        events.push(part.clone())
+    } else {
+        text.push(json_text(part, "delta"))
+        let offset: u64 = 0
+        while offset < text.len() {
+            let tag = if block.reasoning { stream.tags.closing.clone() } else { stream.tags.opening.clone() }
+            let start = tag_position(text, tag, offset)
+            publish_section(mut stream, mut block, id, text[offset..start], mut events)
+            if text.len() - start < tag.len() {
+                block.buffer = text[start..text.len()].clone()
+                break
+            }
+            offset = start + tag.len()
+            switch_section(mut stream, mut block, mut events)
+        }
+    }
+    stream.blocks.insert(id, move block)
+    events
+}

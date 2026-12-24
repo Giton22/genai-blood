@@ -15,6 +15,8 @@ pub service Observer {
     fn on_event(event: Event) fails { Error }
     fn on_text_start() fails { Error } {}
     fn on_text_end() fails { Error } {}
+    /// V4 reasoning parts from an explicitly configured extraction transform.
+    fn on_reasoning(_part: std.json.Value) fails { Error } {}
     fn on_source(_source: std.json.Value) fails { Error } {}
     fn on_stream_error(_error: SDKError) fails { Error } {}
     fn cancelled() -> bool { false }
@@ -55,6 +57,7 @@ pub struct Stream {
     priv saw_text: bool = false,
     priv buffer_transform: bool = false,
     priv pipeline: TextPipeline = TextPipeline {},
+    priv extracted_reasoning: str = "",
     priv structured: bool = false,
     priv preview: str = "",
     priv pending: Vec<PendingCall> = [],
@@ -94,7 +97,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         let stream = new_stream(format)
         stream.retain_text = collect
         stream.report_errors = options.report_stream_errors
-        stream.pipeline = text_pipeline(options.transforms)
+        stream.pipeline = text_pipeline(options.transforms)?
         stream.buffer_transform = !options.transforms.is_empty() && stream.pipeline.stages.is_empty()
         stream.structured = !options.output_schema.is_empty()
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
@@ -128,7 +131,10 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         }
         if format == .Gemini { assign_google_ids(mut stream.result, messages) }
         if stream.saw_text && !stream.pipeline.stages.is_empty() {
-            stream.transformed(text_boundary("text-end"))?
+            stream.transformed(v4_boundary("text-end", "t0"))?
+            if !stream.extracted_reasoning.is_empty() {
+                stream.result.reasoning = .Some(move stream.extracted_reasoning)
+            }
         }
         let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text || incomplete)?
         result.sdk_warnings = request.sdk_warnings.clone()
@@ -196,7 +202,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         if stream.buffer_transform {
             stream.result.text.push(delta)
         } else if !stream.pipeline.stages.is_empty() {
-            if first { stream.transformed(text_boundary("text-start"))? }
+            if first { stream.transformed(v4_boundary("text-start", "t0"))? }
             stream.transformed(v4_delta("text-delta", "t0", delta))?
         } else {
             if first { Observer.on_text_start()? }
@@ -226,6 +232,11 @@ priv fn Stream.transformed(mut stream: Stream, move part: std.json.Value) needs 
             "text-start" => Observer.on_text_start()?,
             "text-delta" => stream.publish_delta(json_text(event, "delta"))?,
             "text-end" => Observer.on_text_end()?,
+            "reasoning-start" | "reasoning-end" => Observer.on_reasoning(event)?,
+            "reasoning-delta" => {
+                stream.extracted_reasoning.push(json_text(event, "delta"))
+                Observer.on_reasoning(event)?
+            },
             _ => {},
         }
     }
