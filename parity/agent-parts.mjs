@@ -11,6 +11,13 @@ const wallMs=1700000000123;
 
 async function capture(input){
   const OriginalDate=globalThis.Date;
+  const previous=Object.getOwnPropertyDescriptor(performance,'now');
+  let sample=0;
+  Object.defineProperty(performance,'now',{configurable:true,value:()=>{
+    if(input.releaseAfter)return 0;
+    if(input.ticks)return input.ticks[sample++]??input.ticks.at(-1);
+    return ++sample*4;
+  }});
   globalThis.Date=class extends OriginalDate {
     constructor(...args){super(...(args.length?args:[wallMs]))}
     static now(){return wallMs}
@@ -18,7 +25,11 @@ async function capture(input){
   try {
     if(input.retry)return await withRetryClock(wallMs,delays=>run(input,delays));
     return await run(input,[]);
-  } finally {globalThis.Date=OriginalDate}
+  } finally {
+    globalThis.Date=OriginalDate;
+    if(previous)Object.defineProperty(performance,'now',previous);
+    else delete performance.now;
+  }
 }
 
 async function run(input,delays){
@@ -49,6 +60,9 @@ async function run(input,delays){
     })}});
   const result=await agent.stream({prompt:'Hi'});
   for await(const part of result.fullStream)trace.push(['part',part]);
+  if(input.ticks){
+    for(const step of await result.steps)trace.push(['timing',step.performance]);
+  }
   if(input.effect||input.invalid){
     for(const step of await result.steps){
       trace.push(['step',step.content.filter(part=>part.type==='tool-error'||part.type==='tool-result')]);
@@ -61,7 +75,7 @@ function project([,...trace]){
   const requests=[],parts=[],approvals=new Map(),textIds=new Map(),responseIds=new Set();
   for(const [kind,event] of trace){
     if(kind==='post'||kind==='wait'){requests.push(event);continue}
-    if(kind==='step'){parts.push([kind,event]);continue}
+    if(kind==='step'||kind==='timing'){parts.push([kind,event]);continue}
     assert.equal(kind,'part');
     if(event.id?.startsWith('aitxt-')&&event.type.startsWith('text-')){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);
@@ -73,7 +87,7 @@ function project([,...trace]){
       event.id=textIds.get(event.id);
     }
     if(event.type==='finish-step'){
-      delete event.performance;
+      assert.ok(event.performance);
       const response=event.response;
       assert.equal(typeof response.id,'string');
       assert.equal(new Date(response.timestamp).toISOString(),response.timestamp);
@@ -186,6 +200,46 @@ export async function testAgentMetadata(compare){
       const frames=claude(['ok']);
       Object.assign(frames[0].message,{model:'returned',id:'reply'});
       add(frames);
+    }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testAgentTimings(compare){
+  const cases=[];
+  for(const provider of ['chat','compatible','anthropic','responses','gemini']){
+    const id=ids[provider];
+    const add=(frames,ticks)=>cases.push({provider,id,ticks,first:{attempts:[events(frames)]},second:{attempts:[]}});
+    const empty=provider==='responses'?responses([]):provider==='anthropic'?claude([]):
+      provider==='gemini'?google([]):[{choices:[{index:0,delta:{},finish_reason:'stop'}],
+        usage:{prompt_tokens:2,completion_tokens:0,total_tokens:2}}];
+    add(empty,[0,2,12,15]);
+    for(const order of [['a'],['a','b'],['failed','b']]){
+      const calls=order.map(id=>({id,args:['{"city":"Rome"}']}));
+      const ticks=[0,1.25,2.5,4,8,9,10,10.5,14,20,22,32,34,38,51,60,78,79,80,89];
+      cases.push({provider,id,ticks,first:{attempts:[stream(provider,calls)]},second:{attempts:[stream(provider,['ok'])]}});
+    }
+    for(const n of [1,2,3,5,11,12,24]){
+      const deltas=Array.from({length:n},(_,i)=>'t'+i);
+      let frames;
+      if(provider==='chat'||provider==='compatible'){
+        frames=deltas.map(content=>({choices:[{index:0,delta:{content},finish_reason:null}]}));
+        frames.push({choices:[{index:0,delta:{},finish_reason:'stop'}],
+          usage:{prompt_tokens:7,completion_tokens:3,total_tokens:10}});
+      }else if(provider==='anthropic'){
+        frames=claude(['t0']);
+        frames.splice(2,1,...deltas.map(text=>({type:'content_block_delta',index:0,delta:{type:'text_delta',text}})));
+      }else if(provider==='gemini'){
+        frames=google(deltas.map(text=>({text})),'STOP',undefined,true);
+      }else{
+        frames=responses(['t0']);
+        frames.splice(1,1,...deltas.map(delta=>({...frames[1],delta})));
+      }
+      const samples=[0,1.25,2.5];
+      for(let i=0;i<n+1;i++)samples.push(samples.at(-1)+[5,1.25,0,8,2,1,7,3][i%8]);
+      for(const ticks of [samples,[0],[0,2,2,5,7,9,10]]){
+        add(frames,ticks);
+      }
     }
   }
   await compare('agent-parts',cases,capture,project);

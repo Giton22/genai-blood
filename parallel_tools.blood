@@ -3,7 +3,7 @@ namespace genai
 // Only the coordinator writes to the observer and UI. Preserve delivery
 // order separately from the order used to build the provider request.
 priv enum ToolDelivery {
-    Started,
+    Started { index: u64 },
     Search { index: u64 },
     Preliminary { part: std.json.Value },
     Final { output: ToolResult },
@@ -24,7 +24,7 @@ priv fn tool_worker(queue: std.sync.Channel<ToolDelivery>, next: std.sync.Atomic
     while !stopped.load(.Acquire) {
         let index = next.fetch_add(1, .AcqRel)
         if index >= calls.len() { return }
-        if queue.send(.Started).is_err() || stopped.load(.Acquire) { return }
+        if queue.send(.Started(index)).is_err() || stopped.load(.Acquire) { return }
         let result = if searches.contains(calls[index].name) {
             // Reserve the slot until a complete search task is available.
             // Every task carries its own call ID and immutable candidate list.
@@ -53,6 +53,7 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Chann
     completion_order: bool) -> StepDelivery needs { Middleware, AgentDriver } fails { Error }
 {
     let delivery = StepDelivery {}
+    let starts: Map<str,u64> = Map.new()
     let completed: Map<str,ToolResult> = Map.new()
     loop {
         let next = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
@@ -62,13 +63,16 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Chann
                 let task = prepare_search(calls[index], eligible, config, descriptions)?
                 if ready.send(move task).is_err() { fail .Cancelled }
             },
-            .Started => {
+            .Started(index) => {
+                if AgentDriver.clock_ns() is .Some(time) { starts.insert(calls[index].id.clone(),time) }
                 trace_event("executeTool", .Start, .None)
                 active += 1
             },
             .Preliminary(part) => AgentDriver.progress(part)?,
             .Final(output) => {
                 active -= 1
+                let before = starts.remove(output.id)
+                record_tool_time(mut output,before)
                 trace_event("executeTool", .Finish, .None)
                 AgentDriver.result(output, config.redact_tool_errors, calls)?
                 if completion_order { delivery.current.push(move output) }

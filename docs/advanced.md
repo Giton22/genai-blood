@@ -419,6 +419,10 @@ Treat these events as application data. They can include unredacted tool inputs,
 
 Each completed step includes a response ID, model ID and timestamp. The stream uses the provider identity when supplied. For missing values it uses `Observer.new_part_id`, the requested model ID and `StreamTransport.wall_ms()`. The default observer generates deterministic IDs local to one run. For random IDs across runs, override `new_part_id` using `IdGenerator { prefix:.Some("aitxt"), size:24 }` with `std.sys.Random`. Custom transports should supply epoch milliseconds for `wall_ms`. The built-in `StreamCurl` already does.
 
+In agent part mode, `Generation.performance` and `finish-step.performance` include step duration, model response time, per-tool execution times and effective token rates. The first nonempty text, reasoning or tool-input delta or completed call starts output timing. Two or more output chunks add gap statistics with nearest-rank percentiles. Retries reset model measurements. The step duration includes retry waits.
+
+`StreamCurl` uses a monotonic clock and timestamps incoming byte batches. For custom transports, implement `monotonic_ns()` and pass timestamps to `stream.feed_at(bytes, received_ns)`, or supply `Observer.agent_clock_ns()` to time individual decoded chunks. Without a clock, durations and rates default to zero. `Tools.execution_clock_ms()` measures actual tool work. Otherwise, reported tool durations span dispatch and delivery and can include queue time.
+
 Streaming can start the global approval policy or validate per-tool policy context before `on_input_available`. A per-tool decision sees the completed input. Execution validates context again. Keep context validators deterministic and avoid side effects in preview handlers.
 
 ### Refining tool inputs

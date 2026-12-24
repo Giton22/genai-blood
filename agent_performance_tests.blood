@@ -1,0 +1,72 @@
+namespace genai
+
+priv layer MeasuredParts: Observer {
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: Event) {}
+}
+
+priv layer MeasuredTransport: StreamTransport needs { OutputAudit, Observer } {
+    fn monotonic_ns() -> u64 { OutputAudit.count()*1000000 }
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        let first = r#"{"choices":[{"index":0,"delta":{"content":"a"}}]}"#
+        let next = r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#
+        stream.feed_at("data: $first\n\n",2000000)?
+        stream.feed_at("data: $next\n\n",3500000)?
+        for _ in 0..6 { OutputAudit.delivered() }
+    }
+}
+
+test "transport timestamps measure output intervals and token rates before tool dispatch" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    provide { MeasuredParts, MeasuredTransport, Lookup, DefaultMiddleware, std.tasks.PoolTasks,
+        OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)) } {
+        let run = stream_agent(model,history(),AgentOptions { options:Options.sdk() })?
+        let metrics = run.steps[0].performance
+        assert metrics.get("stepTimeMs")?.as_f64() == .Some(6.0)
+        assert metrics.get("responseTimeMs")?.as_f64() == .Some(6.0)
+        assert metrics.get("timeToFirstOutputMs")?.as_f64() == .Some(2.0)
+        assert metrics.get("timeBetweenOutputChunksMs")?.get("median")?.as_f64() == .Some(1.5)
+        assert metrics.get("effectiveTotalTokensPerSecond")?.as_f64() == .Some(1000.0)
+        assert metrics.get("outputTokensPerSecond")?.as_f64() == .Some(500.0)
+        assert metrics.get("inputTokensPerSecond")?.as_f64() == .Some(2000.0)
+    }
+}
+
+test "zero times and unknown token counts yield finite rates and absent first-output fields" {
+    let timing = ModelTiming {}
+    let empty = response_performance(mut timing,Generation { text:"" },.OpenAI,0)?
+    assert empty.get("effectiveOutputTokensPerSecond")?.as_f64() == .Some(0.0)
+    assert empty.get_view("timeToFirstOutputMs").is_none()
+    assert empty.get_view("timeBetweenOutputChunksMs").is_none()
+    assert empty.get_view("outputTokensPerSecond").is_none()
+    let gaps: Vec<u64> = [2000000,20000000,4000000,6000000,0,18000000,10000000,12000000,14000000,8000000]
+    let stats = timing_stats(mut gaps)
+    assert stats.get("p10")?.as_f64() == .Some(0.0)
+    assert stats.get("median")?.as_f64() == .Some(8.0)
+    assert stats.get("p90")?.as_f64() == .Some(18.0)
+}
+
+priv layer TimedWorkers: Tools needs { OutputAudit } {
+    fn approve(_call: ToolCall) -> bool { true }
+    fn execution_clock_ms() -> Option<u64> { .Some(OutputAudit.count()) }
+    fn execute(call: ToolCall) -> str {
+        OutputAudit.delivered()
+        if call.id == "b" { OutputAudit.delivered() }
+        "42"
+    }
+}
+
+test "tool durations use the worker clock even when the stream clock is stationary" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    let config = AgentOptions { options:Options.sdk(), max_steps:1 }
+    config.options.tools = [lookup_tool()]
+    provide { MeasuredParts, AgentPartsTape, TimedWorkers, DefaultMiddleware, std.tasks.PoolTasks,
+        OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)) } {
+        let run = stream_agent(model,history(),config)?
+        let tools = run.steps[0].performance.get("toolExecutionMs")?
+        assert tools.get("a")?.as_f64() == .Some(1.0)
+        assert tools.get("b")?.as_f64() == .Some(2.0)
+        let results = run.history[run.history.len()-1].results
+        assert results[0].execution_ms == .Some(1.0) && results[1].execution_ms == .Some(2.0)
+    }
+}

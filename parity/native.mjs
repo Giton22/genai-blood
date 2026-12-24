@@ -445,6 +445,7 @@ await (await import('./tool-order.mjs')).testToolOrder(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentParts(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentPartErrors(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentMetadata(compareAsync);
+await (await import('./agent-parts.mjs')).testAgentTimings(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testResponsesAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testFinishGuards(compareAsync);

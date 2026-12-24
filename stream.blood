@@ -23,6 +23,8 @@ pub service Observer {
     /// For agent runs, route the whole run through on_model_part, including
     /// start/finish, validated tool calls, approvals, execution and step usage.
     fn agent_parts() -> bool { false }
+    /// Override with a monotonic clock for custom agent transports.
+    fn agent_clock_ns() -> Option<u64> { .None }
     fn ordered_inputs() -> bool { false }
     fn input_previews() -> bool { false }
     fn bind_input_context(_tool: Tool, raw: Option<std.json.Value>) -> Option<std.json.Value> fails { Error } { raw.clone() }
@@ -53,6 +55,7 @@ pub service StreamTransport {
     fn send(request: Request, mut stream: Stream) fails { Error }
     fn pause(_ms: u64) {}
     fn wall_ms() -> i64 { 0 }
+    fn monotonic_ns() -> u64 { 0 }
     fn offset_seconds() -> i64 { 0 }
 }
 
@@ -75,6 +78,7 @@ priv fn wire(provider: Provider) -> Wire fails { Error } {
 pub struct Stream {
     priv format: Wire,
     priv parts: bool = false,
+    priv timing: ModelTiming = ModelTiming {},
     priv agent_start: Option<std.json.Value> = .None,
     priv input_tools: Vec<Tool> = [],
     priv started_step: bool = false,
@@ -219,6 +223,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.output_progress.object_api = object_api
         if object_api { stream.output_progress.started_at = Observer.object_clock_ms() }
         let opened_ms = if previews.agent_parts { StreamTransport.wall_ms() } else { 0 }
+        if previews.agent_parts { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
         if Observer.cancelled() { fail .Cancelled }
         let missing_finish = outcome.is_ok() && stream.report_errors && stream.result.stream_error.is_none() &&
@@ -293,6 +298,20 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if pending.call.name.is_empty() || pending.call.id.is_empty() { fail .InvalidResponse }
             stream.result.calls.push(pending.call.clone())
         }
+        if previews.agent_parts && stream.started_step {
+            // Chat flushes completed calls after the final argument fragments.
+            if format == .Chat {
+                for _ in stream.result.calls { record_output(mut stream.timing) }
+            }
+            // An Anthropic error frame closes the step without a model-call-end.
+            if format == .Anthropic && stream.result.stream_error.is_some() {
+                stream.timing = ModelTiming {}
+                stream.result.performance = response_performance(mut stream.timing,stream.result,model.provider,0)?
+            } else {
+                let finished = agent_now()
+                stream.result.performance = response_performance(mut stream.timing,stream.result,model.provider,finished)?
+            }
+        }
         if format == .Gemini && !stream.sdk { assign_google_ids(mut stream.result, messages) }
         // Chat and Google close open text on provider failure. Anthropic
         // and Responses only close it on the provider's end frame or replay.
@@ -356,6 +375,12 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
     }
 }
 
+/// Supply the receipt time in the same monotonic timebase as the transport.
+pub fn Stream.feed_at(mut stream: Stream, chunk: [u8], received_ns: u64) needs { Observer } fails { Error } {
+    stream.timing.received = received_ns
+    stream.feed(chunk)?
+}
+
 /// Keep bytes across reads until a complete line, including split UTF-8.
 /// CR, LF and CRLF delimit lines. Multiple data fields form one SSE event.
 pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { Error } {
@@ -380,6 +405,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         return
     }
     let first_source = stream.result.sources.len()
+    let deferred_before = stream.deferred.len()
     let message_open = stream.message_started
     let already_buffering = stream.replayable && !stream.pending.is_empty()
     stream.boundary = .None
@@ -414,6 +440,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             return
         },
         _ => ?,
+    }
+    if stream.agent_start.is_some() {
+        let count = output_count(stream,delta,deferred_before)
+        for _ in 0..count { record_output(mut stream.timing) }
     }
     if stream.sdk && stream.format == .Anthropic && !message_open && stream.message_started {
         stream.begin_step()?

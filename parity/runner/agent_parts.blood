@@ -1,6 +1,14 @@
 namespace parity
 
-priv layer PartsObserver: genai.Observer needs { std.sys.Stdio, std.sys.Random } {
+priv layer PartsObserver(move serial: std.sync.Atomic<u64>, move ticks: std.json.Value, move parallel: bool): genai.Observer needs { std.sys.Stdio, std.sys.Random } {
+    fn agent_clock_ns() -> Option<u64> {
+        if parallel { return .Some(0) }
+        let i = serial.fetch_add(1,.AcqRel)
+        if ticks.len() == 0 { return .Some((i+1)*4000000) }
+        let index = std.num.min(i,ticks.len()-1)
+        let ms = (ticks.at(index) ?? .Null).as_f64() ?? 0.0
+        .Some((ms*1000000.0).to_u64())
+    }
     fn new_part_id(_serial: u64) -> str fails { genai.Error } {
         let ids = genai.IdGenerator { prefix:.Some("aitxt"), size:24 }
         ids.next()?
@@ -36,8 +44,12 @@ priv layer PartsTools(move decision_mode: str): genai.Tools {
 priv fn run_parts(input: std.json.Value, config: genai.AgentOptions)
     needs { std.sys.Stdio, std.sys.Random, std.tasks.Tasks, genai.Tools, genai.Middleware } fails { genai.Error }
 {
-    provide { PartsObserver, genai.ToolInputObserver, AgentReplayTape(input.clone()) } {
+    provide { PartsObserver(std.sync.Atomic.new<u64>(0),input.get("ticks") ?? .Null,input.get_view("releaseAfter").is_some()),
+        genai.ToolInputObserver, AgentReplayTape(input.clone()) } {
         let run = genai.stream_agent(fixture_model(input), [genai.Message { role:.User, text:"Hi" }], config)?
+        if input.get_view("ticks").is_some() {
+            for step in run.steps { completion_event("timing",step.performance) }
+        }
         if input.get_view("effect").is_some() || fixture_flag(input,"invalid") {
             for step in run.steps { completion_event("step",.List(step.tool_outputs.clone().items)) }
         }

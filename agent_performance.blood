@@ -1,0 +1,113 @@
+namespace genai
+
+// Call timing is reset on retry. Step timing spans the entire retry loop.
+priv struct ModelTiming {
+    start: u64 = 0,
+    received: u64 = 0,
+    first: Option<u64> = .None,
+    last: u64 = 0,
+    gaps: Vec<u64> = [],
+}
+
+priv fn agent_now() -> u64 needs { Observer, StreamTransport } {
+    Observer.agent_clock_ns() ?? StreamTransport.monotonic_ns()
+}
+
+priv fn elapsed_ms(start: u64, end: u64) -> f64 {
+    if end <= start { return 0.0 }
+    (end-start).to_f64()/1000000.0
+}
+
+priv fn record_output(mut timing: ModelTiming) needs { Observer } {
+    let now = std.num.max(timing.start, Observer.agent_clock_ns() ?? timing.received)
+    let stamp = std.num.max(now,timing.last)
+    if timing.first.is_none() { timing.first = .Some(stamp) }
+    else { timing.gaps.push(stamp-timing.last) }
+    timing.last = stamp
+}
+
+priv fn timed_chunk(part: DeferredPart) -> bool {
+    match part {
+        .InputEnd => true,
+        .Arguments(fragment) => !fragment.delta.is_empty(),
+        .ReasonDelta { text, .. } | .GoogleText { text, .. } | .Text(text) => !text.is_empty(),
+        _ => false,
+    }
+}
+
+// Count provider output before buffering for retries, validation or transforms.
+priv fn output_count(stream: Stream, delta: str, deferred_before: u64) -> u64 {
+    let count: u64 = if delta.is_empty() { 0 } else { 1 }
+    if stream.input_closed { count += 1 }
+    for fragment in stream.fragments {
+        if !fragment.delta.is_empty() { count += 1 }
+        if fragment.complete { count += 1 }
+    }
+    for part in stream.ready { if timed_chunk(part) { count += 1 } }
+    for i in deferred_before..stream.deferred.len() {
+        if timed_chunk(stream.deferred[i]) { count += 1 }
+    }
+    count
+}
+
+priv fn timing_number(value: f64) -> std.json.Value {
+    .Number(std.json.Number { text:std.json.encode(value) })
+}
+
+priv fn timing_stats(mut gaps: Vec<u64>) -> std.json.Value {
+    let n = gaps.len()
+    let total: f64 = 0.0
+    for gap in gaps { total += elapsed_ms(0,gap) }
+    gaps.sort()
+    let stats = std.json.object()
+    stats.push("min",timing_number(elapsed_ms(0,gaps[0])))
+    stats.push("p10",timing_number(elapsed_ms(0,gaps[(n-1)/10])))
+    stats.push("median",timing_number(elapsed_ms(0,gaps[(n-1)/2])))
+    stats.push("avg",timing_number(total/n.to_f64()))
+    stats.push("p90",timing_number(elapsed_ms(0,gaps[n-1-n/10])))
+    stats.push("max",timing_number(elapsed_ms(0,gaps[n-1])))
+    stats.finish()
+}
+
+priv fn token_rate(tokens: f64, duration: f64) -> std.json.Value {
+    timing_number(if duration > 0.0 { 1000.0*tokens/duration } else { 0.0 })
+}
+
+priv fn response_performance(mut timing: ModelTiming, step: Generation, provider: Provider, end: u64)
+    -> std.json.Value fails { Error }
+{
+    let usage = step.sdk_usage(provider)?
+    let input = (usage.get("inputTokens") ?? .Null).as_f64() ?? 0.0
+    let output = (usage.get("outputTokens") ?? .Null).as_f64() ?? 0.0
+    let duration = elapsed_ms(timing.start,end)
+    let data = std.json.object()
+    data.push("responseTimeMs",timing_number(duration))
+    data.push("effectiveOutputTokensPerSecond",token_rate(output,duration))
+    data.push("effectiveTotalTokensPerSecond",token_rate(input+output,duration))
+    if timing.first is .Some(stamp) {
+        let first = elapsed_ms(timing.start,stamp)
+        data.push("timeToFirstOutputMs",timing_number(first))
+        data.push("outputTokensPerSecond",token_rate(output,duration-first))
+        data.push("inputTokensPerSecond",token_rate(input,first))
+    }
+    if !timing.gaps.is_empty() { data.push("timeBetweenOutputChunksMs",timing_stats(mut timing.gaps)) }
+    data.finish()
+}
+
+priv fn record_tool_time(mut result: ToolResult, start: Option<u64>) needs { AgentDriver } {
+    if start is .Some(before) && AgentDriver.clock_ns() is .Some(after) && result.execution_ms.is_none() {
+        result.execution_ms = .Some(elapsed_ms(before,after))
+    }
+}
+
+priv fn finish_step_performance(mut step: Generation, delivery: StepDelivery, start: Option<u64>) needs { AgentDriver } {
+    let .Some(before) = start else { return }
+    let .Some(after) = AgentDriver.clock_ns() else { return }
+    let times = std.json.object()
+    for result in delivery.current {
+        if !running_result(result) { times.push(result.id,timing_number(result.execution_ms ?? 0.0)) }
+    }
+    for answer in delivery.late { times.push(answer.call.id,timing_number(answer.result.execution_ms ?? 0.0)) }
+    step.performance = with_field(step.performance,"toolExecutionMs",times.finish())
+    step.performance = with_field(step.performance,"stepTimeMs",timing_number(elapsed_ms(before,after)))
+}
