@@ -1,0 +1,80 @@
+namespace genai
+
+/// Local context for one agent step. Only a description callback's returned
+/// text is sent to the model. The context objects themselves remain local.
+pub struct AgentContext {
+    pub runtime_context: std.json.Value = .Null,
+    pub tools_context: std.json.Value = .Null,
+}
+
+priv fn initial_context(config: AgentOptions) -> AgentContext {
+    let runtime = if config.runtime_context.is_null() { std.json.object().finish() } else { config.runtime_context.clone() }
+    let tools = if config.tools_context.is_null() { std.json.object().finish() } else { config.tools_context.clone() }
+    AgentContext { runtime_context: runtime, tools_context: tools }
+}
+
+priv fn apply_agent_context(context: AgentContext, mut options: Options) fails { Error } {
+    if !context.tools_context.is_object() { fail .InvalidInput("toolsContext") }
+    if context.tools_context.len() > 0 { options.descriptions.contexts = context.tools_context.clone() }
+}
+
+priv fn context_issue(name: str, raw: Option<std.json.Value>, cause: ErrorCause) -> SDKError {
+    let field = with_field(.Null, "field", .Str("tool context"))
+    let context = with_field(field, "entityName", .Str(name.clone()))
+    if raw is .Some(value) { return SDKError.wrap_validation(value, cause, context) }
+    // A missing entry is JS undefined, distinct from an explicit null.
+    let issue = SDKError.type_validation(.Null, cause, context)
+    issue.details = without_fields(issue.details, ["value"])
+    issue.message = "Type validation failed for tool context ($name): Value: undefined.\nError message: ${cause.text()}"
+    issue
+}
+
+/// Resolve only this tool's own entry. Absent and explicit null remain distinct.
+pub fn Tool.validate_context(tool: Tool, contexts: std.json.Value) -> Option<std.json.Value>
+    needs { Tools } fails { SDKError }
+{
+    let raw = (try contexts.get(tool.name)).ok()
+    if tool.context_schema is .Some(schema) {
+        let valid = if raw is .Some(value) { (try validate_json(schema, value.encode())).is_ok() } else { false }
+        if !valid {
+            fail context_issue(tool.name, raw, .Exception { name: "Error", message: "Context does not match the tool schema." })
+        }
+    }
+    match Tools.validate_context(tool.name, raw) {
+        .Ok(value) => value.clone(),
+        .Err(cause) => fail context_issue(tool.name, raw, cause),
+    }
+}
+
+priv fn agent_tool_context(tools: Vec<Tool>, name: str, contexts: std.json.Value)
+    -> Option<std.json.Value> needs { Tools } fails { Error }
+{
+    for tool in tools {
+        if tool.name != name { continue }
+        return tool.validate_context(contexts) catch {
+            issue => {
+                Tools.on_context_error(issue)
+                fail .InvalidInput("tool context")
+            },
+        }
+    }
+    fail .InvalidTool(name.clone())
+}
+
+priv fn context_approval(call: ToolCall, history: Vec<Message>, tools: Vec<Tool>, context: AgentContext)
+    -> ApprovalDecision needs { Tools } fails { Error }
+{
+    if Tools.global_decision(call, history, context) is .Some(decision) { return decision.clone() }
+    let local = call.clone()
+    local.context = agent_tool_context(tools, call.name, context.tools_context)?
+    if Tools.context_decision(local, history, context.runtime_context) is .Some(decision) { return decision.clone() }
+    Tools.decision(local, history)
+}
+
+priv fn bind_execution_contexts(mut calls: Vec<ToolCall>, tools: Vec<Tool>, context: AgentContext)
+    needs { Tools } fails { Error }
+{
+    for call in mut calls {
+        call.context = agent_tool_context(tools, call.name, context.tools_context)?
+    }
+}

@@ -1,0 +1,69 @@
+namespace genai
+
+priv layer LocalContext(move token: str): Tools {
+    fn validate_context(name: str, raw: Option<std.json.Value>) -> Result<Option<std.json.Value>,ErrorCause> {
+        assert name == "lookup"
+        let secret = json_text(raw ?? .Null, "secret")
+        assert secret == token
+        .Ok(.Some(.Str("local-$secret")))
+    }
+    fn on_input_available(call: ToolCall, _history: Vec<Message>) {
+        assert call.context == .Some(.Str("local-$token"))
+        assert !(call.part() ?? .Null).encode().contains(token)
+    }
+    fn decision(call: ToolCall, _history: Vec<Message>) -> ApprovalDecision {
+        assert call.context == .Some(.Str("local-$token"))
+        ApprovalDecision {}
+    }
+    fn execute(call: ToolCall) -> str {
+        assert call.context == .Some(.Str("local-$token")) && token == "new-key"
+        r#"{"weather":"sunny"}"#
+    }
+}
+
+test "parallel resume binds fresh host context and keeps it out of saved calls and approval UI" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let tool = lookup_tool()
+    tool.context_schema = .Some(r#"{"type":"object","required":["secret"]}"#)
+    let unused = Tool { name: "unused", schema: r#"{"type":"object"}"#, context_schema: .Some(r#"{"type":"string"}"#) }
+    let cfg = AgentOptions { options: Options { tools: [tool, unused] }, parallel: true,
+        approvals: .Some(AgentApprovals { secret: .Some([42,43]) }),
+        tools_context: std.json.Value.parse(r#"{"lookup":{"secret":"old-key"}}"#)? }
+    let answers: Vec<ApprovalAnswer> = [ApprovalAnswer { id: "approval-a", approved: true },
+        ApprovalAnswer { id: "approval-b", approved: true }]
+    provide { TwoSteps, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = provide { LocalContext("old-key") } { run_agent(model, history(), cfg)? }
+        assert run.pending.len() == 2
+        for event in run.steps[0].approvals { assert !event.request_chunk().encode().contains("old-key") }
+        for item in run.steps[0].calls { assert item.context.is_none() }
+        for item in run.history[run.history.len()-1].calls { assert item.context.is_none() }
+        provide { LocalContext("new-key") } {
+            cfg.tools_context = .Null
+            assert resume_failure(model, mut run, answers, cfg) == .InvalidInput("tool context")
+            assert run.pending.len() == 2
+            cfg.tools_context = std.json.Value.parse(r#"{"lookup":{"secret":"new-key"}}"#)?
+            let resumed = resume_agent(model, mut run, answers, cfg)?
+            assert run.pending.is_empty() && resumed.steps[0].text == "Nice day"
+            assert run.steps[0].tools_context.encode().contains("old-key")
+            assert resumed.steps[0].tools_context.encode().contains("new-key")
+            let request = prepare(model, resumed.history, cfg.options)?
+            assert !request.body.contains("old-key") && !request.body.contains("new-key")
+        }
+    }
+}
+
+test "missing context is distinct from an explicit null and model data never supplies context" {
+    provide { Lookup } {
+        let tool = lookup_tool()
+        let contexts = std.json.Value.parse(r#"{"lookup":null}"#)?
+        assert tool.validate_context(contexts)? == .Some(.Null)
+        tool.context_schema = .Some(r#"{"type":"null"}"#)
+        assert tool.validate_context(contexts)? == .Some(.Null)
+        let .Err(issue) = try tool.validate_context(.Null) else { fail Error.InvalidOutput }
+        assert issue.kind == .Some(.TypeValidation) && issue.details.get_view("value").is_none()
+        assert issue.message.contains("tool context (lookup): Value: undefined.")
+        let call = ToolCall { id: "c", name: "lookup", arguments: r#"{"city":"Rome"}"#, context: .Some(.Str("untrusted")) }
+        let session = ToolSession.new()
+        assert session.authorize([tool], [call])?[0].context.is_none()
+    }
+}

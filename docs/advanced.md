@@ -228,6 +228,14 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 
 The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
+### Agent and tool context
+
+Set `AgentOptions.runtime_context` for generation-wide JSON data and `AgentOptions.tools_context` for an object keyed by tool name. `Middleware.prepare_context(step, history, mut context)` can replace either value. Changes carry forward within the run. Each step retains raw snapshots in `runtime_context` and `tools_context`, so keep these results on the host. A nonempty tools context also supplies raw values to description callbacks. Only return text you intend to send to the provider.
+
+Use `Tool.context_schema` for the supported JSON Schema checks and `Tools.validate_context(name, raw)` for custom validation or normalization. The latter receives `.None` for a missing tool entry and `.Some(.Null)` for explicit null. `Tool.validate_context(contexts)` exposes a checked result. An agent reports failures to `Tools.on_context_error` and stops with `.InvalidInput("tool context")`. That diagnostic may contain the raw value.
+
+The local `call.context` is available to input, approval and execution handlers. It is absent from saved calls, provider history and UI events. With approvals enabled, `Tools.global_decision(call, history, context)` can return a decision using the full raw context. Returning `.None` selects the per-tool path. `Tools.context_decision(call, history, runtime)` sees the validated tool context and can fall back to `Tools.decision`. Supply current context when resuming. [Native tests](../agent_context_tests.blood) exercise a context change between signed approval and parallel execution.
+
 ### Observing tool inputs
 
 Implement these optional methods on your `Tools` layer. Each receives the messages sent into the current step.
