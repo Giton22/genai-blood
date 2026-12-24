@@ -1,3 +1,4 @@
+import WebSocket from 'ws';
 import * as ai from 'ai';
 
 export class Unsupported extends Error {}
@@ -13,6 +14,29 @@ export function modelFor(provider, factory, id) {
 
 function media(file) {
   return {mediaType:file.mediaType, data:Buffer.from(file.uint8Array).toString('base64')};
+}
+
+// Long-lived callers can retain the official session and consume events as they arrive.
+export async function openRealtime(provider, model, input, signal) {
+  return ai.experimental_connectRealtime({
+    model:modelFor(provider,'experimental_realtime',model), webSocket:WebSocket,
+    sessionConfig:input.sessionConfig, intent:input.intent, abortSignal:signal,
+  });
+}
+
+async function realtimeExchange(provider,model,input,signal) {
+  if (!input.until || !Array.isArray(input.events)) throw new RangeError();
+  const connection = await openRealtime(provider,model,input,signal);
+  try {
+    for (const event of input.events) await connection.send(event);
+    const events = [];
+    for await (const event of connection.events) {
+      events.push(event);
+      if (event.type === input.until) return events;
+      if (events.length >= 1024) throw new RangeError();
+    }
+    throw new Error('incomplete session');
+  } finally { await connection.close(); }
 }
 
 export async function execute(request, catalog, signal) {
@@ -67,6 +91,48 @@ export async function execute(request, catalog, signal) {
       if (!api.skills) throw new Unsupported('skills');
       return ai.uploadSkill({api,displayTitle:input.displayTitle,providerOptions,
         files:input.files.map(({path,data}) => ({path,data:Buffer.from(data,'base64')}))});
+    case 'decision':
+    case 'evaluation': {
+      const evaluate = operation === 'decision' ? ai.experimental_decide : ai.experimental_evaluate;
+      const result = await evaluate({...options,model:target(operation === 'decision' ?
+        'decisionModel':'evaluationModel'),state:input.state,questions:input.questions});
+      return {answers:result.answers,usage:result.usage,warnings:result.warnings};
+    }
+    case 'extraction': {
+      const result = await ai.experimental_extract({...options,model:target('extractionModel'),
+        state:input.state,fields:input.fields,referenceDate:input.referenceDate});
+      return {answers:result.answers,usage:result.usage,warnings:result.warnings};
+    }
+    case 'video':
+      return media((await ai.experimental_generateVideo({...options,model:target('videoModel'),
+        prompt:input.prompt,duration:input.duration,generateAudio:false})).video);
+    case 'video-start':
+      return ai.experimental_startVideo({...options,model:target('videoModel'),
+        prompt:input.prompt,duration:input.duration,generateAudio:false});
+    case 'video-status':
+      return ai.experimental_getVideoStatus(target('videoModel'),{...options,operation:input.operation});
+    case 'realtime':
+      return realtimeExchange(api,model,input,signal);
+    case 'batch-start':
+      return ai.experimental_startBatch({...options,provider:api,requests:input.requests});
+    case 'batch-status':
+      return ai.experimental_getBatchStatus({...options,provider:api,batch:input.batch});
+    case 'batch-cancel':
+      return ai.experimental_cancelBatch({...options,provider:api,batch:input.batch});
+    case 'batch-list':
+      return ai.experimental_listBatches({...options,provider:api,limit:input.limit,cursor:input.cursor});
+    case 'batch-results': {
+      const rows = [];
+      const results = ai.experimental_getBatchResults({...options,provider:api,batch:input.batch});
+      for await (const item of results) {
+        if (rows.length >= 10000) throw new RangeError();
+        rows.push(item);
+      }
+      return rows;
+    }
+    case 'gateway-models':
+      if (!api.getAvailableModels) throw new Unsupported(operation);
+      return api.getAvailableModels();
     default: throw new Unsupported(operation);
   }
 }

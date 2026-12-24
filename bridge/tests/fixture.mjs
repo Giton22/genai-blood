@@ -5,6 +5,14 @@ const response = { timestamp:new Date(0),modelId:'fixture',headers:{} };
 const common = {warnings:[],response};
 const bytes = Uint8Array.of(0,255,1,2);
 export const provider = {
+  languageModel:() => new mocks.MockLanguageModelV4({doGenerate: {
+    content:[{type:'text',text:'Hi'}], finishReason:{unified:'stop',raw:'stop'},warnings:[],
+    usage:{inputTokens:{total:1},outputTokens:{total:1}},
+  }}),
+  decisionModel:() => new mocks.Experimental_DecisionMockModelV4({
+    doDecide:async () => ({answers:{ok:{type:'boolean',probability:1}},warnings:[]})}),
+  videoModel:() => new mocks.MockVideoModelV4({
+    doGenerate:async () => ({...common,videos:[{type:'binary',data:bytes,mediaType:'video/mp4'}]})}),
   embeddingModel:() => new mocks.MockEmbeddingModelV4({
     doEmbed: async ({values}) => ({embeddings: values.map(s => [s.length,1]),warnings:[]})}),
   rerankingModel:() => new mocks.MockRerankingModelV4({
