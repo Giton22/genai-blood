@@ -42,3 +42,48 @@ test "checked chat decoding preserves earlier chunks and ends at the first inval
     plain.cancel()
     assert (try plain.push("late")).err() == .Some(Error.ProtocolError)
 }
+
+test "inactive reconnect clears a disconnected reader without publishing a message" {
+    let chat = ChatState.new("chat")
+    let user = std.json.Value.parse(r#"{"role":"user","id":"u","parts":[{"type":"text","text":"Hi"}]}"#)?
+    let request = chat.submit(user, false, "reply")?
+    assert chat.push(std.json.Value.parse(r#"{"type":"text-start","id":"t"}"#)?)?
+    chat.disconnect()?
+    assert chat.status == .Error
+    provide { ResumeMissing } {
+        assert !chat.reconnect(HttpChatTransport {}, request, "fallback")?
+    }
+    assert chat.status == .Ready && chat.error.is_none()
+    assert chat.messages.len() == 2
+    chat.begin_resume("next", false)?
+    let stale = std.json.Value.parse(r#"{"type":"text-delta","id":"t","delta":"late"}"#)?
+    assert (try chat.push(stale)).is_err()
+}
+
+priv layer ResumeText: Transport {
+    fn get(request: Request) -> Response {
+        assert request.url == "/api/chat/chat/stream"
+        Response { status: 200, body: "data: {\"type\":\"start\",\"messageId\":\"reply\"}\n\ndata: {\"type\":\"text-start\",\"id\":\"new\"}\n\ndata: {\"type\":\"text-delta\",\"id\":\"new\",\"delta\":\"second\"}\n\n" }
+    }
+    fn post(_request: Request) -> Response { Response { status: 500, body: "" } }
+}
+
+test "replay mode on the HTTP transport controls a same-id reconnect" {
+    let user = std.json.Value.parse(r#"{"role":"user","id":"u","parts":[{"type":"text","text":"Hi"}]}"#)?
+    for replay in [false,true] {
+        let chat = ChatState.new("chat")
+        let request = chat.submit(user, false, "reply")?
+        let _ = chat.push(std.json.Value.parse(r#"{"type":"text-start","id":"t"}"#)?)?
+        let _ = chat.push(std.json.Value.parse(r#"{"type":"text-delta","id":"t","delta":"first"}"#)?)?
+        chat.disconnect()?
+        let client = HttpChatTransport { resume_stream_is_replay: replay }
+        provide { ResumeText } {
+            assert chat.reconnect(client, request, "fallback")?
+        }
+        assert chat.status == .Ready
+        assert chat.messages.len() == 2
+        let parts = chat.messages[1].get("parts") ?? .Null
+        assert parts.len() == (if replay { 1 } else { 2 })
+        assert json_text(parts.at(parts.len()-1) ?? .Null, "text") == "second"
+    }
+}

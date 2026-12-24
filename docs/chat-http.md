@@ -33,3 +33,11 @@ Use `client.fetch_plan(chat, operation)?` to inspect the prepared request in a t
 A custom `ChatFetch.fetch` reads `exchange.plan`, calls `exchange.begin(status, present, error_body)?`, then calls `exchange.feed(bytes)?` for each response read. Stop on a false return from `begin` or any failure. A normal return from `fetch` closes the decoder. Implement `ChatListener.cancelled` to stop between reads or events. A host doing blocking I/O must handle cancellation of that I/O itself.
 
 Browser credentials are a host responsibility. The buffered adapter accepts omitted credentials or `"omit"`. A host adapter can implement `"include"` and `"same-origin"`. See [chat decoding](text-middleware.md#http-chat-responses) for standalone byte processing.
+
+## Restoring a chat
+
+Use `ChatState.disconnect()` when an active response loses its network connection. This preserves the reader, including active text and reasoning IDs. Use `stop()` for an intentional stop or normal EOF.
+
+With the buffered `Transport` service, call `state.reconnect(client, request, fallback_id)?`. A 204 clears the saved reader and returns false. The HTTP data transport defaults to replay. Set `client.resume_stream_is_replay = false` for a server that only supplies the remaining events. Plain text transport uses continuation mode.
+
+For host-managed streaming, wait until the server confirms the stream is active, then call `state.begin_resume(fallback_id, replay)?` and pass each UI chunk to `state.push(chunk)?`. Call `state.no_resume()?` if the server reports no active stream. Replays reset the reader on the first start event even if the message ID stays the same. A later change of ID begins a separate response. After process restart, history can restore unfinished tools. Active text and reasoning IDs require the original live reader.

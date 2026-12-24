@@ -10,13 +10,15 @@ pub struct ChatState {
     pub status: ChatStatus = .Ready,
     pub error: Option<Error> = .None,
     priv reader: UIReader,
+    priv resumable: bool = false,
+    priv replay_start: bool = false,
 }
 
 pub fn ChatState.new(id: str) -> ChatState {
     ChatState { id: id.clone(), reader: UIReader.new() }
 }
 
-priv fn ChatState.check_idle(state: ChatState) fails { Error } {
+priv fn chat_check_idle(state: ChatState) fails { Error } {
     if state.status == .Submitted || state.status == .Streaming { fail .InvalidInput("active request") }
 }
 
@@ -28,6 +30,8 @@ priv fn ChatState.find_message(state: ChatState, id: str) -> u64 fails { Error }
 }
 
 priv fn ChatState.begin(mut state: ChatState, trigger: str, message_id: Option<str>, response_id: str) -> ChatRequest {
+    state.resumable = false
+    state.replay_start = false
     state.reader = UIReader.new()
     state.reader.id = response_id.clone()
     state.status = .Submitted
@@ -37,7 +41,7 @@ priv fn ChatState.begin(mut state: ChatState, trigger: str, message_id: Option<s
 
 /// Set edit to replace an existing user message and discard later turns.
 pub fn ChatState.submit(mut state: ChatState, message: std.json.Value, edit: bool, response_id: str) -> ChatRequest fails { Error } {
-    state.check_idle()?
+    chat_check_idle(state)?
     let id = json_text(message, "id")
     let one: Vec<std.json.Value> = [message.clone()]
     if id.is_empty() || json_text(message, "role") != "user" || !validate_ui_messages(.List(one.items)) {
@@ -53,7 +57,7 @@ pub fn ChatState.submit(mut state: ChatState, message: std.json.Value, edit: boo
 }
 
 pub fn ChatState.regenerate(mut state: ChatState, id: Option<str>, response_id: str) -> ChatRequest fails { Error } {
-    state.check_idle()?
+    chat_check_idle(state)?
     if state.messages.is_empty() { fail .InvalidInput("messageId") }
     let index = if id is .Some(target) { state.find_message(target)? } else { state.messages.len() - 1 }
     let count = if json_text(state.messages[index], "role") == "assistant" { index } else { index + 1 }
@@ -63,6 +67,14 @@ pub fn ChatState.regenerate(mut state: ChatState, id: Option<str>, response_id: 
 
 pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails { Error } {
     if state.status != .Submitted && state.status != .Streaming { fail .InvalidInput("no active request") }
+    let start = json_text(chunk, "type") == "start"
+    let resetting = start && state.replay_start
+    if start { state.replay_start = false }
+    if resetting {
+        let id = state.reader.id.clone()
+        state.reader = UIReader.new()
+        state.reader.id = id
+    }
     let publish = state.reader.push(chunk) catch {
         err => {
             state.status = .Error
@@ -70,20 +82,25 @@ pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails
             fail err
         },
     }
-    if !publish { return false }
-    state.status = .Streaming
+    if !publish && !resetting { return false }
+    if !start { state.status = .Streaming }
     let snapshot = state.reader.snapshot()
-    let count = state.messages.len()
-    if count > 0 && json_text(state.messages[count-1], "id") == json_text(snapshot, "id") &&
-        json_text(state.messages[count-1], "role") == "assistant" {
-        state.messages[count-1] = move snapshot
-    } else {
-        state.messages.push(move snapshot)
+    let id = json_text(snapshot, "id")
+    let index = state.messages.len()
+    while index > 0 {
+        index -= 1
+        if json_text(state.messages[index], "id") == id {
+            state.messages[index] = move snapshot
+            return true
+        }
     }
+    state.messages.push(move snapshot)
     true
 }
 
 pub fn ChatState.stop(mut state: ChatState) {
+    state.resumable = false
+    state.replay_start = false
     if state.status != .Error { state.status = .Ready }
 }
 

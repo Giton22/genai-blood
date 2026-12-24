@@ -1,0 +1,74 @@
+namespace genai
+
+priv fn pending_response(message: std.json.Value) -> bool {
+    if json_text(message, "role") != "assistant" { return false }
+    let .Some(parts) = message.get_view("parts") else { return false }
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { continue }
+        if !is_tool_ui_part(part) { continue }
+        let status = json_text(part, "state")
+        if status == "input-streaming" || status == "approval-responded" ||
+           (status == "input-available" && json_flag(part, "providerExecuted")) { return true }
+    }
+    false
+}
+
+/// Preserve live part IDs only after an interrupted connection. User stops
+/// and normal EOF discard that state.
+pub fn ChatState.disconnect(mut state: ChatState, error: Error = .TransportFailed(.None)) fails { Error } {
+    if state.status != .Submitted && state.status != .Streaming { fail .InvalidInput("no active request") }
+    state.resumable = true
+    state.status = .Error
+    state.error = .Some(error.clone())
+}
+
+/// Call only once the server has confirmed there is a stream to consume.
+/// A replay clears prior state on the first start, including a start with no ID.
+pub fn ChatState.begin_resume(mut state: ChatState, response_id: str, replay: bool = true) fails { Error } {
+    chat_check_idle(state)?
+    if !state.resumable {
+        let reader = UIReader.new()
+        reader.id = response_id.clone()
+        if !state.messages.is_empty() {
+            let last = state.messages[state.messages.len() - 1]
+            if pending_response(last) { reader = UIReader.resume(last)? }
+        }
+        state.reader = move reader
+    }
+    state.resumable = false
+    state.replay_start = replay
+    state.error = .None
+    state.status = .Submitted
+}
+
+pub fn ChatState.no_resume(mut state: ChatState) fails { Error } {
+    chat_check_idle(state)?
+    state.resumable = false
+    state.replay_start = false
+    state.error = .None
+    state.status = .Ready
+}
+
+/// Resume with the existing buffered transport. For a live host-managed
+/// response use begin_resume, push, then stop or disconnect.
+pub fn ChatState.reconnect(mut state: ChatState, client: HttpChatTransport, request: ChatRequest, response_id: str)
+    -> bool needs { Transport } fails { Error }
+{
+    chat_check_idle(state)?
+    if state.id != request.id { fail .InvalidInput("chatId") }
+    let result = client.reconnect(request) catch {
+        error => {
+            state.status = .Error
+            state.error = .Some(error.clone())
+            fail error
+        },
+    }
+    let .Some(chunks) = result else {
+        state.no_resume()?
+        return false
+    }
+    state.begin_resume(response_id, client.protocol == .Data && client.resume_stream_is_replay)?
+    for chunk in chunks { let _ = state.push(chunk)? }
+    state.stop()
+    true
+}
