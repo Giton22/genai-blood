@@ -403,6 +403,7 @@ await (await import('./output-results.mjs')).testOutputResults(compareAsync);
 await (await import('./output-stream.mjs')).testOutputStream(compareAsync);
 await (await import('./objects.mjs')).testObjects(compareAsync);
 await (await import('./object-stream.mjs')).testObjectStreams(compareAsync);
+await (await import('./model-prompt.mjs')).testModelPrompts(compareAsync);
 await (await import('./realtime.mjs')).testRealtime(compare,compareAsync);
 await (await import('./errors.mjs')).testErrors(compareAsync);
 await (await import('./caller.mjs')).testCaller(compareAsync);

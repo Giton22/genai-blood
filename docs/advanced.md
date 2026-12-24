@@ -18,6 +18,19 @@ The original `generate_text` and `Options {}` retain their 1024-token limit and 
 
 The first retry waits two seconds and the next waits four unless a usable retry header overrides the delay. `Retry-After-Ms` takes precedence over `Retry-After`. The latter accepts seconds or an HTTP date. Inspect `SDKError.fields()` for the serialized error or `SDKError.json()` for detailed attempt messages. The error can include prompts, tool data, response headers, URLs and response bodies. Review or redact it before logging.
 
+## Model message prompts
+
+Use `generate_text_prompt` or `stream_text_prompt` with an SDK prompt object. The same input works with `agent.generate_prompt(input)?` and `agent.stream_prompt(input)?`. Set `agent.options.options` to `Options.sdk()` for SDK token limits and retry defaults.
+
+```blood
+let input = std.json.Value.parse(r#"{"instructions":"Answer in French.","messages":[{"role":"user","content":"Where is Lyon?"}]}"#)?
+let reply = genai.generate_text_prompt(model,input)?
+```
+
+To reuse the conversation with another native API, pass `genai.prepare_prompt(model,input)?`'s `messages` and `options` together. Preparation preserves separate instruction blocks and handles provider-specific message grouping. Pass `move options` as the third argument to carry your settings into that result. Prepare again if you change providers.
+
+Use an application-owned outer object. Copy only `messages` from untrusted client input. The host can explicitly allow leading system messages with `allow_system_in_messages`. The conversion handles text parts, inline images and completed local tool exchanges. Remote attachments, provider-executed tools and non-leading system turns remain unsupported on this path.
+
 ## Streaming with SDK retry defaults
 
 Pass `Options.sdk()` to `stream_text` or `stream_text_low_memory` to share one retry limit across HTTP failures and retryable provider errors before output. With the default limit, an HTTP 429 followed by a retryable Gemini error leaves one final attempt. Once the stream starts delivering text or tool input, automatic retries stop. Inspect `Generation.stream_error` before using the result. The observer receives terminal provider errors via `on_stream_error`. Cancellation and local failures can still raise `genai.Error`.
@@ -177,6 +190,20 @@ provide { std.sys.Host, HttpBody, genai.UIObserver("reply-1", false), genai.Stre
 ```
 
 The observer sends deltas, partial JSON data, completed tool inputs and the final reason. The caller handles failures. The live sink owns persistence. For manual replay, `UIStream` keeps chunks in memory and `workflow_headers(run_id)?` includes the workflow run ID. Use the client's `startIndex` as a chunk offset. Authenticate the owner, bound storage and expire logs in your server. The [loopback test](../parity/runner/ui.blood) serves one conversation and demonstrates a reconnect after six events.
+
+### Direct chat with an in-process agent
+
+`DirectChatTransport.model_messages(request)?` validates UI history and converts it to model messages. A static tool that has disappeared from the agent's tool set can remain in completed history. Its prior output is omitted. For explicit validation and conversion rules, set the client's `schema` or `conversion` fields. Missing local tool results prevent a new generation.
+
+Provide `genai.AgentUI` before the stream transport so that its observer receives the provider frames. The agent runs with your existing `Tools`, `Middleware`, task pool and `UISink` layers.
+
+```blood
+let direct = genai.DirectChatTransport { agent }
+let request = genai.ChatRequest { id: "session", messages: ui_history }
+let run = direct.send_checked(request,"new-reply")?
+```
+
+`send_checked` preserves SDK prompt and validation errors. The existing `send` maps those failures to `genai.Error`. Both reuse the last message ID when continuing an assistant message. A new reply uses the supplied ID. Reconnection returns `.None` because the stream is local.
 
 ## Structured output
 

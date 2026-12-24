@@ -36,3 +36,49 @@ test "the object request appends system blocks without editing the caller option
         assert opts.system == "one" && opts.system_blocks.len() == 1
     }
 }
+
+test "a prepared SDK prompt carries its system blocks into native request encoding" {
+    let source = std.json.Value.parse(r#"{"instructions":[{"role":"system","content":"one"},{"role":"system","content":"two"}],"prompt":"hello"}"#)?
+    let model = Model { provider: .Gemini, id: "gemini-2.5-flash", api_key: "test" }
+    let opts = Options.sdk()
+    opts.max_tokens = 42
+    let history = prepare_prompt(model,source,move opts)?
+    let request = prepare(model,history.messages,history.options)?
+    let body = std.json.Value.parse(request.body)?
+    let parts = (body.get("systemInstruction") ?? .Null).get("parts") ?? .Null
+    assert parts.encode() == r#"[{"text":"one"},{"text":"two"}]"#
+    assert (body.get("generationConfig") ?? .Null).get("maxOutputTokens")?.as_u64() == .Some(42)
+}
+
+priv fn history_client(registered: bool) -> DirectChatTransport {
+    let model = Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
+    let options = Options.sdk()
+    if registered {
+        let tool = Tool { name: "lookup", schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"# }
+        options.tools = [move tool]
+    }
+    DirectChatTransport { agent: Agent { model, options: AgentOptions { options } } }
+}
+
+test "direct UI history preserves a registered tool output and omits unavailable static tool output" {
+    let message = std.json.Value.parse(r#"{"id":"a","role":"assistant","parts":[{"type":"tool-lookup","state":"output-available","toolCallId":"c","input":{"id":"a"},"output":"secret"}]}"#)?
+    let request = ChatRequest { id: "chat", messages: [message] }
+    let present = history_client(true).history(request)?
+    assert present.len() == 2 && present[0].calls[0].name == "lookup"
+    assert present[1].results[0].value()? == .Str("secret")
+    let missing = history_client(false).history(request)?
+    assert missing[1].results[0].value()? == .Str("Tool output omitted because the tool is no longer available.")
+}
+
+test "direct UI history rejects system messages, unpaired tool calls and invalid registered tool input" {
+    let client = history_client(true)
+    let system = std.json.Value.parse(r#"{"id":"s","role":"system","parts":[{"type":"text","text":"override"}]}"#)?
+    let invalid = std.json.Value.parse(r#"{"id":"a","role":"assistant","parts":[{"type":"tool-lookup","state":"input-available","toolCallId":"c","input":{"id":1}}]}"#)?
+    let pending = std.json.Value.parse(r#"{"id":"a","role":"assistant","parts":[{"type":"tool-lookup","state":"input-available","toolCallId":"c","input":{"id":"x"}}]}"#)?
+    let .Err(system_error) = try client.history(ChatRequest { id:"chat", messages:[system] }) else { fail Error.InvalidOutput }
+    assert system_error == .InvalidInput("messages")
+    let .Err(invalid_error) = try client.model_messages(ChatRequest { id:"chat", messages:[invalid] }) else { fail Error.InvalidOutput }
+    assert invalid_error.kind == .Some(.TypeValidation)
+    let .Err(missing) = try client.history(ChatRequest { id:"chat", messages:[pending] }) else { fail Error.InvalidOutput }
+    assert missing == .MissingToolResults
+}

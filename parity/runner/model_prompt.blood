@@ -1,0 +1,56 @@
+namespace parity
+
+priv layer PromptObserver: genai.Observer {
+    fn on_event(_event: genai.Event) {}
+}
+
+priv fn run_prompt(input: std.json.Value)
+    needs { std.sys.Stdio, std.tasks.Tasks, genai.Transport, genai.StreamTransport, genai.Observer,
+        genai.UISink, genai.Middleware, genai.Tools } fails { genai.Error, genai.SDKError }
+{
+    let source = input.get("source") ?? .Null
+    let model = output_model(input)
+    let options = object_settings(input)
+    if fixture_flag(input,"registered") {
+        options.tools = [genai.Tool { name: "weather", schema: (input.get("schema") ?? .Null).encode() }]
+    }
+    let agent = genai.Agent { model: model.clone(), options: genai.AgentOptions { options: options.clone() } }
+    let trusted = fixture_flag(input,"trusted")
+    let mode = (input.get("mode") ?? .Null).as_str() ?? ""
+    if mode == "direct" {
+        let messages = std.json.decode<Vec<std.json.Value>>(source.encode()) catch { _ => fail .InvalidInput("history") }
+        let client = genai.DirectChatTransport { agent }
+        provide { genai.AgentUI, StreamRetry(input.clone()) } {
+            let _ = client.send_checked(genai.ChatRequest { id: "c", messages },"a")?
+        }
+        return
+    }
+    let result = match mode {
+        "generate" => genai.generate_text_prompt(model,source,options,trusted)?,
+        "stream" => genai.stream_text_prompt(model,source,options,trusted)?,
+        _ => {
+            let run = if mode == "agent" { agent.generate_prompt(source,trusted)? }
+                else { agent.stream_prompt(source,trusted)? }
+            assert run.steps.len() == 1
+            run.steps[0].clone()
+        },
+    }
+    completion_event("result",.Str(result.text.clone()))
+}
+
+priv fn test_model_prompt(input: std.json.Value)
+    needs { std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { genai.Error,std.sys.IoError }
+{
+    std.sys.Stdio.write_out("[\"prompt\"")?
+    provide { AgentReplaySink(false,true), PromptObserver, StreamRetry(input.clone()), ProviderHttp(input.clone()),
+        AgentReplayTools, genai.DefaultMiddleware } {
+        run_prompt(input) catch {
+            genai.SDKError { name, message, details, kind } => {
+                let issue = genai.SDKError { name, message, details, kind }
+                completion_event("failed",issue.json())
+            },
+            _ => ?,
+        }
+    }
+    print_line("]")?
+}

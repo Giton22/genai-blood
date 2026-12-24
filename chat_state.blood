@@ -174,23 +174,74 @@ pub fn Agent.stream(agent: Agent, history: Vec<Message>) -> AgentRun
 }
 
 /// Drive the UI stream from an in-process agent through the caller's UISink.
-pub struct DirectChatTransport { pub agent: Agent }
+pub struct DirectChatTransport {
+    pub agent: Agent,
+    pub conversion: UIConversion = UIConversion {},
+    pub schema: UIMessageSchema = UIMessageSchema {},
+}
 
-pub fn DirectChatTransport.history(_client: DirectChatTransport, request: ChatRequest) -> Vec<Message> fails { Error } {
-    if !validate_ui_messages(.List(request.messages.items.clone())) { fail .InvalidInput("messages") }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field("messages", request.messages)
-    w.end_object()
-    ui_messages(w.finish())?
+/// Validate and convert UI messages before preparing the provider request.
+/// Terminal calls can outlive a tool registration. Incomplete calls still
+/// require a registered tool and a result before another user turn.
+pub fn DirectChatTransport.model_messages(client: DirectChatTransport, request: ChatRequest)
+    -> Vec<std.json.Value> fails { SDKError }
+{
+    let schema = client.schema.clone()
+    if schema.tools.is_none() {
+        let definitions: Vec<UIToolSchema> = []
+        for tool in client.agent.options.options.tools {
+            let input = parse_json(tool.schema)?
+            let output: Option<Shape> = .None
+            if tool.output_schema is .Some(value) { output = .Some(Shape { definition: value.clone() }) }
+            definitions.push(UIToolSchema { name: tool.name.clone(), input: Shape { definition: input }, output })
+        }
+        schema.tools = .Some(move definitions)
+    }
+    let validated = schema.parse(.List(request.messages.items.clone()))?
+    convert_to_model_messages(validated,client.conversion)?
+}
+
+priv fn direct_history(client: DirectChatTransport, request: ChatRequest) -> Vec<Message> fails { Error, SDKError } {
+    let messages = client.model_messages(request)?
+    let input = with_field(.Null,"prompt",.List(messages.items))
+    let prepared = prepare_prompt(client.agent.model,input)?
+    move prepared.messages
+}
+
+priv fn history_error(kind: Option<SDKErrorKind>) -> Error {
+    if kind == .Some(.MissingToolResults) { return .MissingToolResults }
+    .InvalidInput("messages")
+}
+
+pub fn DirectChatTransport.history(client: DirectChatTransport, request: ChatRequest) -> Vec<Message> fails { Error } {
+    direct_history(client,request) catch {
+        SDKError { kind, .. } => fail history_error(kind),
+        _ => ?,
+    }
 }
 
 pub fn DirectChatTransport.send(client: DirectChatTransport, request: ChatRequest, response_id: str) -> AgentRun
     needs { StreamTransport, Tools, Middleware, UISink, std.tasks.Tasks } fails { Error }
 {
-    let messages = client.history(request)?
+    client.send_checked(request,response_id) catch {
+        SDKError { kind, .. } => fail history_error(kind),
+        _ => ?,
+    }
+}
+
+/// Preserve validation errors before starting the UI stream. If the last
+/// message belongs to the assistant, its ID identifies the continuation.
+pub fn DirectChatTransport.send_checked(client: DirectChatTransport, request: ChatRequest, response_id: str) -> AgentRun
+    needs { StreamTransport, Tools, Middleware, UISink, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let messages = direct_history(client,request)?
+    let id = response_id.clone()
+    if !request.messages.is_empty() {
+        let last = request.messages[request.messages.len()-1]
+        if json_text(last,"role") == "assistant" { id = json_text(last,"id") }
+    }
     provide { AgentUI } {
-        stream_agent_ui(response_id, client.agent.model, messages, client.agent.options)?
+        stream_agent_ui(id, client.agent.model, messages, client.agent.options)?
     }
 }
 
