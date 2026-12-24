@@ -1,0 +1,114 @@
+namespace genai
+
+/// Pass the unmodified request bytes and x-ai-gateway-signature header.
+/// Also enforce a read limit in the HTTP host before buffering the body.
+pub struct GatewayWebhook {
+    pub signature: str,
+    pub body: Vec<u8>,
+    pub content_length: Option<str> = .None,
+    pub body_used: bool = false,
+    pub max_age_seconds: u64 = 300,
+    pub max_body_bytes: u64 = 65536,
+}
+
+@derive(Eq, Show)
+pub struct GatewayWebhookError {
+    pub status: u64 = 401,
+    pub message: str,
+}
+
+priv fn invalid_header() -> GatewayWebhookError {
+    GatewayWebhookError { message: "Invalid x-ai-gateway-signature header format." }
+}
+
+priv fn decimal_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() { if c < '0' || c > '9' { return false } }
+    true
+}
+
+priv struct Signature {
+    timestamp: str = "",
+    seconds: u64 = 0,
+    digests: Vec<Vec<u8>> = [],
+}
+
+priv fn parse_signature(header: str) -> Signature fails { GatewayWebhookError } {
+    if header.trim().is_empty() {
+        fail GatewayWebhookError { message: "Missing x-ai-gateway-signature header." }
+    }
+    let sig = Signature {}
+    for pair in header.split(",") {
+        let fields = pair.trim().split("=")
+        if fields.len() < 2 || fields[0].is_empty() { fail invalid_header() }
+        let key = fields[0].trim()
+        let value = fields[1].trim()
+        if key == "t" {
+            if fields.len() != 2 || !sig.timestamp.is_empty() || !decimal_digits(value) { fail invalid_header() }
+            sig.seconds = std.num.parse_u64(value) ?? 9007199254740992
+            if sig.seconds > 9007199254740991 { fail invalid_header() }
+            sig.timestamp = value.clone()
+        } else if key == "v1" && fields.len() == 2 && value.len() == 64 {
+            if (try std.enc.hex_decode_vec(value)) is .Ok(bytes) { sig.digests.push(bytes.clone()) }
+        }
+    }
+    if sig.timestamp.is_empty() || sig.digests.is_empty() { fail invalid_header() }
+    sig
+}
+
+priv fn safe_payload(value: std.json.Value) -> bool {
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "__proto__" { return false }
+            if keys[i] == "constructor" && values[i].get_view("prototype").is_some() { return false }
+            if !safe_payload(values[i]) { return false }
+        }
+    }
+    if value is .List(items) {
+        for i in 0..items.len() { if !safe_payload(items[i]) { return false } }
+    }
+    true
+}
+
+pub fn verify_gateway_webhook(request: GatewayWebhook, secret: str) -> std.json.Value
+    needs { std.sys.Clock } fails { GatewayWebhookError }
+{
+    if request.max_body_bytes == 0 {
+        fail GatewayWebhookError { status: 400, message: "maxBodyBytes must be a positive finite number." }
+    }
+    if secret.is_empty() {
+        fail GatewayWebhookError { message: "Webhook signing secret must be a non-empty string." }
+    }
+    let sig = parse_signature(request.signature)?
+    let large = GatewayWebhookError { status: 413, message: "Webhook request body exceeds maximum size of ${request.max_body_bytes} bytes." }
+    if request.content_length is .Some(header) {
+        let length = header.trim()
+        if decimal_digits(length) && (std.num.parse_u64(length) ?? std.u64.MAX) > request.max_body_bytes {
+            fail large
+        }
+    }
+    if request.body_used { fail GatewayWebhookError { status: 400, message: "Webhook request body has already been read." } }
+    if request.body.len() > request.max_body_bytes { fail large }
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(secret).view_of())
+    mac.update(std.bytes.of_str("${sig.timestamp}.").view_of())
+    mac.update(request.body.view_of())
+    let expected = mac.finish()
+    let verified = false
+    for digest in sig.digests {
+        if std.crypto.ct_eq(expected, digest.view_of()) { verified = true }
+    }
+    if !verified { fail GatewayWebhookError { message: "Invalid webhook signature." } }
+    let delta = std.sys.Clock.wall().ns.to_f64() / 1000000000.0 - sig.seconds.to_f64()
+    let age = request.max_age_seconds.to_f64()
+    if delta > age || delta < -age {
+        fail GatewayWebhookError { message: "Webhook signature timestamp is outside the allowed tolerance." }
+    }
+    let text = std.text.from_utf8(request.body) catch {
+        std.Malformed { .. } => fail GatewayWebhookError { status: 400, message: "Webhook request body is not valid UTF-8." },
+    }
+    let start: u64 = if request.body.len() >= 3 && request.body[0] == 239 && request.body[1] == 187 && request.body[2] == 191 { 3 } else { 0 }
+    let malformed = GatewayWebhookError { status: 400, message: "Webhook request body is not valid JSON." }
+    let payload = std.json.Value.parse(text[start..text.len()]) catch { std.json.Bad { .. } => fail malformed }
+    if !safe_payload(payload) { fail malformed }
+    payload
+}

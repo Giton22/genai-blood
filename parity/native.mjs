@@ -329,3 +329,4 @@ await compareAsync('smooth',smoothInputs.flatMap(parts=>[['word',parts],['line',
     .pipeThrough(ai.smoothStream({chunking,delayInMs:null})({tools:{}}))));
 
 await (await import('./tool-catalog.mjs')).testCatalog(compare, compareAsync);
+await (await import('./webhook.mjs')).testWebhook(compareAsync);
