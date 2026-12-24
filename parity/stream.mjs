@@ -39,6 +39,14 @@ export async function testStream(cwd, runner) {
       closed.push(new Promise(resolve => res.on('close', resolve)));
       if ((mode === 'retry' || mode === 'buffered') && attempts.length === 1) {
         res.writeHead(429).end('busy');
+      } else if (mode === 'responses-grace') {
+        const sse = value => 'data: '+JSON.stringify(value)+'\n\n';
+        res.writeHead(200,headers);
+        res.write(sse({type:'response.in_progress',response:{id:'r',model:'returned',created_at:123}}));
+        release = () => {
+          firstBeforeEnd = true;
+          res.end(sse({type:'error',sequence_number:1,code:'invalid_request_error',message:'failure',param:null}));
+        };
       } else if (mode === 'unauthorized') {
         res.writeHead(401).end('private');
       } else if (mode === 'buffered') {
@@ -70,7 +78,10 @@ export async function testStream(cwd, runner) {
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', data => {
       stdout += data;
-      if (stdout === deltas[0] && release) { release(); release = null; }
+      if (stdout === (mode === 'responses-grace' ? 'accepted' : deltas[0]) && release) {
+        release();
+        release = null;
+      }
     });
     child.stderr.setEncoding('utf8').on('data', data => { stderr += data; });
     try {
@@ -81,6 +92,11 @@ export async function testStream(cwd, runner) {
       assert.equal(attempts.length, count, mode);
       for (const a of attempts) {
         assert.equal(a.auth,'Bearer synthetic');
+        if (mode === 'responses-grace') {
+          assert.equal(a.path,'/v1/responses');
+          assert.equal(a.body.stream,true);
+          continue;
+        }
         assert.equal(a.path,'/v1/chat/completions');
         const body = {...sdkRequest};
         if (mode === 'buffered') delete body.stream;
@@ -104,6 +120,7 @@ export async function testStream(cwd, runner) {
   await scenario('success', text + '\n' + text, 1);
   await scenario('retry', text + '\n' + text, 2);
   await scenario('buffered', 'ok', 2);
+  await scenario('responses-grace', 'acceptedAI_StreamProviderError\n', 1);
   await scenario('unauthorized', '', 1, /401/);
   await scenario('pre-cancel', '', 0, /Cancelled/);
   await scenario('cancel', '🌍', 1, /Cancelled/);

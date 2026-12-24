@@ -103,6 +103,8 @@ pub struct Stream {
     priv replayable: bool = false,
     priv raw_chunks: bool = false,
     priv check_early_error: bool = false,
+    priv response_wait: Option<u64> = .None,
+    priv response_released: bool = false,
     priv raw_prefix: Vec<std.json.Value> = [],
     priv deferred: Vec<DeferredPart> = [],
     priv rejected: Option<Response> = .None,
@@ -399,8 +401,31 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
     }
 }
 
+// After response.in_progress the Responses adapter waits at most 50 ms
+// for each subsequent complete SSE event before exposing the stream.
+priv fn response_wait_ns(stream: Stream, now_ns: u64) -> Option<u64> {
+    let .Some(stamp) = stream.response_wait else { return .None }
+    if stream.emitted || stream.done { return .None }
+    let elapsed = std.num.max(stamp,now_ns) - stamp
+    .Some(50000000 - std.num.min(50000000,elapsed))
+}
+
+/// Timed transports can release queued metadata while waiting for bytes.
+/// Use the same monotonic nanosecond clock as feed_at.
+pub fn Stream.advance_time(mut stream: Stream, now_ns: u64) needs { Observer } fails { Error } {
+    if response_wait_ns(stream,now_ns) != .Some(0) { return }
+    if Observer.cancelled() { fail .Cancelled }
+    stream.response_wait = .None
+    stream.response_released = true
+    stream.check_early_error = false
+    if !stream.raw_prefix.is_empty() || stream.result.response_id.is_some() {
+        stream.begin_step()?
+    }
+}
+
 /// Supply the receipt time in the same monotonic timebase as the transport.
 pub fn Stream.feed_at(mut stream: Stream, chunk: [u8], received_ns: u64) needs { Observer } fails { Error } {
+    stream.advance_time(received_ns)?
     stream.timing.received = received_ns
     stream.feed(chunk)?
 }
@@ -478,6 +503,9 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             return
         },
         _ => ?,
+    }
+    if stream.response_released && !stream.started_step && stream.result.response_id.is_some() {
+        stream.begin_step()?
     }
     if stream.agent_start.is_some() {
         let count = output_count(stream,delta,deferred_before)

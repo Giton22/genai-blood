@@ -1,6 +1,23 @@
 namespace parity
 
+priv layer ResponsesLoopback(move base: str): genai.StreamTransport needs { genai.Observer, std.sys.Process, std.sys.Clock } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        assert base.starts_with("http://127.0.0.1:")
+        let local = request.clone()
+        local.url = "$base/responses"
+        provide { genai.StreamCurl } { genai.StreamTransport.send(local,mut stream)? }
+    }
+}
+
 priv layer Watch: genai.Observer needs { std.sys.Stdio, std.sys.Env } {
+    fn model_parts() -> bool { (std.sys.Env.arg(1) ?? "") == "responses-grace" }
+
+    fn on_model_part(part: std.json.Value) fails { genai.Error } {
+        if ((part.get("rawValue") ?? .Null).get("type") ?? .Null) == .Str("response.in_progress") {
+            std.sys.Stdio.write_out("accepted") catch { std.sys.IoError { .. } => fail .ConsumerFailed }
+        }
+    }
+
     fn on_event(event: genai.Event) fails { genai.Error } {
         let mode = std.sys.Env.arg(1) ?? ""
         if mode.starts_with("sdk-stream-") { return }
@@ -26,6 +43,18 @@ priv fn run_stream() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.
         let options = genai.Options {
             timeouts: genai.Timeouts { first_chunk_ms: 1000, idle_ms: 700, total_ms: 5000 },
             max_retries: 1, report_stream_errors: args[1].starts_with("recover"),
+        }
+        if args[1] == "responses-grace" {
+            model.provider = .Responses
+            let sdk = genai.Options.sdk()
+            sdk.include.raw_chunks = true
+            sdk.timeouts = options.timeouts
+            sdk.max_retries = 0
+            provide { ResponsesLoopback(args[0].clone()) } {
+                let result = genai.stream_text(model,messages,sdk)?
+                if result.stream_error is .Some(issue) { return print_line(issue.name)? }
+                fail .InvalidResponse
+            }
         }
         if args[1].starts_with("sdk-stream-") {
             let result = genai.stream_text(model, messages, genai.Options.sdk())?

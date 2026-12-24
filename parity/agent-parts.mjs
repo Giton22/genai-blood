@@ -1,3 +1,4 @@
+import {withFrameClock} from './response-grace.mjs';
 import assert from 'node:assert/strict';
 import {ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
 import {z} from 'zod';
@@ -23,8 +24,9 @@ async function capture(input){
     static now(){return wallMs}
   };
   try {
-    if(input.retry)return await withRetryClock(wallMs,delays=>run(input,delays));
-    return await run(input,[]);
+    const invoke=delays=>input.timed?withFrameClock(source=>run(input,delays,source)):run(input,delays);
+    if(input.retry)return await withRetryClock(wallMs,invoke);
+    return await invoke([]);
   } finally {
     globalThis.Date=OriginalDate;
     if(previous)Object.defineProperty(performance,'now',previous);
@@ -32,7 +34,7 @@ async function capture(input){
   }
 }
 
-async function run(input,delays){
+async function run(input,delays,source){
   const trace=['parts'];
   const wait=completionGate(input.releaseAfter);
   let index=0;
@@ -41,7 +43,7 @@ async function run(input,delays){
     trace.push(['post',{url:String(url),body:JSON.parse(init.body)}]);
     const row=[...input.first.attempts,...input.second.attempts][index++];
     assert.ok(row);
-    return new Response(row.body,row);
+    return new Response(row.frames?source(row.frames,trace):row.body,row);
   });
   const effects=input.effect?resumeSettings(input).tools.work:null;
   const agent=new ToolLoopAgent({model,include:input.include,toolCallConcurrency:wait?2:1,onError(){},
@@ -422,5 +424,39 @@ export async function testRawBoundary(compare){
     const preamble=events([{...start,extra:{unknown:1}}]);
     add([{...row,body:preamble.body+row.body}]);
   }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testResponsesGrace(compare){
+  const cases=[];
+  const provider='responses',id=ids.responses;
+  const response={id:'r',model:'returned',created_at:123};
+  const progress={type:'response.in_progress',response};
+  const created={type:'response.created',response};
+  const fail=providerError(provider);
+  const success=stream(provider,['ok']);
+  const data=(...frames)=>events(frames).body;
+  const add=(frames,retry=false)=>{
+    for(const rawChunks of [false,true])cases.push({provider,id,include:{rawChunks},timed:true,retry,
+      first:{attempts:[{...events([]),frames},success]},second:{attempts:[]}});
+  };
+  for(const initial of [[created],[progress],[created,progress],[progress,created]]){
+    for(const at of [0,49,50,51,105]){
+      const head={at:0,data:data(...initial)};
+      add([head,{at,checkpoint:true,data:data(fail)}]);
+      add([head,{at,data:data(fail)}]);
+      add([head,{at,checkpoint:true,data:data({...fail,code:'server_error'})}],true);
+      add([head,{at,checkpoint:true,data:success.body}]);
+    }
+  }
+  for(const next of [progress,created,{type:'response.unknown'}]){
+    for(const at of [70,86])add([{at:0,data:data(progress)},{at:35,data:data(next)},
+      {at,checkpoint:true,data:data(fail)}]);
+  }
+  const bytes=data(fail);
+  for(const partial of [': heartbeat\n\n',bytes.slice(0,9)])add([
+    {at:0,data:data(progress)},{at:35,data:partial},
+    {at:70,checkpoint:true,data:partial.startsWith(':')?bytes:bytes.slice(9)}]);
+  add([{at:0,data:data(progress)},{at:60,data:data(created)},{at:63,checkpoint:true,data:bytes}]);
   await compare('agent-parts',cases,capture,project);
 }
