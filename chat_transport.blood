@@ -1,0 +1,172 @@
+namespace genai
+
+@derive(Copy, Eq)
+pub enum ChatProtocol { Data, Text }
+
+pub struct HttpChatTransport {
+    pub api: str = "/api/chat",
+    pub protocol: ChatProtocol = .Data,
+    pub headers: std.json.Value = .Null,
+    pub body: std.json.Value = .Null,
+}
+
+pub struct ChatRequest {
+    pub id: str,
+    pub messages: Vec<std.json.Value> = [],
+    pub trigger: str = "submit-message",
+    pub message_id: Option<str> = .None,
+    pub headers: std.json.Value = .Null,
+    pub body: std.json.Value = .Null,
+}
+
+priv fn overlay(target: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    let output = target.clone()
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() { output = with_field(output, keys[i], values[i]) }
+    }
+    output
+}
+
+priv fn normalized_headers(mut headers: Map<str,str>, fields: std.json.Value) fails { Error } {
+    if fields.is_null() { return }
+    let .Object { keys, values } = fields else { fail .InvalidInput("headers") }
+    for i in 0..keys.len() {
+        let name = std.text.ascii_lower_str(keys[i])
+        let .Some(value) = values[i].as_str() else { fail .InvalidInput("header") }
+        if name.is_empty() || !is_visible(name) || name.contains(":") || name.starts_with("@") ||
+            value.contains("\r") || value.contains("\n") { fail .InvalidInput("header") }
+        headers.insert(name, value.trim())
+    }
+}
+
+priv fn chat_headers(base: std.json.Value, changes: std.json.Value, post: bool) -> Vec<str> fails { Error } {
+    let fields: Map<str,str> = Map.new()
+    if post { fields.insert("content-type","application/json") }
+    normalized_headers(mut fields, base)?
+    normalized_headers(mut fields, changes)?
+    let result: Vec<str> = []
+    for key in fields.keys_view() {
+        let value = fields.get(key) ?? ""
+        result.push("$key: $value")
+    }
+    result
+}
+
+pub fn HttpChatTransport.prepare(client: HttpChatTransport, chat: ChatRequest) -> Request fails { Error } {
+    let body = overlay(client.body, chat.body)
+    body = with_field(body, "id", .Str(chat.id.clone()))
+    body = with_field(body, "trigger", .Str(chat.trigger.clone()))
+    body = with_field(body, "messages", .List(chat.messages.items.clone()))
+    if chat.message_id is .Some(id) { body = with_field(body, "messageId", .Str(id.clone())) }
+    else { body = without_fields(body, ["messageId"]) }
+    Request { url: client.api.clone(), headers: chat_headers(client.headers, chat.headers, true)?, body: body.encode() }
+}
+
+pub fn HttpChatTransport.reconnect_request(client: HttpChatTransport, chat: ChatRequest) -> Request fails { Error } {
+    if chat.id == "." || chat.id == ".." { fail .InvalidInput("chatId") }
+    let api = client.api
+    let cut = std.num.min(api.find("?") ?? api.len(), api.find("#") ?? api.len())
+    let url = api[0..cut].clone()
+    if !url.ends_with("/") { url.push("/") }
+    let id = ""
+    std.enc.push_percent(mut id, chat.id, .Component)
+    url.push(id.replace("%21","!").replace("%27","'").replace("%28","(").replace("%29",")").replace("%2A","*"))
+    url.push("/stream")
+    url.push(api[cut..api.len()])
+    Request { url, headers: chat_headers(client.headers, chat.headers, false)?, body: "" }
+}
+
+/// Supply arbitrary wire chunks, including UTF-8 characters split across reads.
+pub struct ChatDecoder {
+    priv protocol: ChatProtocol,
+    priv sse: EventDecoder,
+    priv pending: Vec<u8> = [],
+    priv first: bool = true,
+    priv started: bool = false,
+    priv ended: bool = false,
+}
+
+pub fn ChatDecoder.new(protocol: ChatProtocol) -> ChatDecoder { ChatDecoder { protocol, sse: EventDecoder.new() } }
+
+priv fn chat_chunk(kind: str) -> std.json.Value {
+    let item = with_field(.Null, "type", .Str(kind.clone()))
+    if kind.starts_with("text-") { return with_field(item, "id", .Str("text-1")) }
+    item
+}
+
+pub fn ChatDecoder.push(mut decoder: ChatDecoder, bytes: [u8]) -> Vec<std.json.Value> fails { Error } {
+    if decoder.ended { fail .ProtocolError }
+    if decoder.protocol == .Data {
+        let chunks = decoder.sse.feed(bytes)?
+        for chunk in chunks { if !validate_ui_chunk(chunk) { fail .ProtocolError } }
+        return chunks
+    }
+    let output: Vec<std.json.Value> = []
+    if !decoder.started {
+        for kind in ["start","start-step","text-start"] { output.push(chat_chunk(kind)) }
+        decoder.started = true
+    }
+    let data = std.mem.take(mut decoder.pending)
+    for b in bytes { data.push(b) }
+    let count = std.bytes.utf8_safe_prefix_len(data.view_of(), data.len())
+    decoder.pending = data.slice(count, data.len())
+    if count > 0 {
+        let start: u64 = if decoder.first && count >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { 3 } else { 0 }
+        decoder.first = false
+        if start < count {
+            let text = std.text.from_utf8_lossy(data.view_of()[start..count])
+            output.push(with_field(chat_chunk("text-delta"), "delta", .Str(text)))
+        }
+    }
+    output
+}
+
+pub fn ChatDecoder.finish(mut decoder: ChatDecoder) -> Vec<std.json.Value> fails { Error } {
+    let empty: Vec<u8> = []
+    let output = decoder.push(empty.view_of())?
+    decoder.ended = true
+    if decoder.protocol == .Text {
+        if !decoder.pending.is_empty() {
+            let text = std.text.from_utf8_lossy(decoder.pending.view_of())
+            output.push(with_field(chat_chunk("text-delta"), "delta", .Str(text)))
+        }
+        for kind in ["text-end","finish-step","finish"] { output.push(chat_chunk(kind)) }
+    }
+    output
+}
+
+pub fn HttpChatTransport.decode(client: HttpChatTransport, response: Response) -> Vec<std.json.Value> fails { Error } {
+    check_status(response.status)?
+    let decoder = ChatDecoder.new(client.protocol)
+    let events = decoder.push(std.bytes.of_str(response.body).view_of())?
+    for event in decoder.finish()? { events.push(event.clone()) }
+    events
+}
+
+pub fn HttpChatTransport.send(client: HttpChatTransport, chat: ChatRequest) -> Vec<std.json.Value> needs { Transport } fails { Error } {
+    client.decode(Transport.post(client.prepare(chat)?)?)?
+}
+
+pub fn HttpChatTransport.reconnect(client: HttpChatTransport, chat: ChatRequest) -> Option<Vec<std.json.Value>> needs { Transport } fails { Error } {
+    let response = Transport.get(client.reconnect_request(chat)?)?
+    if response.status == 204 { return .None }
+    .Some(client.decode(response)?)
+}
+
+pub fn HttpChatTransport.completion_request(client: HttpChatTransport, prompt: str) -> Request fails { Error } {
+    let body = overlay(with_field(.Null, "prompt", .Str(prompt.clone())), client.body)
+    Request { url: client.api.clone(), headers: chat_headers(client.headers, .Null, true)?, body: body.encode() }
+}
+
+pub fn HttpChatTransport.complete(client: HttpChatTransport, prompt: str) -> str needs { Transport } fails { Error } {
+    let chunks = client.decode(Transport.post(client.completion_request(prompt)?)?)?
+    let text = ""
+    for chunk in chunks {
+        match json_text(chunk, "type") {
+            "text-delta" => text.push(json_text(chunk, "delta")),
+            "error" => fail .StreamFailed,
+            _ => {},
+        }
+    }
+    text
+}

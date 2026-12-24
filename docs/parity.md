@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 70 verified, 150 partial, 7 delegated and 32 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 70 verified, 158 partial, 3 delegated and 28 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -92,6 +92,7 @@ The 259 entries currently include 70 verified, 150 partial, 7 delegated and 32 u
 - [Native Gateway V4](../gateway.blood) adds 12 fixtures for embedding, ranking, images, binary speech, transcription, text-only decision and extraction, video creation and polling. The buffered video path accepts inline base64 results within the SSE decoder limit. It omits response timestamps and headers and never follows provider URLs. Hosted services were not used.
 - **Native Gateway batches** compare six traces for submission, status, cancellation and NDJSON result rows. Scope is single-model text prompts with optional system text, sampling options and up to 10,000 buffered text or reasoning results. Tools, uploads and user-defined outputs are outside this path.
 - **Native OpenAI batch management** compares two list pages, status and cancellation, including HTTP methods, cursor escaping, integer timestamps, file IDs, unknown statuses and inconsistent counts. The new optional `Transport.get` operation defaults to unsupported on existing transports. OpenAI submission and results still need the worker.
+- **Native chat HTTP** compares 36 cases per SDK entry point for POST bodies, header overrides, escaped reconnect paths, completion text and chunks split at every byte. `ChatDecoder` streams incrementally. `send`, `reconnect` and `complete` use buffered HTTP. The host supplies an absolute endpoint outside a browser. JS credential settings, callbacks and user agents are outside the comparison.
 
 ## Version matrix
 
