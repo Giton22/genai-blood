@@ -14,7 +14,13 @@ priv fn invalid_answer() -> SDKError {
 
 pub fn AnswerSchema.check(schema: AnswerSchema) fails { SDKError } {
     let .Object { keys, values } = schema.fields else { fail invalid_answer() }
-    if keys.len() == 0 { fail invalid_answer() }
+    if keys.len() == 0 {
+        if schema.extraction { fail SDKError.invalid_argument("fields", schema.fields, "must be a nonempty field map") }
+        fail SDKError.invalid_argument("questions", schema.fields, "must be a nonempty question map")
+    }
+    if !schema.extraction {
+        for i in 0..keys.len() { check_question(keys[i], values[i])? }
+    }
     for i in 0..keys.len() {
         let kind = json_text(values[i], "type")
         if schema.supported.contains(kind) { continue }
@@ -59,38 +65,47 @@ priv fn extraction_answer(field: std.json.Value, answer: std.json.Value) -> std.
     answer.clone()
 }
 
-priv fn valid_decision(field: std.json.Value, answer: std.json.Value) -> bool {
-    let criteria = field.get("criteria") ?? .Null
-    match json_text(field, "type") {
-        "boolean" => probability(answer.get("probability") ?? .Null),
-        "choice" => criteria.get_view(json_text(answer,"choice")).is_some(),
-        "score" => {
-            let .Some(score) = (answer.get("score") ?? .Null).as_f64() else { return false }
-            score >= 0.0 && score <= criteria.len().to_f64() - 1.0
-        },
-        _ => false,
-    }
-}
-
 /// Preserve field order for refusal IDs. Empty extracted values normalize to null.
 pub fn AnswerSchema.parse(schema: AnswerSchema, answers: std.json.Value) -> std.json.Value fails { SDKError } {
+    schema.parse_rounded(answers, .Null)?
+}
+
+/// Apply the model's declared decimal precision when validating decision distributions.
+pub fn AnswerSchema.parse_rounded(schema: AnswerSchema, answers: std.json.Value, rounding: std.json.Value) -> std.json.Value fails { SDKError } {
     schema.check()?
     let .Object { keys, values } = schema.fields else { fail invalid_answer() }
-    if !answers.is_object() || answers.len() != keys.len() { fail invalid_answer() }
+    let tolerance = AnswerTolerance {}
+    if !schema.extraction {
+        tolerance.probability = rounding_error(rounding, "probabilityDecimals", answers)?
+        tolerance.score = rounding_error(rounding, "scoreDecimals", answers)?
+    }
+    let mismatch = if schema.extraction { "Extraction must return exactly one answer for every field." }
+        else { "Decision must return exactly one answer for every question." }
+    if !answers.is_object() || answers.len() != keys.len() { fail SDKError.invalid_response_data(answers, .Some(mismatch)) }
+    for i in 0..keys.len() {
+        if answers.get_view(keys[i]).is_none() { fail SDKError.invalid_response_data(answers, .Some(mismatch)) }
+    }
     let result = std.json.object()
     let refused: Vec<str> = []
     for i in 0..keys.len() {
         let id = keys[i]
-        let .Some(answer) = answers.get_view(id) else { fail invalid_answer() }
+        let .Some(answer) = answers.get_view(id) else { fail SDKError.invalid_response_data(answers, .Some(mismatch)) }
         let kind = json_text(answer, "type")
         if kind == "refusal" {
             refused.push(id.clone())
             continue
         }
-        if kind != json_text(values[i], "type") { fail invalid_answer() }
-        if schema.extraction { result.push(id, extraction_answer(values[i], answer)?) }
-        else {
-            if !valid_decision(values[i], answer) { fail invalid_answer() }
+        let category = if schema.extraction { "Field" } else { "Question" }
+        if !answer.is_object() || kind != json_text(values[i], "type") {
+            fail SDKError.invalid_response_data(answers, .Some("$category \"$id\" returned an answer with the wrong type."))
+        }
+        if schema.extraction {
+            let item = extraction_answer(values[i], answer) catch {
+                _ => fail SDKError.invalid_response_data(answers, .Some("Field \"$id\" must return null or a valid $kind value."))
+            }
+            result.push(id, item)
+        } else {
+            decision_answer(id, values[i], answer, tolerance, answers)?
             result.push(id, answer)
         }
     }

@@ -1,0 +1,140 @@
+namespace genai
+
+priv fn check_question(id: str, field: std.json.Value) fails { SDKError } {
+    let criteria = field.get("criteria") ?? .Null
+    let parameter = "questions.$id"
+    match json_text(field, "type") {
+        "choice" => {
+            if !criteria.is_object() || criteria.len() == 0 {
+                fail SDKError.invalid_argument(parameter, field, "choice criteria must be a nonempty option map")
+            }
+        },
+        "score" => {
+            if !criteria.is_array() || criteria.len() == 0 {
+                fail SDKError.invalid_argument(parameter, field, "score criteria must contain at least one ordered level")
+            }
+        },
+        "boolean" => {
+            let defined = !(field.get("instructions") ?? .Null).is_null()
+            let other = !criteria.is_null() && !criteria.is_object()
+            if criteria is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if !values[i].is_null() { defined = true }
+                    if keys[i] != "true" && keys[i] != "false" { other = true }
+                }
+            }
+            if !defined {
+                fail SDKError.invalid_argument(parameter, field, "boolean questions require instructions or at least one non-null criterion")
+            }
+            if other { fail SDKError.invalid_argument(parameter, field, "boolean criteria may only describe true and false") }
+        },
+        _ => {},
+    }
+}
+
+@derive(Copy)
+priv struct AnswerTolerance {
+    probability: f64 = 0.0,
+    score: f64 = 0.0,
+}
+
+priv fn rounding_error(rounding: std.json.Value, key: str, answers: std.json.Value) -> f64 fails { SDKError } {
+    let .Some(value) = rounding.get_view(key) else { return 0.0 }
+    let digits = value.as_f64() ?? -1.0
+    if digits < 0.0 || digits > 15.0 || digits != digits.floor() {
+        fail SDKError.invalid_response_data(answers, .Some("Decision rounding decimals must be integers between 0 and 15."))
+    }
+    let scale: f64 = 1.0
+    for _i in 0..digits.to_u64() { scale *= 10.0 }
+    0.5 / scale
+}
+
+priv fn valid_box(box: std.json.Value) -> bool {
+    if !box.is_object() || box.len() != 4 { return false }
+    for key in ["left","right","top","bottom"] {
+        if !probability(box.get(key) ?? .Null) { return false }
+    }
+    let left = (box.get("left") ?? .Null).as_f64() ?? 0.0
+    let top = (box.get("top") ?? .Null).as_f64() ?? 0.0
+    left < ((box.get("right") ?? .Null).as_f64() ?? 0.0) && top < ((box.get("bottom") ?? .Null).as_f64() ?? 0.0)
+}
+
+priv fn decision_answer(id: str, field: std.json.Value, answer: std.json.Value, tolerance: AnswerTolerance,
+    answers: std.json.Value) fails { SDKError } {
+    let kind = json_text(field, "type")
+    let criteria = field.get("criteria") ?? .Null
+    let label = "Question \"$id\""
+    let selected = (answer.get("choice") ?? .Null).as_str()
+    let score = (answer.get("score") ?? .Null).as_f64() ?? -1.0
+    match kind {
+        "boolean" => {
+            if !probability(answer.get("probability") ?? .Null) {
+                fail SDKError.invalid_response_data(answers, .Some("$label must return P(true) as a finite probability in [0, 1]."))
+            }
+            return
+        },
+        "box" => {
+            if !valid_box(answer.get("box") ?? .Null) {
+                fail SDKError.invalid_response_data(answers, .Some("$label must return box edges in [0, 1] with left < right and top < bottom."))
+            }
+            return
+        },
+        "choice" => {
+            if selected.is_none() || criteria.get_view(selected.clone() ?? "").is_none() {
+                fail SDKError.invalid_response_data(answers, .Some("$label selected an unknown option."))
+            }
+        },
+        "score" => {
+            let limit = criteria.len() - 1
+            if score < 0.0 || score > limit.to_f64() {
+                fail SDKError.invalid_response_data(answers, .Some("$label score must be in [0, $limit]."))
+            }
+        },
+        _ => return,
+    }
+    let .Some(distribution) = answer.get_view("probabilities") else { return }
+    let invalid = "$label must have a complete distribution of finite probabilities in [0, 1]."
+    if !distribution.is_object() || distribution.len() != criteria.len() {
+        fail SDKError.invalid_response_data(answers, .Some(invalid))
+    }
+    let sum: f64 = 0.0
+    let highest: f64 = 0.0
+    let mean: f64 = 0.0
+    let uncertainty: f64 = 0.0
+    if kind == "choice" {
+        let .Object { keys, values } = distribution else { fail SDKError.invalid_response_data(answers, .Some(invalid)) }
+        for i in 0..keys.len() {
+            if criteria.get_view(keys[i]).is_none() || !probability(values[i]) {
+                fail SDKError.invalid_response_data(answers, .Some(invalid))
+            }
+            let p = values[i].as_f64() ?? 0.0
+            sum += p
+            if p > highest { highest = p }
+        }
+    } else {
+        for i in 0..criteria.len() {
+            let value = distribution.get("$i") ?? .Null
+            if !probability(value) { fail SDKError.invalid_response_data(answers, .Some(invalid)) }
+            let p = value.as_f64() ?? 0.0
+            sum += p
+            mean += i.to_f64() * p
+            uncertainty += i.to_f64() * tolerance.probability
+        }
+    }
+    // Preserve the model's values. Rounding widens the tolerance only.
+    let margin = 0.000001 + criteria.len().to_f64() * tolerance.probability
+    if sum - 1.0 > margin || 1.0 - sum > margin {
+        fail SDKError.invalid_response_data(answers, .Some("$label probabilities must sum to 1 within the declared rounding precision."))
+    }
+    if kind == "choice" {
+        let chosen = (distribution.get(selected ?? "") ?? .Null).as_f64() ?? 0.0
+        if highest > chosen + 0.000001 + 2.0 * tolerance.probability {
+            fail SDKError.invalid_response_data(answers, .Some("$label did not select a highest-probability option."))
+        }
+    } else {
+        let delta = 0.000001 + uncertainty + tolerance.score
+        if score - mean > delta || mean - score > delta {
+            fail SDKError.invalid_response_data(answers, .Some("$label score must equal the probability-weighted mean within the declared rounding precision."))
+        }
+    }
+}
