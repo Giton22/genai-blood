@@ -1,0 +1,61 @@
+namespace genai
+
+// Only call after validation. Zod selects the first matching union member
+// and drops unknown properties unless the provider uses a loose object.
+// Never decode an unselected functionCall from a text or file part.
+priv fn projected_wire(nodes: std.json.Value, index: u64, value: std.json.Value) -> std.json.Value {
+    let .Some(node) = nodes.at_view(index) else { return value.clone() }
+    let kind = (node.at(0) ?? .Null).as_str() ?? ""
+    let .Some(arg) = node.at_view(1) else { return value.clone() }
+    if kind == "nullable" && value.is_null() { return .Null }
+    if kind == "optional" || kind == "nullable" || kind == "default" || kind == "stringOnly" {
+        return projected_wire(nodes,arg.as_u64() ?? 0,value)
+    }
+    if kind == "union" {
+        for i in 0..arg.len() {
+            let child = (arg.at(i) ?? .Null).as_u64() ?? 0
+            let out = WireIssues {}
+            if check_wire(nodes,child,value,false,mut out) { return projected_wire(nodes,child,value) }
+        }
+    }
+    if kind == "tag" {
+        let child = (arg.get(json_text(value,"type")) ?? .Null).as_u64() ?? 0
+        return projected_wire(nodes,child,value)
+    }
+    if kind == "both" {
+        let left = projected_wire(nodes,(arg.at(0) ?? .Null).as_u64() ?? 0,value)
+        let right = projected_wire(nodes,(arg.at(1) ?? .Null).as_u64() ?? 0,value)
+        return overlay(left,right)
+    }
+    if kind == "array" && value is .List(items) {
+        let list: Vec<std.json.Value> = []
+        let child = arg.as_u64() ?? 0
+        for i in 0..items.len() { list.push(projected_wire(nodes,child,items[i])) }
+        return .List(list.items)
+    }
+    if kind == "record" && value is .Object { keys, values } {
+        let fields = std.json.object()
+        let child = arg.as_u64() ?? 0
+        for i in 0..keys.len() { fields.push(keys[i],projected_wire(nodes,child,values[i])) }
+        return fields.finish()
+    }
+    if arg is .Object { keys, values } {
+        let fields = std.json.object()
+        for i in 0..keys.len() {
+            let child = values[i].as_u64() ?? 0
+            let .Some(rule) = nodes.at_view(child) else { continue }
+            let tag = (rule.at(0) ?? .Null).as_str() ?? ""
+            if value.get_view(keys[i]) is .Some(field) {
+                if tag == "stringOnly" && !field.is_str() { continue }
+                fields.push(keys[i],projected_wire(nodes,child,field))
+            } else if tag == "default" { fields.push(keys[i],rule.at(2) ?? .Null) }
+        }
+        if kind == "loose" && value is .Object { keys: names, values: extras } {
+            for i in 0..names.len() {
+                if arg.get_view(names[i]).is_none() { fields.push(names[i],extras[i]) }
+            }
+        }
+        return fields.finish()
+    }
+    value.clone()
+}

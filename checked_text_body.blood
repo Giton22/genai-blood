@@ -1,0 +1,46 @@
+namespace genai
+
+// Validate the full successful HTTP response before consuming any content.
+// The provider adapters return raw JSON separately from the validated shape.
+priv fn checked_text_body(provider: Provider, request: Request, mut response: Response)
+    -> std.json.Value fails { Error, SDKError }
+{
+    let source = match provider {
+        .OpenAI => chat_response_schema(),
+        .Responses => responses_response_schema(),
+        .Compatible { .. } => compatible_response_schema(),
+        .Anthropic => anthropic_response_schema(),
+        .Gemini => gemini_response_schema(),
+        .Custom { .. } => fail .InvalidResponse,
+    }
+    let body = parse_json(response.body) catch {
+        issue => fail SDKError.api_call("Invalid JSON response",response_fields(request,response),.Sdk(issue.clone())),
+    }
+    let schema = std.json.Value.parse(source) catch { _ => fail .InvalidResponse }
+    if invalid_wire(schema,body) is .Some(issue) {
+        fail SDKError.api_call("Invalid JSON response",response_fields(request,response),.Sdk(issue.clone()))
+    }
+    if (provider is .OpenAI | .Compatible { .. }) && (body.get("choices") ?? .Null).len() == 0 {
+        fail SDKError.invalid_response_data(body,.Some("Response did not contain any choices."))
+    }
+    if provider is .Responses {
+        let error = body.get("error") ?? .Null
+        if !error.is_null() || (body.get("output") ?? .Null).is_null() {
+            let reason = json_text(body.get("incomplete_details") ?? .Null,"reason")
+            let message = if !error.is_null() { json_text(error,"message") }
+                else if reason.is_empty() { "Responses API returned no output" }
+                else { "Responses API returned no output ($reason)" }
+            // These errors originate in the model adapter after HTTP success.
+            // Their responseBody is an object and neither error can be retried.
+            let fields = request_fields(request)
+            let status = if error.is_null() { "500" } else { "400" }
+            fields = with_field(fields,"statusCode",.Number(std.json.Number { text: status }))
+            fields = with_field(fields,"responseHeaders",if response.headers.is_null() { std.json.object().finish() } else { response.headers.clone() })
+            fields = with_field(fields,"responseBody",body)
+            fields = with_field(fields,"isRetryable",.Bool(false))
+            fail SDKError.api_call(message,fields)
+        }
+    }
+    response.body = projected_wire(schema,schema.len()-1,body).encode()
+    body
+}

@@ -438,6 +438,7 @@ await (await import('./pipe-live.mjs')).testPipe(compareAsync);
 await (await import('./smooth-live.mjs')).testPacing(compareAsync);
 await (await import('./retry.mjs')).testRetries(compareAsync);
 await (await import('./provider-http.mjs')).testProviderHTTP(compareAsync);
+await (await import('./provider-http.mjs')).testProviderResponses(compareAsync);
 await (await import('./retry-stream.mjs')).testStreamRetry(compareAsync);
 await (await import('./retry-stream.mjs')).testStreamReplay(compareAsync);
 await (await import('./replay-agent.mjs')).testReplayAgent(compareAsync);

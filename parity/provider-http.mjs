@@ -75,3 +75,46 @@ export async function testProviderHTTP(compareAsync) {
   }
   await compareAsync('provider-http',cases,generate);
 }
+
+export async function testProviderResponses(compareAsync){
+  const now=Date.parse('2026-03-01T10:00:00Z');
+  const reply=(value,status=200)=>({status,statusText:status===503?'Busy':'OK',
+    headers:{'content-type':'application/json','x-trace':'fixture'},body:JSON.stringify(value)});
+  const transient=reply({error:{message:'unavailable'}},503);
+  const error={message:'provider rejected',code:'rate_limit_exceeded',type:'rate_limit',param:null};
+  const choice={index:0,message:{role:'assistant',content:'visible'},finish_reason:'stop'};
+  const chat=[{choices:[]},{choices:[],id:'raw',unknown:1},{choices:null},{choices:[{}]},
+    {choices:[{message:{content:'missing index'}}]},{choices:[choice,{}]},
+    {choices:[{...choice,index:'0'}]},{choices:[{...choice,message:{content:5,role:'tool'}}]},
+    {choices:[{...choice,message:{tool_calls:[{type:'other',function:{name:'lookup',arguments:{}}}]}}]},
+    {choices:[choice],usage:{total_tokens:false}},{choices:[choice],created:'now'}];
+  for(const [provider,id] of Object.entries(ids)){
+    const cases=[];
+    const success=reply(fixtures.cases.find(row=>(row.provider??'chat')===(provider==='compatible'?'chat':provider)).body);
+    const bodies=[null,[],false,42,'wrong',{}, {error}, {error:{message:'bad'}},
+      {model:'other',choices:[choice]},{candidates:[]},{output:[]},
+      ...({
+        chat,compatible:chat,
+        responses:[{output:null},{output:[],error},{output:null,incomplete_details:{reason:'max_output_tokens'}},
+          {output:[{type:'message',role:'assistant',id:'r',content:[{type:'output_text',text:4}]}]},
+          {output:[{type:'unknown'}]},{output:[{type:'function_call',name:'broken'}]},
+          {output:[],usage:{input_tokens:1}},{output:[],created_at:'now'},{output:[],id:null}],
+        anthropic:[{type:'message',content:[]},{type:'message',content:[{type:'text',text:1}],usage:{}},
+          {type:'message',content:[{type:'tool_use',name:'lookup'}],usage:{input_tokens:1,output_tokens:2}},
+          {type:'message',content:[{type:'unknown'}],usage:{input_tokens:1,output_tokens:2}}],
+        gemini:[{candidates:'bad'},{candidates:[{content:{parts:[{text:false}]}}]},
+          {candidates:[{content:{role:'model',parts:[{text:0}],extra:'unused'}}]},
+          {usageMetadata:{promptTokenCount:'2'}},{candidates:[{finishReason:false}]},
+          {candidates:[{content:{parts:[{functionCall:{name:5,args:[]}}]}}]}],
+      })[provider]];
+    for(const body of bodies){
+      for(const status of [200,201]){
+        const row=reply(body,status);
+        for(const attempts of [[row,success],[transient,row,success]]){
+          cases.push({provider,id,now,maxRetries:2,attempts});
+        }
+      }
+    }
+    await compareAsync('provider-http',cases,generate);
+  }
+}
