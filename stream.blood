@@ -54,6 +54,7 @@ pub struct Stream {
     priv retain_text: bool = true,
     priv saw_text: bool = false,
     priv buffer_transform: bool = false,
+    priv pipeline: TextPipeline = TextPipeline {},
     priv structured: bool = false,
     priv preview: str = "",
     priv pending: Vec<PendingCall> = [],
@@ -93,7 +94,8 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         let stream = new_stream(format)
         stream.retain_text = collect
         stream.report_errors = options.report_stream_errors
-        stream.buffer_transform = !options.transforms.is_empty()
+        stream.pipeline = text_pipeline(options.transforms)
+        stream.buffer_transform = !options.transforms.is_empty() && stream.pipeline.stages.is_empty()
         stream.structured = !options.output_schema.is_empty()
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
         if outcome is .Err(err) {
@@ -125,15 +127,18 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             stream.result.calls.push(pending.call.clone())
         }
         if format == .Gemini { assign_google_ids(mut stream.result, messages) }
+        if stream.saw_text && !stream.pipeline.stages.is_empty() {
+            stream.transformed(text_boundary("text-end"))?
+        }
         let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text || incomplete)?
         result.sdk_warnings = request.sdk_warnings.clone()
-        apply_transforms(mut result, options.transforms)?
+        if stream.buffer_transform { apply_transforms(mut result, options.transforms)? }
         if !incomplete { verify_generation(mut result, options)? }
         if stream.buffer_transform && !result.text.is_empty() {
             Observer.on_text_start()?
             Observer.on_event(.Delta(result.text.clone()))?
             Observer.on_text_end()?
-        } else if stream.saw_text && !stream.buffer_transform { Observer.on_text_end()? }
+        } else if stream.saw_text && !stream.buffer_transform && stream.pipeline.stages.is_empty() { Observer.on_text_end()? }
         Observer.on_event(.Finish(result.clone()))?
         return result
     }
@@ -186,18 +191,42 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     stream.fragments.clear()
     if !delta.is_empty() {
         stream.emitted = true
-        if !stream.saw_text && !stream.buffer_transform { Observer.on_text_start()? }
+        let first = !stream.saw_text
         stream.saw_text = true
-        if stream.retain_text { stream.result.text.push(delta) }
-        if stream.buffer_transform { return }
-        Observer.on_event(.Delta(move delta))?
-        if stream.structured {
-            if partial_json(stream.result.text) is .Some(json) {
-                if json != stream.preview {
-                    stream.preview = json.clone()
-                    Observer.on_event(.Partial(json.clone()))?
-                }
+        if stream.buffer_transform {
+            stream.result.text.push(delta)
+        } else if !stream.pipeline.stages.is_empty() {
+            if first { stream.transformed(text_boundary("text-start"))? }
+            stream.transformed(v4_delta("text-delta", "t0", delta))?
+        } else {
+            if first { Observer.on_text_start()? }
+            stream.publish_delta(move delta)?
+        }
+    }
+}
+
+priv fn Stream.publish_delta(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {
+    if stream.retain_text { stream.result.text.push(delta) }
+    Observer.on_event(.Delta(move delta))?
+    if stream.structured {
+        if partial_json(stream.result.text) is .Some(json) {
+            if json != stream.preview {
+                stream.preview = json.clone()
+                Observer.on_event(.Partial(json.clone()))?
             }
+        }
+    }
+}
+
+priv fn Stream.transformed(mut stream: Stream, move part: std.json.Value) needs { Observer } fails { Error } {
+    let events = pipeline_parts(mut stream.pipeline, move part)
+    for event in events {
+        if Observer.cancelled() { fail .Cancelled }
+        match json_text(event, "type") {
+            "text-start" => Observer.on_text_start()?,
+            "text-delta" => stream.publish_delta(json_text(event, "delta"))?,
+            "text-end" => Observer.on_text_end()?,
+            _ => {},
         }
     }
 }

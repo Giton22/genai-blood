@@ -1,0 +1,152 @@
+namespace genai
+
+/// Extract fenced JSON from V4 results. A custom function receives each
+/// complete text block, including structuredOutputText on buffered calls.
+@derive(Copy)
+pub struct JsonExtraction {
+    pub transform: Option<fn(str) -> str> = .None,
+}
+
+priv fn transformed_json(options: JsonExtraction, text: str) -> str {
+    if options.transform is .Some(transform) { return transform(text).clone() }
+    extract_json(text)
+}
+
+pub fn JsonExtraction.generate(options: JsonExtraction, result: std.json.Value) -> std.json.Value fails { Error } {
+    let .Some(content) = result.get_view("content") else { fail .InvalidInput("content") }
+    let .List(items) = content else { fail .InvalidInput("content") }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if json_text(item, "type") == "text" {
+            parts.push(with_field(item, "text", .Str(transformed_json(options, json_text(item, "text")))))
+        } else { parts.push(item.clone()) }
+    }
+    let output = with_field(without_fields(result, ["structuredOutputText"]), "content", .List(parts.items))
+    if (result.get("structuredOutputText") ?? .Null).as_str() is .Some(text) {
+        output = with_field(output, "structuredOutputText", .Str(transformed_json(options, text)))
+    }
+    output
+}
+
+priv struct FenceBlock {
+    priv start: std.json.Value,
+    priv streaming: bool = false,
+    priv buffer: str = "",
+}
+
+pub struct JsonExtractionStream {
+    priv options: JsonExtraction,
+    priv blocks: Map<str,FenceBlock>,
+}
+
+pub fn JsonExtraction.stream(options: JsonExtraction) -> JsonExtractionStream {
+    JsonExtractionStream { options, blocks: Map.new() }
+}
+
+priv fn v4_delta(kind: str, id: str, delta: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", .Str(kind.clone()))
+    out.push("id", .Str(id.clone()))
+    out.push("delta", .Str(delta.clone()))
+    out.finish()
+}
+
+priv fn scalar_bytes(c: u32) -> u64 {
+    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
+
+priv fn skip_js_space(text: str) -> u64 {
+    let start: u64 = 0
+    for c in text.chars() {
+        if !whitespace(c) { break }
+        start += scalar_bytes(c)
+    }
+    start
+}
+
+priv fn before_js_space(text: str) -> u64 {
+    let end: u64 = 0
+    let i: u64 = 0
+    for c in text.chars() {
+        i += scalar_bytes(c)
+        if !whitespace(c) { end = i }
+    }
+    end
+}
+
+priv fn fence_tail(text: str) -> str {
+    let end = before_js_space(text)
+    if end >= 3 && text[0..end].ends_with("```") { end = before_js_space(text[0..end-3]) }
+    text[0..end].clone()
+}
+
+// Keep at most three candidate backticks plus adjoining whitespace.
+// A single backtick can still become the closing fence on the next push.
+priv fn fence_suffix(text: str) -> u64 {
+    let end = before_js_space(text)
+    let cut = end
+    while cut > 0 && end-cut < 3 && text.byte(cut-1) == 96 { cut -= 1 }
+    if cut == end { return cut }
+    before_js_space(text[0..cut])
+}
+
+// A matching prefix consumes through the final LF in the initial run of
+// whitespace. A fence without a newline must wait for the block to end.
+priv fn fence_prefix(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    if !text.starts_with("`") { return .Some(0) }
+    if !text.starts_with("```") {
+        if json_units(text, text.len()) < 3 { return .None }
+        return .Some(0)
+    }
+    if !text.contains("\n") { return .None }
+    let start: u64 = if text.starts_with("```json") { 7 } else { 3 }
+    let cut: u64 = 0
+    let i = start
+    for c in text[start..text.len()].chars() {
+        if !whitespace(c) { break }
+        i += scalar_bytes(c)
+        if c == '\n' { cut = i }
+    }
+    .Some(cut)
+}
+
+/// Accept a V4 model stream part. Each id has independent fence state.
+/// An unrelated part passes through even while a text start is delayed.
+pub fn JsonExtractionStream.push(mut stream: JsonExtractionStream, part: std.json.Value) -> Vec<std.json.Value> {
+    let kind = json_text(part, "type")
+    let id = json_text(part, "id")
+    if kind == "text-start" {
+        stream.blocks.insert(id, FenceBlock { start: part.clone() })
+        return []
+    }
+    if kind != "text-delta" && kind != "text-end" { return [part.clone()] }
+    let .Some(previous) = stream.blocks.remove(id) else { return [part.clone()] }
+    let block = move previous
+    let events: Vec<std.json.Value> = []
+    if kind == "text-end" {
+        if !block.streaming { events.push(block.start.clone()) }
+        let tail = if block.streaming { fence_tail(block.buffer) } else { transformed_json(stream.options, block.buffer) }
+        if !tail.is_empty() { events.push(v4_delta("text-delta", id, tail)) }
+        events.push(part.clone())
+        return events
+    }
+    block.buffer.push(json_text(part, "delta"))
+    if !block.streaming && stream.options.transform.is_none() {
+        if fence_prefix(block.buffer) is .Some(start) {
+            if start > 0 { block.buffer = block.buffer[start..block.buffer.len()].clone() }
+            block.streaming = true
+            events.push(block.start.clone())
+        }
+    }
+    if block.streaming {
+        let cut = fence_suffix(block.buffer)
+        if cut > 0 {
+            events.push(v4_delta("text-delta", id, block.buffer[0..cut]))
+            block.buffer = block.buffer[cut..block.buffer.len()].clone()
+        }
+    }
+    stream.blocks.insert(id, move block)
+    events
+}

@@ -31,3 +31,35 @@ test "simulation propagates generation failures and permits cancellation during 
         assert simulated.stream.read()?.is_none()
     }
 }
+
+priv layer FencedChunks: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        for piece in ["``", "`json\n{\"ok\":true}", "\n``", "`"] {
+            let json = std.json.encode(piece)
+            stream.feed("data: {\"choices\":[{\"delta\":{\"content\":$json}}]}\n\n")?
+        }
+        // Both the transformed text and the partial object precede the finish.
+        assert stream.result.text == r#"{"ok":true}"#
+        assert stream.preview == stream.result.text
+        stream.feed("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv layer RejectTransformedDelta: Observer {
+    fn on_event(event: Event) fails { Error } {
+        if event is .Delta(_) { fail .ConsumerFailed }
+    }
+}
+
+test "split JSON fences release structured text before the last frame and respect consumer errors" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let options = Options { output_schema: r#"{"type":"object"}"#, transforms: [.ExtractJson] }
+    provide { Silent, FencedChunks } {
+        let answer = stream_text(model, history(), options)?
+        assert answer.output.is_some()
+        assert answer.text == r#"{"ok":true}"#
+    }
+    provide { RejectTransformedDelta, FencedChunks } {
+        assert (try stream_text(model, history(), options)).err() == .Some(Error.ConsumerFailed)
+    }
+}

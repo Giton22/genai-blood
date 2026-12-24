@@ -1,3 +1,4 @@
+import { MockLanguageModelV4 } from 'ai/test';
 import assert from 'node:assert/strict';
 import * as ai from 'ai';
 
@@ -37,4 +38,85 @@ export async function testSimulation(compareAsync) {
     assert.equal(calls,1);
     return {...simulated,stream};
   });
+}
+
+// A passthrough marker after every source part checks exactly when buffered
+// material is released, as well as the final list of transformed parts.
+const start = id=>({type:'text-start',id,providerMetadata:metadata});
+const delta = (id,delta)=>({type:'text-delta',id,delta,providerMetadata:metadata});
+const end = id=>({type:'text-end',id,citations:[{id:'one'}]});
+const block = (id,pieces)=>[start(id),...pieces.map(piece=>delta(id,piece)),end(id)];
+const marked = chunks=>chunks.flatMap((chunk,i)=>[chunk,{type:'raw',rawValue:{marker:i}}]);
+const divide = text=>{
+  const chars = Array.from(text);
+  return [[text],chars,...chars.map((_,i)=>[chars.slice(0,i).join(''),chars.slice(i).join('')])];
+};
+function interleaved(a,b) {
+  const events=[];
+  for(let i=0;i<Math.max(a.length,b.length);i++) {
+    if(a[i]) events.push(a[i]);
+    if(b[i]) events.push(b[i]);
+  }
+  return events;
+}
+function streams(texts) {
+  const values = texts.flatMap(text=>divide(text).map(pieces=>block('t',pieces)));
+  for (const id of ['','__proto__','constructor','toString','t0']) {
+    values.push(block(id,[]),[delta(id,'unmatched'),end(id)],
+      [start(id),delta(id,'partial'),...passthrough],
+      [start(id),start(id),delta(id,'ok'),end(id),end(id)],
+      [...block(id,['a']),...block(id,['b'])],
+      interleaved(block(id,Array.from(texts[0])),block('other',Array.from(texts[1]))));
+  }
+  return values;
+}
+function generated(texts) {
+  const cases = [];
+  for (const text of texts) for (const extra of [{},{structuredOutputText:text},{structuredOutputText:null}]) {
+    const part = {type:'text',text,providerMetadata:metadata,citations:[{id:'one'}]};
+    cases.push({content:[part,...passthrough,{type:'reasoning',text:'r'},part],request,response,finishReason,usage,...extra});
+  }
+  return cases;
+}
+async function expectedTransform({chunks,result},middleware) {
+  if (result) return middleware.wrapGenerate({doGenerate:async()=>result});
+  const transformed = await middleware.wrapStream({
+    doStream:async()=>({stream:ReadableStream.from(marked(chunks)),request,response}),
+  });
+  assert.deepEqual(transformed.request,request);
+  assert.deepEqual(transformed.response,response);
+  return Array.fromAsync(transformed.stream);
+}
+export async function testJsonExtraction(compareAsync) {
+  const texts = ['```json\n{"x":1}\n```','```\r\n🌺\n```','plain','', '  a  ', 'a\n`  ', 'a ``  ', 'b\n```  ',
+    'a \n````  ', '```JSON\n{}\n```','```json{}\n```', '```\n\n  \n  x  ','```','`','``','`🌺',
+    '\ufeff```json\n{}\n```\u00a0','\u2005a\u2028', '```json\t \r\n\t \n[1]\r\n```', '```json\n\n```'];
+  const cases = [];
+  for (const custom of [true,false]) {
+    for (const chunks of streams(texts)) cases.push({custom,chunks});
+    for (const result of generated(texts)) cases.push({custom,result});
+  }
+  await compareAsync('json-middleware',cases,input=>expectedTransform(input,
+    ai.extractJsonMiddleware(input.custom ? {transform:text=>'['+text+']'} : {})));
+}
+
+async function expectedStream({pieces,transforms}) {
+  const handlers = {json:ai.extractJsonMiddleware(),custom:ai.extractJsonMiddleware({transform:t=>'['+t+']'})};
+  const source = new MockLanguageModelV4({
+    doStream:async()=>({stream:ReadableStream.from([
+      {type:'stream-start',warnings:[]}, ...block('t0',pieces), {type:'finish',finishReason,usage},
+    ])}),
+  });
+  const model = ai.wrapLanguageModel({model:source,middleware:transforms.toReversed().map(t=>handlers[t])});
+  const result = ai.streamText({model,prompt:'Hello',onError:({error})=>{throw error;}});
+  return {text:await result.text,reasoning:await result.reasoningText,finish:await result.finishReason};
+}
+export async function testTransformStream(compareAsync) {
+  const cases = [];
+  for (const text of ['```json\n{"ok":true}\n```','  🌺   ','```json{}','```\n\n```','```\n \n  42 \n```']) {
+    for (const pieces of divide(text)) for (const transforms of [['json'],['custom'],['json','custom'],['custom','json']]) {
+      cases.push({pieces,transforms});
+    }
+  }
+  await compareAsync('transform-stream',cases,expectedStream);
 }

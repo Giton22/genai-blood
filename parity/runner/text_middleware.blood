@@ -12,3 +12,64 @@ priv fn test_simulation(input: std.json.Value) -> str fails { genai.Error } {
         w.finish()
     }
 }
+
+priv fn bracket(text: str) -> str { "[$text]" }
+
+priv fn marked_chunks(input: std.json.Value) -> Vec<std.json.Value> fails { genai.Error } {
+    let chunks = input.get("chunks") ?? .Null
+    let events: Vec<std.json.Value> = []
+    for i in 0..chunks.len() {
+        events.push(chunks.at(i) ?? .Null)
+        let marker = r#"{"type":"raw","rawValue":{"marker":"#
+        marker.push("$i}}")
+        events.push(std.json.Value.parse(marker) catch { _ => fail .InvalidInput("marker") })
+    }
+    events
+}
+
+priv fn test_json_transform(input: std.json.Value) -> str fails { genai.Error } {
+    let options = genai.JsonExtraction {}
+    if (input.get("custom") ?? .Null).as_bool() ?? false { options.transform = .Some(bracket) }
+    if input.get_view("result") is .Some(result) { return options.generate(result)?.encode() }
+    let stream = options.stream()
+    let events: Vec<std.json.Value> = []
+    for item in marked_chunks(input)? {
+        for event in move stream.push(item) { events.push(move event) }
+    }
+    std.json.encode(events)
+}
+
+priv layer IgnoreTransformEvents: genai.Observer {
+    fn on_event(_event: genai.Event) {}
+}
+
+priv fn test_transform_stream(input: std.json.Value) -> str fails { genai.Error } {
+    let model = genai.Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hello" }]
+    let options = genai.Options { allow_empty: true }
+    let transforms = input.get("transforms") ?? .Null
+    for i in 0..transforms.len() {
+        match (transforms.at(i) ?? .Null).as_str() ?? "" {
+            "json" => options.transforms.push(.ExtractJson),
+            "custom" => options.transforms.push(.TransformJson(bracket)),
+            _ => fail .InvalidInput("transform"),
+        }
+    }
+    let chunks: Vec<str> = []
+    let pieces = input.get("pieces") ?? .Null
+    for i in 0..pieces.len() {
+        let json = (pieces.at(i) ?? .Null).encode()
+        chunks.push("data: {\"choices\":[{\"delta\":{\"content\":$json}}]}\n\n")
+    }
+    chunks.push("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    provide { IgnoreTransformEvents, genai.MockStream(move chunks) } {
+        let result = genai.stream_text(model, messages, options)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("text", result.text)
+        w.field_opt("reasoning", result.reasoning)
+        w.field_str("finish", result.finish_reason_label())
+        w.end_object()
+        w.finish()
+    }
+}
