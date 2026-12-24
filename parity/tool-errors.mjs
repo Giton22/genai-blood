@@ -60,4 +60,28 @@ export async function testToolErrors(compare,compareAsync) {
     }
   }
   await compareAsync('tool-error',actual,actualChoice);
+
+  const {parseJSON} = await import('@ai-sdk/provider-utils');
+  const syntax = new Set(["{","[","{\"a\":","{\"a\":42,","{\"a\":7","{\"a\"","[1","[]x","-","00","-00","-s","1.","1e","1e+","1..","\"test","\"a\\","\"\\w\"","\"\\uQQQQ\"","\"foo\n\"","[2,]","NaN","undefined","Infinity","[object Object]","true ","falsey","nul"," n ","not valid json abcdefghijklmnopqrstuvwxyz","{\"somethinglong\": what}","[\"a\",   invalid]","{\"a\":   }","[{}[1]]","{\"🌺\":t]","{\"a\":true, }","{ 1","{\"a\": {\"b\":20} ","[1,","[ 1,}","{\"a\": [1 2]}","  a","  n","[01]"]);
+  const valid = ['true','false','null','"line\\n🌺"', '-12.314e+42', '["ok",{"nested":true}]','{"a":1,"b":2}'];
+  for (const text of valid) {
+    for (let i=0;i<text.length;i++) {
+      if (text.charCodeAt(i)>=0xdc00 && text.charCodeAt(i)<=0xdfff) continue;
+      syntax.add(text.slice(0,i));
+    }
+  }
+  for (const prefix of ['', ' \r\n', '[0,', '{"a":', '{"🌺":\r\n\t']) {
+    for (const value of ['not json','falsey','true','"bad\\u123q"','1..','-e','1e-','[1,]',']','}', '0x10','01','{bad}','{"k":true','{"k":42,}', 'false','null']) {
+      syntax.add(prefix+value);
+    }
+  }
+  syntax.add('{"__proto__":{}}');
+  syntax.add('{"ok":[{"constructor":{"prototype":false}}]}');
+  await compareAsync('tool-error',[...syntax],async text=>{
+    try { return await parseJSON({text}); }
+    catch (error) {
+      if (!ai.JSONParseError.isInstance(error)) throw error;
+      return {...error,message:error.message};
+    }
+  });
 }
