@@ -11,6 +11,7 @@ const container={type:'container_file_citation',container_id:'c1',file_id:'file-
 const text=(value,annotations=[])=>({kind:'text',text:value,annotations});
 const web=(fields={})=>({kind:'web',fields});
 const file=(fields={})=>({kind:'file',fields});
+const code=(fields={},options={})=>({kind:'code',fields,...options});
 const call=(id)=>({kind:'call',id});
 const webFields=(fields={})=>({type:'web_search_call',id:'ws_1',status:'completed',
   action:{type:'search',query:'blood',sources:[
@@ -26,6 +27,8 @@ const fileFields=(fields={})=>({type:'file_search_call',id:'fs_1',queries:['q1',
     {attributes:{k:'v'},file_id:'file-1',filename:'one.txt',score:0.9,text:'hello'},
     {attributes:{},file_id:'file-1',filename:'one.txt',score:0.5,text:'again'},
     {attributes:{n:2,b:true},file_id:'file-2',filename:'two.txt',score:0.4,text:'world'}],...fields});
+const codeFields=(fields={})=>({type:'code_interpreter_call',id:'ci_1',code:'print(1)',container_id:'cntr',
+  outputs:[{type:'logs',logs:'1'}],status:'completed',...fields});
 
 function outputItem(block,index) {
   if(block.kind==='text') return {type:'message',role:'assistant',id:'msg_'+index,
@@ -36,6 +39,7 @@ function outputItem(block,index) {
     const fields=block.fields??{};
     return webFields(fields.id===undefined?fields:{...fields});
   }
+  if(block.kind==='code') return codeFields(block.fields??{});
   return fileFields(block.fields??{});
 }
 function response(blocks,extra={}) {
@@ -66,6 +70,15 @@ function frames(blocks,{lateAnnotations=false,complete=true,error=null,omitDone=
     } else if(block.kind==='web') {
       const added={...item,status:'in_progress'};
       output.push({type:'response.output_item.added',output_index:index,item:added});
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else if(block.kind==='code') {
+      const added={...item,code:null,outputs:null,status:'in_progress'};
+      output.push({type:'response.output_item.added',output_index:index,item:added});
+      const deltas=block.deltas??(item.code==null?[]:[item.code]);
+      for(const delta of deltas)output.push({type:'response.code_interpreter_call_code.delta',
+        output_index:index,item_id:item.id,delta});
+      if(block.codeDone!==false&&item.code!=null)output.push({type:'response.code_interpreter_call_code.done',
+        output_index:index,item_id:item.id,code:block.codeDoneValue??item.code});
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
     } else {
       output.push({type:'response.output_item.added',output_index:index,item});
@@ -112,6 +125,17 @@ function searchRows(){
       caption:'',image_width:0,thumbnail_height:null},{type:'text_result',url:null,title:'',snippet:null}]})]);
   add([text('cited',[link,fileCitation]),web({action:{type:'search',sources:[{type:'api',name:'x'}]}}),
     file({results:[]})]);
+  add([text('before'),code(),text('after')]);
+  add([code({code:null,outputs:null})]);
+  add([code({outputs:[]})]);
+  add([code({container_id:'c"2',code:'print("a\\\\b")\n',
+    outputs:[{type:'logs',logs:''},{type:'image',url:'https://example.test/i.png'}]},
+    {deltas:['print("','a\\\\b")\n']})]);
+  add([code({outputs:null},{codeDone:false})]);
+  add([code({code:'streamed()'},{codeDoneValue:'final()'})]);
+  add([code(),call('a')]);
+  add([call('a'),code(),text('after')]);
+  add([code({id:'ci_2',container_id:'other'}),code()]);
   // A stream that fails after a provider item must retry cleanly.
   const failed=[...frames([web()],{complete:false}),{type:'error',sequence_number:1,code:'server_error',message:'failed',param:null}];
   const ok=frames([text('ok')]);
@@ -119,7 +143,8 @@ function searchRows(){
   rows.push({buffered:response([text('ok')]),streams:[events(frames([text('ok')],{complete:false}))]});
   rows.push({buffered:response([text('ok')]),streams:[events(frames([web(),text('ok')],{omitDone:1}))]});
   // Items that start but never finish, alone, before text and beside other items.
-  const open=[[web()],[file()],[web(),text('ok')],[file(),text('ok')],[text('ok'),web()],
+  const open=[[web()],[file()],[code()],[code({},{codeDone:false})],[web(),text('ok')],[file(),text('ok')],[text('ok'),web()],
+    [code(),text('ok')],[text('ok'),code()],[code(),call('a')],[call('a'),code()],
     [web(),file(),call('a')],[call('a'),web()],[call('a'),file(),text('ok')],
     [call('a')],[call('a'),call('b')],[text('ok'),call('a')],[call('a'),web(),call('b')]];
   for(const blocks of open)for(const [omitDone,block] of blocks.entries()){
@@ -129,6 +154,10 @@ function searchRows(){
       events(frames(blocks,{complete:false})));
     rows.push({buffered:response([text('ok')]),streams});
   }
+  const codeAdded={type:'response.output_item.added',output_index:0,
+    item:{type:'code_interpreter_call',id:'ci_1',code:null,container_id:'cntr',outputs:null,status:'in_progress'}};
+  const codeError={type:'error',sequence_number:1,code:'server_error',message:'failed',param:null};
+  rows.push({buffered:response([text('ok')]),streams:[events([codeAdded,codeError]),events([codeAdded])]});
   return rows;
 }
 

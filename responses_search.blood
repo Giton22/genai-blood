@@ -8,6 +8,57 @@ priv fn responses_file_call(item: std.json.Value) -> ToolCall {
     ToolCall { id: json_text(item, "id"), name: "file_search", arguments: "{}", provider_executed: true, input_streamed: false }
 }
 
+priv fn responses_code_input(code: std.json.Value, container: std.json.Value) -> str {
+    let out = std.json.object()
+    out.push("code", code)
+    out.push("containerId", container)
+    out.finish().encode()
+}
+
+priv fn responses_code_stream_input(code: str, container: str) -> str {
+    responses_code_input(.Str(code.clone()), .Str(container.clone()))
+}
+
+priv fn responses_code_outputs(item: std.json.Value) -> std.json.Value {
+    let .Some(outputs) = item.get_view("outputs") else { return .Null }
+    if !outputs.is_array() { return .Null }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..outputs.len() {
+        let entry = outputs.at(i) ?? .Null
+        let kind = json_text(entry, "type")
+        let row = std.json.object()
+        row.push("type", .Str(kind.clone()))
+        if kind == "logs" { row.push("logs", entry.get("logs") ?? .Str("")) }
+        else if kind == "image" { row.push("url", entry.get("url") ?? .Str("")) }
+        rows.push(row.finish())
+    }
+    .List(rows.items)
+}
+
+priv fn responses_code_value(item: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("outputs", responses_code_outputs(item))
+    out.finish()
+}
+
+priv fn responses_code_call(item: std.json.Value) -> ToolCall {
+    let code = item.get("code") ?? .Null
+    let container = item.get("container_id") ?? .Null
+    ToolCall { id: json_text(item, "id"), name: "code_interpreter",
+        arguments: responses_code_input(code, container), provider_executed: true }
+}
+
+priv fn responses_code_result(item: std.json.Value, after_calls: u64) -> ProviderResult {
+    ProviderResult { after_calls, id: json_text(item, "id"), name: "code_interpreter",
+        is_error: false, value: responses_code_value(item) }
+}
+
+priv fn escape_json_delta(text: str) -> str {
+    let encoded = std.json.encode(text)
+    if encoded.len() < 2 { return "" }
+    encoded[1..encoded.len()-1].clone()
+}
+
 priv fn responses_web_result(item: std.json.Value, after_calls: u64) -> ProviderResult {
     let id = json_text(item, "id")
     let completed = false
@@ -279,6 +330,49 @@ priv fn responses_web_wire_row(item: std.json.Value) -> std.json.Value {
 }
 
 // With store disabled the SDK reconstructs the web search item in the next request.
+priv fn responses_code_wire_result(result: ProviderResult, call: ToolCall) -> Option<std.json.Value> {
+    if result.is_error || result.name != "code_interpreter" || call.name != result.name ||
+        !call.provider_executed { return .None }
+    if !result.value.is_object() { return .None }
+    let .Some(outputs) = result.value.get_view("outputs") else { return .None }
+    if !(outputs.is_null() || outputs.is_array()) { return .None }
+    let parsed: std.json.Value = .Null
+    match (try parse_json(call.arguments)) {
+        .Ok(value) => { parsed = value }
+        .Err(_) => { return .None }
+    }
+    if !parsed.is_object() { return .None }
+    let .Some(container) = parsed.get_view("containerId") else { return .None }
+    if container.as_str() is .None { return .None }
+    let code = parsed.get("code") ?? .Null
+    if !(code.is_null() || code.as_str() is .Some(_)) { return .None }
+    if outputs.is_array() {
+        for i in 0..outputs.len() {
+            let entry = outputs.at(i) ?? .Null
+            let kind = json_text(entry, "type")
+            if kind == "logs" {
+                if entry.get_view("logs") is .None { return .None }
+            } else if kind == "image" {
+                if entry.get_view("url") is .None { return .None }
+            } else { return .None }
+        }
+    }
+    let item_id = call.id.clone()
+    let settings = call.provider_metadata.get("openai") ?? .Null
+    if settings.is_object() {
+        let saved = settings.get("itemId") ?? .Null
+        if saved.as_str() is .Some(id) { item_id = id.clone() }
+    }
+    let out = std.json.object()
+    out.push("type", .Str("code_interpreter_call"))
+    out.push("id", .Str(item_id))
+    out.push("status", .Str("completed"))
+    out.push("code", code)
+    out.push("container_id", container.clone())
+    out.push("outputs", outputs.clone())
+    .Some(out.finish())
+}
+
 priv fn responses_web_wire_result(result: ProviderResult) -> Option<std.json.Value> {
     if result.is_error || !result.name.starts_with("web_search") { return .None }
     let value = result.value

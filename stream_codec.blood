@@ -81,10 +81,88 @@ priv fn Stream.response_provider_start(mut stream: Stream, call: ToolCall) {
     emit_provider_part(mut stream, part.finish())
 }
 
-priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor) fails { std.json.Bad, Error } {
+priv struct ResponsesCodeCall {
+    index: u64, id: str, container_id: str, active: bool = true,
+}
+
+priv fn code_state_find(stream: Stream, index: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..stream.code_calls.len() {
+        if stream.code_calls[i].index == index { found = .Some(i) }
+    }
+    found
+}
+
+priv fn Stream.code_added(mut stream: Stream, index: u64, item: std.json.Value) {
+    let id = json_text(item, "id")
+    let container = json_text(item, "container_id")
+    if code_state_find(stream, index) is .Some(pos) {
+        stream.code_calls[pos].id = id.clone()
+        stream.code_calls[pos].container_id = container.clone()
+        stream.code_calls[pos].active = true
+    } else {
+        stream.code_calls.push(ResponsesCodeCall { index, id: id.clone(), container_id: container.clone() })
+    }
+    stream.pending.push(PendingCall { index,
+        call: ToolCall { id: id.clone(), name: "code_interpreter", arguments: "{}", provider_executed: true } })
+    let call = ToolCall { id: id.clone(), name: "code_interpreter", arguments: "{}", provider_executed: true }
+    stream.response_provider_start(call)
+    let part = std.json.object()
+    part.push("type", .Str("tool-input-delta"))
+    part.push("id", .Str(id))
+    part.push("delta", .Str("{\"containerId\":\"${container}\",\"code\":\""))
+    emit_provider_part(mut stream, part.finish())
+}
+
+priv fn Stream.code_delta(mut stream: Stream, index: u64, delta: str) {
+    let .Some(pos) = code_state_find(stream, index) else { return }
+    if !stream.code_calls[pos].active { return }
+    let id = stream.code_calls[pos].id.clone()
+    let part = std.json.object()
+    part.push("type", .Str("tool-input-delta"))
+    part.push("id", .Str(id))
+    part.push("delta", .Str(escape_json_delta(delta)))
+    emit_provider_part(mut stream, part.finish())
+}
+
+priv fn Stream.code_done(mut stream: Stream, index: u64, item: std.json.Value) {
+    let .Some(pos) = code_state_find(stream, index) else { return }
+    if !stream.code_calls[pos].active { return }
+    let id = stream.code_calls[pos].id.clone()
+    let container = stream.code_calls[pos].container_id.clone()
+    let end = std.json.object()
+    end.push("type", .Str("tool-input-delta"))
+    end.push("id", .Str(id.clone()))
+    end.push("delta", .Str("\"}"))
+    emit_provider_part(mut stream, end.finish())
+    let call = ToolCall { id, name: "code_interpreter",
+        arguments: responses_code_stream_input(json_text(item, "code"), container),
+        provider_executed: true }
+    stream.result.calls.push(call)
+    stream.input_closed = true
+}
+
+priv fn Stream.response_provider_done(mut stream: Stream, item: std.json.Cursor, output_index: u64) fails { std.json.Bad, Error } {
     let value = responses_cursor_value(item)?
     let kind = json_text(value, "type")
-    if kind == "web_search_call" {
+    if kind == "code_interpreter_call" {
+        let result = responses_code_result(value, stream.result.calls.len())
+        let call: Option<ToolCall> = .None
+        for existing in stream.result.calls {
+            if existing.id == result.id { call = .Some(existing.clone()) }
+        }
+        let has_call = call is .Some(_)
+        let found_call = if call is .Some(value) { value } else {
+            ToolCall { id: "", name: "", arguments: "{}" }
+        }
+        let part = responses_stream_result_part(result, found_call, has_call)?
+        stream.emitted = true
+        emit_provider_part(mut stream, move part)
+        stream.result.provider_results.push(result)
+        if code_state_find(stream, output_index) is .Some(pos) {
+            stream.code_calls[pos].active = false
+        }
+    } else if kind == "web_search_call" {
         let result = responses_web_result(value, stream.result.calls.len())
         let call: Option<ToolCall> = .None
         for existing in stream.result.calls {
@@ -158,6 +236,10 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.result.calls.push(call)
                 start_step_now(mut stream)?
                 stream.input_closed = true
+            } else if stream.sdk && item_type == "code_interpreter_call" {
+                let value = responses_cursor_value(item)?
+                let index = root.opt_u64("output_index")? ?? 0
+                stream.code_added(index, value)
             }
             if item_type == "message" {
                 if stream.sdk {
@@ -203,7 +285,11 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     stream.result.calls.push(response_function_call(item, fallback)?)
                     stream.input_closed = true
                 } else if item_type == "web_search_call" || item_type == "file_search_call" {
-                    stream.response_provider_done(item)?
+                    let index = root.opt_u64("output_index")? ?? 0
+                    stream.response_provider_done(item, index)?
+                } else if item_type == "code_interpreter_call" {
+                    let index = root.opt_u64("output_index")? ?? 0
+                    stream.response_provider_done(item, index)?
                 }
             }
             ""
@@ -229,6 +315,21 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
         "response.refusal.delta" => {
             stream.result.finish = .ContentFilter
             root.field("delta")?.as_str()?
+        },
+        "response.code_interpreter_call_code.delta" => {
+            if stream.sdk {
+                let index = root.opt_u64("output_index")? ?? 0
+                stream.code_delta(index, root.field("delta")?.as_str()?)
+            }
+            ""
+        },
+        "response.code_interpreter_call_code.done" => {
+            if stream.sdk {
+                let index = root.opt_u64("output_index")? ?? 0
+                let value = responses_cursor_value(root)?
+                stream.code_done(index, value)
+            }
+            ""
         },
         "response.completed" | "response.incomplete" => {
             // The SDK emits identity only from response.created, never from a terminal snapshot.
