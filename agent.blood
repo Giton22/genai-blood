@@ -11,8 +11,29 @@ pub struct AgentOptions {
     pub max_steps: u64 = 20,
     pub stop_when: Vec<StopCondition> = [],
     pub parallel: bool = false,
+    /// When specified, this limit takes precedence over parallel.
+    pub tool_call_concurrency: Option<u64> = .None,
     pub stop_on_tool: Option<str> = .None,
     pub options: Options = Options {},
+}
+
+/// Accept the SDK JSON option. Null selects the SDK unlimited default.
+/// A directly constructed AgentOptions keeps the original Blood defaults.
+pub fn AgentOptions.set_tool_call_concurrency(mut options: AgentOptions, value: std.json.Value) fails { SDKError } {
+    if value.is_null() {
+        options.parallel = true
+        options.tool_call_concurrency = .None
+        return
+    }
+    let n = value.as_f64() ?? 0.0
+    if value.as_f64().is_none() || n.floor() != n {
+        fail SDKError.invalid_argument("toolCallConcurrency", value, "toolCallConcurrency must be an integer")
+    }
+    if n < 1.0 {
+        fail SDKError.invalid_argument("toolCallConcurrency", value, "toolCallConcurrency must be >= 1")
+    }
+    // A value above the safe integer range exceeds any realizable batch.
+    options.tool_call_concurrency = .Some(if n > 9007199254740991.0 { 9007199254740991 } else { n.to_u64() })
 }
 
 pub struct AgentRun {
@@ -66,45 +87,33 @@ priv fn check_cancel() needs { Middleware, AgentDriver } fails { Error } {
     if Middleware.cancelled() || AgentDriver.cancelled() { fail .Cancelled }
 }
 
-priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, search: Option<ToolSearch>, bindings: Vec<BoundCaller>,
-    descriptions: ToolDescriptions, redact: bool) -> Vec<ToolResult>
-    needs { Tools, std.tasks.Tasks, Middleware, AgentDriver } fails { Error }
+priv fn execute_batch(calls: Vec<ToolCall>, tools: AgentTools, config: AgentOptions, descriptions: ToolDescriptions)
+    -> Vec<ToolResult> needs { Tools, std.tasks.Tasks, Middleware, AgentDriver } fails { Error }
 {
-    let results: Vec<ToolResult> = []
     check_cancel()?
-    let has_search = false
-    if search is .Some(s) {
-        for call in calls { if call.name == s.name { has_search = true } }
+    let limit = config.tool_call_concurrency ?? if config.parallel { calls.len() } else { 1 }
+    // Search ranking and description callbacks are local to the coordinator.
+    let local = false
+    if config.search is .Some(search) {
+        for call in calls { if call.name == search.name { local = true } }
     }
-    if parallel && !has_search && calls.len() > 1 {
-        for _ in calls { trace_event("executeTool", .Start, .None) }
-        let outcomes = if AgentDriver.operation() == "streamText" {
-            parallel_tool_outputs(calls, bindings, redact)
-        } else {
-            std.tasks.par_map(calls.view_of()) { call => try buffered_tool(call, bindings) }
-        }
-        for _ in calls { trace_event("executeTool", .Finish, .None) }
-        for outcome in move outcomes {
-            match move outcome {
-                .Ok(value) => results.push(move value),
-                .Err(err) => fail err,
+    if limit > 1 && calls.len() > 1 && !local {
+        return parallel_tool_outputs(calls, tools.bindings, config.redact_tool_errors, limit)?
+    }
+    let results: Vec<ToolResult> = []
+    for call in calls {
+        check_cancel()?
+        if config.search is .Some(search) {
+            if call.name == search.name {
+                let output = discover(call, tools.eligible, search, descriptions)?
+                AgentDriver.result(output, config.redact_tool_errors)?
+                results.push(move output)
+                continue
             }
         }
-    } else {
-        for call in calls {
-            check_cancel()?
-            if search is .Some(s) {
-                if call.name == s.name {
-                    let result = discover(call, active, s, descriptions)?
-                    AgentDriver.result(result, redact)?
-                    results.push(move result)
-                    continue
-                }
-            }
-            let result = traced_tool(call, bindings)?
-            AgentDriver.result(result, redact)?
-            results.push(move result)
-        }
+        let output = traced_tool(call, tools.bindings)?
+        AgentDriver.result(output, config.redact_tool_errors)?
+        results.push(move output)
     }
     results
 }
@@ -134,6 +143,7 @@ priv layer BufferedDriver: AgentDriver needs { Transport } {
 priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
+    if config.tool_call_concurrency == .Some(0) { fail .InvalidInput("toolCallConcurrency") }
     if config.max_steps == 0 { fail .InvalidInput("max_steps") }
     let operation = AgentDriver.operation()
     trace_event(operation, .Start, .None)
@@ -244,7 +254,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             return run
         }
         if !calls.is_empty() {
-            let executed = execute_batch(batch.execute, config.parallel, tools.eligible, config.search, tools.bindings, options.descriptions, config.redact_tool_errors)?
+            let executed = execute_batch(batch.execute, tools, config, options.descriptions)?
             // A successful search survives a later Middleware.prepare that
             // prunes history. This step's execution bindings stay unchanged.
             if config.search.is_some() {

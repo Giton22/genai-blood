@@ -317,6 +317,14 @@ fn to_model_output(_call: genai.ToolCall, _output: std.json.Value) -> Option<std
 
 `to_model_output` runs only on success. Return a supported SDK tool output object or `.None` for the default conversion. The UI and step outputs retain the original value. This hook cannot hide private data from the UI.
 
+### Tool concurrency
+
+Set `AgentOptions.tool_call_concurrency` to `.Some(2)` for up to two active tool calls per step, including approved calls on resume. This limit overrides `parallel`. A free worker takes the next queued call without waiting for the entire group. Use `.Some(1)` for sequential execution.
+
+For a JSON option, call `config.set_tool_call_concurrency(value)?` before invoking the agent. This validates positive integer limits and raises the SDK argument error for invalid values. Passing JSON null enables parallel execution without an explicit limit, matching the SDK default. Leaving both fields unset preserves the Blood default of serial execution.
+
+Actual parallelism depends on the worker pool. A batch that calls the built-in search tool runs serially because ranking and description callbacks belong to the calling thread. An unrecovered execution failure stops workers from taking more queued calls. Already running calls may finish.
+
 ### Streaming tool results
 
 Implement `open_output`, `read_output` and `close_output` on your `Tools` layer for iterable results. See the [native example](../tool_progress_tests.blood). Return `.None` from `open_output` for one-shot execution. A bound caller gets its permitted targets in the second parameter. Use a distinct handle for each open execution.

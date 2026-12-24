@@ -72,7 +72,7 @@ test "tool streams release every handle and discard partial output on errors" {
         ProgressTools, DefaultMiddleware, std.tasks.PoolTasks, ProgressDriver(false) } {
         for parallel in [false,true] {
             let before = OutputAudit.count()
-            let outputs = execute_batch(progress_calls(), parallel, [], .None, [], ToolDescriptions {}, false)?
+            let outputs = execute_batch(progress_calls(), AgentTools { eligible: [], authorized: [], bindings: [] }, AgentOptions { parallel }, ToolDescriptions {})?
             assert outputs.len() == 3 && OutputAudit.live() == 0
             assert OutputAudit.count() == before + 5
             assert outputs[0].value()?.as_str() == .Some("done-first")
@@ -90,9 +90,56 @@ test "tool sink failure wakes queued senders and releases active handles" {
         ProgressTools, DefaultMiddleware, std.tasks.PoolTasks, ProgressDriver(true) } {
         for parallel in [false,true] {
             let before = OutputAudit.count()
-            let outcome = try execute_batch(progress_calls(), parallel, [], .None, [], ToolDescriptions {}, false)
+            let outcome = try execute_batch(progress_calls(), AgentTools { eligible: [], authorized: [], bindings: [] }, AgentOptions { parallel }, ToolDescriptions {})
             assert outcome.err() == .Some(Error.ConsumerFailed)
             assert OutputAudit.live() == 0 && OutputAudit.count() == before + 1
+        }
+    }
+}
+
+priv layer LimitedTools(move limit: u64, move reject: bool): Tools needs { OutputAudit, std.sys.Clock } {
+    fn execute(call: ToolCall) -> str fails { Error } {
+        OutputAudit.open()
+        defer OutputAudit.close()
+        assert OutputAudit.live() <= limit
+        OutputAudit.delivered()
+        if reject && call.id == "0" { fail .InvalidOutput }
+        if call.id == "0" && limit > 1 {
+            // Let the other slot take a third job before this one completes.
+            for _ in 0..250 {
+                if OutputAudit.count() >= 3 { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert OutputAudit.count() >= 3
+        } else {
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        std.json.encode(call.id)
+    }
+}
+
+test "tool concurrency uses the next free slot and reassembles results in call order" {
+    let calls: Vec<ToolCall> = []
+    for i in 0..8 { calls.push(ToolCall { id: "$i", name: "work", arguments: "{}" }) }
+    let tools = AgentTools { eligible: [], authorized: [], bindings: [] }
+    provide { std.sys.Host, std.tasks.PoolTasks, DefaultMiddleware, TwoSteps, BufferedDriver } {
+        for limit in [1u64,2u64] {
+            if limit > std.tasks.Tasks.width() { continue }
+            for reject in [false,true] {
+                provide { OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)), LimitedTools(limit, reject) } {
+                    let config = AgentOptions { parallel: limit == 1, tool_call_concurrency: .Some(limit) }
+                    let outcome = try execute_batch(calls, tools, config, ToolDescriptions {})
+                    assert OutputAudit.live() == 0
+                    if reject {
+                        assert outcome.err() == .Some(Error.InvalidOutput)
+                        assert OutputAudit.count() < calls.len()
+                    } else {
+                        let .Ok(results) = outcome else { fail Error.InvalidOutput }
+                        assert results.len() == calls.len()
+                        for i in 0..results.len() { assert results[i].id == calls[i].id }
+                    }
+                }
+            }
         }
     }
 }

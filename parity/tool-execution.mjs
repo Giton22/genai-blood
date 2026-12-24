@@ -35,7 +35,7 @@ function agent(model,fixture) {
     }
   };
   return new ToolLoopAgent({model,tools:{work},maxOutputTokens:1024,maxRetries:0,
-    toolCallConcurrency:fixture.parallel?2:1,
+    toolCallConcurrency:Object.hasOwn(fixture,'toolCallConcurrency')?fixture.toolCallConcurrency:fixture.parallel?2:1,
     repairToolCall:fixture.repair ? repairToolCall : undefined});
 }
 
@@ -83,6 +83,22 @@ export async function testExecution(compareAsync,cwd,runner) {
     for(const ids of [['success'],['fail'],['success','fail']]) iterable.push({...style,...output,parallel,first:reply(ids)});
   }
   await compareAsync('execution',iterable,capture);
+  const limits=[null,1,2,3,7,50,1e30];
+  const limited=[];
+  for(const toolCallConcurrency of limits) for(const style of styles) for(const output of generators) {
+    limited.push({...style,...output,toolCallConcurrency,first:reply(['one','two','success','three','four'])});
+  }
+  await compareAsync('execution',limited,capture);
+  await compareAsync('tool-limit',[...limits,0,-1,-0.5,1.25,{},[1],true,false,'1',''],async toolCallConcurrency=>{
+    const model=new MockLanguageModelV4({doGenerate:async()=>({content:[{type:'text',text:'ok'}],
+      finishReason:{unified:'stop',raw:'stop'},usage:{inputTokens:{},outputTokens:{}},warnings:[]})});
+    try {
+      await agent(model,{toolCallConcurrency}).generate({prompt:'hello'});
+      return true;
+    } catch(error) {
+      return {...error,message:error.message};
+    }
+  });
   const invalidCases = [];
   for (const style of styles) for (const repair of ['none','unknown','bad','replace','failed']) {
     for (const [name,args] of [['work','{}'],['work','{"x":'],['work','{oops'],['work',' '],['work','42'],
@@ -107,9 +123,15 @@ export async function testExecution(compareAsync,cwd,runner) {
   for (const output of generators) for(const parallel of [true,false]) {
     streamed.push({ids:['success','fail'],toolName:'work',input:'{"x":42}',output,parallel});
   }
-  for (const style of styles) for (const redact of [false,true]) for (const {id,ids=[id],toolName,input,repair,output,parallel} of streamed) {
+  for (const output of generators) for(const toolCallConcurrency of [1,2,3]) {
+    streamed.push({ids:['one','two','success','three','four'],toolName:'work',input:'{"x":42}',output,
+      toolCallConcurrency,parallel:toolCallConcurrency===1});
+  }
+  for (const style of styles) for (const redact of [false,true]) for (const entry of streamed) {
+    const {id,ids=[id],toolName,input,repair,output,parallel,toolCallConcurrency}=entry;
     const source=output??{...outputs[3],error:errors.at(-1)};
     const fixture = repair ? {...style,redact,repair} : {...style,redact,...source,parallel};
+    if(toolCallConcurrency!=null) fixture.toolCallConcurrency=toolCallConcurrency;
     const tool_calls=ids.map((key,index)=>({index,...call(key),function:{name:toolName,arguments:input}}));
     const first = {choices:[{delta:{tool_calls},finish_reason:'tool_calls'}]};
     const frames = execFileSync(runner,['execution-ui',JSON.stringify({...fixture,first})],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);
@@ -127,7 +149,7 @@ export async function testExecution(compareAsync,cwd,runner) {
     const expected = [];
     for await (const chunk of result.toUIMessageStream({generateMessageId:()=> 'msg',redactToolErrors:redact})) expected.push(chunk);
     const ordered=frames=>{
-      if(!parallel) return frames;
+      if(toolCallConcurrency!=null?toolCallConcurrency===1:!parallel) return frames;
       // The scheduler can interleave independent calls. Preserve each call's
       // complete sequence and require all outputs to precede finish-step.
       const outputs=frames.filter(frame=>frame.type.startsWith('tool-output-'));
