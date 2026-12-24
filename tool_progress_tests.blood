@@ -143,3 +143,58 @@ test "tool concurrency uses the next free slot and reassembles results in call o
         }
     }
 }
+
+priv layer OverlapDriver(move disconnect: bool): AgentDriver needs { OutputAudit, std.sys.Clock } {
+    fn operation() -> str { "streamText" }
+    fn generate(_model: Model, _history: Vec<Message>, _options: Options, mut _ids: Set<str>) -> Generation fails { Error } {
+        fail .InvalidOutput
+    }
+    fn result(output: ToolResult, _redact: bool) fails { Error } {
+        if output.name != "discover" { return }
+        assert output.json.contains("hidden")
+        for _ in 0..500 {
+            if OutputAudit.live() == 1 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert OutputAudit.live() == 1
+        OutputAudit.delivered()
+        if disconnect { fail .ConsumerFailed }
+    }
+}
+
+priv layer SearchOverlap: Tools needs { OutputAudit, std.sys.Clock } {
+    fn execute(call: ToolCall) -> str {
+        assert call.name == "work"
+        OutputAudit.open()
+        defer OutputAudit.close()
+        for _ in 0..500 {
+            if OutputAudit.count() > 0 { return "42" }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert false
+        "null"
+    }
+}
+
+test "a concurrent search releases an independent tool and closes its slot on sink failure" {
+    let calls: Vec<ToolCall> = [ToolCall { id: "worker", name: "work", arguments: "{}" },
+        ToolCall { id: "find", name: "discover", arguments: r#"{"query":"hidden"}"# }]
+    let hidden = Tool { name: "hidden", defer_loading: true, schema: r#"{"type":"object"}"# }
+    let tools = AgentTools { eligible: [hidden], authorized: [], bindings: [] }
+    let config = AgentOptions { tool_call_concurrency: .Some(2), search: .Some(ToolSearch { name: "discover" }) }
+    provide { std.sys.Host, std.tasks.PoolTasks, DefaultMiddleware } {
+        if std.tasks.Tasks.width() < 2 { return }
+        for disconnect in [true,false] {
+            provide { OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)),
+                SearchOverlap, OverlapDriver(disconnect) } {
+                let outcome = try execute_batch(calls, tools, config, ToolDescriptions {})
+                if disconnect { assert outcome.err() == .Some(Error.ConsumerFailed) }
+                else {
+                    let .Ok(results) = outcome else { fail Error.InvalidOutput }
+                    assert results.len() == 2 && results[0].id == "worker" && results[1].id == "find"
+                }
+                assert OutputAudit.count() == 1 && OutputAudit.live() == 0
+            }
+        }
+    }
+}

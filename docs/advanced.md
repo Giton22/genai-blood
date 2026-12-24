@@ -323,7 +323,7 @@ Set `AgentOptions.tool_call_concurrency` to `.Some(2)` for up to two active tool
 
 For a JSON option, call `config.set_tool_call_concurrency(value)?` before invoking the agent. This validates positive integer limits and raises the SDK argument error for invalid values. Passing JSON null enables parallel execution without an explicit limit, matching the SDK default. Leaving both fields unset preserves the Blood default of serial execution.
 
-Actual parallelism depends on the worker pool. A batch that calls the built-in search tool runs serially because ranking and description callbacks belong to the calling thread. An unrecovered execution failure stops workers from taking more queued calls. Already running calls may finish.
+Actual parallelism depends on the worker pool. Built-in searches each hold a slot while the calling thread evaluates ranking and description callbacks. Other slots can run independent tools. An unrecovered execution failure stops workers from taking more queued calls. Already running calls may finish.
 
 ### Streaming tool results
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createOpenAI } from '@ai-sdk/openai';
-import { tool, dynamicTool, ToolLoopAgent, jsonSchema } from 'ai';
+import { tool, dynamicTool, ToolLoopAgent, jsonSchema, toolSearch } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 
 function agent(model,fixture) {
@@ -34,7 +34,14 @@ function agent(model,fixture) {
       default: return null;
     }
   };
-  return new ToolLoopAgent({model,tools:{work},maxOutputTokens:1024,maxRetries:0,
+  const tools={work};
+  if(fixture.searches){
+    for(const name of ['alpha','beta','gamma']) tools[name]=tool({
+      inputSchema:jsonSchema({type:'object'}),description:'find '+name,deferLoading:true,
+    });
+    for(const {name,maxResults} of fixture.searches) tools[name]=toolSearch({maxResults});
+  }
+  return new ToolLoopAgent({model,tools,maxOutputTokens:1024,maxRetries:0,
     toolCallConcurrency:Object.hasOwn(fixture,'toolCallConcurrency')?fixture.toolCallConcurrency:fixture.parallel?2:1,
     repairToolCall:fixture.repair ? repairToolCall : undefined});
 }
@@ -70,6 +77,19 @@ const generators=[[],[null],[false],['a','b'],[1,{answer:42}],['',0,[1,2],null]]
   ...(yields.length>=2?{mapped:{type:'text',value:'final only'}}:{}),
 }));
 
+function mixedCalls() {
+  const cases=[];
+  for(const maxResults of [1,3]) for(const toolCallConcurrency of [1,2,4]) {
+    const searches=[{name:'discover',maxResults}];
+    const query=(id,query)=>({id,type:'function',function:{name:'discover',arguments:JSON.stringify({query})}});
+    const a=query('first','find'), b=query('second','beta'), c=query('last','missing');
+    for(const calls of [[a,call('success')],[call('success'),b,a,call('fail')],[c,a,b],[a,b,c,call('success'),call('fail')]]) {
+      cases.push({searches,calls,toolCallConcurrency});
+    }
+  }
+  return cases;
+}
+
 export async function testExecution(compareAsync,cwd,runner) {
   const cases = [];
   for (const style of styles) for (const output of outputs) {
@@ -99,6 +119,13 @@ export async function testExecution(compareAsync,cwd,runner) {
       return {...error,message:error.message};
     }
   });
+  const mixed=[];
+  for(const style of styles) for(const {calls,...settings} of mixedCalls()) {
+    const first=reply([]);
+    first.choices[0].message.tool_calls=calls;
+    mixed.push({...style,...settings,...generators[4],first});
+  }
+  await compareAsync('execution',mixed,capture);
   const invalidCases = [];
   for (const style of styles) for (const repair of ['none','unknown','bad','replace','failed']) {
     for (const [name,args] of [['work','{}'],['work','{"x":'],['work','{oops'],['work',' '],['work','42'],
@@ -127,19 +154,23 @@ export async function testExecution(compareAsync,cwd,runner) {
     streamed.push({ids:['one','two','success','three','four'],toolName:'work',input:'{"x":42}',output,
       toolCallConcurrency,parallel:toolCallConcurrency===1});
   }
+  for(const options of mixedCalls()) streamed.push({...options,output:generators[4]});
   for (const style of styles) for (const redact of [false,true]) for (const entry of streamed) {
     const {id,ids=[id],toolName,input,repair,output,parallel,toolCallConcurrency}=entry;
     const source=output??{...outputs[3],error:errors.at(-1)};
     const fixture = repair ? {...style,redact,repair} : {...style,redact,...source,parallel};
     if(toolCallConcurrency!=null) fixture.toolCallConcurrency=toolCallConcurrency;
-    const tool_calls=ids.map((key,index)=>({index,...call(key),function:{name:toolName,arguments:input}}));
+    if(entry.searches) fixture.searches=entry.searches;
+    const calls=entry.calls??ids.map(key=>({...call(key),function:{name:toolName,arguments:input}}));
+    const tool_calls=calls.map((item,index)=>({index,...item}));
     const first = {choices:[{delta:{tool_calls},finish_reason:'tool_calls'}]};
     const frames = execFileSync(runner,['execution-ui',JSON.stringify({...fixture,first})],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);
     assert.equal(frames.pop(),'data: [DONE]');
     const actual = frames.map(frame=>JSON.parse(frame.slice(6)));
     let step = 0;
     const model = new MockLanguageModelV4({doStream:async()=>{
-      const parts = step++===0 ? ids.map(toolCallId=>({type:'tool-call',toolName,toolCallId,input})) :
+      const parts = step++===0 ? calls.map(item=>({type:'tool-call',toolName:item.function.name,
+        toolCallId:item.id,input:item.function.arguments})) :
         [{type:'text-start',id:'t0'},{type:'text-delta',id:'t0',delta:'Done'},{type:'text-end',id:'t0'}];
       parts.push({type:'finish',finishReason:step===1 ? {unified:'tool-calls',raw:'tool_calls'}:{unified:'stop',raw:'stop'},
         usage:{inputTokens:{},outputTokens:{}}});

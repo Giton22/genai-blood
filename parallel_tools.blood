@@ -4,6 +4,7 @@ namespace genai
 // stay in call order independently of progress and completion order.
 priv enum ToolDelivery {
     Started,
+    Search { index: u64 },
     Preliminary { part: std.json.Value },
     Final { output: ToolResult },
     Failed { error: Error },
@@ -16,12 +17,19 @@ priv layer QueueProgress(queue: view std.sync.Channel<ToolDelivery>): ToolProgre
 }
 
 priv fn tool_worker(queue: std.sync.Channel<ToolDelivery>, next: std.sync.Atomic<u64>, stopped: std.sync.Atomic<bool>,
-    calls: Vec<ToolCall>, bindings: Vec<BoundCaller>, stream: bool)
+    calls: Vec<ToolCall>, bindings: Vec<BoundCaller>, stream: bool, searches: Vec<str>, ready: std.sync.Channel<bool>)
     needs { Tools }
 {
     while !stopped.load(.Acquire) {
         let index = next.fetch_add(1, .AcqRel)
         if index >= calls.len() { return }
+        if searches.contains(calls[index].name) {
+            // Reserve this slot while the owning thread runs callbacks. One
+            // completed search releases one worker, regardless of its identity.
+            if queue.send(.Search(index)).is_err() { return }
+            let _ = ready.recv() catch { std.sync.ChannelClosed { .. } => return }
+            continue
+        }
         if queue.send(.Started).is_err() || stopped.load(.Acquire) { return }
         let result = if stream {
             provide { QueueProgress(queue) } { try invoke_bound(calls[index], bindings) }
@@ -39,7 +47,8 @@ priv fn tool_worker(queue: std.sync.Channel<ToolDelivery>, next: std.sync.Atomic
     }
 }
 
-priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, redact: bool, calls: Vec<ToolCall>, mut active: u64)
+priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Channel<bool>, calls: Vec<ToolCall>,
+    eligible: Vec<Tool>, config: AgentOptions, descriptions: ToolDescriptions, mut active: u64)
     -> Vec<ToolResult> needs { Middleware, AgentDriver } fails { Error }
 {
     let completed: Map<str,ToolResult> = Map.new()
@@ -47,6 +56,14 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, redact: bool, calls: 
         let next = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
         check_cancel()?
         match move next {
+            .Search(index) => {
+                let .Some(search) = config.search else { fail .InvalidInput("tool search") }
+                let output = traced_search(calls[index], eligible, search, descriptions)?
+                AgentDriver.result(output, config.redact_tool_errors)?
+                let id = output.id.clone()
+                completed.insert(move id, move output)
+                if ready.send(true).is_err() { fail .Cancelled }
+            },
             .Started => {
                 trace_event("executeTool", .Start, .None)
                 active += 1
@@ -55,7 +72,7 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, redact: bool, calls: 
             .Final(output) => {
                 active -= 1
                 trace_event("executeTool", .Finish, .None)
-                AgentDriver.result(output, redact)?
+                AgentDriver.result(output, config.redact_tool_errors)?
                 let id = output.id.clone()
                 completed.insert(move id, move output)
             },
@@ -70,12 +87,17 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, redact: bool, calls: 
     results
 }
 
-priv fn parallel_tool_outputs(calls: Vec<ToolCall>, bindings: Vec<BoundCaller>, redact: bool, limit: u64)
+priv fn parallel_tool_outputs(calls: Vec<ToolCall>, bindings: Vec<BoundCaller>, eligible: Vec<Tool>,
+    config: AgentOptions, descriptions: ToolDescriptions, limit: u64)
     -> Vec<ToolResult> needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error }
 {
     let stream = AgentDriver.operation() == "streamText"
     let queue = std.sync.Channel.new<ToolDelivery>(1)
     defer std.sync.Channel.release(move queue)
+    let ready = std.sync.Channel.new<bool>(0)
+    defer std.sync.Channel.release(move ready)
+    let searches: Vec<str> = []
+    if config.search is .Some(search) { searches.push(search.name.clone()) }
     let next = std.sync.Atomic.new<u64>(0)
     let stopped = std.sync.Atomic.new<bool>(false)
     let count = if limit < calls.len() { limit } else { calls.len() }
@@ -84,14 +106,15 @@ priv fn parallel_tool_outputs(calls: Vec<ToolCall>, bindings: Vec<BoundCaller>, 
     scope {
         let workers = fork {
             std.tasks.par_for(slots.view_of()) { _slot =>
-                tool_worker(queue, next, stopped, calls, bindings, stream)
+                tool_worker(queue, next, stopped, calls, bindings, stream, searches, ready)
             }
             std.sync.Channel.close(queue)
         }
         let active: u64 = 0
-        let delivered = try drain_tools(queue, redact, calls, mut active)
+        let delivered = try drain_tools(queue, ready, calls, eligible, config, descriptions, mut active)
         stopped.store(true, .Release)
         std.sync.Channel.close(queue)
+        std.sync.Channel.close(ready)
         std.tasks.Task.join_ok(move workers)
         for _ in 0..active { trace_event("executeTool", .Finish, .None) }
         match move delivered {
