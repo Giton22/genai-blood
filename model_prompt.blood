@@ -156,9 +156,47 @@ priv fn require_prompt_results(mut ordered: Vec<str>, pending: Map<str,u64>) fai
 }
 
 /// Local model prompt conversion. System trust is checked by standardize_prompt.
-pub fn StandardizedPrompt.language_model_messages(prompt: StandardizedPrompt, assets: Option<PromptAssets> = .None) -> Vec<std.json.Value> fails { Error, SDKError } {
+/// The provider name turns string file IDs in tool results into references.
+pub fn StandardizedPrompt.language_model_messages(prompt: StandardizedPrompt, assets: Option<PromptAssets> = .None,
+    provider: str = "") -> Vec<std.json.Value> fails { Error, SDKError }
+{
     let review = PromptReview {}
-    checked_prompt_messages(prompt,assets,mut review)?
+    let messages = checked_prompt_messages(prompt,assets,mut review)?
+    current_tool_files(messages,provider,assets)?
+}
+
+// Providers receive only current file parts in tool results.
+priv fn current_tool_files(messages: Vec<std.json.Value>, provider: str, assets: Option<PromptAssets>)
+    -> Vec<std.json.Value> fails { Error, SDKError }
+{
+    let result: Vec<std.json.Value> = []
+    for message in messages {
+        let role = json_text(message,"role")
+        let .List(parts) = message.get("content") ?? .Null else { result.push(message.clone()); continue }
+        if role != "tool" && role != "assistant" { result.push(message.clone()); continue }
+        let updated: Vec<std.json.Value> = []
+        for i in 0..parts.len() { updated.push(current_result_files(parts[i],provider,assets)?) }
+        result.push(with_field(message,"content",.List(updated.items)))
+    }
+    result
+}
+
+priv fn current_result_files(part: std.json.Value, provider: str, assets: Option<PromptAssets>)
+    -> std.json.Value fails { Error, SDKError }
+{
+    let output = part.get("output") ?? .Null
+    if json_text(part,"type") != "tool-result" || json_text(output,"type") != "content" { return part.clone() }
+    let .List(items) = output.get("value") ?? .Null else { return part.clone() }
+    let files: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let kind = json_text(item,"type")
+        if kind == "text" || kind == "custom" { files.push(item.clone()); continue }
+        let id = item.get("fileId") ?? .Null
+        if provider.is_empty() && id.is_str() { fail Error.InvalidInput("file ID without a provider") }
+        files.push(resolve_prompt_file(normalized_file(item,provider)?,assets)?)
+    }
+    with_field(part,"output",with_field(output,"value",.List(files.items)))
 }
 
 priv fn checked_prompt_messages(prompt: StandardizedPrompt, assets: Option<PromptAssets>, mut review: PromptReview)

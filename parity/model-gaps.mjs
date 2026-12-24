@@ -1,194 +1,195 @@
+import assert from 'node:assert/strict';
 import * as ai from 'ai';
-import { createOpenAI } from '@ai-sdk/openai';
 import { jsonSchema } from 'ai';
 import { EXPERIMENTAL_EMBEDDING_MODEL_MAX_INPUT_BYTES_PER_CALL as bytes } from '@ai-sdk/provider-utils';
 import { MockLanguageModelV3, MockLanguageModelV4 } from 'ai/test';
+import { hostedTools } from './hosted.mjs';
+import { outputFixture } from './output.mjs';
+import { fixtureModel, ids } from './provider-http.mjs';
+import { claude, events, google, responses } from './replay-agent.mjs';
+import { diagnostic } from './retry.mjs';
+import { stream } from './tool-order.mjs';
 
-function inputModel(input) {
-  const api = createOpenAI({
-    apiKey: 'synthetic',
-    fetch: async (url, init) => {
-      if (init?.signal?.aborted) {
-        const error = new Error('This operation was aborted');
-        error.name = 'AbortError';
-        throw error;
-      }
-      input.__trace?.push(['request', { url: String(url), method: init?.method ?? 'GET',
-        headers: Object.fromEntries(new Headers(init?.headers)),
-        body: init?.body == null ? null : JSON.parse(init.body) }]);
-      const status = input.status ?? 200;
-      return new Response(input.frames ?? '', {
-        status,
-        headers: { 'content-type': status >= 200 && status < 300 ? 'text/event-stream' : 'application/json' },
-      });
-    },
-  });
-  return input.key === 'responses' ? api.responses(input.id) : api.chat(input.id);
-}
+const citySchema = { $schema: 'http://json-schema.org/draft-07/schema#', type: 'object', properties: { city: { type: 'string' } },
+  required: ['city'], additionalProperties: false };
+const checkCity = value => value && Object.keys(value).join() === 'city' && typeof value.city === 'string'
+  ? { success: true, value } : { success: false, error: new Error('Input does not match the tool schema.') };
+const plainFile = part => part.file ? { ...part, file: { base64: part.file.base64, mediaType: part.file.mediaType } } : part;
 
-function sdkTools(names) {
-  if (!names?.length) return undefined;
-  const out = {};
-  for (const name of names) {
-    out[name] = {
-      inputSchema: jsonSchema(name === 'weather'
-        ? { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] }
-        : { type: 'object' }),
-    };
-  }
-  return out;
-}
-
-function sdkOutput(input) {
-  if (!input.output) return undefined;
-  const spec = input.output;
-  if (spec.kind === 'text') return ai.Output.text();
-  if (spec.kind === 'json') return ai.Output.json();
-  if (spec.kind === 'choice') return ai.Output.choice({ options: spec.options });
-  if (spec.kind === 'array') return ai.Output.array({ element: jsonSchema({ type: 'string' }) });
-  return ai.Output.object({ schema: jsonSchema({ type: 'object' }) });
-}
-
-function sdkToolChoice(input) {
-  switch (input.toolChoice) {
-    case 'none': return 'none';
-    case 'required': return 'required';
-    case 'named': return { type: 'tool', toolName: input.toolName };
-    default: return undefined;
-  }
-}
-
+/** The complete event trace of one call: prompt, request, parts, end event and result. */
 async function modelCall(input) {
-  const trace = ['model-call'];
-  input.__trace = trace;
-  const onStart = ({ promptMessages, promptWarnings }) => trace.push(['start', {
-    promptMessages: JSON.parse(JSON.stringify(promptMessages)), promptWarnings,
-  }]);
+  const trace = ['call'];
   const controller = new AbortController();
-  if (input.cancel === 'pre') controller.abort();
+  if (input.cancel) controller.abort();
+  let index = 0, sample = 0;
+  const model = fixtureModel(input.provider, input.id, async (url, init) => {
+    init.signal?.throwIfAborted();
+    trace.push(['post', { url: String(url), body: JSON.parse(init.body) }]);
+    const row = input.attempts[index++];
+    assert.ok(row, 'extra attempt');
+    return new Response(row.body, row);
+  });
+  const { maxOutputTokens, temperature, topP, presencePenalty, frequencyPenalty, seed } = input;
+  const choice = ['lookup', 'other'].includes(input.choice) ? { type: 'tool', toolName: input.choice } : input.choice;
   try {
     const result = await ai.experimental_streamLanguageModelCall({
-      model: inputModel(input),
-      ...(input.source ?? {}),
-      allowSystemInMessages: !!input.trusted,
-      tools: sdkTools(input.toolNames),
-      toolChoice: sdkToolChoice(input),
-      output: sdkOutput(input),
-      maxRetries: 0,
-      ...(input.sampling ? { system: 'Be concise.', temperature: 0.5, topP: 0.8,
-        maxOutputTokens: 128, presencePenalty: 0.25, frequencyPenalty: 0.75, seed: 7 } : {}),
-      abortSignal: input.cancel ? controller.signal : undefined,
-      onStart,
+      model, ...input.source, allowSystemInMessages: input.trusted, toolChoice: choice, includeRawChunks: input.raw,
+      tools: input.tools || input.hosted ? {
+        ...(input.tools ? { lookup: ai.tool({ inputSchema: jsonSchema(citySchema, { validate: checkCity }) }) } : {}), ...hostedTools(input),
+      } : undefined,
+      output: input.output ? outputFixture(input.output) : undefined,
+      maxOutputTokens, temperature, topP, presencePenalty, frequencyPenalty, seed,
+      abortSignal: controller.signal,
+      _internal: { generateId: () => 'generated', generateCallId: () => 'call', now: () => ++sample * 4 },
+      onStart: event => { trace.push(['prompt', JSON.parse(JSON.stringify(event))]); },
+      onLanguageModelCallEnd: ({ callId, ...event }) => {
+        assert.equal(callId, 'call');
+        trace.push(['end', { ...event, content: event.content.map(plainFile) }]);
+      },
+      repairToolCall: async ({ toolCall }) => {
+        trace.push(['repair', toolCall.toolCallId]);
+        return toolCall.toolCallId === 'mend' ? { ...toolCall, toolName: 'lookup', input: '{"city":"Oslo"}' } : null;
+      },
+      refineToolInput: { lookup: value => value.city === 'refine' ? { city: 'Bergen' } : value },
     });
-    for await (const part of result.stream) trace.push(['part', JSON.parse(JSON.stringify(part))]);
-    trace.push(['result', JSON.parse(JSON.stringify({ request: result.request, response: result.response ?? null }))]);
+    for await (const part of result.stream) trace.push(['part', plainFile(part)]);
+    trace.push(['result', { request: result.request, headers: result.response?.headers }]);
   } catch (error) {
-    trace.push(['failed', { name: error?.name ?? 'Error', message: error?.message ?? String(error) }]);
+    if (error.name === 'AbortError') trace.push(['cancelled', null]);
+    else trace.push(['error', diagnostic(error)]);
   }
-  delete input.__trace;
   return trace;
 }
 
-function projectRequest(value) {
-  const headers = {};
-  for (const [key, val] of Object.entries(value.headers ?? {})) {
-    const lower = key.toLowerCase();
-    if (['user-agent', 'content-length', 'connection', 'accept', 'accept-language', 'sec-fetch-mode',
-      'accept-encoding'].includes(lower)) continue;
-    headers[lower] = String(val);
-  }
-  return { url: value.url, method: value.method ?? 'POST', headers, body: value.body };
+// The provider makes random IDs for calls that only have an approval request.
+function stableCallIds(trace) {
+  const names = new Map();
+  return JSON.parse(JSON.stringify(trace, (key, value) => {
+    if ((key !== 'toolCallId' && key !== 'id') || !/^[a-zA-Z0-9]{16}$/.test(value)) return value;
+    if (!names.has(value)) names.set(value, 'call-' + names.size);
+    return names.get(value);
+  }));
 }
 
-function project(trace) {
-  if (!Array.isArray(trace) || trace[0] !== 'model-call') return trace;
-  const requests = [];
-  const parts = [];
-  let warnings;
-  let finish;
-  let error;
-  let meta = {};
-  let bloodCalls;
-  const sdkCalls = [];
-  const contentTypes = new Set(['text-start', 'text-delta', 'text-end',
-    'reasoning-start', 'reasoning-delta', 'reasoning-end', 'file', 'reasoning-file', 'error']);
-  for (const [name, value] of trace.slice(1)) {
-    if (name === 'request') requests.push(projectRequest(value));
-    else if (name === 'start') warnings = value.promptWarnings;
-    else if (name === 'part') {
-      if (value.type === 'model-call-start') warnings = value.warnings;
-      else if (value.type === 'model-call-response-metadata') meta = {
-        responseId: value.id ?? null, responseModelId: value.modelId ?? null,
-        responseTimestamp: typeof value.timestamp === 'string' ? value.timestamp : null,
-      };
-      else if (value.type === 'model-call-end') finish = {
-        finishReason: value.finishReason,
-        rawFinishReason: value.rawFinishReason ?? null,
-        providerMetadata: value.providerMetadata ?? null,
-        inputTokens: value.usage?.inputTokens ?? null,
-        outputTokens: value.usage?.outputTokens ?? null,
-      };
-      else if (value.type === 'start-step') { /* streamText wrapper start */ }
-      else if (value.type === 'finish-step') { /* streamText wrapper finish */ }
-      else if (value.type === 'tool-call') {
-        sdkCalls.push({ id: value.toolCallId, name: value.toolName, input: value.input });
-      } else if (value.type === 'error') {
-        const err = value.error;
-        if (contentTypes.has('error')) parts.push({ type: 'error', name: err?.name ?? null });
-      } else if (contentTypes.has(value.type)) parts.push(value);
-    } else if (name === 'finish') {
-      warnings = value.warnings;
-      if (value.streamError) {
-        error = value.streamError.name;
-      } else {
-        finish = {
-          ...(finish ?? {}),
-          finishReason: value.finish,
-          rawFinishReason: value.rawFinishReason ?? null,
-          providerMetadata: value.providerMetadata ?? null,
-          inputTokens: value.inputTokens ?? null,
-          outputTokens: value.outputTokens ?? null,
-        };
-        bloodCalls = (value.calls ?? []).map(call => {
-          let input = call.arguments;
-          try { input = JSON.parse(call.arguments); } catch {}
-          return { id: call.id, name: call.name, input };
-        });
-        meta = {
-          responseId: value.responseId ?? null,
-          responseModelId: value.responseModelId ?? null,
-          responseTimestamp: value.responseTimestamp ?? null,
-        };
-      }
-    } else if (name === 'failed') error = typeof value === 'string' ? value : value.name;
-    else if (name === 'stream-error') error = value.name;
-    else if (name === 'streamError') error = value.name;
+function modelCallCases() {
+  const cases = [];
+  const a = { id: 'a', args: ['{"city":"Rome"}'] }, b = { id: 'b', args: ['{"city":', '"Rome"}'] };
+  const reply = (status, body) => ({ status, statusText: 'Busy', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const text = { type: 'text', text: 'Hi' };
+  for (const [provider, id] of Object.entries(ids)) {
+    const add = (response, extra = {}) => cases.push({ provider, id, source: { prompt: 'Hi' }, tools: true, ...extra,
+      attempts: [].concat(response) });
+    const input = args => stream(provider, [{ id: 'bad', args: [args] }]);
+    for (const tools of [false, true]) for (const raw of [false, true]) {
+      add(stream(provider, ['one', 'two']), { tools, raw });
+      add(stream(provider, []), { tools, raw });
+    }
+    for (const choice of [undefined, 'auto', 'none', 'required', 'lookup', 'other']) {
+      for (const blocks of [['ok'], [a], ['before', a], [a, b], [a, 'after']]) add(stream(provider, blocks), { choice });
+    }
+    if (provider !== 'gemini') {
+      for (const args of ['', '{}', '{"city":3}', '{"city":', '[]', 'null', '{"city":"refine"}', '{"city":"Rome","extra":1}'])
+        for (const choice of [undefined, 'none']) add(input(args), { choice });
+      add(stream(provider, [{ id: 'mend', args: ['{"city":3}'] }]));
+    }
+    // Without a declaration the call names an unknown tool.
+    add(stream(provider, [a]), { tools: false });
+    add(stream(provider, [a, b]), { tools: false, choice: 'required' });
+    for (const kind of ['text', 'json', 'object', 'array', 'choice']) for (const answer of ['"yes"', '{"elements":["a"]}', '{bad'])
+      add(stream(provider, [answer]), { output: { kind, ...(kind === 'choice' ? { options: ['yes', 'no'] } : {}) }, tools: false });
+    add(stream(provider, ['ok']), { maxOutputTokens: 128, temperature: 0.5, seed: 7 });
+    add(stream(provider, ['ok']), { topP: 0.8, presencePenalty: 0.25, frequencyPenalty: 0.75 });
+    add(stream(provider, ['ok']), { cancel: true });
+    const busy = { type: 'error', error: { message: 'busy', type: 'overloaded_error', code: 'x' } };
+    for (const status of [400, 401, 429, 503]) add([reply(status, busy), stream(provider, ['again'])]);
+    for (const source of [{ prompt: '' }, { prompt: [] }, { messages: [] }, { prompt: null, messages: [{ role: 'user', content: 'Hi' }] },
+      { messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'Hi' }] },
+      { messages: [{ role: 'other', content: 'Hi' }] }]) add(stream(provider, ['ok']), { source });
+    add(stream(provider, ['ok']), { trusted: true, source: { messages: [{ role: 'system', content: 'S' }, { role: 'user', content: 'Hi' }] } });
+    for (const key of ['system', 'instructions']) for (const value of ['Be brief', '', { role: 'system', content: 'One' },
+      [{ role: 'system', content: 'One' }, { role: 'system', content: 'Two' }]])
+      add(stream(provider, ['ok']), { source: { [key]: value, messages: [{ role: 'user', content: [text, { type: 'text', text: '' }, text] }] } });
+    const call = { type: 'tool-call', toolCallId: 'c', toolName: 'lookup', input: { city: 'Rome' } };
+    const history = output => ({ messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [text, call] },
+      ...(output ? [{ role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c', toolName: 'lookup', output }] }] : [])] });
+    add(stream(provider, ['ok']), { source: history() });
+    add(stream(provider, ['ok']), { source: history({ type: 'json', value: { ok: true } }) });
+    const data = 'iVBORw0KGgo=';
+    add(stream(provider, ['ok']), { source: { messages: [{ role: 'user', content: [text, { type: 'image', image: data, mediaType: 'image/png' }] }] } });
+    if (provider === 'anthropic' || provider === 'responses') for (const item of [
+      { type: 'image-data', data, mediaType: 'image/png' }, { type: 'file-data', data: 'JVBERi0=', mediaType: 'application/pdf', filename: 'a.pdf' },
+      { type: 'image-url', url: 'https://example.com/a.png' }, { type: 'file-url', url: 'https://example.com/a.pdf' },
+      { type: 'file-url', url: 'https://example.com/a.png?b=1', mediaType: 'image/png' }, { type: 'image-file-id', fileId: 'f1' },
+      { type: 'image-file-id', fileId: { openai: 'f1', anthropic: 'f2' } }, { type: 'file-id', fileId: 'f1' },
+      { type: 'image-file-reference', providerReference: { openai: 'f1', anthropic: 'f2' } }, { type: 'file-reference', providerReference: { openai: 'f1', anthropic: 'f2' } },
+      { type: 'file', mediaType: 'image/png', data: { type: 'data', data } }, { type: 'file', mediaType: 'image/png', data: { type: 'url', url: 'https://example.com/a.png' } },
+    ]) for (const extra of [{}, { providerOptions: { [provider === 'responses' ? 'openai' : provider]: { note: 1 } } }])
+      add(stream(provider, ['ok']), { source: history({ type: 'content', value: [{ type: 'text', text: 'see' }, { ...item, ...extra }] }) });
   }
-  const calls = bloodCalls ?? sdkCalls;
-  if (warnings === undefined) warnings = [];
-  const result = { requests, parts, warnings, finish, calls, ...meta };
-  if (error !== undefined) result.error = error;
-  return result;
+  const failure = { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } };
+  const chunk = (delta, finish_reason = null, extra = {}) => ({ id: 'r', created: 1700000000, model: 'served', choices: [{ index: 0, delta, finish_reason }], ...extra });
+  const usage = { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 };
+  const chatError = { error: { message: 'broken', type: 'server_error', code: 'x', param: null } };
+  for (const provider of ['chat', 'compatible']) for (const raw of [false, true]) {
+    const add = (frames, extra = {}) => cases.push({ provider, id: ids[provider], source: { prompt: 'Hi' }, tools: true, raw, ...extra, attempts: [events(frames)] });
+    const body = [chunk({ content: 'a' }), chunk({ content: 'b' }), chunk({}, 'stop', { usage })];
+    add(body);
+    add([{ id: '', created: 0, model: '', choices: [] }, ...body]);
+    add([{ choices: [] }, { id: null, model: 'only', choices: [] }, ...body]);
+    add([chatError]);
+    add([body[0], chatError, body[2]]);
+    add([body[0], chatError]);
+    add([body[0], { choices: 3 }, body[2]]);
+    add(body.slice(0, 2));
+    for (const reason of ['length', 'content_filter', 'tool_calls', 'custom'])
+      for (const choice of [undefined, 'required']) add([body[0], chunk({}, reason, { usage })], { choice });
+  }
+  for (const raw of [false, true]) {
+    const add = (provider, frames, extra = {}) => cases.push({ provider, id: ids[provider], source: { prompt: 'Hi' }, tools: true, raw, ...extra, attempts: [events(frames)] });
+    const whole = claude(['one', { id: 'a', args: ['{"city":"Rome"}'] }]);
+    for (const choice of [undefined, 'none', 'required']) {
+      add('anthropic', whole.slice(0, 3), { choice });
+      add('anthropic', whole.slice(0, -1), { choice });
+      add('anthropic', [...whole.slice(0, 4), failure], { choice });
+      add('anthropic', claude(['x'], { stop: 'max_tokens' }), { choice });
+    }
+    add('anthropic', [failure]);
+    add('anthropic', []);
+    const created = { type: 'response.created', response: { id: 'resp', created_at: 1700000000, model: 'served' } };
+    const answer = responses(['one', { id: 'a', args: ['{"city":"Rome"}'] }]);
+    const broken = { type: 'error', sequence_number: 1, code: 'x', message: 'bad', param: null };
+    for (const choice of [undefined, 'none', 'required']) {
+      add('responses', [created, ...answer], { choice });
+      add('responses', [created, ...answer.slice(0, 3)], { choice });
+      add('responses', [created, ...answer.slice(0, 3), broken], { choice });
+      add('responses', [created, ...responses(['x'], { incomplete: 'max_output_tokens' })], { choice });
+    }
+    add('responses', [created, broken]);
+    const named = google([{ text: 'one' }, { text: 'two' }], 'STOP', undefined, true);
+    named[0].responseId = 'g1'; named[1].responseId = 'g2';
+    add('gemini', named);
+    add('gemini', google([{ text: 'plan', thought: true }, { text: 'say' }], 'MAX_TOKENS', undefined, true));
+    add('gemini', google([{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }, { text: 'see' }]), { choice: 'required' });
+    add('gemini', [named[0]]);
+    const block = (content_block, ...deltas) => [{ type: 'content_block_start', content_block },
+      ...deltas.map(delta => ({ type: 'content_block_delta', delta })), { type: 'content_block_stop' }];
+    const say = block({ type: 'text', text: '' }, { type: 'text_delta', text: 'Looking' });
+    const think = block({ type: 'thinking', thinking: '' }, { type: 'thinking_delta', thinking: 'plan' }, { type: 'signature_delta', signature: 's' });
+    const local = block({ type: 'tool_use', id: 'a', name: 'lookup', input: {} }, { type: 'input_json_delta', partial_json: '{"city":"Rome"}' });
+    const search = [...block({ type: 'server_tool_use', id: 'ws', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":"x"}' }),
+      ...block({ type: 'web_search_tool_result', tool_use_id: 'ws', content: { type: 'web_search_tool_result_error', error_code: 'unavailable' } })];
+    const [head, ...tail] = claude([]);
+    for (const list of [[think, say], [search, say], [search, local], [local, search, say], [think, local, say]]) for (const choice of [undefined, 'none', 'required']) {
+      let index = -1;
+      const body = list.flat().map(event => ({ ...event, index: event.type === 'content_block_start' ? ++index : index }));
+      add('anthropic', [head, ...body, ...tail], { choice, hosted: { web_search: { id: 'anthropic.web_search_20250305', args: {} } } });
+    }
+    const item = { type: 'mcp_approval_request', id: 'ar_1', server_label: 'srv', name: 'foo', arguments: '{"a":1}', approval_request_id: 'req_1' };
+    for (const choice of [undefined, 'none']) add('responses', [created, { type: 'response.output_item.added', output_index: 0, item: { type: item.type, id: item.id } },
+      { type: 'response.output_item.done', output_index: 0, item }, ...responses([])], { choice, hosted: { mcp: { id: 'openai.mcp', args: { serverLabel: 'srv', serverUrl: 'https://example.com' } } } });
+  }
+  return cases;
 }
-
-const sse = rows => rows.map(row => 'data: ' + (typeof row === 'string' ? row : JSON.stringify(row)) + '\n\n').join('');
-const chat = (...rows) => sse([...rows, '[DONE]']);
-const text = content => ({ id: 'c', created: 1, model: 'm', choices: [{ index: 0, delta: { content }, finish_reason: null }] });
-const finish = (reason = 'stop', usage = { prompt_tokens: 2, completion_tokens: 1 }) =>
-  ({ id: 'c', created: 1, model: 'm', choices: [{ index: 0, delta: {}, finish_reason: reason }], ...(usage ? { usage } : {}) });
-const toolCall = (id, name, args, first = false) => ({
-  id: 'c', created: 1, model: 'm',
-  choices: [{ index: 0, finish_reason: null, delta: { tool_calls: [{ index: 0, ...(first ? { id, type: 'function' } : {}), function: { name: first ? name : undefined, arguments: args } }] } }],
-});
-const toolFrames = (name = 'weather', args = '{"city":"Paris"}') => {
-  const parts = JSON.stringify(args);
-  return chat(
-    toolCall('call_1', name, '', true),
-    toolCall('call_1', name, args.slice(0, 5)),
-    toolCall('call_1', name, args.slice(5)),
-    finish('tool_calls', { prompt_tokens: 3, completion_tokens: 2 }),
-  );
-};
 
 const versionFields = {
   language: ['supportedUrls'],
@@ -303,24 +304,8 @@ const fileResult = version => ({
 });
 
 export async function testModelGaps(compare, compareAsync) {
-  const common = { kind: 'model-call', key: 'chat', id: 'gpt-4.1-mini', source: { prompt: 'hello' } };
-  const cases = [
-    { ...common, frames: chat(text('Hello'), text(' world'), finish()) },
-    { ...common, frames: toolFrames(), toolNames: ['weather'] },
-    { ...common, frames: toolFrames(), toolNames: ['other'] },
-    { ...common, frames: toolFrames('weather', '{"city":'), toolNames: ['weather'] },
-    { ...common, frames: toolFrames(), toolNames: ['weather', 'other'], toolChoice: 'named', toolName: 'weather' },
-    { ...common, frames: chat(text('Hi'), { id: 'c', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], error: { message: 'bad frame', type: 'invalid_request_error', code: 'x' } }) },
-    { ...common, frames: '{"error":{"message":"invalid key","type":"invalid_request_error"}}', status: 401 },
-    { ...common, frames: chat(text('never')), cancel: 'pre' },
-    { ...common, frames: chat(text('Be brief answer')), sampling: true },
-    { ...common, source: { instructions: 'Be brief', messages: [
-      { role: 'user', content: [{ type: 'text', text: 'first' }, { type: 'text', text: ' second' }] },
-      { role: 'assistant', content: 'ok' },
-      { role: 'user', content: 'again' },
-    ] }, frames: chat(text('ok'), finish()) },
-  ];
-  await compareAsync('model-gaps', cases, modelCall, project);
+  const calls = modelCallCases();
+  for (let i = 0; i < calls.length; i += 80) await compareAsync('model-gaps', calls.slice(i, i + 80).map(row => ({ kind: 'model-call', ...row })), modelCall, stableCallIds);
 
   const versionCases = [];
   const initialByFamily = {

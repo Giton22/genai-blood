@@ -1,0 +1,95 @@
+namespace genai
+
+priv shareable service CallAudit {
+    fn kinds() -> str
+    fn add(kind: str)
+}
+
+priv layer CallAuditLog: CallAudit {
+    let seen: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    defer release_audit(move seen)
+    fn kinds() -> str { seen.with { mut text => text.clone() } }
+    fn add(kind: str) { seen.with { mut text => text = "$text$kind " } }
+}
+
+priv fn release_audit(move seen: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move seen) }
+
+priv layer CallHost(move stop_at: str): ModelCallHost needs { CallAudit } {
+    fn on_prompt(messages: Vec<std.json.Value>, warnings: Vec<std.json.Value>) {
+        assert messages.len() == 1 && warnings.is_empty()
+        CallAudit.add("prompt")
+    }
+    fn on_part(part: std.json.Value) { CallAudit.add(json_text(part,"type")) }
+    fn on_call_end(event: std.json.Value) {
+        let content = event.get("content") ?? .Null
+        CallAudit.add("end:${content.len()}")
+    }
+    fn cancelled() -> bool { !stop_at.is_empty() && CallAudit.kinds().contains(stop_at) }
+}
+
+priv layer CallTape(move body: str): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        assert request.attempt == 0
+        let headers = with_field(.Null,"content-type",.Str("text/event-stream"))
+        stream.begin(Response { status: 200, headers, body: "" })?
+        stream.feed(body)?
+    }
+}
+
+priv fn call_frames() -> str {
+    "data: {\"id\":\"r\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"work\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+}
+
+priv fn call_kinds(options: Options, stop_at: str) -> str fails { Error, SDKError } {
+    let model = Model { provider: .OpenAI, id: "m", api_key: "synthetic" }
+    let input = with_field(.Null,"prompt",.Str("Hi"))
+    provide { CallAuditLog, CallHost(stop_at.clone()), ModelCallParts, CallTape(call_frames()) } {
+        let _ = stream_model_call(model,input,options)?
+        CallAudit.kinds()
+    }
+}
+
+priv fn call_error(options: Options, stop_at: str) -> str fails { Error, SDKError } {
+    call_kinds(options,stop_at) catch {
+        Error.Cancelled => "cancelled",
+        Error.Unsupported { feature } => "unsupported $feature",
+        _ => ?,
+    }
+}
+
+test "a model call reports its parts and content without running tools" {
+    let options = Options.sdk()
+    options.tools = [Tool { name: "work", schema: r#"{"type":"object"}"# }]
+    let start = "prompt model-call-start model-call-response-metadata text-start text-delta "
+    let input = "tool-input-start tool-input-delta text-end tool-input-end tool-call "
+    let kinds = call_kinds(options,"")?
+    assert kinds == "$start${input}end:2 model-call-end "
+    options.tool_choice = .None
+    assert call_kinds(options,"")? == "${start}text-end end:2 model-call-end error "
+}
+
+test "a cancelled model call stops before the next part" {
+    assert call_error(Options.sdk(),"text-delta")? == "cancelled"
+    // Cancellation before the request still reports the prompt.
+    assert call_error(Options.sdk(),"prompt")? == "cancelled"
+}
+
+test "a model call refuses streamText options" {
+    let options = Options.sdk()
+    options.stream_retries = .Some(1)
+    assert call_error(options,"")? == "unsupported stream retries in a model call"
+    options.stream_retries = .None
+    options.transforms = [.ExtractJson]
+    assert call_error(options,"")? == "unsupported transforms in a model call"
+}
+
+test "string file IDs need a provider name" {
+    let input = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"tool-call","toolCallId":"c","toolName":"t","input":{}}]},{"role":"tool","content":[{"type":"tool-result","toolCallId":"c","toolName":"t","output":{"type":"content","value":[{"type":"image-file-id","fileId":"f"}]}}]}]}"#)?
+    let prompt = standardize_prompt(input)?
+    let refused = try { prompt.language_model_messages()?.is_empty() } catch { Error.InvalidInput { .. } => true, _ => ? }
+    assert refused
+    let messages = prompt.language_model_messages(.None,"openai")?
+    let part = ((messages[2].get("content") ?? .Null).at(0) ?? .Null).get("output") ?? .Null
+    let file = (part.get("value") ?? .Null).at(0) ?? .Null
+    assert file.encode() == r#"{"type":"file","data":{"type":"reference","reference":{"openai":"f"}},"mediaType":"image"}"#
+}

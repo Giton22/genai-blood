@@ -1,0 +1,405 @@
+namespace genai
+
+/// Callbacks for one streamed model call. Parts use the SDK event names
+/// model-call-start, model-call-response-metadata and model-call-end around
+/// the content parts. Tool inputs are checked, but no tool runs.
+pub shareable service ModelCallHost {
+    /// The converted prompt with its deprecation warnings, before the request.
+    fn on_prompt(_messages: Vec<std.json.Value>, _warnings: Vec<std.json.Value>) {}
+    fn on_part(part: std.json.Value) fails { Error }
+    /// The completed call with its content. It arrives before model-call-end.
+    fn on_call_end(_event: std.json.Value) {}
+    fn cancelled() -> bool { false }
+    /// Override with a monotonic clock. The default is the transport's clock.
+    fn clock_ns() -> Option<u64> { .None }
+    fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { local_chat_id(serial) }
+    fn new_source_id(_serial: u64) -> Option<str> fails { Error } { .None }
+    fn repair_call(_call: ToolCall, _issue: SDKError, _history: Vec<Message>) -> ToolRepair { .Default }
+    fn refine_input(_name: str, _input: std.json.Value) -> Option<std.json.Value> fails { SDKError } { .None }
+    fn validation_error(_call: ToolCall, _input: std.json.Value) -> ErrorCause {
+        .Exception { name: "Error", message: "Input does not match the tool schema." }
+    }
+}
+
+pub struct ModelCall {
+    /// Endpoint origin and request body.
+    pub request: std.json.Value,
+    pub response_headers: std.json.Value,
+    pub generation: Generation,
+}
+
+priv struct CallLog {
+    parts: Vec<std.json.Value> = [],
+    raw: bool = false,
+    withheld: bool = false,
+    described: bool = false,
+    started: bool = false,
+}
+
+priv fn release_call_log(move log: std.sync.Mutex<CallLog>) { let _ = std.sync.Mutex.into_inner(move log) }
+
+priv layer CallTools(move withheld: bool): Tools needs { ModelCallHost } {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .Unsupported("tool execution in a model call") }
+    fn repair_call(call: ToolCall, issue: SDKError, history: Vec<Message>) -> ToolRepair {
+        if withheld { return .Default }
+        ModelCallHost.repair_call(call,issue,history)
+    }
+    fn refine_input(name: str, input: std.json.Value) -> Option<std.json.Value> fails { SDKError } {
+        if withheld { return .None }
+        ModelCallHost.refine_input(name,input)?
+    }
+    fn validation_error(call: ToolCall, input: std.json.Value) -> ErrorCause { ModelCallHost.validation_error(call,input) }
+}
+
+/// Provide this between your ModelCallHost and your StreamTransport.
+pub layer ModelCallParts: Observer needs { ModelCallHost } {
+    let log: std.sync.Mutex<CallLog> = std.sync.Mutex.new<CallLog>(CallLog {})
+    defer release_call_log(move log)
+    fn agent_parts() -> bool { true }
+    fn agent_clock_ns() -> Option<u64> { ModelCallHost.clock_ns() }
+    fn new_part_id(serial: u64) -> str fails { Error } { ModelCallHost.new_part_id(serial)? }
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { ModelCallHost.new_tool_call_id(serial)? }
+    fn new_source_id(serial: u64) -> Option<str> fails { Error } { ModelCallHost.new_source_id(serial)? }
+    fn cancelled() -> bool { ModelCallHost.cancelled() }
+    fn on_event(_event: Event) {}
+    fn on_model_part(part: std.json.Value) fails { Error } {
+        let kind = json_text(part,"type")
+        match kind {
+            // Only stream_model_call sends these two.
+            "model-call-setup" => {
+                log.with { mut state => state = CallLog { raw: json_flag(part,"raw"), withheld: json_flag(part,"withheld") } }
+                return
+            },
+            "model-call-finish" => {
+                let withheld = log.with { state => state.withheld }
+                let parts = log.with { mut state => std.mem.take(mut state.parts) }
+                return finish_model_call(part,parts,withheld)?
+            },
+            "start-step" => {
+                let repeated = log.with { mut state => std.mem.replace(mut state.started,true) }
+                if repeated { return }
+                let start = with_field(.Null,"type",.Str("model-call-start"))
+                return ModelCallHost.on_part(with_field(start,"warnings",part.get("warnings") ?? .Null))?
+            },
+            "raw" => {
+                let wanted = log.with { state => state.raw }
+                if wanted { ModelCallHost.on_part(part)? }
+                let .Some(info) = call_metadata(part.get("rawValue") ?? .Null) else { return }
+                let repeated = log.with { mut state => std.mem.replace(mut state.described,true) }
+                if !repeated { ModelCallHost.on_part(info)? }
+                return
+            },
+            // stream_model_call fails with the error of a rejected request. The
+            // SDK reports a missing answer only from streamText.
+            "error" => {
+                let started = log.with { state => state.started }
+                if !started || json_text(part.get("error") ?? .Null,"name") == "AI_NoOutputGeneratedError" { return }
+            },
+            _ => {},
+        }
+        let withheld = log.with { mut state => state.parts.push(part.clone()); state.withheld }
+        // A call that choice none forbids must not reach the application.
+        if withheld && kind.starts_with("tool-") { return }
+        ModelCallHost.on_part(part)?
+    }
+}
+
+priv fn finish_model_call(finish: std.json.Value, parts: Vec<std.json.Value>, withheld: bool) needs { ModelCallHost } fails { Error } {
+    let event = finish.get("event") ?? .Null
+    // A withheld approval request is only part of the violation's raw content.
+    let seen = parts.filter { part => !withheld || json_text(part,"type") != "tool-approval-request" }
+    ModelCallHost.on_call_end(with_field(event,"content",.List(call_content(seen,.Null).items)))
+    if ModelCallHost.cancelled() { fail .Cancelled }
+    ModelCallHost.on_part(finish.get("end") ?? .Null)?
+    let .Some(violation) = finish.get_view("violation") else { return }
+    let content = call_content(parts,finish.get("calls") ?? .Null)
+    let error = with_field(violation,"content",.List(content.items))
+    ModelCallHost.on_part(with_field(with_field(.Null,"type",.Str("error")),"error",error))?
+}
+
+// The content is added where the parts are kept.
+priv fn model_call_finish(model: Model, options: Options, generation: Generation, request: std.json.Value) -> std.json.Value fails { Error } {
+    let finish = generation.finish_reason_label()
+    let usage = generation.sdk_usage(model.provider)?
+    let provider = object_provider(model,options)
+    let event = std.json.object()
+    event.push("provider",.Str(provider.clone()))
+    event.push("modelId",.Str(generation.model_id.clone() ?? model.id.clone()))
+    event.push("finishReason",.Str(finish.clone()))
+    event.push("usage",usage)
+    event.push("responseId",.Str(generation.response_id.clone() ?? ""))
+    if request.get_view("url") is .Some(url) { event.push("request",with_field(.Null,"url",url.to_owned())) }
+    if !generation.provider_metadata.is_null() { event.push("providerMetadata",generation.provider_metadata) }
+    event.push("performance",generation.performance)
+    let names = generation.calls.map { call => call.name.clone() }
+    let violated = !choice_matches(options.tool_choice,names,finish == "interrupted")
+    let end = with_field(.Null,"type",.Str("model-call-end"))
+    finish_fields(mut end,generation)
+    if violated { end = with_field(end,"finishReason",.Str("error")) }
+    end = with_field(end,"usage",usage)
+    if !generation.provider_metadata.is_null() { end = with_field(end,"providerMetadata",generation.provider_metadata) }
+    end = with_field(end,"performance",generation.performance)
+    let part = std.json.object()
+    part.push("type",.Str("model-call-finish"))
+    part.push("event",event.finish())
+    part.push("end",end)
+    if violated {
+        part.push("violation",SDKError.tool_choice_violation(options.tool_choice,[],finish,provider,model.id).fields())
+        part.push("calls",.List(generation.calls.map { call => raw_call(call) }.items))
+    }
+    part.finish()
+}
+
+// The adapters read the metadata of a response from one of its first frames.
+priv fn call_metadata(frame: std.json.Value) -> Option<std.json.Value> {
+    let part = with_field(.Null,"type",.Str("model-call-response-metadata"))
+    if frame.get_view("candidates").is_some() || frame.get_view("responseId").is_some() {
+        let id = frame.get("responseId") ?? .Null
+        if id.is_null() { return .None }
+        return .Some(with_field(part,"id",id))
+    }
+    let kind = json_text(frame,"type")
+    let source = match kind {
+        "response.created" => frame.get("response") ?? .Null,
+        "message_start" => frame.get("message") ?? .Null,
+        "" => frame.clone(),
+        _ => return .None,
+    }
+    let id = source.get("id") ?? .Null
+    let model = source.get("model") ?? .Null
+    let created = source.get(if kind.is_empty() { "created" } else { "created_at" }) ?? .Null
+    let seconds = created.as_f64() ?? 0.0
+    // A chat endpoint can send placeholder chunks without metadata first.
+    if kind.is_empty() && json_text(source,"id").is_empty() && json_text(source,"model").is_empty() && seconds == 0.0 { return .None }
+    if !id.is_null() { part = with_field(part,"id",id) }
+    if seconds != 0.0 { part = with_field(part,"timestamp",.Str(image_response_date((seconds*1000.0).to_i64()))) }
+    if !model.is_null() { part = with_field(part,"modelId",model) }
+    .Some(part)
+}
+
+/// Send one model request without retries and stream its parts. A rejected
+/// request fails with the provider error. An error after that is a part.
+/// Requires ModelCallParts as the observer.
+pub fn stream_model_call(model: Model, input: std.json.Value, options: Options = Options.sdk(),
+    allow_system_in_messages: bool = false) -> ModelCall needs { StreamTransport, Observer, ModelCallHost } fails { Error, SDKError }
+{
+    if options.stream_retries.is_some() { fail Error.Unsupported("stream retries in a model call") }
+    if !options.transforms.is_empty() { fail Error.Unsupported("transforms in a model call") }
+    let config = options.clone()
+    config.sdk_defaults = true
+    config.max_retries = 0
+    config.prompt_denials.clear()
+    let system = prompt_instructions(input,config)?
+    let prompt = standardize_prompt(input,allow_system_in_messages)?
+    if !system.is_null() { prompt.instructions = .Some(move system) }
+    let review = PromptReview {}
+    let converted = checked_prompt_messages(prompt,config.prompt_assets,mut review)?
+    let warnings = prompt_warnings(prompt.messages)
+    let family = object_provider(model,config).split(".")[0]
+    ModelCallHost.on_prompt(current_tool_files(converted,family,config.prompt_assets)?,warnings)
+    let messages = native_prompt(model,converted,mut config)?
+    let request = prepare_stream(model,messages,config)?
+    for warning in request.sdk_warnings { warnings.push(warning.clone()) }
+    request.sdk_warnings = move warnings
+    let metadata = generation_request(request,model.provider)
+    // The request carries the choice and the format. The call reports a
+    // violated choice as a part and leaves the answer unparsed.
+    let reading = config.clone()
+    reading.tool_choice = .Auto
+    reading.output = .None
+    reading.output_schema = ""
+    reading.include.raw_chunks = true
+    let withheld = config.tool_choice is .None
+    let setup = with_field(with_field(.Null,"type",.Str("model-call-setup")),"withheld",.Bool(withheld))
+    Observer.on_model_part(with_field(setup,"raw",.Bool(config.include.raw_chunks)))?
+    provide { CallTools(withheld) } {
+        let ids: Set<str> = Set.new()
+        let previews = InputPreviews { agent: true, agent_parts: true, started: true }
+        let generation = prepared_stream(model,messages,reading,true,mut ids,mut previews,[],request.clone(),false)?
+        if !generation.step_started && generation.stream_error is .Some(issue) {
+            if issue.kind != .Some(.NoOutputGenerated) { fail issue.clone() }
+        }
+        Observer.on_model_part(agent_step_start(request,metadata))?
+        let calls = deliver_calls(config.tools,generation,messages)?
+        if call_finished(generation,model.provider) { Observer.on_model_part(model_call_finish(model,config,generation,metadata)?)? }
+        generation.following_inputs.clear()
+        generation.calls = move calls
+        ModelCall { request: metadata, response_headers: generation.response_headers.clone(), generation }
+    }
+}
+
+// After an error frame, only Claude sends no end of its own.
+priv fn call_finished(generation: Generation, provider: Provider) -> bool {
+    !(provider is .Anthropic) || generation.stream_error.is_none() || generation.stream_recovered
+}
+
+// Each input ends before it is checked, so a repair sees its complete call.
+priv fn deliver_calls(tools: Vec<Tool>, generation: Generation, history: Vec<Message>) -> Vec<ToolCall>
+    needs { Observer, Tools } fails { Error }
+{
+    let calls: Vec<ToolCall> = []
+    let cursor: u64 = 0
+    let following = generation.following_inputs
+    for call in generation.calls {
+        if call.input_streamed {
+            let end = v4_boundary("tool-input-end",call.id)
+            if call.provider_metadata.get_view("google").is_some() { end = with_field(end,"providerMetadata",call.provider_metadata) }
+            emit_agent_part(end)?
+        }
+        // Without a tool set there is nothing to repair a call for.
+        let missing = tools.is_empty() && !(call.provider_executed && call.dynamic)
+        let checked = if missing { invalid_agent_call(tools,call,SDKError.no_such_tool(call.name,.None)).call }
+            else { recover_agent_call(tools,call,history).call }
+        let part = checked.part()?
+        emit_agent_part(part)?
+        if !checked.provider_executed && checked.input_error is .Some(issue) { emit_agent_part(invalid_stream_part(part,issue))? }
+        for asked in generation.provider_approval_requests {
+            if asked.call_id != call.id { continue }
+            let request = with_field(.Null,"type",.Str("tool-approval-request"))
+            request = with_field(request,"approvalId",.Str(asked.approval_id.clone()))
+            emit_agent_part(with_field(request,"toolCall",part))?
+        }
+        calls.push(move checked)
+        while cursor < following.len() && following[cursor].count == calls.len() {
+            emit_agent_part(checked_result_input(following[cursor].part,calls))?
+            cursor += 1
+        }
+    }
+    calls
+}
+
+priv struct OpenBlock { reasoning: bool, id: str, index: u64 }
+
+priv fn append_block(mut content: Vec<std.json.Value>, mut open: Vec<OpenBlock>, part: std.json.Value, kind: str) {
+    let reasoning = kind.starts_with("reasoning-")
+    let id = json_text(part,"id")
+    let found = open.find_index { block => block.reasoning == reasoning && block.id == id }
+    let metadata = part.get("providerMetadata") ?? .Null
+    let index = content.len()
+    if found is .Some(at) { index = open[at].index } else {
+        let block = with_field(.Null,"type",.Str(if reasoning { "reasoning" } else { "text" }))
+        content.push(with_field(block,"text",.Str("")))
+        open.push(OpenBlock { reasoning, id: move id, index })
+    }
+    let updated = content[index].clone()
+    if kind.ends_with("-delta") { updated = with_field(updated,"text",.Str("${json_text(updated,"text")}${json_text(part,"text")}")) }
+    if !metadata.is_null() { updated = with_field(updated,"providerMetadata",metadata) }
+    if kind.ends_with("-end") {
+        if !reasoning && part.get_view("citations") is .Some(citations) { updated = with_field(updated,"citations",citations.to_owned()) }
+        open.retain { block => block.index != index }
+    }
+    content[index] = move updated
+}
+
+/// Combine stream parts to content. Raw calls restore the provider's own parts.
+priv fn call_content(parts: Vec<std.json.Value>, raw: std.json.Value) -> Vec<std.json.Value> {
+    let content: Vec<std.json.Value> = []
+    let open: Vec<OpenBlock> = []
+    let position: u64 = 0
+    for part in parts {
+        let kind = json_text(part,"type")
+        match kind {
+            "text-start" | "text-delta" | "text-end" | "reasoning-start" | "reasoning-delta" | "reasoning-end" =>
+                append_block(mut content,mut open,part,kind),
+            "tool-call" => {
+                content.push(raw.at(position) ?? part.clone())
+                position += 1
+            },
+            "custom" | "source" => content.push(part.clone()),
+            "file" | "reasoning-file" => content.push(if !raw.is_null() { raw_file(part) } else { part.clone() }),
+            "tool-approval-request" => {
+                if raw.is_null() { content.push(part.clone()); continue }
+                let request = project_fields(part,["type","approvalId"])
+                content.push(with_field(request,"toolCallId",.Str(json_text(part.get("toolCall") ?? .Null,"toolCallId"))))
+            },
+            "tool-result" | "tool-error" => {
+                let provided = json_flag(part,"providerExecuted")
+                if raw.is_null() { if provided { content.push(part.clone()) }; continue }
+                if provided { content.push(raw_result(part,kind == "tool-error")) }
+            },
+            _ => {},
+        }
+    }
+    content
+}
+
+priv fn raw_call(call: ToolCall) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type",.Str("tool-call"))
+    part.push("toolCallId",.Str(call.id.clone()))
+    part.push("toolName",.Str(call.name.clone()))
+    part.push("input",.Str(call.arguments.clone()))
+    if call.provider_executed { part.push("providerExecuted",.Bool(true)) }
+    if call.dynamic { part.push("dynamic",.Bool(true)) }
+    if !call.provider_metadata.is_null() { part.push("providerMetadata",call.provider_metadata) }
+    part.finish()
+}
+
+priv fn raw_file(part: std.json.Value) -> std.json.Value {
+    let file = part.get("file") ?? .Null
+    let data = with_field(with_field(.Null,"type",.Str("data")),"data",file.get("base64") ?? .Null)
+    let result = project_fields(part,["type","providerMetadata"])
+    with_field(with_field(result,"mediaType",file.get("mediaType") ?? .Null),"data",data)
+}
+
+priv fn raw_result(part: std.json.Value, failed: bool) -> std.json.Value {
+    let result = project_fields(part,["toolCallId","toolName","providerMetadata","preliminary","dynamic"])
+    result = with_field(result,"type",.Str("tool-result"))
+    result = with_field(result,"result",part.get(if failed { "error" } else { "output" }) ?? .Null)
+    if failed { result = with_field(result,"isError",.Bool(true)) }
+    result
+}
+
+priv fn deprecated_part(setting: str, message: str) -> std.json.Value {
+    let warning = std.json.object()
+    warning.push("type",.Str("deprecated"))
+    warning.push("setting",.Str(setting.clone()))
+    warning.push("message",.Str(message.clone()))
+    warning.finish()
+}
+
+// The SDK still converts these part types, but asks for their replacements.
+priv fn prompt_warnings(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let warnings: Vec<std.json.Value> = []
+    for message in messages {
+        let role = json_text(message,"role")
+        let content = message.get("content") ?? .Null
+        let .List(parts) = content else { continue }
+        for i in 0..parts.len() {
+            let part = parts[i]
+            let kind = json_text(part,"type")
+            if role == "user" && kind == "image" {
+                warnings.push(deprecated_part("\"image\" content part",
+                    "The \"image\" content part type is deprecated. Use a \"file\" part with mediaType: 'image' (or a more specific image/* subtype) instead."))
+            }
+            if (role != "assistant" && role != "tool") || kind != "tool-result" { continue }
+            let output = part.get("output") ?? .Null
+            if json_text(output,"type") != "content" { continue }
+            let items = output.get("value") ?? .Null
+            for j in 0..items.len() {
+                if tool_part_warning(items.at(j) ?? .Null) is .Some(warning) { warnings.push(warning.clone()) }
+            }
+        }
+    }
+    warnings
+}
+
+priv fn tool_part_warning(item: std.json.Value) -> Option<std.json.Value> {
+    let kind = json_text(item,"type")
+    let use_type = match kind {
+        "file-data" | "image-data" => "mediaType and { type: 'data', data }",
+        "file-url" => "mediaType and { type: 'url', url }",
+        "image-url" => "mediaType 'image' (or a specific image/* subtype) and { type: 'url', url }",
+        "file-id" | "file-reference" | "image-file-id" | "image-file-reference" => "mediaType and { type: 'reference', reference }",
+        _ => return .None,
+    }
+    let message = "The \"$kind\" type for tool result content is deprecated. Use the \"file\" type with $use_type instead."
+    if kind == "file-url" && json_text(item,"mediaType").is_empty() {
+        let media = file_url_type(json_text(item,"url"))
+        let found = if media == "application/octet-stream" { "Unable to infer media type from URL. Defaulting to 'application/octet-stream'." }
+            else { "Inferred media type '$media' from URL." }
+        message = "A \"file-url\" tool result content part is missing a \"mediaType\". $found $message"
+    }
+    .Some(deprecated_part("\"tool-result\" content of type \"$kind\"",message))
+}
