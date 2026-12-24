@@ -118,6 +118,17 @@ function searchRows(){
   rows.push({buffered:response([text('ok')]),streams:[events(failed)]});
   rows.push({buffered:response([text('ok')]),streams:[events(frames([text('ok')],{complete:false}))]});
   rows.push({buffered:response([text('ok')]),streams:[events(frames([web(),text('ok')],{omitDone:1}))]});
+  // Items that start but never finish, alone, before text and beside other items.
+  const open=[[web()],[file()],[web(),text('ok')],[file(),text('ok')],[text('ok'),web()],
+    [web(),file(),call('a')],[call('a'),web()],[call('a'),file(),text('ok')],
+    [call('a')],[call('a'),call('b')],[text('ok'),call('a')],[call('a'),web(),call('b')]];
+  for(const blocks of open)for(const [omitDone,block] of blocks.entries()){
+    const streams=[true,false].map(complete=>events(frames(blocks,{omitDone,complete})));
+    const error={type:'error',sequence_number:1,code:'server_error',message:'failed',param:null};
+    streams.push(events(frames(blocks,{omitDone,complete:false,error})),events(frames(blocks,{complete:false,error})),
+      events(frames(blocks,{complete:false})));
+    rows.push({buffered:response([text('ok')]),streams});
+  }
   return rows;
 }
 

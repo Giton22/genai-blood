@@ -415,7 +415,9 @@ layer AgentEvents: genai.Observer needs { std.sys.Stdio } {
 
 With `Options.sdk()`, a successful run emits one `start`, then one or more steps, then `finish` with total usage and the stop cause. A step includes `start-step`, provider content, tool inputs and calls, approval decisions, progress, results or tool errors, and `finish-step`. A tool may finish after another call even if it appeared first. Failing the observer stops further dispatch. Work already started by parallel workers may still finish.
 
-A failed request emits an `error` part after retries are exhausted. If the request fails before the step starts, there is no corresponding `finish-step` or `finish`. The typed `on_stream_error` callback remains available.
+A failed request emits an `error` part after retries are exhausted. If the request fails before the step starts, there is no corresponding `finish-step` or `finish`. The typed `on_stream_error` callback remains available. An observer that returns true from `ordered_errors` instead receives a Responses error that follows a completed tool input only through `on_model_part`, in order.
+
+OpenAI Responses web and file searches appear as calls with `provider_executed` set. Their outputs are in `Generation.provider_results`, their pages and files in `sources`, and agent steps list them in `tool_outputs`.
 
 Treat these events as application data. They can include unredacted tool inputs, outputs, errors, approval signatures and provider response headers. A `start-step` request omits request bodies and credentials. An `error` part can include the original request body, provider URL and error response.
 

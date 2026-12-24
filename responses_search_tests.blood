@@ -337,3 +337,40 @@ test "Responses buffered search items stay hidden for xai and non-sdk decoding" 
     let xai = parse_adapter_result(.Responses, Response { status: 200, body }, true, "xai", true)?
     assert xai.calls.is_empty() && xai.provider_results.is_empty() && xai.sources.is_empty()
 }
+
+priv layer FailedCallStream: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.feed(response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"a","name":"lookup","arguments":""}}"#))?
+        stream.feed(response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"a","name":"lookup","arguments":"{}","status":"completed"}}"#))?
+        stream.feed(response_sse(r#"{"type":"error","sequence_number":1,"code":"server_error","message":"failed","param":null}"#))?
+    }
+}
+
+priv layer CountErrors(move errors: std.sync.Atomic<u64>): Observer {
+    fn model_parts() -> bool { true }
+    fn ordered_inputs() -> bool { true }
+    fn on_event(_event: Event) {}
+    fn on_stream_error(_error: SDKError) { let _ = errors.fetch_add(1, .AcqRel) }
+    fn on_model_finish(_generation: Generation, _started: bool) { assert errors.load(.Acquire) == 1 }
+}
+
+test "Responses errors after a tool input still reach a custom error callback" {
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    let options = Options.sdk()
+    options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+    provide { CountErrors(std.sync.Atomic.new<u64>(0)), FailedCallStream } {
+        let step = stream_text(model, [Message { role:.User, text:"hi" }], options)?
+        assert step.stream_error.is_some()
+    }
+}
+
+test "Responses agents keep but never run a call completed before a failure" {
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    let options = Options.sdk()
+    options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+    provide { Silent, FailedCallStream, NoSearchExecution, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = stream_agent(model, [Message { role:.User, text:"hi" }], AgentOptions { options })?
+        assert run.steps.len() == 1 && run.steps[0].calls.len() == 1
+        assert run.steps[0].calls[0].name == "lookup" && run.steps[0].tool_outputs.is_empty()
+    }
+}

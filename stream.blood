@@ -26,6 +26,9 @@ pub service Observer {
     /// Override with a monotonic clock for custom agent transports.
     fn agent_clock_ns() -> Option<u64> { .None }
     fn ordered_inputs() -> bool { false }
+    /// Return true when on_model_part already reports error parts. An error after
+    /// a completed tool input then arrives in order there, without on_stream_error.
+    fn ordered_errors() -> bool { false }
     fn input_previews() -> bool { false }
     fn bind_input_context(_tool: Tool, raw: Option<std.json.Value>) -> Option<std.json.Value> fails { Error } { raw.clone() }
     fn on_context_preview(_name: str, _id: str, _delta: str, _start: bool, _history: Vec<Message>,
@@ -112,6 +115,7 @@ pub struct Stream {
     priv anthropic_thinking: Option<u64> = .None,
     priv reasoning: StreamReasoning = StreamReasoning {},
     priv text_offset: u64 = 0,
+    priv text_after: u64 = 0,
     priv text_id: str = "",
     priv source_keys: Set<str>,
     priv result: Generation = Generation { text: "" },
@@ -364,7 +368,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let incomplete = stream.result.interrupted || stream.result.stream_error.is_some() || stream.response_failed
         // A terminal error or EOF can follow completed tool inputs. Expose
         // proposals to agent observers without authorizing execution.
-        let proposals = previews.agent_parts && (stream.result.interrupted || missing_finish ||
+        let proposals = (previews.agent_parts || (previews.agent && stream.sdk)) && (stream.result.interrupted || missing_finish ||
             (stream.result.stream_error is .Some(issue) && issue.kind == .Some(.StreamProvider)))
         if incomplete && !proposals { stream.pending.clear() }
         if stream.sdk && format == .Responses {
@@ -445,7 +449,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             let tail = std.mem.take(mut stream.output_progress.delta)
             Observer.on_event(.Delta(move tail))?
         }
-        if incomplete {
+        // The agent replays held previews in order between the proposed calls.
+        if incomplete && !(proposals && !result.calls.is_empty()) {
             for item in result.following_previews {
                 emit_preview(mut stream.previews, item.name, item.id, item.delta, item.start)?
             }
@@ -823,6 +828,7 @@ priv fn Stream.text_boundary(mut stream: Stream, boundary: TextBoundary) needs {
     if stream.text_open || stream.buffer_transform { return }
     stream.text_open = true
     stream.text_offset = stream.result.text.len()
+    stream.text_after = stream.closed_inputs
     if stream.pipeline.stages.is_empty() { stream.start_output()? }
     else { stream.transformed(v4_boundary("text-start", "t0"))? }
 }
@@ -849,10 +855,18 @@ priv fn Stream.remember_text(mut stream: Stream) {
             responses_text_metadata(stream.provider_id, stream.response_phase, stream.end_annotations)
         } else { .Null }
         let citations = responses_citations(stream.end_annotations)
+        // An unfinished text keeps the position where it started.
+        let after = stream.text_after
+        let later: Vec<ResponseText> = []
+        while stream.result.response_text.len() > 0 &&
+            stream.result.response_text[stream.result.response_text.len()-1].after_calls > after {
+            if (try stream.result.response_text.pop()) is .Ok(item) { later.push(item) }
+        }
         stream.result.response_text.push(ResponseText { item_id: stream.provider_id.clone(),
-            phase: stream.response_phase.clone(), after_calls: stream.closed_inputs,
+            phase: stream.response_phase.clone(), after_calls: after,
             provider_metadata: metadata, citations,
             text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
+        for i in 0..later.len() { stream.result.response_text.push(later[later.len()-1-i].clone()) }
     }
     if stream.sdk && stream.format == .Gemini && stream.retain_text && stream.pipeline.stages.is_empty() &&
         (stream.text_offset < stream.result.text.len() || stream.google.signature.is_some()) {
@@ -1006,7 +1020,7 @@ priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
 pub struct AfterInput { pub count: u64, pub part: std.json.Value }
 
 priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observer } fails { Error } {
-    let deferred = stream.closed_inputs > 0 && Observer.ordered_inputs() && stream.sdk &&
+    let deferred = stream.closed_inputs > 0 && Observer.ordered_errors() && stream.sdk &&
         stream.format == .Responses
     if !deferred { Observer.on_stream_error(issue)? }
     if stream.agent_start.is_some() || deferred {
