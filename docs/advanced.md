@@ -111,6 +111,30 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 
 The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
+### Tool results and errors
+
+A tool can supply `title`, `metadata` and `dynamic: true` for runtime-defined tools. The agent attaches these fields from the host definition after validation. Use `call.part()?` to read the SDK tool call and `run.steps[i].tool_outputs` for the step's execution results and errors. Denials are recorded separately as approval events.
+
+Implement these optional methods on your `genai.Tools` layer to control what reaches the model.
+
+```blood
+fn execution_error(_call: genai.ToolCall, error: genai.Error) -> Option<std.json.Value> {
+    if error == .Timeout { return .Some(.Str("Lookup timed out")) }
+    .None
+}
+
+fn to_model_output(_call: genai.ToolCall, _output: std.json.Value) -> Option<std.json.Value> {
+    let summary = std.json.object()
+    summary.push("type", .Str("text"))
+    summary.push("value", .Str("Lookup complete"))
+    .Some(summary.finish())
+}
+```
+
+`execution_error` returns a safe value for a recoverable failure. The default `.None` stops the run. Cancellation, sink failures and invalid output always propagate. A recovered error passes to the model as error text. Set `AgentOptions.redact_tool_errors` to mask the UI error text. The model still receives the original message.
+
+`to_model_output` runs only on success. Return a supported SDK tool output object or `.None` for the default conversion. The UI and step outputs retain the original value. This hook cannot hide private data from the UI.
+
 ### Agent approval policy
 
 Set `AgentOptions.approvals` to `.Some(genai.AgentApprovals { prefix: "turn-42-" })` for SDK-style approval events. In this mode implement `decision` on your `genai.Tools` layer. The policy runs on validated calls after repair and takes the place of the boolean `approve` hook inside the agent. Give each persisted turn a unique prefix. The default prefix is intended for a single run.

@@ -1,0 +1,51 @@
+namespace genai
+
+priv layer ProjectedResult: Tools {
+    fn execute(call: ToolCall) -> str fails { Error } {
+        if call.id == "cancel" { fail .Cancelled }
+        if call.id == "disconnect" { fail .ConsumerFailed }
+        if call.id == "recover" { fail .Timeout }
+        if call.id == "malformed" { return "{" }
+        r#"{"full":"application-only"}"#
+    }
+    fn execution_error(call: ToolCall, error: Error) -> Option<std.json.Value> {
+        assert call.id == "recover" && error == .Timeout
+        .Some(.Str("try later"))
+    }
+    fn to_model_output(call: ToolCall, _output: std.json.Value) -> Option<std.json.Value> {
+        if call.id == "bad-map" { return .Some(.Null) }
+        let mapped = with_field(.Null, "type", .Str("text"))
+        .Some(with_field(mapped, "value", .Str("short")))
+    }
+}
+
+test "model output mapping keeps tool UI data separate and reserves failed calls" {
+    let calls: Vec<ToolCall> = []
+    for id in ["success","recover"] { calls.push(ToolCall { id: id.clone(), name: "work", arguments: "{}" }) }
+    let tool = Tool { name: "work", schema: r#"{"type":"object"}"#, dynamic: true, title: .Some("Run") }
+    provide { ProjectedResult } {
+        let session = ToolSession.new()
+        let results = session.run([tool.clone()], calls)?
+        assert results[0].dynamic && results[0].json.contains("application-only")
+        assert json_text(results[0].output()?, "value") == "short"
+        assert results[1].kind == .ErrorText && results[1].execution_error.is_some()
+        let history: Vec<Message> = [Message { role: .Assistant, calls: calls.clone() }, Message { role: .User, results }]
+        let req = prepare(Model { provider: .OpenAI, id: "demo", api_key: "test" }, history, Options {})?
+        assert req.body.contains("short") && req.body.contains("try later")
+        assert !req.body.contains("application-only")
+        assert (try session.run([tool], [calls[1].clone()])).is_err()
+    }
+}
+
+test "agent execution failure mapping excludes cancellation, sink failures and invalid output" {
+    provide { ProjectedResult } {
+        let call = ToolCall { id: "cancel", name: "work", arguments: "{}" }
+        assert (try invoke(call)).err() == .Some(Error.Cancelled)
+        call.id = "disconnect"
+        assert (try invoke(call)).err() == .Some(Error.ConsumerFailed)
+        call.id = "malformed"
+        assert (try invoke(call)).err() == .Some(Error.InvalidOutput)
+        call.id = "bad-map"
+        assert (try invoke(call)).err() == .Some(Error.InvalidInput("tool output type"))
+    }
+}

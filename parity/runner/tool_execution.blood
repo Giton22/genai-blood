@@ -1,0 +1,70 @@
+namespace parity
+
+priv layer ExecutionTape(move first: str): genai.Transport {
+    fn post(req: genai.Request) -> genai.Response {
+        if !req.body.contains("tool_call_id") { return genai.Response { status: 200, body: first.clone() } }
+        let quoted = std.json.encode(req.body)
+        let body = "{\"choices\":[{\"message\":{\"content\":$quoted},\"finish_reason\":\"stop\"}]}"
+        genai.Response { status: 200, body }
+    }
+}
+
+priv layer ExecutionHost(move fixture: std.json.Value): genai.Tools {
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
+        if call.id != "success" { fail .InvalidOutput }
+        (fixture.get("value") ?? .Null).encode()
+    }
+    fn execution_error(call: genai.ToolCall, error: genai.Error) -> Option<std.json.Value> {
+        assert call.id != "success" && error == .InvalidOutput
+        (try fixture.get("error")).ok()
+    }
+    fn to_model_output(call: genai.ToolCall, output: std.json.Value) -> Option<std.json.Value> {
+        assert call.id == "success"
+        assert genai.is_deep_equal_data(output, fixture.get("value") ?? .Null)
+        (try fixture.get("mapped")).ok()
+    }
+}
+
+priv fn execution_config(input: std.json.Value) -> genai.AgentOptions {
+    let tool = genai.Tool {
+        name: "work", schema: r#"{"type":"object"}"#,
+        dynamic: (input.get("dynamic") ?? .Null).as_bool() ?? false,
+        metadata: input.get("metadata") ?? .Null, title: (input.get("title") ?? .Null).as_str(),
+    }
+    genai.AgentOptions {
+        redact_tool_errors: (input.get("redact") ?? .Null).as_bool() ?? false,
+        parallel: (input.get("parallel") ?? .Null).as_bool() ?? false,
+        options: genai.Options { tools: [tool] },
+    }
+}
+
+priv fn execution_model() -> genai.Model {
+    genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
+}
+
+priv fn execution_history() -> Vec<genai.Message> {
+    [genai.Message { role: .User, text: "hello" }]
+}
+
+priv fn test_execution(input: std.json.Value) -> str needs { std.tasks.Tasks } fails { genai.Error } {
+    let first = (input.get("first") ?? .Null).encode()
+    provide { ExecutionTape(move first), ExecutionHost(input.clone()), genai.DefaultMiddleware } {
+        let run = genai.run_agent(execution_model(), execution_history(), execution_config(input))?
+        assert run.steps.len() == 2
+        let result = std.json.object()
+        let parts: Vec<std.json.Value> = []
+        for call in run.steps[0].calls { parts.push(call.part()?) }
+        for item in run.steps[0].tool_outputs { parts.push(item.clone()) }
+        result.push("parts", .List(parts.items))
+        let request = std.json.Value.parse(run.steps[1].text) catch { _ => fail .InvalidResponse }
+        result.push("request", request)
+        result.finish().encode()
+    }
+}
+
+priv fn execution_ui(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error } {
+    let first = (input.get("first") ?? .Null).encode()
+    provide { OutputFrames, genai.AgentUI, ApprovalTape(move first), ExecutionHost(input.clone()), genai.DefaultMiddleware } {
+        let _ = genai.stream_agent_ui("msg", execution_model(), execution_history(), execution_config(input))?
+    }
+}

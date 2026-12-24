@@ -41,6 +41,21 @@ priv fn write_agent_chunk(chunk: std.json.Value) needs { UISink } fails { Error 
     UISink.write("data: ${chunk.encode()}\n\n")?
 }
 
+priv fn send_agent_output(result: ToolResult, redact: bool) needs { UISink } fails { Error } {
+    let part = std.json.object()
+    part.push("toolCallId", .Str(result.id.clone()))
+    if result.dynamic { part.push("dynamic", .Bool(true)) }
+    if !result.tool_metadata.is_null() { part.push("toolMetadata", result.tool_metadata) }
+    if result.execution_error is .Some(error) {
+        part.push("type", .Str("tool-error"))
+        part.push("error", error)
+    } else {
+        part.push("type", .Str("tool-result"))
+        part.push("output", result.value()?)
+    }
+    write_agent_chunk(ui_tool_chunk(part.finish(), UIChunkOptions { redact_tool_errors: .Some(redact) }))?
+}
+
 priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink } {
     fn operation() -> str { "streamText" }
     fn generate(model: Model, history: Vec<Message>, options: Options) -> Generation fails { Error } {
@@ -50,9 +65,7 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink } {
 
     fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>) fails { Error } {
         for call in calls {
-            UISink.write(event_frame(.ToolInput {
-                name: call.name.clone(), id: call.id.clone(), json: call.arguments.clone(),
-            })?)?
+            write_agent_chunk(ui_tool_chunk(call.part()?, UIChunkOptions {}))?
             for event in events {
                 if event.request.call_id != call.id { continue }
                 write_agent_chunk(event.request_chunk())?
@@ -66,21 +79,21 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink } {
         if calls.is_empty() { UISink.write("data: {\"type\":\"finish-step\"}\n\n")? }
     }
 
-    fn resolved(results: Vec<ToolResult>) fails { Error } {
+    fn resolved(results: Vec<ToolResult>, redact: bool) fails { Error } {
         for result in results {
             if result.kind == .Denied {
                 let denied = with_field(.Null, "type", .Str("tool-output-denied"))
                 write_agent_chunk(with_field(denied, "toolCallId", .Str(result.id.clone())))?
             } else {
-                UISink.write(event_frame(.ToolOutput { id: result.id.clone(), json: result.json.clone() })?)?
+                send_agent_output(result, redact)?
             }
         }
     }
 
-    fn outputs(results: Vec<ToolResult>) fails { Error } {
+    fn outputs(results: Vec<ToolResult>, redact: bool) fails { Error } {
         for result in results {
             if result.kind == .Denied { continue }
-            UISink.write(event_frame(.ToolOutput { id: result.id.clone(), json: result.json.clone() })?)?
+            send_agent_output(result, redact)?
         }
         UISink.write("data: {\"type\":\"finish-step\"}\n\n")?
     }

@@ -7,6 +7,10 @@ pub shareable service Tools {
     /// for nested calls to enforce validation and approval.
     fn execute_bound(_call: ToolCall, _targets: Vec<Tool>) -> str fails { Error } { fail .Unsupported("local caller") }
     fn execute(call: ToolCall) -> str fails { Error }
+    /// Return a safe error value to recover, or None to propagate the failure.
+    fn execution_error(_call: ToolCall, _error: Error) -> Option<std.json.Value> { .None }
+    /// Customize only the result sent to the model. Accepts SDK tool output objects.
+    fn to_model_output(_call: ToolCall, _output: std.json.Value) -> Option<std.json.Value> fails { Error } { .None }
     /// Called only with AgentOptions.approvals, after input validation and repair.
     fn decision(_call: ToolCall, _history: Vec<Message>) -> ApprovalDecision { ApprovalDecision {} }
     fn approve(_call: ToolCall) -> bool { false }
@@ -24,7 +28,7 @@ pub fn ToolSession.new() -> ToolSession {
 priv fn checked_call(tools: Vec<Tool>, call: ToolCall, legacy: bool) -> ToolCall needs { Tools } fails { Error } {
     for tool in tools {
         if tool.name != call.name { continue }
-        let checked = call.clone()
+        let checked = decorated_call(call, tool)
         if (try validate_json(tool.schema, call.arguments)).is_err() {
             let .Some(repaired) = Tools.repair(call) else { fail .InvalidTool(call.name.clone()) }
             if (try validate_json(tool.schema, repaired)).is_err() { fail .InvalidTool(call.name.clone()) }
@@ -54,14 +58,25 @@ pub fn ToolSession.authorize(mut session: ToolSession, tools: Vec<Tool>, calls: 
 }
 
 priv fn invoke(call: ToolCall) -> ToolResult needs { Tools } fails { Error } {
-    let json = Tools.execute(call)?
+    let json = Tools.execute(call) catch { err => return tool_failure(call, err)? }
     local_tool_result(call, json)?
 }
 
-priv fn local_tool_result(call: ToolCall, json: str) -> ToolResult fails { Error } {
+priv fn tool_failure(call: ToolCall, err: Error) -> ToolResult needs { Tools } fails { Error } {
+    if err == .Cancelled || err == .ConsumerFailed { fail err.clone() }
+    let .Some(value) = Tools.execution_error(call, err) else { fail err.clone() }
+    let text = if value.is_null() { "unknown error" } else { value.as_str() ?? value.encode() }
+    ToolResult { id: call.id.clone(), name: call.name.clone(), json: std.json.encode(text),
+        dynamic: call.dynamic, tool_metadata: call.tool_metadata.clone(), kind: .ErrorText, execution_error: .Some(value.clone()) }
+}
+
+priv fn local_tool_result(call: ToolCall, json: str) -> ToolResult needs { Tools } fails { Error } {
     let output = std.json.Value.parse(json) catch { _ => fail .InvalidOutput }
     let kind: ToolOutputKind = if output.is_str() { .Text } else { .Json }
-    ToolResult { id: call.id.clone(), name: call.name.clone(), json: json.clone(), kind }
+    let model_output = Tools.to_model_output(call, output)?
+    if model_output is .Some(mapped) { let _ = ToolResult.from_output(call, mapped)? }
+    ToolResult { id: call.id.clone(), name: call.name.clone(), json: json.clone(), kind, model_output,
+        dynamic: call.dynamic, tool_metadata: call.tool_metadata.clone() }
 }
 
 pub fn ToolSession.run(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>)
@@ -71,4 +86,26 @@ pub fn ToolSession.run(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<To
     let results: Vec<ToolResult> = []
     for call in approved { results.push(invoke(call)?) }
     results
+}
+
+/// Always source presentation fields from the host, including on resume.
+priv fn decorated_call(call: ToolCall, tool: Tool) -> ToolCall {
+    let checked = call.clone()
+    checked.title = tool.title.clone()
+    checked.tool_metadata = tool.metadata.clone()
+    checked.dynamic = tool.dynamic
+    checked
+}
+
+pub fn ToolCall.part(call: ToolCall) -> std.json.Value fails { Error } {
+    let part = std.json.object()
+    part.push("type", .Str("tool-call"))
+    part.push("toolCallId", .Str(call.id.clone()))
+    part.push("toolName", .Str(call.name.clone()))
+    let input = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidTool(call.name.clone()) }
+    part.push("input", input)
+    if call.dynamic { part.push("dynamic", .Bool(true)) }
+    if call.title is .Some(title) { part.push("title", .Str(title.clone())) }
+    if !call.tool_metadata.is_null() { part.push("toolMetadata", call.tool_metadata) }
+    part.finish()
 }
