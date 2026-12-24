@@ -6,6 +6,47 @@ priv struct StepDelivery {
     finished: Vec<str> = [],
 }
 
+// The provider needs the original wait declaration and every tool with a
+// running result, even after the job finishes. Keep these out of the host's
+// execution allowlist unless the active set itself permits the tool.
+priv fn remember_background(mut state: BackgroundState, tools: Vec<Tool>, name: str) {
+    if state.declarations.is_empty() {
+        for tool in tools {
+            if tool.anthropic_wait.is_some() { state.declarations.push(tool.clone()); break }
+        }
+    }
+    if has_tool(state.declarations, name) { return }
+    for tool in tools {
+        if tool.name == name { state.declarations.push(tool.clone()); return }
+    }
+}
+
+priv fn step_tools(mut options: Options, mut history: Vec<Message>, mut loaded: Set<str>,
+    config: AgentOptions, declarations: Vec<Tool>) -> AgentTools fails { Error }
+{
+    if declarations.is_empty() || options.active_tools.is_none() {
+        return agent_tools(mut options, mut history, mut loaded, config)?
+    }
+    if options.active_tools is .Some(names) {
+        if names.is_empty() { options.tool_choice = .None }
+        else if wait_tool(options.tools).is_some() && !names.contains("wait") {
+            let extended = names.clone()
+            extended.push("wait")
+            options.active_tools = .Some(move extended)
+        }
+    }
+    let tools = agent_tools(mut options, mut history, mut loaded, config)?
+    let wire = declarations.clone()
+    for tool in options.tools {
+        let replaced = for previous in mut wire {
+            if previous.name == tool.name { previous = tool.clone(); break true }
+        } else { false }
+        if !replaced { wire.push(tool.clone()) }
+    }
+    options.tools = move wire
+    tools
+}
+
 priv fn drains_before_step(config: AgentOptions, index: u64) -> bool {
     if index + 1 >= config.max_steps || config.stop_on_tool.is_some() { return true }
     for condition in config.stop_when {
@@ -137,6 +178,7 @@ priv fn step_execution(mut state: BackgroundState, calls: Vec<ToolCall>, step: G
     let completed: Map<str,ToolResult> = Map.new()
     for call in calls {
         if !pausing && may_run_async(call, tools.authorized) {
+            remember_background(mut state, tools.authorized, call.name)
             let notice = wait_output(call, "${call.name} (${call.id}) is still running.")
             notice.anthropic_status = .Some(.Running)
             completed.insert(call.id.clone(), move notice)

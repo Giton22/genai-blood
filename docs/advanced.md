@@ -342,6 +342,8 @@ With a compatible Anthropic model, a direct call can continue during the next mo
 
 Background and foreground calls share a queue. The concurrency limit applies across steps, and a synthetic wait needs no worker slot. Choose a limit that allows independent work to proceed. For example, with a single slot, a foreground tool queued behind a running job will wait for that job to finish. Streamed step outputs follow completion order. Model history follows call order.
 
+When `Middleware.prepare` changes `active_tools`, the provider still receives the declarations needed to interpret past running results. A nonempty selection retains the wait tool. An empty selection sends `tool_choice` set to `none`. Historical declarations alone never authorize execution of disabled custom tools.
+
 A wait timeout limits how long the agent waits for news. It leaves the worker running. Set `timeout_seconds` to zero to poll. If a tool can block indefinitely, implement `Tools.cancel_background` so early exit can release it. The agent joins its workers before returning. See the [cancellation test](../anthropic_wait_tests.blood). The comparison suite uses an injected transport. Timing under load, changes to the wait declaration mid-run and interleaving several pending calls with approvals remain unverified.
 
 ### Streaming tool results

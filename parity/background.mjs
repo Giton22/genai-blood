@@ -136,6 +136,17 @@ function agentCases(){
       if(limit===2) cases.push({...item,release:item.releaseSecond,releaseSecond:item.release});
     }
   }
+  for(const limit of [1,2]) for(const options of [{value:'ok'},{error:true}]) {
+    const work=call('a','work'),wait=call('b','wait'),local=call('x','local');
+    const base={async:true,limit,steps:5,mixed:true,...options};
+    for(const active of [[],['wait'],['work'],['work','local'],['local'],['local','wait']]){
+      cases.push({...base,sequence:[[work],active.length?[wait]:final],active});
+      cases.push({...base,sequence:[[work],[wait]],active,changeAt:2});
+      if(limit===2&&active.includes('local')){
+        cases.push({...base,sequence:[[work],[local],[wait]],release:2,active});
+      }
+    }
+  }
   return cases;
 }
 
@@ -184,6 +195,7 @@ async function run(input){
     return input.value;
   });
   const result=await (input.stream?streamText:generateText)({model:provider(model),tools,prompt:'Hi',maxOutputTokens:1024,maxRetries:0,
+    prepareStep:({stepNumber})=>input.active&&stepNumber>=(input.changeAt??1)?{activeTools:input.active}:undefined,
     toolCallConcurrency:input.limit,stopWhen:stepCountIs(input.steps??4)});
   if(input.stream){
     for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r'})) events.push(['ui',part]);
