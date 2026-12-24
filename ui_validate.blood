@@ -1,0 +1,158 @@
+namespace genai
+
+priv fn string_fields(value: std.json.Value, keys: Vec<str>) -> bool {
+    for key in keys {
+        let .Some(child) = value.get_view(key) else { return false }
+        if !child.is_str() { return false }
+    }
+    true
+}
+
+priv fn optional_string(value: std.json.Value, key: str) -> bool {
+    let .Some(child) = value.get_view(key) else { return true }
+    child.is_str()
+}
+
+priv fn string_record(value: std.json.Value) -> bool {
+    let .Object { values, .. } = value else { return false }
+    for i in 0..values.len() {
+        if !values.get(i).is_str() { return false }
+    }
+    true
+}
+
+priv fn ui_binary_part(value: std.json.Value) -> bool {
+    if !string_fields(value, ["url", "mediaType"]) || !optional_string(value, "filename") { return false }
+    if value.get_view("providerReference") is .Some(refs) { return string_record(refs) }
+    true
+}
+
+priv fn ui_shared_part(value: std.json.Value, kind: str) -> bool {
+    match kind {
+        "file" | "reasoning-file" => ui_binary_part(value),
+        "custom" => string_fields(value, ["kind"]),
+        "source-url" => string_fields(value, ["sourceId", "url"]) && optional_string(value, "title"),
+        "source-document" => string_fields(value, ["sourceId", "mediaType", "title"]) && optional_string(value, "filename"),
+        "steering-message" => {
+            if !string_fields(value, ["id"]) { return false }
+            let .Some(parts) = value.get_view("parts") else { return false }
+            let .List(items) = parts else { return false }
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if is_text_ui_part(item) {
+                    if !string_fields(item, ["text"]) { return false }
+                } else if !is_file_ui_part(item) || !ui_binary_part(item) { return false }
+            }
+            true
+        },
+        _ => kind.starts_with("data-") && optional_string(value, "id"),
+    }
+}
+
+priv fn valid_ui_tool(value: std.json.Value) -> bool {
+    if !string_fields(value, ["toolCallId", "state"]) { return false }
+    if is_dynamic_tool_ui_part(value) && !string_fields(value, ["toolName"]) { return false }
+    let state = json_text(value, "state")
+    if value.get_view("approval") is .Some(approval) {
+        if !string_fields(approval, ["id"]) { return false }
+        let approved = (approval.get("approved") ?? .Null).as_bool()
+        if state == "approval-requested" { return approval.get_view("approved").is_none() }
+        if state == "approval-responded" { return approved.is_some() }
+        if state == "output-denied" { return approved == .Some(false) }
+        if approved != .Some(true) { return false }
+    }
+    match state {
+        "input-streaming" | "input-available" | "output-available" => true,
+        "output-error" => string_fields(value, ["errorText"]),
+        _ => false,
+    }
+}
+
+priv fn valid_ui_fields(value: std.json.Value) -> bool {
+    for key in ["dynamic", "providerExecuted", "preliminary", "transient", "isAutomatic"] {
+        if value.get_view(key) is .Some(flag) {
+            if !flag.is_bool() { return false }
+        }
+    }
+    for key in ["providerMetadata", "toolMetadata", "callProviderMetadata", "resultProviderMetadata"] {
+        if value.get_view(key) is .Some(obj) {
+            if !obj.is_object() { return false }
+        }
+    }
+    true
+}
+
+/// Structural UI validation is separate from application authorization.
+pub fn validate_ui_messages(messages: std.json.Value) -> bool {
+    let .List(entries) = messages else { return false }
+    if entries.len() == 0 { return false }
+    for i in 0..entries.len() {
+        let message = entries.get(i)
+        let role = json_text(message, "role")
+        if !(role == "system" || role == "user" || role == "assistant") || !string_fields(message, ["id"]) { return false }
+        let .Some(parts) = message.get_view("parts") else { return false }
+        let .List(items) = parts else { return false }
+        if items.len() == 0 { return false }
+        for j in 0..items.len() {
+            let item = items.get(j)
+            if !valid_ui_fields(item) { return false }
+            let kind = json_text(item, "type")
+            if kind == "text" || kind == "reasoning" {
+                if !string_fields(item, ["text"]) { return false }
+                if item.get_view("state") is .Some(state) {
+                    if state.as_str() != .Some("streaming") && state.as_str() != .Some("done") { return false }
+                }
+            } else if is_tool_ui_part(item) {
+                if !valid_ui_tool(item) { return false }
+            } else if kind != "step-start" && !ui_shared_part(item, kind) { return false }
+        }
+    }
+    true
+}
+
+pub fn validate_ui_chunk(value: std.json.Value) -> bool {
+    if !valid_ui_fields(value) { return false }
+    let kind = json_text(value, "type")
+    match kind {
+        "start" => optional_string(value, "messageId"),
+        "finish" => {
+            if value.get_view("finishReason").is_none() { return true }
+            match json_text(value, "finishReason") {
+                "stop" | "length" | "content-filter" | "tool-calls" | "error" | "interrupted" | "other" => true,
+                _ => false,
+            }
+        },
+        "abort" => optional_string(value, "reason"),
+        "error" => string_fields(value, ["errorText"]),
+        "start-step" | "finish-step" | "reset-step" | "message-metadata" => true,
+        "reasoning-start" | "text-start" | "reasoning-end" | "text-end" => string_fields(value, ["id"]),
+        "reasoning-delta" | "text-delta" => string_fields(value, ["id", "delta"]),
+        "tool-input-start" | "tool-input-available" => string_fields(value, ["toolCallId", "toolName"]),
+        "tool-input-error" => string_fields(value, ["toolCallId", "toolName", "errorText"]),
+        "tool-input-delta" => string_fields(value, ["toolCallId", "inputTextDelta"]),
+        "tool-approval-request" => string_fields(value, ["toolCallId", "approvalId"]),
+        "tool-approval-response" => string_fields(value, ["approvalId"]) && (value.get("approved") ?? .Null).is_bool(),
+        "tool-output-error" => string_fields(value, ["toolCallId", "errorText"]),
+        "tool-output-available" | "tool-output-denied" => string_fields(value, ["toolCallId"]),
+        _ => ui_shared_part(value, kind),
+    }
+}
+
+pub fn validate_websocket_chat_request(frame: std.json.Value) -> bool {
+    if !string_fields(frame, ["requestId"]) { return false }
+    let kind = json_text(frame, "type")
+    if kind == "abort" { return true }
+    if !string_fields(frame, ["id"]) || !string_record(frame.get("headers") ?? .Null) ||
+        !(frame.get("body") ?? .Null).is_object() { return false }
+    if kind == "resume" {
+        if frame.get_view("lastSequence") is .Some(raw) {
+            let .Some(n) = raw.as_u64() else { return false }
+            return n <= 9007199254740991
+        }
+        return true
+    }
+    let trigger = json_text(frame, "trigger")
+    if kind != "send" || !(trigger == "submit-message" || trigger == "regenerate-message") { return false }
+    let .Some(messages) = frame.get_view("messages") else { return false }
+    optional_string(frame, "messageId") && validate_ui_messages(messages)
+}

@@ -1,0 +1,82 @@
+namespace genai
+
+/// Adapt the replayable UI stream to WebSocketChatTransport frames.
+/// The application selects the authorized chat before invoking this method.
+pub fn UIStream.websocket_frames(s: UIStream, request: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    if s.plain || !validate_websocket_chat_request(request) { fail .InvalidInput("websocket") }
+    let kind = json_text(request, "type")
+    let id = json_text(request, "requestId")
+    let base = with_field(.Null, "requestId", .Str(id))
+    let frames: Vec<std.json.Value> = []
+    if kind == "abort" { return frames }
+    let start: u64 = 0
+    if kind == "resume" && request.get_view("lastSequence") is .Some(last) {
+        start = (last.as_u64() ?? 0) + 1
+    }
+    let decoder = EventDecoder.new()
+    let count = if s.closed { s.position() - 1 } else { s.position() }
+    if start > count { fail .InvalidInput("lastSequence") }
+    frames.push(with_field(base, "type", .Str("start")))
+    for i in start..count {
+        let chunks = decoder.feed(s.chunks[i])?
+        if chunks.len() != 1 { fail .ProtocolError }
+        let frame = with_field(base, "type", .Str("chunk"))
+        frame = with_field(frame, "sequence", std.json.Value.from_u64(i))
+        frames.push(with_field(frame, "chunk", chunks[0]))
+    }
+    if s.closed { frames.push(with_field(base, "type", .Str("end"))) }
+    frames
+}
+
+/// Each active request has an independent cursor. Route multiplexed frames by requestId.
+pub struct WebSocketChat {
+    priv request_id: str,
+    priv next: u64 = 0,
+    priv reader: UIReader,
+    pub done: bool = false,
+    pub active: bool = false,
+}
+
+pub fn WebSocketChat.new(request_id: str) -> WebSocketChat {
+    WebSocketChat { request_id: request_id.clone(), reader: UIReader.new() }
+}
+
+pub fn WebSocketChat.resume_request(session: WebSocketChat, chat_id: str) -> std.json.Value {
+    let frame = std.json.object()
+    frame.push("type", .Str("resume"))
+    frame.push("requestId", .Str(session.request_id.clone()))
+    frame.push("id", .Str(chat_id.clone()))
+    frame.push("headers", std.json.object().finish())
+    frame.push("body", std.json.object().finish())
+    if session.next > 0 { frame.push("lastSequence", std.json.Value.from_u64(session.next - 1)) }
+    frame.finish()
+}
+
+pub fn WebSocketChat.receive(mut session: WebSocketChat, frame: std.json.Value) -> Option<std.json.Value> fails { Error } {
+    if session.done || !string_fields(frame, ["requestId"]) || json_text(frame, "requestId") != session.request_id {
+        fail .ProtocolError
+    }
+    match json_text(frame, "type") {
+        "start" => session.active = true,
+        "end" | "no-active" => {
+            session.done = true
+            session.active = false
+        },
+        "error" => {
+            session.done = true
+            session.active = false
+            fail .StreamFailed
+        },
+        "chunk" => {
+            let .Some(seq) = (frame.get("sequence") ?? .Null).as_u64() else { fail .ProtocolError }
+            if seq < session.next { return .None }
+            if !session.active || seq != session.next { fail .ProtocolError }
+            let .Some(chunk) = frame.get_view("chunk") else { fail .ProtocolError }
+            let publish = session.reader.push(chunk)?
+            session.next += 1
+            if publish { return .Some(session.reader.snapshot()) }
+        },
+        _ => fail .ProtocolError,
+    }
+    .None
+}

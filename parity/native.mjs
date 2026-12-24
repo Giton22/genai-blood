@@ -278,3 +278,24 @@ for(const sdk of [ai,ui]){
   });
   assert.match(sdk.generateId(),/^[a-zA-Z0-9]{16}$/);
 }
+
+const uiUser = {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]};
+const uiMessages = [[],null,[user],[uiUser],[{...uiUser,id:''}],[{...uiUser,parts:[]}],
+  [{...uiUser,role:'tool'}],...[{type:'text'},{type:'text',text:'Hi',state:'streaming'},
+  {type:'reasoning',text:'demo'},{type:'unknown'},{type:'step-start'},
+  {type:'file',url:'data:abc',mediaType:'text/plain'},{type:'data-info',data:true},
+  {type:'tool-test',state:'output-error',toolCallId:'a',errorText:'oops'},
+  {type:'dynamic-tool',state:'input-available',toolCallId:'a'}].map(part=>[{...uiUser,parts:[part]}])];
+const baseFrame = {type:'send',requestId:'r',id:'chat',trigger:'submit-message',headers:{},body:{},messages:[uiUser]};
+const resume = {type:'resume',requestId:'r',id:'chat',headers:{x:'a'},body:{}};
+for (const sdk of [ai,ui]) {
+  await compareAsync('ui-valid',uiMessages,async messages=>(await sdk.safeValidateUIMessages({messages})).success);
+  await compareAsync('ws-valid',[...uiMessages.map(messages=>({...baseFrame,messages})),
+    {...baseFrame,trigger:'invalid'},{...baseFrame,messageId:0},{...baseFrame,headers:{bad:1}},
+    {...baseFrame,body:[]},{...baseFrame,trigger:'regenerate-message'},{type:'abort',requestId:'r'},
+    {type:'abort'},resume,...[-1,0,1.5,4,'5',null].map(lastSequence=>({...resume,lastSequence}))],
+    async value=>(await sdk.safeValidateWebSocketChatTransportRequest({value})).success);
+  await compareAsync('chunk-valid',[...streamCases.flat(),...agentChunks,{type:'fake'},{type:'error'},
+    {type:'finish',finishReason:'unsupported'},{type:'text-delta',id:'x'},{type:'data-a',transient:1}],
+    async value=>(await sdk.uiMessageChunkSchema().validate(value)).success);
+}
