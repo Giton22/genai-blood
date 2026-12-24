@@ -408,6 +408,28 @@ function gatewayCases() {
     add([busy, ready[operation]], { abort: 'request' });
     for (const network of ['refused', 'timeout']) add([{ status: 0 }, ready[operation]], { network });
   }
+  // Images, frames and references of a video call. URLs stay URLs.
+  const film = (payload, operations = ['video', 'video-start']) => {
+    for (const operation of operations) cases.push({ kind: 'gateway', operation, payload, replies: [ready[operation]], maxRetries: 0 });
+  };
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAE=', jpeg = '/9j/4AAQSkZJRgABAQAAAQABAAA=';
+  const sources = [png, jpeg, 'R0lGODlhAQABAAAAACw=', 'JVBERi0xLjQKJcfsj6IKMSAwIG8=', 'AAAAGGZ0eXBtcDQyAAAAAG1wNDE=', 'GkXfo59ChoEBQveBAULygQRC84E=',
+    'UklGRiQAAABBVkkgTElTVAAAAAA=', 'UklGRiQAAABXQVZFZm10IBAAAAA=', 'SUQzBAAAAAAAAP/7kGQAAAAAAAA=', 'AQID', '', 'https://example.invalid/a.png', 'http://example.invalid/a b.png',
+    `data:image/webp;base64,${png}`, `data:;base64,${png}`, `data:base64,${jpeg}`, `data:text/plain,${jpeg}`, 'data:image/png;base64', 'data:,', '-_-_', ' AQ ID\n'];
+  for (const source of sources) {
+    film({ prompt: { image: source, text: 'Hi' } });
+    film({ prompt: 'Hi', inputReferences: [source, { data: source }, { data: source, mediaType: 'image/x-demo' }] });
+    for (const frameType of ['first_frame', 'last_frame']) film({ prompt: 'Hi', frameImages: [{ image: source, frameType }] });
+  }
+  const first = { image: jpeg, frameType: 'first_frame' }, last = { image: png, frameType: 'last_frame' };
+  for (const prompt of ['Hi', '', { image: png }, { image: png, text: '' }, { text: 'Hi' }, { image: null, text: 'Hi' }]) {
+    for (const frameImages of [undefined, [], [first], [last], [last, first], [first, { ...first, image: png }]]) {
+      for (const inputReferences of [undefined, [], [png], [{ data: jpeg, mediaType: null }]]) {
+        film({ prompt, frameImages, inputReferences, n: 2, seed: 1 }, ['video-start']);
+      }
+    }
+  }
+
   // The first image, its reported or detected type, and replies without images.
   const picture = (fields, extra = {}) => cases.push({ kind: 'gateway', operation: 'image', payload: { prompt: 'Hi' },
     replies: Array(4).fill({ status: 200, body: JSON.stringify({ warnings: [], ...fields }) }), ...extra });

@@ -1,0 +1,105 @@
+namespace genai
+
+/// The prompt, start image, frames and references of a video call.
+/// URLs go to the provider unchanged. Blood does not fetch them.
+priv struct VideoInputs {
+    prompt: std.json.Value = .Null,
+    image: std.json.Value = .Null,
+    frames: Option<Vec<std.json.Value>> = .None,
+    references: Option<Vec<std.json.Value>> = .None,
+    warnings: Vec<std.json.Value> = [],
+}
+
+priv fn video_file(value: std.json.Value, field: str, images_only: bool) -> std.json.Value fails { Error } {
+    let out = std.json.object()
+    let mime: Option<str> = .None
+    let content = image_data(value) catch { _ => fail .InvalidInput(field.clone()) }
+    if value is .Str(text) {
+        if text.starts_with("http://") || text.starts_with("https://") {
+            out.push("type", .Str("url"))
+            out.push("url", value)
+            return out.finish()
+        }
+        if text.starts_with("data:") {
+            let pieces = text.split(",")
+            let header = pieces[0].split(";")[0].split(":")
+            if header.len() > 1 { mime = .Some(header[1].clone()) }
+            content = .Base64(if pieces.len() > 1 { pieces[1].clone() } else { "" })
+        }
+    }
+    let bytes = content.bytes_checked() catch { _ => fail .InvalidInput(field.clone()) }
+    let encoded = DataContent.Bytes(move bytes).base64()
+    out.push("type", .Str("file"))
+    out.push("mediaType", .Str(mime ?? video_file_type(encoded, images_only)?))
+    out.push("data", .Str(encoded))
+    out.finish()
+}
+
+priv fn video_file_type(encoded: str, images_only: bool) -> str fails { Error } {
+    let tops: Vec<str> = if images_only { ["image"] } else { ["image", "application", "audio", "video"] }
+    for top in tops {
+        if sniff_media(encoded, top)? is .Some(found) {
+            // The MP4 signature alone does not separate audio from video.
+            return if found == "audio/mp4" { "video/mp4" } else { found }
+        }
+    }
+    "image/png"
+}
+
+priv fn video_list(input: std.json.Value, field: str) -> Option<Vec<std.json.Value>> fails { Error } {
+    let rows = input.get(field) ?? .Null
+    if rows.is_null() { return .None }
+    let .List(items) = rows else { fail .InvalidInput(field.clone()) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+
+priv fn video_warning(message: str) -> std.json.Value {
+    with_field(with_field(.Null, "type", .Str("other")), "message", .Str(message.clone()))
+}
+
+/// Frames exclude references, and a first frame replaces the image of the prompt.
+priv fn video_inputs(input: std.json.Value) -> VideoInputs fails { Error } {
+    let out = VideoInputs {}
+    let prompt = input.get("prompt") ?? .Null
+    if prompt.is_str() { out.prompt = prompt.clone() }
+    else if prompt.is_object() {
+        out.prompt = prompt.get("text") ?? .Null
+        if !out.prompt.is_null() && !out.prompt.is_str() { fail .InvalidInput("prompt") }
+        let image = prompt.get("image") ?? .Null
+        if !image.is_null() { out.image = video_file(image, "image", true)? }
+    } else { fail .InvalidInput("prompt") }
+    let start: std.json.Value = .Null
+    if video_list(input, "frameImages")? is .Some(rows) {
+        let frames: Vec<std.json.Value> = []
+        for row in rows {
+            let kind = json_text(row, "frameType")
+            if kind != "first_frame" && kind != "last_frame" { fail .InvalidInput("frameImages") }
+            let file = video_file(row.get("image") ?? .Null, "frameImages", true)?
+            if kind == "first_frame" && start.is_null() { start = file.clone() }
+            frames.push(with_field(with_field(.Null, "image", file), "frameType", .Str(kind)))
+        }
+        out.frames = .Some(frames)
+    }
+    let framed = out.frames is .Some(rows) && !rows.is_empty()
+    if video_list(input, "inputReferences")? is .Some(rows) {
+        let references: Vec<std.json.Value> = []
+        for row in rows {
+            let file = video_file(if row.is_object() { row.get("data") ?? .Null } else { row }, "inputReferences", false)?
+            if row.is_object() { mapped_field(mut file, row, "mediaType", "mediaType") }
+            references.push(file)
+        }
+        if framed && !references.is_empty() {
+            out.warnings.push(video_warning("inputReferences were ignored because frameImages were provided; frameImages and inputReferences cannot be combined."))
+        }
+        if !framed { out.references = .Some(references) }
+    }
+    if !start.is_null() {
+        if !out.image.is_null() {
+            out.warnings.push(video_warning("prompt.image was ignored because a first_frame frameImage was provided; the first_frame frameImage takes precedence as the start image."))
+        }
+        out.image = start
+    }
+    out
+}

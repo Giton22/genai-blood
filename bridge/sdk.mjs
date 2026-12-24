@@ -134,10 +134,12 @@ export async function execute(request, catalog, signal) {
     }
     case 'video':
       return media((await ai.experimental_generateVideo({...options,model:target('videoModel'),
-        prompt:input.prompt,duration:input.duration,generateAudio:false})).video);
+        prompt:input.prompt,duration:input.duration,generateAudio:false,
+        frameImages:input.frameImages ?? undefined,inputReferences:input.inputReferences ?? undefined})).video);
     case 'video-start':
       return ai.experimental_startVideo({...options,model:target('videoModel'),
-        prompt:input.prompt,duration:input.duration,generateAudio:false});
+        prompt:input.prompt,duration:input.duration,generateAudio:false,
+        frameImages:input.frameImages ?? undefined,inputReferences:input.inputReferences ?? undefined});
     case 'video-status':
       return ai.experimental_getVideoStatus(target('videoModel'),{...options,operation:input.operation});
     case 'realtime':
