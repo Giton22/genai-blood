@@ -316,20 +316,16 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         AgentDriver.inputs(calls, batch.approvals, config.redact_tool_errors, step.following_inputs)?
         step.following_inputs.clear()
         let rejected = (options.sdk_defaults || options.stream_retries.is_some()) && !(step.finish is .ToolCalls | .Stop)
-        if !calls.is_empty() && (step.stream_error.is_some() || step.interrupted || rejected) {
-            // A proposed input is visible, but a truncated or rejected
-            // model call cannot authorize an execution or a continuation.
-            run.history.push(move assistant)
-            step.tool_outputs = responses_provider_parts(step.provider_results, calls)?
-            if snapshot { step.response_messages = step_response_messages(step,[],streaming)? }
-            finish_step_performance(mut step,StepDelivery {},step_start)
-            AgentDriver.finish_tools(StepDelivery {}, step, model)?
-            run.steps.push(move step)
+        // A proposed input is visible, but a truncated or rejected model call
+        // cannot authorize an execution. Invalid and denied calls still have
+        // answers, and the run continues once every local call has one.
+        let refused = !calls.is_empty() && (step.stream_error.is_some() || step.interrupted || rejected)
+        if refused {
+            batch.execute.clear()
             run.pending.clear()
-            return run
         }
         let completed = StepDelivery {}
-        let dispatch = !local_calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty()
+        let dispatch = !refused && (!local_calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty())
         step.tool_outputs = responses_provider_parts(step.provider_results, calls)?
         if dispatch {
             bind_execution_contexts(mut batch.execute, tools.authorized, context)?
@@ -360,10 +356,15 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
                 results.push(item.clone())
             }
         }
+        if refused {
+            results = ordered_results(local_calls, [], batch.synthetic)
+            for part in tool_output_parts(local_calls, results, streaming)? { step.tool_outputs.push(part.clone()) }
+        }
+        let answered = !local_calls.is_empty() && results.len() == local_calls.len()
         if snapshot { step.response_messages = step_response_messages(step,results,streaming)? }
-        if dispatch {
-            if !results.is_empty() { append_agent_results(mut run.history, move results, streaming) }
-            else if local_calls.is_empty() && step.text.is_empty() && step.response_text.is_empty() &&
+        if !results.is_empty() { append_agent_results(mut run.history, move results, streaming) }
+        else if dispatch {
+            if local_calls.is_empty() && step.text.is_empty() && step.response_text.is_empty() &&
                 step.provider_results.is_empty() {
                 // A user message can wake a held wait on an empty turn.
                 assert (try run.history.pop()).is_ok()
@@ -374,7 +375,10 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         }
         finish_step_performance(mut step,completed,step_start)
         AgentDriver.finish_tools(completed, step, model)?
+        // An interrupted response ends the run even when its calls have answers.
+        let ended = refused && (!answered || (step.interrupted && step.stream_error.is_none()))
         run.steps.push(move step)
+        if ended { return run }
         if !run.pending.is_empty() {
             run.stop = .Tool
             return run

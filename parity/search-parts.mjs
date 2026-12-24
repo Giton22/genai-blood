@@ -14,7 +14,7 @@ const file=(fields={})=>({kind:'file',fields});
 const code=(fields={},options={})=>({kind:'code',fields,...options});
 const image=(fields={},options={})=>({kind:'image',fields,...options});
 const computer=(fields={},options={})=>({kind:'computer',fields,...options});
-const call=(id)=>({kind:'call',id});
+const call=(id,name='lookup')=>({kind:'call',id,name});
 const webFields=(fields={})=>({type:'web_search_call',id:'ws_1',status:'completed',
   action:{type:'search',query:'blood',sources:[
     {type:'url',url:'https://example.test/a'},{type:'api',name:'x'},
@@ -39,7 +39,7 @@ function outputItem(block,index) {
   if(block.kind==='text') return {type:'message',role:'assistant',id:'msg_'+index,
     phase:'commentary',content:[{type:'output_text',text:block.text,annotations:block.annotations}]};
   if(block.kind==='call') return {type:'function_call',id:'fc_'+block.id,call_id:block.id,
-    name:'lookup',arguments:'{"city":"Rome"}',status:'completed'};
+    name:block.name,arguments:'{"city":"Rome"}',status:'completed'};
   if(block.kind==='web') {
     const fields=block.fields??{};
     return webFields(fields.id===undefined?fields:{...fields});
@@ -70,7 +70,7 @@ function frames(blocks,{lateAnnotations=false,complete=true,error=null,omitDone=
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
     } else if(block.kind==='call') {
       output.push({type:'response.output_item.added',output_index:index,
-        item:{type:'function_call',id:item.id,call_id:block.id,name:'lookup',arguments:''}});
+        item:{type:'function_call',id:item.id,call_id:block.id,name:block.name,arguments:''}});
       output.push({type:'response.function_call_arguments.delta',output_index:index,item_id:item.id,
         delta:item.arguments});
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
@@ -187,6 +187,16 @@ function searchRows(){
   add([computer({id:'cu_6',call_id:null}),call('a')]);
   add([call('a'),computer({id:'cu_7',call_id:null}),text('after')]);
   add([computer({id:'cu_1'}),computer({id:'cu_2',call_id:'cc_2',action:{type:'wait'},status:'incomplete'})]);
+  // Calls to unknown tools are answered with an error, even in a refused step.
+  const cutoff={status:'incomplete',incomplete_details:{reason:'max_output_tokens'}};
+  const stop=frames=>frames.map(frame=>frame.type==='response.completed'?
+    {...frame,type:'response.incomplete',response:{...frame.response,...cutoff}}:frame);
+  for(const blocks of [[call('x','missing')],[call('x','missing'),call('a')],[call('a'),call('x','missing')],
+    [text('ok'),call('x','missing'),call('y','missing')],[web(),call('x','missing')],[call('a')]]){
+    const failure={type:'error',sequence_number:1,code:'server_error',message:'failed',param:null};
+    rows.push({buffered:response(blocks,cutoff),streams:[events(frames(blocks)),events(stop(frames(blocks))),
+      events(frames(blocks,{complete:false})),events([...frames(blocks,{complete:false}),failure])]});
+  }
   // A stream that fails after a provider item must retry cleanly.
   const failed=[...frames([web()],{complete:false}),{type:'error',sequence_number:1,code:'server_error',message:'failed',param:null}];
   const ok=frames([text('ok')]);
@@ -197,7 +207,8 @@ function searchRows(){
   const open=[[web()],[file()],[code()],[code({},{codeDone:false})],[web(),text('ok')],[file(),text('ok')],[text('ok'),web()],
     [code(),text('ok')],[text('ok'),code()],[code(),call('a')],[call('a'),code()],
     [image()],[image(),text('ok')],[image(),call('a')],
-    [computer({id:'cu_9',call_id:null})],
+    [computer({id:'cu_9',call_id:null})],[computer()],[computer(),text('ok')],[text('ok'),computer()],
+    [call('a'),computer()],[computer(),call('a')],[web(),code(),image(),computer()],
     [web(),file(),call('a')],[call('a'),web()],[call('a'),file(),text('ok')],
     [call('a')],[call('a'),call('b')],[text('ok'),call('a')],[call('a'),web(),call('b')]];
   for(const blocks of open)for(const [omitDone,block] of blocks.entries()){

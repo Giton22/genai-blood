@@ -473,53 +473,30 @@ priv fn pending_call_by_id(stream: Stream, id: str) -> Option<ToolCall> {
     .None
 }
 
-priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block: std.json.Cursor)
-    -> bool fails { std.json.Bad, Error }
-{
+priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block: std.json.Cursor) fails { std.json.Bad } {
     let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
     let after = stream.result.calls.len() + stream.pending.len()
-    if block_type == "web_search_tool_result" {
-        let result = anthropic_web_search_result(value.clone(), after)
-        let call = pending_call_by_id(stream, result.id.clone())
-        let part = anthropic_provider_stream_part(result.clone(), call)
-        emit_provider_part(mut stream, part)
-        stream.result.provider_results.push(result)
-        let sources = anthropic_web_search_sources(value)
-        if !sources.is_empty() { stream.has_web_search_sources = true }
-        for source in move sources { stream.result.sources.push(source) }
-        return true
+    let output: Option<ProviderResult> = .None
+    match block_type {
+        "web_search_tool_result" => output = .Some(anthropic_web_search_result(value, after)),
+        "web_fetch_tool_result" => {
+            if anthropic_web_fetch_document(value) is .Some(document) { stream.anthropic_documents.push(document) }
+            output = anthropic_web_fetch_result(value, after)
+        },
+        "code_execution_tool_result" => output = anthropic_code_execution_result(value, after),
+        "bash_code_execution_tool_result" | "text_editor_code_execution_tool_result" =>
+            output = anthropic_code_shell_result(value, after),
+        _ => {},
     }
-    if block_type == "web_fetch_tool_result" {
-        if anthropic_web_fetch_document(value.clone()) is .Some(document) {
-            stream.anthropic_documents.push(document)
-        }
-        let .Some(result) = anthropic_web_fetch_result(value, after) else { return true }
-        let call = pending_call_by_id(stream, result.id.clone())
-        let part = anthropic_provider_stream_part(result.clone(), call)
-        emit_provider_part(mut stream, part)
-        stream.result.provider_results.push(result)
-        return true
+    let .Some(result) = output else { return }
+    let call = pending_call_by_id(stream, result.id)
+    emit_provider_part(mut stream, anthropic_provider_stream_part(result, call))
+    stream.result.provider_results.push(result)
+    if block_type != "web_search_tool_result" { return }
+    for source in anthropic_web_search_sources(value) {
+        stream.has_web_search_sources = true
+        stream.result.sources.push(source.clone())
     }
-    if block_type == "code_execution_tool_result" {
-        if anthropic_code_execution_result(value, after) is .Some(result) {
-            let call = pending_call_by_id(stream, result.id.clone())
-            let part = anthropic_provider_stream_part(result.clone(), call)
-            emit_provider_part(mut stream, part)
-            stream.result.provider_results.push(result)
-        }
-        return true
-    }
-    if block_type == "bash_code_execution_tool_result" ||
-        block_type == "text_editor_code_execution_tool_result" {
-        if anthropic_code_shell_result(value, after) is .Some(result) {
-            let call = pending_call_by_id(stream, result.id.clone())
-            let part = anthropic_provider_stream_part(result.clone(), call)
-            emit_provider_part(mut stream, part)
-            stream.result.provider_results.push(result)
-        }
-        return true
-    }
-    false
 }
 
 priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad, Error } {
@@ -572,10 +549,8 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
     } else if kind == "content_block_start" {
         let block = root.field("content_block")?
         let block_type = block.str_or("type", "")?
-        if stream.sdk && (block_type == "web_search_tool_result" || block_type == "web_fetch_tool_result" ||
-            block_type == "code_execution_tool_result" || block_type == "bash_code_execution_tool_result" ||
-            block_type == "text_editor_code_execution_tool_result") {
-            let _ = stream.anthropic_result_start(block_type, block)?
+        if stream.sdk && block_type.ends_with("_tool_result") {
+            stream.anthropic_result_start(block_type, block)?
         }
         if stream.sdk && (block_type == "thinking" || block_type == "redacted_thinking") {
             let index = root.field("index")?.as_u64()?
@@ -655,10 +630,11 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             let index = root.field("index")?.as_u64()?
             for entry in mut stream.pending {
                 if !entry.resumed && entry.index == index {
-                    if entry.call.provider_executed {
+                    if entry.call.provider_executed && stream.format == .Anthropic {
                         if entry.call.arguments.is_empty() { entry.call.arguments = "{}" }
                         if entry.call.name == "code_execution" {
-                            let parsed: std.json.Value = std.json.Value.parse(entry.call.arguments) catch { _ => std.json.Value.Null }
+                            let decoded: Option<std.json.Value> = try std.json.Value.parse(entry.call.arguments)
+                            let parsed = decoded ?? .Null
                             if parsed.is_object() && parsed.get_view("code").is_some() &&
                                 parsed.get_view("type").is_none() {
                                 entry.call.arguments = anthropic_typed_input("programmatic-tool-call", parsed).encode()
@@ -696,8 +672,10 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 if entry.first_delta {
                     let input_type = entry.provider_tool_input_type.clone()
                     if input_type is .Some(kind) {
-                        let rest = if raw.len() > 0 { raw[1..raw.len()].clone() } else { "" }
-                        text = "{\"type\": \"${kind}\",${rest}"
+                        // The SDK drops the first character whatever it is.
+                        let start: u64 = 1
+                        while start < raw.len() && !raw.is_char_boundary(start) { start += 1 }
+                        text = "{\"type\": \"${kind}\",${raw[start..raw.len()]}"
                     }
                 }
                 entry.first_delta = false

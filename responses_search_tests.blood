@@ -670,3 +670,30 @@ test "Responses streamed computer call that never finishes emits only the input 
         assert step.calls.is_empty() && step.provider_results.is_empty() && step.interrupted
     }
 }
+
+priv layer UnknownCallStream(interrupted: bool): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        // A run never accepts the same call ID twice.
+        let id = if request.body.contains("function_call_output") { "b" } else { "a" }
+        stream.feed(response_sse(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"ID","name":"missing","arguments":""}}"#.replace("ID", id)))?
+        stream.feed(response_sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"ID","name":"missing","arguments":"{}","status":"completed"}}"#.replace("ID", id)))?
+        if interrupted { return }
+        stream.feed(response_sse(r#"{"type":"error","sequence_number":1,"code":"server_error","message":"failed","param":null}"#))?
+    }
+}
+
+test "agents answer unknown tools after a provider error but stop when the stream is cut off" {
+    let model = Model { provider:.Responses, id:"gpt-test", api_key:"test" }
+    for interrupted in [false,true] {
+        let options = Options.sdk()
+        options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+        provide { Silent, UnknownCallStream(interrupted), NoSearchExecution, DefaultMiddleware, std.tasks.PoolTasks } {
+            let run = stream_agent(model, [Message { role:.User, text:"hi" }], AgentOptions { options, max_steps: 2, recover_invalid_tools: true })?
+            assert run.steps.len() == (if interrupted { 1 } else { 2 }) && run.pending.is_empty()
+            for step in run.steps {
+                assert step.calls.len() == 1 && step.tool_outputs.len() == 1
+                assert json_text(step.tool_outputs[0], "type") == "tool-error"
+            }
+        }
+    }
+}

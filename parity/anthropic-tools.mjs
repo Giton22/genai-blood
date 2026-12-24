@@ -413,6 +413,22 @@ add({content:[
   {content:[webCall(),searchResult([webResult()])],options:{omitEnd:true}},
 ],secondContent:[{type:'text',text:'ok'}]});
 
+// Cut or fail the stream after every event.
+for(const content of [
+  [{type:'text',text:'before'},webCall(),searchResult([webResult()]),{type:'text',text:'after'}],
+  [codeCall(),codeResult(codeOut()),{type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}}],
+  [{type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}},bashCall(),bashResult(bashOut())],
+  [fetchCall(),fetchResult(fetchContent()),editorCall(),editorResult(viewOut())],
+]){
+  const all=frames(content);
+  const cuts=[];
+  for(let i=1;i<all.length;i++)cuts.push(events(all.slice(0,i)),events([...all.slice(0,i),err()]));
+  rows.push({reply:body(content),streams:cuts,extra:{}});
+}
+// The first character of a typed input is dropped even when it is not a brace.
+add({content:[codeCall(),codeResult(codeOut())],streams:['é"code":"x"}','x','[1]',' {"code":"x"}'].map(delta=>(
+  {content:[codeCall({__deltas:[delta]}),codeResult(codeOut())]}))});
+
 function normalize(trace){
   const ids=new Map(),announced=[];
   for(const [kind,event] of trace.slice(1)){

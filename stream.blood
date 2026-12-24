@@ -240,8 +240,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.check_early_error = model.provider is .OpenAI | .Responses | .Anthropic
         if previews.agent_parts {
             stream.agent_start = .Some(agent_step_start(request,metadata))
-            stream.input_tools = options.tools.clone()
         }
+        if previews.agent_parts || previews.agent { stream.input_tools = options.tools.clone() }
         if !previews.allowed.is_empty() {
             stream.previews.agent = previews.agent
             stream.previews.history = messages.clone()
@@ -339,6 +339,11 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             // A rejected model call produces an error without a finish part.
             if object_api && object_open_failed(stream.result) { return move stream.result }
         } else {
+            // Held tool inputs count as output, so deliver them before deciding.
+            if stream.parts && format == .Anthropic && !stream.done && !stream.deferred.is_empty() {
+                stream.begin_step()?
+                stream.flush_deferred()?
+            }
             if stream.parts && format == .Anthropic && !stream.done &&
                 ((!stream.message_started && !stream.emitted) || !stream.saw_output) {
                 if !stream.raw_prefix.is_empty() { stream.begin_step()? }
@@ -363,6 +368,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             } else if !stream.done && format != .Chat {
                 stream.result.interrupted = true
                 stream.result.continuation_token = .None
+                if format == .Anthropic { stream.result.finish_reason = .None }
             }
         }
         if stream.sdk { stream.result.step_started = stream.started_step }
@@ -1079,6 +1085,9 @@ priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { 
         let part = v4_boundary("tool-input-start", fragment.id)
         if !fragment.metadata.is_null() { part = with_field(part, "providerMetadata", fragment.metadata) }
         if stream.agent_start.is_some() { decorate_input_start(mut part,stream.input_tools,fragment.name) }
+        else if stream.previews.agent && !has_tool(stream.input_tools,fragment.name) {
+            part = with_field(part, "dynamic", .Bool(false))
+        }
         stream.emit_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
     }
     if !fragment.delta.is_empty() || fragment.explicit_delta {
