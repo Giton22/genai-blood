@@ -376,3 +376,4 @@ await (await import('./approval.mjs')).testApprovals(compareAsync);
 await (await import('./shapes.mjs')).testShapes(compareAsync);
 await (await import('./realtime.mjs')).testRealtime(compare,compareAsync);
 await (await import('./errors.mjs')).testErrors(compareAsync);
+await (await import('./caller.mjs')).testCaller(compareAsync);

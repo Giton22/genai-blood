@@ -1,6 +1,7 @@
 namespace genai
 
 pub struct AgentOptions {
+    pub callers: Option<ToolRoutes> = .None,
     pub steering: Vec<SteeringMessage> = [],
     pub search: Option<ToolSearch> = .None,
     pub max_steps: u64 = 20,
@@ -49,7 +50,7 @@ priv fn check_cancel() needs { Middleware, AgentDriver } fails { Error } {
     if Middleware.cancelled() || AgentDriver.cancelled() { fail .Cancelled }
 }
 
-priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, search: Option<ToolSearch>) -> Vec<ToolResult>
+priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, search: Option<ToolSearch>, bindings: Vec<BoundCaller>) -> Vec<ToolResult>
     needs { Tools, std.tasks.Tasks, Middleware, AgentDriver } fails { Error }
 {
     let results: Vec<ToolResult> = []
@@ -60,7 +61,7 @@ priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, s
     }
     if parallel && !has_search && calls.len() > 1 {
         for _ in calls { trace_event("executeTool", .Start, .None) }
-        let outcomes: Vec<Result<ToolResult, Error>> = std.tasks.par_map(calls.view_of()) { call => try invoke(call) }
+        let outcomes: Vec<Result<ToolResult, Error>> = std.tasks.par_map(calls.view_of()) { call => try invoke_bound(call, bindings) }
         for _ in calls { trace_event("executeTool", .Finish, .None) }
         for outcome in move outcomes {
             match move outcome {
@@ -77,7 +78,7 @@ priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, s
                     continue
                 }
             }
-            results.push(traced_tool(call)?)
+            results.push(traced_tool(call, bindings)?)
         }
     }
     results
@@ -146,9 +147,19 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             }
             options.tools.push(search.definition()?)
         }
+        if config.callers is .Some(plan) { plan.validate(options.tools)? }
         let eligible = filter_active_tools(options.tools, options.active_tools)
         restore_tools(mut loaded, run.history, config.search)
         options.tools = eligible.filter { tool => !tool.defer_loading || loaded.contains(tool.name) }
+        let bindings: Vec<BoundCaller> = []
+        let authorized = options.tools.clone()
+        if config.callers is .Some(plan) {
+            let prepared = plan.prepare(options.tools)?
+            prepared.append_messages(mut run.history)
+            options.tools = prepared.model.clone()
+            authorized = prepared.execution.filter { tool => has_tool(prepared.model, tool.name) }
+            bindings = prepared.bindings.clone()
+        }
         options.active_tools = .None
         steering_resolve(mut steering, i, run.history)
         let step = traced_model(model, run.history, options, i)?
@@ -162,13 +173,13 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         run.output_tokens = totals.output_tokens
         Middleware.observe(info)
         check_cancel()?
-        let calls = session.authorize(options.tools, step.calls)?
+        let calls = session.authorize(authorized, step.calls)?
         step.calls = calls.clone()
         run.history.push(Message { role: .Assistant, text: step.text.clone(), calls: calls.clone() })
         run.steps.push(move step)
         AgentDriver.inputs(calls)?
         if !calls.is_empty() {
-            let results = execute_batch(calls, config.parallel, eligible, config.search)?
+            let results = execute_batch(calls, config.parallel, eligible, config.search, bindings)?
             AgentDriver.outputs(results)?
             run.history.push(Message { role: .User, results })
         }

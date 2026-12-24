@@ -1,0 +1,51 @@
+namespace genai
+
+priv fn local_bind(tool: Tool, targets: Vec<Tool>) -> Tool {
+    let bound = tool.clone()
+    bound.description = "Available: ${targets.len()}"
+    bound
+}
+
+priv layer CallerHost: Tools {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .ConsumerFailed }
+    fn execute_bound(call: ToolCall, targets: Vec<Tool>) -> str {
+        assert call.name == "runner"
+        assert targets.len() == 1 && targets[0].name == "lookup"
+        assert targets[0].approval
+        "true"
+    }
+}
+
+test "local callers see only active targets and never expose hidden definitions" {
+    let runner = Tool { name: "runner", schema: r#"{"type":"object"}"# }
+    let hidden = Tool { name: "other", schema: runner.schema.clone() }
+    let plan = ToolRoutes {
+        definitions: [.Local { name: "runner", bind: local_bind, announce: .None }],
+        routes: [ToolRoute { name: "lookup", callers: ["runner"] },ToolRoute { name: "other", callers: ["runner"] }],
+    }
+    let options = Options { tools: [runner, lookup_tool(), hidden], active_tools: .Some(["runner","lookup"]) }
+    let config = AgentOptions { options, callers: .Some(plan), max_steps: 1 }
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let reply = r#"{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"runner","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#
+    provide { CallerHost, DefaultMiddleware, std.tasks.PoolTasks } {
+        provide { MockTransport(Response { status: 200, body: reply.clone() }) } {
+            let run = run_agent(model, history(), config)?
+            assert run.history[run.history.len()-1].results[0].json == "true"
+        }
+        provide { MockTransport(Response { status: 200, body: reply.replace("runner","lookup") }) } {
+            assert (try run_agent(model, history(), config)).err() == .Some(Error.InvalidTool("lookup"))
+        }
+    }
+}
+
+test "provider tool caller restrictions are preserved or fail closed" {
+    let tool = lookup_tool()
+    tool.provider_options = std.json.Value.parse(r#"{"anthropic":{"allowedCallers":["code_execution_20260120"]}}"#)?
+    let options = Options { tools: [tool] }
+    let model = Model { provider: .Anthropic, id: "demo", api_key: "test" }
+    let request = prepare(model, history(), options)?
+    assert request.headers.contains("anthropic-beta: advanced-tool-use-2025-11-20")
+    assert request.body.contains(r#""allowed_callers":["code_execution_20260120"]"#)
+    model.provider = .OpenAI
+    assert (try prepare(model, history(), options)).err() == .Some(Error.Unsupported("tool provider options"))
+}

@@ -1,0 +1,128 @@
+namespace genai
+
+pub const DIRECT_TOOL_CALL: str = "AI_SDK_DIRECT_TOOL_CALL"
+
+/// The definition is kept outside the model-facing Tool, so callbacks
+/// cannot be serialized or sent to a provider.
+pub enum ToolCaller {
+    Local {
+        name: str,
+        bind: fn(Tool, Vec<Tool>) -> Tool,
+        announce: Option<fn(Vec<Tool>) -> Option<str>>,
+    },
+    Provider { name: str, prepare: fn(std.json.Value) -> std.json.Value },
+}
+
+pub struct ToolRoute { pub name: str, pub callers: Vec<str> }
+pub struct ToolRoutes { pub definitions: Vec<ToolCaller>, pub routes: Vec<ToolRoute> }
+pub struct BoundCaller { pub name: str, pub targets: Vec<Tool> }
+pub struct PreparedTools {
+    pub model: Vec<Tool> = [],
+    pub execution: Vec<Tool> = [],
+    pub bindings: Vec<BoundCaller> = [],
+    pub announcements: Vec<str> = [],
+}
+
+priv fn caller_name(caller: ToolCaller) -> str {
+    match caller {
+        .Local { name, .. } | .Provider { name, .. } => name.clone(),
+    }
+}
+
+priv fn has_tool(tools: Vec<Tool>, name: str) -> bool {
+    for tool in tools { if tool.name == name { return true } }
+    false
+}
+
+pub fn ToolRoutes.validate(plan: ToolRoutes, tools: Vec<Tool>) fails { Error } {
+    let names: Set<str> = Set.new()
+    for route in plan.routes {
+        if !has_tool(tools, route.name) || !names.insert(route.name.clone()) { fail .InvalidTool(route.name.clone()) }
+    }
+    names.clear()
+    for caller in plan.definitions {
+        let name = caller_name(caller)
+        if name == DIRECT_TOOL_CALL || !has_tool(tools, name) || !names.insert(name.clone()) { fail .InvalidTool(name.clone()) }
+    }
+}
+
+/// Apply only to the active subset after validating against the complete catalog.
+pub fn ToolRoutes.prepare(plan: ToolRoutes, active: Vec<Tool>) -> PreparedTools fails { Error } {
+    let prepared = PreparedTools {}
+    for tool in active {
+        let visible = true
+        let definition = tool.clone()
+        for route in plan.routes {
+            if route.name != tool.name { continue }
+            visible = route.callers.contains(DIRECT_TOOL_CALL)
+            for name in route.callers {
+                if !has_tool(active, name) { continue }
+                for caller in plan.definitions {
+                    if caller_name(caller) != name { continue }
+                    if caller is .Provider { prepare, .. } {
+                        definition.provider_options = prepare(definition.provider_options).clone()
+                        visible = true
+                    }
+                }
+            }
+        }
+        prepared.execution.push(definition.clone())
+        if visible { prepared.model.push(move definition) }
+    }
+    for i in 0..prepared.execution.len() {
+        let name = prepared.execution[i].name.clone()
+        for caller in plan.definitions {
+            let .Local { bind, announce, .. } = caller else { continue }
+            if caller_name(caller) != name { continue }
+            let targets: Vec<Tool> = []
+            for route in plan.routes {
+                if !route.callers.contains(name) { continue }
+                for tool in prepared.execution {
+                    if route.name == tool.name { targets.push(tool.clone()) }
+                }
+            }
+            let bound = bind(prepared.execution[i], targets).clone()
+            if bound.name != name { fail .InvalidTool(name.clone()) }
+            bound.approval = bound.approval || prepared.execution[i].approval
+            prepared.execution[i] = bound.clone()
+            for j in 0..prepared.model.len() {
+                if prepared.model[j].name != name { continue }
+                if announce is .Some(describe) {
+                    if describe(targets) is .Some(text) { prepared.announcements.push(text.clone()) }
+                } else { prepared.model[j] = bound.clone() }
+            }
+            prepared.bindings.push(BoundCaller { name: name.clone(), targets })
+        }
+    }
+    prepared
+}
+
+pub fn PreparedTools.append_messages(prepared: PreparedTools, mut history: Vec<Message>) {
+    let seen: Set<str> = Set.new()
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        let message = history[i]
+        if message.role == .User && message.parts.is_empty() && message.results.is_empty() {
+            let _ = seen.insert(message.text.clone())
+            break
+        }
+    }
+    for text in prepared.announcements {
+        if seen.insert(text.clone()) { history.push(Message { role: .User, text: text.clone() }) }
+    }
+}
+
+priv fn anthropic_callers(tool: Tool) -> Option<std.json.Value> fails { Error } {
+    if tool.provider_options.is_null() { return .None }
+    let settings = tool.provider_options.get("anthropic") ?? .Null
+    let .Some(names) = settings.get_view("allowedCallers") else { fail .Unsupported("tool provider options") }
+    if !names.is_array() { fail .InvalidInput("allowedCallers") }
+    for i in 0..names.len() {
+        let name = (names.at(i) ?? .Null).as_str() ?? ""
+        if name != "direct" && name != "code_execution_20250825" && name != "code_execution_20260120" {
+            fail .InvalidInput("allowedCallers")
+        }
+    }
+    .Some(names.to_owned())
+}
