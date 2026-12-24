@@ -344,6 +344,8 @@ Background and foreground calls share a queue. The concurrency limit applies acr
 
 When `Middleware.prepare` changes `active_tools`, the provider still receives the declarations needed to interpret past running results. A nonempty selection retains the wait tool. An empty selection sends `tool_choice` set to `none`. Historical declarations alone never authorize execution of disabled custom tools.
 
+Use `Middleware.poll_steering(step, mut inbox)` to check a host inbox while the agent waits for background results. Return promptly from this callback. Call `inbox.steer(id, text)` for a message that should wake the wait. The running job continues and the message goes to the next model step. The UI emits `steering-message` before that step starts. An ordinary held wait polls at intervals of up to 25 ms. A final step or an approval pause still drains outstanding work.
+
 A wait timeout limits how long the agent waits for news. It leaves the worker running. Set `timeout_seconds` to zero to poll. If a tool can block indefinitely, implement `Tools.cancel_background` so early exit can release it. The agent joins its workers before returning. See the [cancellation test](../anthropic_wait_tests.blood). The comparison suite uses an injected transport. Timing under load, changes to the wait declaration mid-run and interleaving several pending calls with approvals remain unverified.
 
 ### Streaming tool results

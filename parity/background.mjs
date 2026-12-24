@@ -1,6 +1,6 @@
 import {project} from './replay-agent.mjs';
 import assert from 'node:assert/strict';
-import {generateText,streamText,tool,jsonSchema,stepCountIs} from 'ai';
+import {experimental_createSteering,generateText,streamText,tool,jsonSchema,stepCountIs} from 'ai';
 import {createAnthropic} from '@ai-sdk/anthropic';
 
 const usage={input_tokens:1,output_tokens:1};
@@ -147,6 +147,16 @@ function agentCases(){
       }
     }
   }
+  for(const limit of [1,2]) for(const options of [{value:'ok'},{error:true}]) for(const steer of [['start over'],['first','second']]) {
+    const work=call('a','work'),wait=call('b','wait'),later=call('d','wait');
+    for(const turn of [[wait],[],final,[call('b','wait',{timeout_seconds:4})]]){
+      cases.push({sequence:[[work],turn,[later]],async:true,steer,limit,release:2,...options});
+    }
+  }
+  for(const turn of [[call('b','wait')],[],final,[call('b','wait',{timeout_seconds:4})]]){
+    cases.push({sequence:[[call('a','work')],turn,[call('d','wait')]],async:true,
+      steer:['arrived during wait'],delayed:true,limit:1,release:2,value:'ok'});
+  }
   return cases;
 }
 
@@ -166,6 +176,8 @@ function streamBody(response) {
 
 async function run(input){
   const events=['background'];
+  const steering=input.steer?experimental_createSteering():undefined;
+  const deliveries=[];
   let release,releaseSecond;
   const gate=new Promise(resolve=>release=resolve);
   const second=new Promise(resolve=>releaseSecond=resolve);
@@ -174,6 +186,11 @@ async function run(input){
   const provider=createAnthropic({apiKey:'fixture',fetch:async(url,init)=>{
     const step=input.responses.length;
     events.push(['body',JSON.parse(init.body)]);
+    if(step===1&&steering){
+      const send=()=>input.steer.forEach((text,i)=>deliveries.push(steering.steer(text,{id:'s'+i})));
+      if(input.delayed) setTimeout(send,25);
+      else send();
+    }
     if(step===(input.release??1)) release();
     if(step===input.releaseSecond) releaseSecond();
     const response=message(model,input.sequence[step],'msg-'+step);
@@ -195,6 +212,7 @@ async function run(input){
     return input.value;
   });
   const result=await (input.stream?streamText:generateText)({model:provider(model),tools,prompt:'Hi',maxOutputTokens:1024,maxRetries:0,
+    experimental_steering:steering,
     prepareStep:({stepNumber})=>input.active&&stepNumber>=(input.changeAt??1)?{activeTools:input.active}:undefined,
     toolCallConcurrency:input.limit,stopWhen:stepCountIs(input.steps??4)});
   if(input.stream){
@@ -206,5 +224,6 @@ async function run(input){
     for(const call of step.toolCalls) events.push(['call',call]);
     for(const part of step.content) if(['tool-result','tool-error'].includes(part.type)) events.push(['output',part]);
   }
+  for(const outcome of await Promise.all(deliveries))events.push(['delivery',outcome]);
   return events;
 }

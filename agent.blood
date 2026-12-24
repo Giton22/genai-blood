@@ -76,6 +76,9 @@ pub struct StepInfo {
 pub service Middleware {
     fn trace(_channel: str, _event: TraceEvent) {}
     fn prepare(_step: u64, mut _history: Vec<Message>, mut _options: Options) fails { Error } {}
+    /// Poll the host inbox while waiting for background results. Use steer
+    /// to wake the wait. Queued messages wait for the current task to finish.
+    fn poll_steering(_step: u64, mut _steering: Steering) {}
     fn steer(_info: StepInfo, mut _steering: Steering) {}
     fn delivery(_outcome: SteeringOutcome) {}
     fn observe(_info: StepInfo) {}
@@ -121,7 +124,7 @@ pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> A
 
 priv service AgentDriver {
     fn operation() -> str { "generateText" }
-    fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>) -> Generation fails { Error }
+    fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>) -> Generation fails { Error }
     fn inputs(_calls: Vec<ToolCall>, _events: Vec<ApprovalEvent>, _redact: bool, _following: Vec<AfterInput>) fails { Error } {}
     fn progress(_part: std.json.Value) fails { Error } {}
     fn result(_output: ToolResult, _redact: bool) fails { Error } {}
@@ -130,7 +133,7 @@ priv service AgentDriver {
 }
 
 priv layer BufferedDriver: AgentDriver needs { Transport } {
-    fn generate(model: Model, history: Vec<Message>, options: Options, mut _ids: Set<str>) -> Generation fails { Error } {
+    fn generate(model: Model, history: Vec<Message>, options: Options, mut _ids: Set<str>, _steering: Vec<SteeringMessage>) -> Generation fails { Error } {
         chat(model, history, options)?
     }
 }
@@ -217,8 +220,8 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         Middleware.prepare(i, mut run.history, mut options)?
         check_cancel()?
         let tools = step_tools(mut options, mut run.history, mut loaded, config, background.declarations)?
-        steering_resolve(mut steering, i, run.history)
-        let step = traced_model(model, run.history, options, i, mut text_ids)?
+        let delivered = steering_resolve(mut steering, i, run.history)
+        let step = traced_model(model, run.history, options, i, mut text_ids, delivered)?
         if !step.step_started && step.stream_error.is_some() {
             run.start_error = step.stream_error.clone()
             return run
@@ -256,7 +259,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         }
         let completed = StepDelivery {}
         if !calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty() {
-            completed = step_execution(mut background, batch.execute, step, tools, config, options.descriptions, i)?
+            completed = step_execution(mut background, mut steering, batch.execute, step, tools, config, options.descriptions, i)?
             let executed = completed.current
             // A successful search survives a later Middleware.prepare that
             // prunes history. This step's execution bindings stay unchanged.
@@ -274,6 +277,10 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
                 results.push(item.clone())
             }
             if !results.is_empty() { append_agent_results(mut run.history, move results, AgentDriver.operation() == "streamText") }
+            else if calls.is_empty() && step.text.is_empty() && step.response_text.is_empty() {
+                // A user message can wake a held wait on an empty turn.
+                assert (try run.history.pop()).is_ok()
+            }
         }
         AgentDriver.finish_tools(completed)?
         run.steps.push(move step)
