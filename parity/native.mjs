@@ -330,3 +330,4 @@ await compareAsync('smooth',smoothInputs.flatMap(parts=>[['word',parts],['line',
 
 await (await import('./tool-catalog.mjs')).testCatalog(compare, compareAsync);
 await (await import('./webhook.mjs')).testWebhook(compareAsync);
+(await import('./messages.mjs')).testSchemas(compare);

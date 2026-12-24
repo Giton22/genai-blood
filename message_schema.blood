@@ -1,0 +1,164 @@
+namespace genai
+
+/// Parse a single SDK model message. Sequence-level checks live in validate_model_messages.
+@derive(Copy, Eq)
+pub enum MessageSchema { Any, System, User, Assistant, Tool }
+
+priv fn project_fields(value: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let target = std.json.object()
+    for key in keys {
+        if value.get_view(key) is .Some(field) { target.push(key, field) }
+    }
+    target.finish()
+}
+
+priv fn check_metadata(value: std.json.Value) fails { Error } {
+    let .Some(metadata) = value.get_view("providerOptions") else { return }
+    let .Object { values, .. } = metadata else { fail .InvalidOutput }
+    for i in 0..values.len() {
+        if !values.get(i).is_object() { fail .InvalidOutput }
+    }
+}
+
+priv fn optional_bool(value: std.json.Value, key: str) -> bool {
+    let .Some(item) = value.get_view(key) else { return true }
+    item.is_bool()
+}
+
+priv fn file_data(data: std.json.Value, reasoning: bool, tagged: bool) -> std.json.Value fails { Error } {
+    if !tagged && data.is_str() { return data.clone() }
+    let kind = json_text(data, "type")
+    if kind == "data" && string_fields(data, ["data"]) { return project_fields(data, ["type","data"]) }
+    if !reasoning {
+        if kind == "text" && string_fields(data, ["text"]) { return project_fields(data, ["type","text"]) }
+        if kind == "reference" && string_record(data.get("reference") ?? .Null) {
+            return project_fields(data, ["type","reference"])
+        }
+        if !tagged && string_record(data) { return data.clone() }
+    }
+    fail .InvalidOutput
+}
+
+priv fn schema_fields(part: std.json.Value, strings: Vec<str>, optional: Vec<str>) -> std.json.Value fails { Error } {
+    if !string_fields(part, strings) { fail .InvalidOutput }
+    let keys: Vec<str> = ["type","providerOptions"]
+    for key in strings { keys.push(key.clone()) }
+    for key in optional {
+        if !optional_string(part, key) { fail .InvalidOutput }
+        keys.push(key.clone())
+    }
+    project_fields(part, keys)
+}
+
+priv fn parse_file_part(part: std.json.Value, reasoning: bool, tagged: bool) -> std.json.Value fails { Error } {
+    let names: Vec<str> = if reasoning { [] } else { ["filename"] }
+    let base = schema_fields(part, ["mediaType"], names)?
+    let data = file_data(part.get("data") ?? .Null, reasoning, tagged)?
+    with_field(base, "data", data)
+}
+
+priv fn result_content(part: std.json.Value) -> std.json.Value fails { Error } {
+    check_metadata(part)?
+    match json_text(part, "type") {
+        "text" => schema_fields(part, ["text"], [])?,
+        "custom" => schema_fields(part, [], [])?,
+        "file" => parse_file_part(part, false, true)?,
+        "file-data" => schema_fields(part, ["data","mediaType"], ["filename"])?,
+        "file-url" => schema_fields(part, ["url"], ["mediaType"])?,
+        "image-data" => schema_fields(part, ["data","mediaType"], [])?,
+        "image-url" => schema_fields(part, ["url"], [])?,
+        "file-id" | "image-file-id" => {
+            let id = part.get("fileId") ?? .Null
+            if !id.is_str() && !string_record(id) { fail .InvalidOutput }
+            project_fields(part, ["type","fileId","providerOptions"])
+        },
+        "file-reference" | "image-file-reference" => {
+            if !string_record(part.get("providerReference") ?? .Null) { fail .InvalidOutput }
+            project_fields(part, ["type","providerReference","providerOptions"])
+        },
+        _ => fail .InvalidOutput,
+    }
+}
+
+priv fn schema_output(output: std.json.Value) -> std.json.Value fails { Error } {
+    let kind = json_text(output, "type")
+    if kind == "content" {
+        let .Some(raw) = output.get_view("value") else { fail .InvalidOutput }
+        let .List(items) = raw else { fail .InvalidOutput }
+        let parts: Vec<std.json.Value> = []
+        for i in 0..items.len() { parts.push(result_content(items.get(i))?) }
+        return with_field(project_fields(output, ["type"]), "value", .List(parts.items))
+    }
+    check_metadata(output)?
+    match kind {
+        "execution-denied" => schema_fields(output, [], ["reason"])?,
+        "text" | "error-text" => schema_fields(output, ["value"], [])?,
+        "json" | "error-json" => {
+            if output.get_view("value").is_none() { fail .InvalidOutput }
+            project_fields(output, ["type","value","providerOptions"])
+        },
+        _ => fail .InvalidOutput,
+    }
+}
+
+priv fn schema_part(role: str, part: std.json.Value) -> std.json.Value fails { Error } {
+    let kind = json_text(part, "type")
+    if role == "assistant" && kind == "tool-approval-request" {
+        if !string_fields(part, ["approvalId","toolCallId"]) || !optional_string(part, "reason") ||
+            !optional_string(part, "signature") || !optional_bool(part, "isAutomatic") { fail .InvalidOutput }
+        return project_fields(part, ["type","approvalId","toolCallId","reason","isAutomatic","signature","inputSchemaInput"])
+    }
+    if role == "tool" && kind == "tool-approval-response" {
+        if !string_fields(part, ["approvalId"]) || !optional_string(part, "reason") ||
+            !(part.get("approved") ?? .Null).is_bool() { fail .InvalidOutput }
+        return project_fields(part, ["type","approvalId","approved","reason"])
+    }
+    check_metadata(part)?
+    if role != "user" && kind == "tool-result" {
+        let base = schema_fields(part, ["toolCallId","toolName"], [])?
+        let output = schema_output(part.get("output") ?? .Null)?
+        return with_field(base, "output", output)
+    }
+    if role == "tool" { fail .InvalidOutput }
+    if kind == "text" { return schema_fields(part, ["text"], [])? }
+    if kind == "file" { return parse_file_part(part, false, false)? }
+    if role == "user" {
+        if kind != "image" || !optional_string(part, "mediaType") { fail .InvalidOutput }
+        let image = part.get("image") ?? .Null
+        if !image.is_str() && !string_record(image) { fail .InvalidOutput }
+        return project_fields(part, ["type","image","mediaType","providerOptions"])
+    }
+    match kind {
+        "custom" => schema_fields(part, ["kind"], [])?,
+        "reasoning" => schema_fields(part, ["text"], [])?,
+        "reasoning-file" => parse_file_part(part, true, false)?,
+        "tool-call" => {
+            if !string_fields(part, ["toolCallId","toolName"]) || !optional_bool(part, "providerExecuted") {
+                fail .InvalidOutput
+            }
+            project_fields(part, ["type","toolCallId","toolName","input","providerOptions","providerExecuted"])
+        },
+        _ => fail .InvalidOutput,
+    }
+}
+
+pub fn MessageSchema.parse(schema: MessageSchema, message: std.json.Value) -> std.json.Value fails { Error } {
+    let role = json_text(message, "role")
+    let actual: MessageSchema = match role {
+        "system" => .System,
+        "user" => .User,
+        "assistant" => .Assistant,
+        "tool" => .Tool,
+        _ => fail .InvalidOutput,
+    }
+    if schema != .Any && schema != actual { fail .InvalidOutput }
+    check_metadata(message)?
+    if !optional_bool(message, "summary") { fail .InvalidOutput }
+    let .Some(content) = message.get_view("content") else { fail .InvalidOutput }
+    if role != "tool" && content.is_str() { return project_fields(message, ["role","content","providerOptions","summary"]) }
+    if role == "system" { fail .InvalidOutput }
+    let .List(parts) = content else { fail .InvalidOutput }
+    let result: Vec<std.json.Value> = []
+    for i in 0..parts.len() { result.push(schema_part(role, parts.get(i))?) }
+    with_field(project_fields(message, ["role","providerOptions","summary"]), "content", .List(result.items))
+}

@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 58 verified, 115 partial, 23 delegated and 63 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 63 verified, 115 partial, 23 delegated and 58 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -81,6 +81,7 @@ The 259 entries currently include 58 verified, 115 partial, 23 delegated and 63 
 - **Native tool discovery** compares the search definition and ranked output in 42 `generateText` cases. Agents restore results from history and enforce active tool and approval restrictions. The built-in tokenizer folds ASCII case. Unicode classification, sandbox callers and async ranking remain open.
 - **Native tool catalogs** compare 49 pairs against `fingerprintTools`, `detectToolDrift` and realtime function definitions. Catalog input uses resolved JSON schemas and descriptions. Dynamic description callbacks and exact JavaScript number serialization and non-BMP key ordering remain open.
 - **Native Gateway webhook verification** matches 39 pinned fixtures for unmodified bodies, header validation, multiple signatures, age, size, malformed data and error messages. Blood takes buffered bytes and unsigned integral limits. Hosts must cap request reads and supply the signature header. This is interoperability testing, without a security audit.
+- **Native model schemas** compare acceptance and parsed values (including stripped fields) of all five SDK schemas on 2,908 JSON messages. Scope is serialized JSON. JS object instances such as `URL` and `Uint8Array` and Zod diagnostics are outside this interface. `validate_model_messages` handles sequence rules independently.
 
 ## Version matrix
 
