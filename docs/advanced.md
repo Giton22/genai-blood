@@ -35,7 +35,13 @@ For a tool run by the provider, keep the `tool-call` part with `providerExecuted
 
 When a conversation ends with approval responses, the text and agent prompt APIs check the approval and call IDs against earlier assistant parts. Keep the request and its response together in trusted history. The first decision for a call wins. Existing results take precedence over a new denial. For OpenAI Responses, set `providerExecuted: true` on a provider approval response to emit an `mcp_approval_response` item.
 
-When preparing manually, use `prepare_stream_prompt` before `stream_text`. Observers that request model parts receive `tool-output-denied` before the first model step. The buffered `prepare_prompt` adds a denial result for a provider call, while streaming only forwards the decision and denial event. Use `resume_agent` or `resume_agent_ui` with the original pending run to execute approved local tools. Replaying a prompt does not authorize local execution.
+When preparing manually, use `prepare_stream_prompt` before `stream_text`. Observers that request model parts receive `tool-output-denied` before the first model step. The buffered `prepare_prompt` adds a denial result for a provider call, while streaming only forwards the decision and denial event. Use `resume_agent` or `resume_agent_ui` with the original pending run to execute approved local tools. By default, replaying a prompt does not authorize local execution.
+
+### Executing approvals from saved messages
+
+When a host has authenticated the decisions in a saved conversation, set `agent.options.execute_prompt_approvals = true` before calling `agent.generate_prompt` or `agent.stream_prompt`. Keep that setting under host control. A client-supplied approval flag alone is insufficient. Supply `agent.options.approvals` with the original secret to verify signed requests. Signatures bind the original tool call and its input. The host still needs to authenticate the decision and prevent replay across requests.
+
+Blood uses the current tool definitions and active tool list, checks the original schema input, reapplies refinement and checks the current approval policy before dispatch. Set `recover_invalid_tools = true` to return invalid approved inputs as tool errors. Approved tools execute in call order by default. Responses for calls that already have results in the final tool message are skipped. A partial set of approvals can execute authorized calls before raising a missing-results error. Persist execution records even if the request fails.
 
 ### Prompt files
 

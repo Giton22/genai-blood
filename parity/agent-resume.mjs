@@ -12,10 +12,9 @@ function messages({omit,answers,sources}) {
   return [{ role:'user', content:'hello' }, { role:'assistant', content:[...calls,...requests] }, {role:'tool',content:answers}];
 }
 
-function resumeAgent(model,{veto,dynamic,metadata}) {
+export function resumeSettings({veto,dynamic,metadata}) {
   const factory=dynamic?dynamicTool:tool;
-  return new ToolLoopAgent({
-    model, maxOutputTokens:1024, maxRetries:0,
+  return {
     tools:{work:factory({
       title:dynamic?'Review':undefined,metadata,
       inputSchema:jsonSchema({type:'object'},{validate:value=>
@@ -28,7 +27,11 @@ function resumeAgent(model,{veto,dynamic,metadata}) {
       return input.operation==='normalize'?{}:input;
     }},
     toolApproval:({toolCall})=>veto && toolCall.toolCallId==='b' ? {type:'denied',reason:'changed'} : 'user-approval',
-  });
+  };
+}
+
+function resumeAgent(model,input) {
+  return new ToolLoopAgent({model,maxOutputTokens:1024,maxRetries:0,...resumeSettings(input)});
 }
 
 async function capture(input) {

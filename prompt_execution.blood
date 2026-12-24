@@ -1,0 +1,81 @@
+namespace genai
+
+// Denials generated for this call must follow actual execution results.
+// They are absent from the message history supplied to each tool.
+priv fn detach_prompt_denials(mut messages: Vec<Message>, count: u64) -> Vec<ToolResult> fails { Error } {
+    if count == 0 { return [] }
+    if messages.is_empty() { fail .InvalidInput("approval history") }
+    let last = messages.len()-1
+    let original = std.mem.take(mut messages[last].results)
+    if count > original.len() { fail .InvalidInput("approval history") }
+    let retained = original.len()-count
+    let denied: Vec<ToolResult> = []
+    let i: u64 = 0
+    for result in move original {
+        if i < retained { messages[last].results.push(move result) }
+        else { denied.push(move result) }
+        i += 1
+    }
+    if retained == 0 && messages[last].provider_approvals.is_empty() { let _ = messages.pop() catch { _ => fail .InvalidOutput } }
+    denied
+}
+
+priv fn prompt_approval_batch(model: Model, mut messages: Vec<Message>, review: PromptReview, config: AgentOptions)
+    -> ApprovalBatch needs { Tools, Middleware, AgentDriver } fails { Error, SDKError }
+{
+    check_cancel()?
+    if config.tool_call_concurrency == .Some(0) { fail .InvalidInput("toolCallConcurrency") }
+    if config.max_steps == 0 { fail .InvalidInput("max_steps") }
+    validate_exchanges(messages,model.provider is .Anthropic,review.approved,review.missing)?
+    let denied = detach_prompt_denials(mut messages,review.synthesized)?
+    let calls: Vec<ToolCall> = []
+    let ids: Set<str> = Set.new()
+    for item in review.approved { let _ = ids.insert(item.call.id.clone()) }
+    for message in messages {
+        for call in message.calls {
+            if ids.contains(call.id) { calls.push(call.clone()) }
+        }
+    }
+    if calls.len() != review.approved.len() { fail .InvalidInput("approval history") }
+    let policy = config.approvals.clone() ?? AgentApprovals {}
+    prepare_approvals(messages,calls,review.approved,review.answers,config,policy,move denied)?
+}
+
+priv fn finish_prompt_batch(mut messages: Vec<Message>, move batch: ApprovalBatch, config: AgentOptions)
+    needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error }
+{
+    let results = dispatch_approvals(move batch,config)?
+    if results.is_empty() { return }
+    let last = messages.len()-1
+    if !messages[last].results.is_empty() || !messages[last].provider_approvals.is_empty() {
+        for result in move results { messages[last].results.push(move result) }
+    } else { messages.push(Message { role:.User, results }) }
+}
+
+priv fn approval_output_part(output: ToolResult, call: ToolCall) -> std.json.Value fails { Error } {
+    let part = output.part(call)?
+    if output.input_failed {
+        if !call.dynamic { part = without_fields(part,["dynamic"]) }
+        if call.title is .Some(title) { part = with_field(part,"title",.Str(title.clone())) }
+        if !call.tool_metadata.is_null() { part = with_field(part,"toolMetadata",call.tool_metadata) }
+    }
+    part
+}
+
+priv fn finish_stream_approvals(mut messages: Vec<Message>, move batch: ApprovalBatch, review: PromptReview, mut config: AgentOptions)
+    needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error }
+{
+    // Streaming sends explicit local denials, policy vetoes, then remote
+    // denials before invalid inputs and executable tool results.
+    let events = std.mem.take(mut config.options.prompt_denials)
+    let local = events.len()-review.remote_events
+    for i in 0..events.len()+1 {
+        if i == local {
+            for j in review.synthesized..batch.denied.len() { AgentDriver.result(batch.denied[j],config.redact_tool_errors)? }
+        }
+        if i == events.len() { break }
+        let event = events[i]
+        AgentDriver.result(ToolResult { id:event.id.clone(), name:event.name.clone(), json:"null", kind:.Denied },false)?
+    }
+    finish_prompt_batch(mut messages,move batch,config)?
+}

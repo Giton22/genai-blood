@@ -1,0 +1,67 @@
+namespace genai
+
+priv layer PromptExecutionGuard: Tools {
+    fn execute(_call: ToolCall) -> str {
+        assert false
+        "null"
+    }
+}
+
+priv layer PromptExecutionHost: Tools {
+    fn execute(call: ToolCall) -> str {
+        assert call.id == "a" && call.name == "lookup"
+        assert call.arguments == r#"{"city":"Rome"}"#
+        assert call.title == .Some("Current")
+        assert call.tool_metadata.is_null() && !call.dynamic
+        r#"{"weather":"sunny"}"#
+    }
+    fn on_execution_start(call: ToolCall, execution: ToolExecution) {
+        assert execution.approval_answers.len() == 2 && execution.approval_answers[0].id == "req-b"
+        assert execution.messages.len() == 2 && execution.messages[1].calls.len() == 2
+        assert execution.messages[1].calls[0].id == call.id
+    }
+}
+
+priv fn approval_prompt_agent() -> Agent {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    let tool = lookup_tool()
+    tool.title = .Some("Current")
+    let config = AgentOptions { options:Options { tools:[tool] }, approvals:.Some(AgentApprovals {}) }
+    Agent { model, options:config }
+}
+
+priv fn local_approval_prompt() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"execute_prompt_approvals":true,"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"tool-call","toolName":"lookup","toolCallId":"a","input":{"city":"Rome"},"dynamic":true,"toolMetadata":{"source":"client"},"title":"Client"},{"type":"tool-call","toolName":"lookup","toolCallId":"b","input":{"city":"London"}},{"type":"tool-approval-request","toolCallId":"a","approvalId":"req-a"},{"type":"tool-approval-request","toolCallId":"b","approvalId":"req-b"}]},{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"req-b","approved":false,"reason":"no"},{"type":"tool-approval-response","approvalId":"req-a","approved":true}]}]}"#)?
+}
+
+test "authenticated prompt approvals use the current tool and keep original input and denial order" {
+    let agent = approval_prompt_agent()
+    let source = local_approval_prompt()?
+    let before = source.encode()
+    agent.options.execute_prompt_approvals = true
+    provide { TwoSteps, PromptExecutionHost, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = agent.generate_prompt(source)?
+        assert run.steps.len() == 1 && run.steps[0].text == "Nice day"
+        assert run.history[2].results.len() == 2
+        assert run.history[2].results[0].id == "a"
+        assert run.history[2].results[1].kind == .Denied && run.history[2].results[1].id == "b"
+        assert source.encode() == before
+    }
+}
+
+test "prompt JSON cannot authorize local side effects or override a host signature requirement" {
+    let agent = approval_prompt_agent()
+    let source = local_approval_prompt()?
+    provide { TwoSteps, PromptExecutionGuard, DefaultMiddleware, std.tasks.PoolTasks } {
+        let disabled: Option<AgentRun> = try agent.generate_prompt(source)
+        assert disabled.is_none()
+        agent.options.execute_prompt_approvals = true
+        agent.options.approvals = .Some(AgentApprovals { secret:.Some([1,2,3]) })
+        let unsigned: Option<AgentRun> = try agent.generate_prompt(source)
+        assert unsigned.is_none()
+        agent.options.approvals = .None
+        agent.options.options.active_tools = .Some([])
+        let inactive: Option<AgentRun> = try agent.generate_prompt(source)
+        assert inactive.is_none()
+    }
+}

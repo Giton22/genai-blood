@@ -1,4 +1,6 @@
 import {DirectChatTransport,ToolLoopAgent,generateText,streamText,tool,jsonSchema} from 'ai';
+import {resumeSettings} from './agent-resume.mjs';
+import {localApprovalCases} from './prompt-approval.mjs';
 import {outputModel} from './output-wire.mjs';
 import {promptCases} from './objects.mjs';
 import {claude,google,responses} from './replay-agent.mjs';
@@ -30,7 +32,11 @@ async function capture(input){
   const config={model,maxRetries:0,allowSystemInMessages:trusted,onError:()=>{}};
   if(input.unstored)config.providerOptions={openai:{store:false}};
   const tools=input.registered?{weather:tool({inputSchema:jsonSchema(input.schema)})}:undefined;
-  const agent=new ToolLoopAgent({...config,tools,instructions:source.instructions??source.system});
+  if(input.local){
+    Object.assign(config,resumeSettings(input),{toolCallConcurrency:1});
+    if(input.signed)config.experimental_toolApprovalSecret='fixture';
+  }
+  const agent=new ToolLoopAgent({...config,tools:config.tools??tools,instructions:source.instructions??source.system});
   const args=source.messages?{messages:source.messages}:{prompt:source.prompt};
   try{
     if(mode==='direct'){
@@ -45,6 +51,7 @@ async function capture(input){
         for await(const part of result.fullStream){
           if(part.type==='error')throw part.error;
           if(part.type==='tool-output-denied')trace.push(['denied',part]);
+          if(input.local&&['tool-result','tool-error'].includes(part.type))trace.push(['tool',part]);
         }
       }
       trace.push(['result',await result.text]);
@@ -191,5 +198,11 @@ export async function testModelPrompts(compare){
       }
     }
     await compare('model-prompt',cases,capture,project);
+    const local=[];
+    for(const mode of ['agent','agent-stream']){
+      const base={key,id,mode,local:true,attempts:[reply(key,id,!['generate','agent'].includes(mode))]};
+      for(const row of await localApprovalCases(mode))local.push({...base,...row});
+    }
+    await compare('model-prompt',local,capture,project);
   }
 }

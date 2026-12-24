@@ -29,10 +29,19 @@ priv fn prompt_denial_part(denial: PromptDenial) -> std.json.Value {
     with_field(item,"toolName",.Str(denial.name.clone()))
 }
 
+priv struct PromptReview {
+    priv enabled: bool = false,
+    priv missing: Vec<str> = [],
+    priv approved: Vec<AnsweredCall> = [],
+    priv answers: Vec<ApprovalAnswer> = [],
+    priv synthesized: u64 = 0,
+    priv remote_events: u64 = 0,
+}
+
 // The SDK collects decisions only from the last tool message, before
 // checking for missing local results. An answered or replayed request must
-// not synthesize a second result. This path never runs an approved local tool.
-priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool, mut events: Vec<PromptDenial>) fails { SDKError } {
+// not synthesize a second result. Validation and execution follow collection.
+priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool, mut events: Vec<PromptDenial>, mut review: PromptReview) fails { SDKError } {
     if prompt.messages.is_empty() { return }
     let last = prompt.messages[prompt.messages.len()-1]
     if json_text(last,"role") != "tool" { return }
@@ -46,7 +55,9 @@ priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool,
         if kind == "tool-result" { results.insert(json_text(item,"toolCallId"),json_text(item.get("output") ?? .Null,"type")) }
     }
     if decisions.is_empty() { return }
-    let requests: Map<str,str> = Map.new()
+    let requests: Map<str,std.json.Value> = Map.new()
+    let duplicate_calls: Set<str> = Set.new()
+    let duplicate_requests: Set<str> = Set.new()
     let calls: Map<str,std.json.Value> = Map.new()
     for message in prompt.messages {
         if json_text(message,"role") != "assistant" { continue }
@@ -54,8 +65,16 @@ priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool,
         for i in 0..parts.len() {
             let part = parts.get(i)
             let kind = json_text(part,"type")
-            if kind == "tool-call" { calls.insert(json_text(part,"toolCallId"),part.clone()) }
-            if kind == "tool-approval-request" { requests.insert(json_text(part,"approvalId"),json_text(part,"toolCallId")) }
+            if kind == "tool-call" {
+                let key = json_text(part,"toolCallId")
+                if calls.contains(key) { let _ = duplicate_calls.insert(key.clone()) }
+                calls.insert(move key,part.clone())
+            }
+            if kind == "tool-approval-request" {
+                let key = json_text(part,"approvalId")
+                if requests.contains(key) { let _ = duplicate_requests.insert(key.clone()) }
+                requests.insert(move key,part.clone())
+            }
         }
     }
     let remote: Vec<PromptDenial> = []
@@ -63,12 +82,25 @@ priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool,
     let denied: Vec<std.json.Value> = []
     for decision in decisions {
         let id = json_text(decision,"approvalId")
-        let .Some(call_id) = requests.lookup(id) else { fail SDKError.invalid_tool_approval(id) }
+        let .Some(request) = requests.get_view(id) else { fail SDKError.invalid_tool_approval(id) }
+        let call_id = json_text(request,"toolCallId")
         let approved = json_flag(decision,"approved")
+        let answer = ApprovalAnswer { id:id.clone(), approved, reason:(decision.get("reason") ?? .Null).as_str() }
+        review.answers.push(answer.clone())
         let existing = results.lookup(call_id)
         if existing.is_some() && (approved || existing != .Some("execution-denied")) { continue }
         let .Some(call) = calls.get_view(call_id) else { fail SDKError.tool_call_not_found_for_approval(id,call_id) }
-        if !seen.insert(call_id.clone()) || approved { continue }
+        if !seen.insert(call_id.clone()) { continue }
+        if approved {
+            if review.enabled && !json_flag(call,"providerExecuted") {
+                if duplicate_requests.contains(id) || duplicate_calls.contains(call_id) { fail SDKError.invalid_tool_approval(id) }
+                let approval = ToolApproval { id:id.clone(), call_id:call_id.clone(),
+                    signature:(request.get("signature") ?? .Null).as_str(),
+                    input_schema_input:(try request.get("inputSchemaInput")).ok() }
+                review.approved.push(AnsweredCall { request:approval, answer, call:prompt_call(call) })
+            }
+            continue
+        }
         if streaming {
             let event = PromptDenial { id: call_id.clone(), name: json_text(call,"toolName") }
             if json_flag(call,"providerExecuted") { remote.push(event); continue }
@@ -77,6 +109,8 @@ priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool,
         if existing.is_some() { continue }
         denied.push(approval_denial(call,decision))
     }
+    review.remote_events = remote.len()
+    review.synthesized = denied.len()
     for event in move remote { events.push(move event) }
     if !denied.is_empty() { prompt.messages.push(model_message("tool",denied)) }
 }

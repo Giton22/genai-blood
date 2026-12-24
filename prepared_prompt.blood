@@ -44,11 +44,19 @@ pub fn prepare_stream_prompt(model: Model, input: std.json.Value, move options: 
 priv fn prompt_history(model: Model, input: std.json.Value, mut options: Options, trusted: bool, streaming: bool = false)
     -> Vec<Message> fails { Error, SDKError }
 {
+    let review = PromptReview {}
+    reviewed_history(model,input,mut options,trusted,streaming,mut review)?
+}
+
+priv fn reviewed_history(model: Model, input: std.json.Value, mut options: Options, trusted: bool, streaming: bool, mut review: PromptReview)
+    -> Vec<Message> fails { Error, SDKError }
+{
     let system = prompt_instructions(input,options)?
     let prompt = standardize_prompt(input,trusted)?
     options.prompt_denials.clear()
-    complete_prompt_denials(mut prompt,streaming,mut options.prompt_denials)?
-    let converted = convert_prompt(move prompt,move system,options.prompt_assets)?
+    complete_prompt_denials(mut prompt,streaming,mut options.prompt_denials,mut review)?
+    if !system.is_null() { prompt.instructions = .Some(move system) }
+    let converted = checked_prompt_messages(prompt,options.prompt_assets,mut review)?
     native_prompt(model,converted,mut options)?
 }
 
@@ -73,16 +81,36 @@ pub fn Agent.generate_prompt(agent: Agent, input: std.json.Value, allow_system_i
     -> AgentRun needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
 {
     let config = agent.options.clone()
-    let messages = prompt_history(agent.model,input,mut config.options,allow_system_in_messages)?
+    let review = PromptReview { enabled: config.execute_prompt_approvals }
+    let messages = reviewed_history(agent.model,input,mut config.options,allow_system_in_messages,false,mut review)?
     config.options.sdk_defaults = true
-    run_agent(agent.model,messages,config)?
+    provide { BufferedDriver } {
+        if !review.approved.is_empty() {
+            let batch = prompt_approval_batch(agent.model,mut messages,review,config)?
+            finish_prompt_batch(mut messages,move batch,config)?
+            if !review.missing.is_empty() { fail SDKError.missing_tool_results(review.missing) }
+        }
+        agent_loop(agent.model,messages,config)?
+    }
 }
 
 pub fn Agent.stream_prompt(agent: Agent, input: std.json.Value, allow_system_in_messages: bool = false)
     -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
 {
     let config = agent.options.clone()
-    let messages = prompt_history(agent.model,input,mut config.options,allow_system_in_messages,true)?
+    let review = PromptReview { enabled: config.execute_prompt_approvals }
+    let messages = reviewed_history(agent.model,input,mut config.options,allow_system_in_messages,true,mut review)?
     config.options.sdk_defaults = true
-    stream_agent(agent.model,messages,config)?
+    if review.approved.is_empty() { return stream_agent(agent.model,messages,config)? }
+    let batch = provide { StreamDriver(false,[]) } {
+        prompt_approval_batch(agent.model,mut messages,review,config)?
+    }
+    let started = Observer.model_parts()
+    if started { Observer.on_model_start()? } else { Observer.on_event(.Start)? }
+    let calls = std.mem.take(mut batch.checked)
+    provide { StreamDriver(false,move calls) } {
+        finish_stream_approvals(mut messages,move batch,review,mut config)?
+    }
+    if !review.missing.is_empty() { fail SDKError.missing_tool_results(review.missing) }
+    provide { StreamDriver(true,[]) } { agent_loop(agent.model,messages,config)? }
 }
