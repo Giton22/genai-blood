@@ -292,3 +292,35 @@ export async function testOpenAIClientHistory(compare){
   }
   await compareRequests(compare,rows);
 }
+
+/** Saved calls of the tools that the host runs for Claude. */
+export async function testClaudeClientHistory(compare){
+  const rows=[];
+  const base={type:'tool-call',toolCallId:'a',toolName:'mine'},reply={type:'tool-result',toolCallId:'a',toolName:'mine'};
+  const inputs=[{action:'left_click',coordinate:[1,2]},{coordinate:[1,2],action:'zoom'},{action:'fly'},{action:''},{action:1},{action:null},{},{a:1},'x','{"action":"zoom"}','{',null,[],[1],5,true];
+  const outputs=[result('text','x'),result('text',''),result('json',{a:1}),result('error-text','x'),result('error-json',{a:1}),{type:'execution-denied'},{type:'execution-denied',reason:'No'},
+    result('content',[{type:'text',text:'x'},{type:'file',mediaType:'image/png',data:{type:'data',data:'iVBORw0KGgo='}}]),result('content',[])];
+  const metadata=[undefined,{anthropic:{}},...each({toolsetName:['computer','other','',1,null]}).map(anthropic=>({anthropic})),{anthropic:{toolsetName:'computer',caller:{type:'direct'}}},
+    {anthropic:{caller:{type:'code_execution_20250825',toolId:'t'}}},{anthropic:{cacheControl:{type:'ephemeral'}}},{anthropic:{toolsetName:'computer',status:'running'}},{openai:{toolsetName:'computer'}}];
+  const kinds=[['computer_toolset_20260801',{}],['computer_toolset_20260801',{configs:{zoom:{enabled:false}}}],['computer_20251124',{displayWidthPx:1,displayHeightPx:1}],['bash_20250124',{}],
+    ['text_editor_20250728',{}],['text_editor_20250124',{}],['memory_20250818',{}]];
+  const declared=[undefined,...kinds.flatMap(([kind,args])=>['mine','computer'].map(name=>only('anthropic.'+kind,args,name))),{...only('anthropic.computer_toolset_20260801',{},'mine'),lookup:{}},
+    {...only('anthropic.computer_toolset_20260801',{},'mine'),...only('anthropic.computer_toolset_20260801',{},'second')}];
+  for(const tools of declared)for(const toolName of ['mine','computer','second','bash']){
+    const add=(input,output,call,answer,extra)=>rows.push({provider:'anthropic',id:'claude-sonnet-4-5',tools,...extra,messages:[{role:'user',content:'Hi'},
+      {role:'assistant',content:[{type:'text',text:'first'},{...base,toolName,input,...(call&&{providerOptions:call})}]},
+      {role:'tool',content:[{...reply,toolName,output,...(answer&&{providerOptions:answer})}]}]});
+    for(const input of inputs){add(input,outputs[0]);add(input,outputs[0],{anthropic:{toolsetName:'computer'}},{anthropic:{toolsetName:'computer'}})}
+    for(const output of outputs)add(inputs[0],output);
+    for(const call of metadata)for(const answer of [undefined,call])add(inputs[0],outputs[0],call,answer);
+    for(const status of ['running','completed','failed','other'])for(const output of [outputs[0],outputs[3]])add(inputs[0],output,undefined,{anthropic:{status}});
+    for(const toolChoice of choices)add(inputs[0],outputs[0],undefined,undefined,{toolChoice});
+  }
+  // Running results need Claude's wait tool, which some models do not support.
+  const wait=only('anthropic.wait_20261101',{},'wait');
+  for(const id of ['claude-opus-5-5','claude-sonnet-4-5','claude-next'])for(const tools of [wait,{...wait,lookup:{}},{lookup:{}},undefined])for(const toolChoice of [undefined,...choices])
+    for(const status of ['running','completed',undefined])for(const output of [outputs[0],outputs[3],outputs[7]])
+      rows.push({provider:'anthropic',id,tools,toolChoice,messages:[{role:'user',content:'Hi'},{role:'assistant',content:[{...base,input:{a:1}}]},
+        {role:'tool',content:[{...reply,output,providerOptions:{anthropic:{status}}}]}]});
+  await compareRequests(compare,rows);
+}

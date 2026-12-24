@@ -47,7 +47,8 @@ function frames(content,{stop='end_turn',error=null,omitStart=false,omitEnd=fals
     } else if(block.type==='tool_use'){
       out.push({type:'content_block_start',index,content_block:{...block,input:{}}});
       const input=JSON.stringify(block.input??{});
-      if(input!=='{}'&&!omitDelta)out.push({type:'content_block_delta',index,
+      if(block.__inline)out.at(-1).content_block={...block,__inline:undefined};
+      else if(input!=='{}'&&!omitDelta)out.push({type:'content_block_delta',index,
         delta:{type:'input_json_delta',partial_json:input}});
       if(!omitStops)out.push({type:'content_block_stop',index});
     } else {
@@ -725,6 +726,65 @@ export async function testLateResults(compare){
   }
   for(let i=0;i<full.length;i+=30)await compare('agent-parts',full.slice(i,i+30),capture,t=>project(normalize(t)));
   for(let i=0;i<ui.length;i+=30)await compare('replay-agent',ui.slice(i,i+30),run,t=>projectUI(normalize(t)));
+}
+
+/** Tools that Claude defines and the host runs: the computer, a shell, an editor, memory and waiting. */
+// For an unusable toolset call the SDK breaks the stream, which also drops parts
+// that wait to be read. A native run reports the same error as its last part.
+function brokenStream(key,trace){
+  const thrown=trace[key].find(event=>event[0]==='failed'&&event[1]?.name)?.[1];
+  const reported=key==='parts'?trace[key].find(event=>event.error?.name==='AI_InvalidResponseDataError')?.error:
+    trace[key].find(event=>event[0]==='ui'&&event[1].type==='error');
+  if(!thrown&&!reported)return trace;
+  return {requests:trace.requests,broken:key==='parts'?thrown??reported:true};
+}
+
+// Zod's own list of issues is not reproduced. The rest of the message is compared.
+const withoutIssues=value=>typeof value==='string'?value.replace(/(Type validation failed: Value: [^]*?\.\nError message: )[^]*$/,'$1'):
+  Array.isArray(value)?value.map(withoutIssues):value&&typeof value==='object'?Object.fromEntries(Object.entries(value)
+    .filter(([key])=>key!=='cause'||value.name!=='AI_TypeValidationError').map(([key,item])=>[key,withoutIssues(item)])):value;
+
+export async function testClaudeClientTools(compare){
+  const tool=(kind,args={})=>({id:'anthropic.'+kind,args}),screen={displayWidthPx:1024,displayHeightPx:768};
+  const use=(name,input,over={})=>({type:'tool_use',id:'c1',name,input,...over}),member=(name,input,over)=>use(name,input,{toolset_name:'computer',...over});
+  const text={type:'text',text:'ok'},local={type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}};
+  const nested={caller:{type:'code_execution_20250825',tool_id:'ce_1'}},direct={caller:{type:'direct'}};
+  const members=[member('screenshot',{}),member('left_click',{coordinate:[1,2],text:'shift'}),member('zoom',{region:[1,2,3,4],other:1}),member('type',{text:'"é"\n'},nested),
+    member('key',{action:'mine',text:'a',repeat:2},direct),member('left_click',{coordinate:[1]}),member('fly',{}),member('wait',{duration:1}),use('left_click',{coordinate:[1,2]}),
+    use('zoom',{},{toolset_name:'other'}),member('screenshot',{},{toolset_name:null}),use('computer',{action:'screenshot'}),member('zoom',{region:[1,2,3,4]},{__inline:true,...nested}),use('lookup',{city:'Rome'},{__inline:true,...nested})];
+  // [wire name, tools, calls]
+  const kinds=[['computer',[tool('computer_toolset_20260801'),tool('computer_toolset_20260801',{configs:{zoom:{enabled:false},wait:{enabled:true}}})],members],
+    ['computer',[tool('computer_20251124',screen),tool('computer_20250124',screen),tool('computer_20241022',screen)],[use('computer',{action:'left_click',coordinate:[1,2]}),use('computer',{action:'zoom',region:[1,2,3,4]}),member('screenshot',{})]],
+    ['bash',[tool('bash_20250124')],[use('bash',{command:'ls',extra:1}),use('bash',{restart:true}),use('bash',{command:'ls'},nested)]],
+    ['str_replace_based_edit_tool',[tool('text_editor_20250728',{maxCharacters:9})],[use('str_replace_based_edit_tool',{command:'view',path:'/a',view_range:[1,2]}),use('str_replace_based_edit_tool',{command:'undo_edit',path:'/a'})]],
+    ['str_replace_editor',[tool('text_editor_20250124')],[use('str_replace_editor',{command:'undo_edit',path:'/a'})]],
+    ['memory',[tool('memory_20250818')],[use('memory',{command:'view',path:'/memories'}),use('memory',{command:'rename',old_path:'a',new_path:'b'}),use('memory',{command:'none'})]]];
+  const full=[],ui=[],betas=true;
+  for(const [wire,tools,calls] of kinds)for(const declared of tools)for(const name of [wire,'mine'])for(const output of ['done',{a:[1]},undefined])for(const call of calls)
+    for(const [first,...later] of [[[call],[text]],[[text,call,local],[text]],[[local,{...call,id:'c2'}],[{...call,id:'c3'}],[text]]]){
+      const base={provider:'anthropic',id:model,inspectSources:true,inspectContent:true,inspectCitations:true,hosted:{[name]:declared},outputs:output===undefined?{}:{[name]:output},limit:4};
+      const stop='tool_use',ends=content=>content[0]===text?{}:{stop};
+      const buffered={first:{attempts:[body(first,{stop})],betas},second:{attempts:later.map(content=>body(content,ends(content))),betas}};
+      const stream={first:{attempts:[events(frames(first,{stop}))],betas},second:{attempts:later.map(content=>events(frames(content,ends(content)))),betas}};
+      full.push({...base,buffered:true,include:{responseBody:false},...buffered},{...base,include:{rawChunks:false},...stream});
+      ui.push({...base,buffered:true,noReplay:true,...buffered},{...base,noReplay:true,...stream});
+    }
+  // Member inputs that arrive in pieces, that never end and that are not objects.
+  const [head,...tail]=frames([]),finish=reason=>[{...tail[0],delta:{stop_reason:reason,stop_sequence:null}},tail[1]];
+  const start=(index,block)=>({type:'content_block_start',index,content_block:{type:'tool_use',id:'c'+index,input:{},...block}});
+  const pieces=(index,...list)=>list.map(partial_json=>({type:'content_block_delta',index,delta:{type:'input_json_delta',partial_json}}));
+  const stop=index=>({type:'content_block_stop',index}),zoom={name:'zoom',toolset_name:'computer'},lookup={name:'lookup'};
+  for(const name of ['computer','mine'])for(const input of [['{"region":','[1,2,3,4]}'],['','{}'],['{"region":[1'],['[1]'],['"x"'],['null'],['5'],['{'],[' '],
+    ['{"action":"key","text":"a"}'],[]])
+    for(const block of [zoom,{...zoom,name:'screenshot'},{...zoom,input:{region:[1,2,3,4]}}])for(const reason of ['tool_use','max_tokens','end_turn'])
+      for(const ends of [[stop(0)],[],[start(1,lookup),...pieces(1,'{"city":"Rome"}'),stop(1),stop(0)],[stop(0),start(1,lookup),...pieces(1,'{"city":"Rome"}')]]){
+        const first=events([head,start(0,block),...pieces(0,...input),...ends,...finish(reason)]);
+        const row={provider:'anthropic',id:model,inspectSources:true,inspectContent:true,inspectCitations:true,hosted:{[name]:tool('computer_toolset_20260801')},
+          outputs:{[name]:'done'},limit:4,first:{attempts:[first],betas},second:{attempts:[events(frames([text]))],betas}};
+        full.push({...row,include:{rawChunks:false}});ui.push({...row,noReplay:true});
+      }
+  for(let i=0;i<full.length;i+=30)await compare('agent-parts',full.slice(i,i+30),capture,t=>withoutIssues(brokenStream('parts',project(normalize(t)))));
+  for(let i=0;i<ui.length;i+=30)await compare('replay-agent',ui.slice(i,i+30),run,t=>withoutIssues(brokenStream('stream',projectUI(normalize(t)))));
 }
 
 export async function testAnswerTool(compare){

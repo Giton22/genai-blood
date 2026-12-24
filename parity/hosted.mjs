@@ -12,7 +12,11 @@ export function hostedReply(input,counters){
   return index===0?input.first.attempts[0]:input.second.attempts[Math.min(index,input.second.attempts.length)-1];
 }
 
+// Claude's Bash tool runs in an SDK sandbox by default. A null execute leaves its calls to the host.
+const execution=(input,name,id)=>input.outputs&&Object.hasOwn(input.outputs,name)?{execute:async()=>structuredClone(input.outputs[name])}:
+  id.startsWith('anthropic.bash_')?{execute:null}:{};
+
 /** The SDK's own provider tools for input.hosted, as {name:{id,args}}. Those in input.outputs run and return that value. */
 export function hostedTools(input,options={}){
-  return Object.fromEntries(Object.entries(input.hosted??{}).map(([name,{id,args}])=>[name,factories.get(id)({...args,...options,...(input.outputs&&Object.hasOwn(input.outputs,name)&&{execute:async()=>structuredClone(input.outputs[name])})})]));
+  return Object.fromEntries(Object.entries(input.hosted??{}).map(([name,{id,args}])=>[name,factories.get(id)({...args,...options,...execution(input,name,id)})]));
 }

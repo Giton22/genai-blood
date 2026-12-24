@@ -105,7 +105,7 @@ async function run(input,delays,source){
     try {result=await agent.generate(call)}
     catch(error) {
       // An answer that does not parse ends the run after its last request.
-      if(/^Tool call \S+ not found\.$/.test(error.message))return [...trace,['failed','missing call']];
+      if(error.name==='AI_InvalidResponseDataError'||/^Tool call \S+ not found\.$/.test(error.message))return [...trace,['failed','missing call']];
       if(input.outputs&&/^AI_(TypeValidation|UnsupportedFunctionality)Error$/.test(error.name))return [...trace,['failed','tool output']];
       if(!input.output||!NoObjectGeneratedError.isInstance(error))throw error;
       return [...trace,['failed','invalid output']];
@@ -124,7 +124,11 @@ async function run(input,delays,source){
     return trace;
   }
   const result=await agent.stream(call);
-  for await(const part of result.fullStream)trace.push(['part',part.file?{...part,file:fileData(part.file)}:part]);
+  try {for await(const part of result.fullStream)trace.push(['part',part.file?{...part,file:fileData(part.file)}:part])}
+  catch(error) {
+    if(error.name!=='AI_InvalidResponseDataError')throw error;
+    return [...trace,['failed',error]];
+  }
   if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
     if(input.inspectSources)for(const step of await result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,await result.steps);

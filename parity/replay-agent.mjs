@@ -49,7 +49,7 @@ export async function run(input) {
       try { result=await agent.generate({prompt:input.prompt??'Hi'}); }
       catch(error) {
         if(input.outputs&&/^AI_(TypeValidation|UnsupportedFunctionality)Error$/.test(error.name)){trace.push(['failed','tool output']);return trace;}
-        if(!/^Tool call \S+ not found\.$/.test(error.message))throw error;
+        if(error.name!=='AI_InvalidResponseDataError'&&!/^Tool call \S+ not found\.$/.test(error.message))throw error;
         trace.push(['failed','missing call']);
         return trace;
       }
@@ -62,8 +62,14 @@ export async function run(input) {
       return trace;
     }
     const result = await agent.stream({prompt:input.prompt??'Hi'});
-    for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r',sendReasoning:input.sendReasoning,
-      sendSources:input.sendSources})) trace.push(['ui',part]);
+    try {
+      for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r',sendReasoning:input.sendReasoning,
+        sendSources:input.sendSources})) trace.push(['ui',part]);
+    }
+    catch(error) {
+      if(error.name!=='AI_InvalidResponseDataError')throw error;
+      return [...trace,['failed',error]];
+    }
     trace.push(['done',null]);
     let steps;
     try { steps = await result.steps; }

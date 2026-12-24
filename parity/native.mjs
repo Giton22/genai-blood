@@ -536,12 +536,14 @@ await (await import('./provider-tools.mjs')).testChatProviderTools(compareAsync)
 await (await import('./provider-tools.mjs')).testClaudeToolChanges(compareAsync);
 await (await import('./provider-tools.mjs')).testLoadedCustomTools(compareAsync);
 await (await import('./provider-tools.mjs')).testOpenAIClientHistory(compareAsync);
+await (await import('./provider-tools.mjs')).testClaudeClientHistory(compareAsync);
 await (await import('./source-parts.mjs')).testSources(compareAsync);
 await (await import('./anthropic-sources.mjs')).testAnthropicSources(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnthropicTools(compareAsync);
 await (await import('./anthropic-tools.mjs')).testHostedNames(compareAsync);
 await (await import('./anthropic-tools.mjs')).testLateResults(compareAsync);
 await (await import('./anthropic-tools.mjs')).testPartOrder(compareAsync);
+await (await import('./anthropic-tools.mjs')).testClaudeClientTools(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnswerTool(compareAsync);
 await (await import('./anthropic-tools.mjs')).testOutputLimit(compareAsync);
 await (await import('./anthropic-tools.mjs')).testStrictStreams(compareAsync);

@@ -566,12 +566,42 @@ priv fn release_calls(mut stream: Stream) {
     for _ in 0..count { queue_part(mut stream, .InputEnd) }
 }
 
+// The SDK reports an unusable toolset call as a failed stream.
+priv fn claude_member_failure(mut stream: Stream, issue: SDKError) -> str fails { Error } {
+    stream.result.stream_error = .Some(issue.clone())
+    fail .StreamFailed
+}
+
+// Completes the member's input and queues it before the end of the call.
+priv fn finish_claude_member(mut stream: Stream, index: u64) -> bool fails { Error } {
+    for entry in mut stream.pending {
+        if entry.closed || entry.index != index || entry.member.is_empty() { continue }
+        let raw = std.mem.take(mut entry.call.arguments)
+        let member = std.mem.take(mut entry.member)
+        let input = std.json.Value.parse(if raw.is_empty() { "{}" } else { raw }) catch {
+            _ => {
+                let issue = SDKError.invalid_response_data(.Str(raw.clone()), .Some("Invalid toolset member input JSON."))
+                let _ = claude_member_failure(mut stream, issue)?
+                return false
+            },
+        }
+        let full = claude_member_input(member, input) catch {
+            issue => { let _ = claude_member_failure(mut stream, issue)?; return false },
+        }
+        let delta = Fragment { index, delta: full.clone(), id: entry.call.id.clone() }
+        entry.call.arguments = move full
+        queue_part(mut stream, .Arguments(move delta))
+        return true
+    }
+    false
+}
+
 // At the output limit Claude can leave out the end of a client tool input.
 priv fn close_client_inputs(mut stream: Stream) {
     loop {
         let next: Option<u64> = .None
         for entry in stream.pending {
-            if entry.closed || entry.call.provider_executed { continue }
+            if entry.closed || entry.call.provider_executed || !entry.member.is_empty() { continue }
             if next.is_none() || next is .Some(index) && entry.index < index { next = .Some(entry.index) }
         }
         let .Some(index) = next else { return }
@@ -747,9 +777,26 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     return ""
                 }
             }
-            fragment(mut stream, index, block.field("id")?.as_str()?, block.field("name")?.as_str()?, "")
+            let name = block.field("name")?.as_str()?
+            let member = ""
+            let metadata = anthropic_caller(block)?
+            if stream.sdk && claude_member_toolset(block)? is .Some(toolset) {
+                check_claude_member(stream.names, toolset, name) catch { issue => return claude_member_failure(mut stream, issue)? }
+                member = move name
+                name = own_tool_name(stream.names, toolset)
+                metadata = claude_member_metadata(metadata, toolset)
+            }
+            fragment(mut stream, index, block.field("id")?.as_str()?, name, "")
             for entry in mut stream.pending {
-                if !entry.resumed && entry.index == index { entry.call.provider_metadata = anthropic_caller(block)?; break }
+                if entry.resumed || entry.index != index { continue }
+                entry.call.provider_metadata = move metadata
+                entry.member = move member
+                // Code that calls tools can hold the whole input in the start.
+                if stream.sdk && block.opt_field("input")? is .Some(start) {
+                    let input = std.json.Value.parse(std.text.from_utf8_lossy(start.raw()?))?
+                    if input.len() > 0 { entry.call.arguments = input.encode() }
+                }
+                break
             }
         }
         if stream.sdk { stream.emitted = true }
@@ -813,6 +860,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         if stream.sdk && !stream.pending.is_empty() {
             let index = root.field("index")?.as_u64()?
             let held = false
+            let member = finish_claude_member(mut stream, index)?
             for entry in mut stream.pending {
                 if !entry.closed && entry.index == index {
                     entry.closed = true
@@ -828,11 +876,11 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                             }
                         }
                     }
-                    if stream.holds_calls && !entry.call.provider_executed { held = true } else { stream.input_closed = true }
+                    if stream.holds_calls && !entry.call.provider_executed { held = true } else if !member { stream.input_closed = true }
                     break
                 }
             }
-            if held { end_client_input(mut stream, index) } else { settle_inputs(mut stream) }
+            if held || member { end_client_input(mut stream, index) } else { settle_inputs(mut stream) }
         }
     } else if kind == "content_block_delta" {
         let delta = root.field("delta")?
@@ -854,6 +902,11 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             // After a JSON answer the SDK ignores the input of other tools.
             if stream.sdk && stream.output_from_tool { return "" }
             let provider = false
+            for entry in mut stream.pending {
+                if entry.closed || entry.index != index || entry.member.is_empty() { continue }
+                entry.call.arguments.push(raw)
+                return ""
+            }
             for entry in mut stream.pending {
                 if entry.closed || entry.index != index || !entry.call.provider_executed { continue }
                 provider = true
@@ -994,6 +1047,8 @@ priv struct PendingCall {
     closed: bool = false,
     // The call waits for the stop reason.
     held: bool = false,
+    // Member of Claude's toolset. Its input arrives as one delta at the end.
+    member: str = "",
     chat_order: f64 = 0.0, sequence: u64 = 0,
     provider_tool_input_type: Option<str> = .None, first_delta: bool = true,
 }

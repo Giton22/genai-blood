@@ -565,6 +565,14 @@ OpenAI defines the shape of some tools but your host runs them: `openai.shell`, 
 
 The next request sends the call and its result in OpenAI's own item types. An output with the wrong shape fails with `InvalidInput("provider tool output")` before the request. These tools can run commands on your machine, so set `approvals` or run them in a sandbox.
 
+### Tools that your host runs for Claude
+
+Claude also defines tools that your host runs: `anthropic.bash_*`, `anthropic.text_editor_*`, `anthropic.memory_20250818`, `anthropic.computer_*` and `anthropic.computer_toolset_20260801`. Declare them with `provider_tool` and handle them in `Tools.execute`.
+
+Claude calls each member of the computer toolset, such as `left_click`, on its own. Your host sees one tool whose input names the member: `{"action":"left_click","coordinate":[1,2]}`. The next request sends the member's name back. A call to a member that the toolset lacks, or that `configs` disables, fails the response with `InvalidResponse`. A stream ends with an `AI_InvalidResponseDataError` part instead.
+
+The SDK's Bash tool can run commands in its own sandbox session. Blood has no such session, so `Tools.execute` always receives the command.
+
 ### Tools without execution
 
 Set `no_execute = true` on a tool that your host or its user answers later. A call to it ends the run with `run.stop == .Tool` and `run.unanswered == true`, after the other calls of that step have run. The call stays in the history without a result. Add the result to the messages and start a new run to continue.

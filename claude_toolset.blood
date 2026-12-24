@@ -1,0 +1,115 @@
+namespace genai
+
+// Claude's computer toolset. Claude calls each member, such as left_click, on
+// its own. The host sees one tool whose input names the member as its action.
+priv fn claude_toolset_members() -> Vec<str> {
+    ["screenshot", "zoom", "left_click", "right_click", "middle_click", "double_click", "triple_click",
+        "left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "cursor_position", "scroll", "type", "key", "hold_key", "wait"]
+}
+
+priv fn is_claude_toolset(tool: Tool) -> bool {
+    tool.provider_tool is .Some(hosted) && hosted.id == "anthropic.computer_toolset_20260801"
+}
+
+// Records the declared toolsets, and the members of the first one that the request sends.
+priv fn note_claude_toolsets(mut names: HostedNames, options: Options) {
+    for tool in options.tools {
+        if !is_claude_toolset(tool) { continue }
+        names.toolsets.push(tool.name.clone())
+        if names.toolsets.len() > 1 || !(options.tool_choice is .Auto | .Required) { continue }
+        let .Some(hosted) = tool.provider_tool else { continue }
+        let configs = hosted.args.get("configs") ?? .Null
+        names.toolset_members = claude_toolset_members().filter { member =>
+            ((configs.get(member) ?? .Null).get("enabled") ?? .Null).as_bool() != .Some(false)
+        }
+    }
+}
+
+// The toolset of a tool_use block, or none for an ordinary call.
+priv fn claude_member_toolset(block: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if block.opt_field("toolset_name")?.is_none() { return .None }
+    block.opt_str("toolset_name")?
+}
+
+priv fn check_claude_member(names: HostedNames, toolset: str, member: str) fails { SDKError } {
+    if toolset == "computer" && names.toolset_members.contains(member) { return }
+    let data = with_field(with_field(.Null, "toolsetName", .Str(toolset.clone())), "memberName", .Str(member.clone()))
+    fail SDKError.invalid_response_data(data, .Some("Received an unavailable toolset member: $toolset.$member."))
+}
+
+priv fn claude_member_input(member: str, input: std.json.Value) -> str fails { SDKError } {
+    if !input.is_object() {
+        fail SDKError.invalid_response_data(input, .Some("Invalid toolset member input: expected an object."))
+    }
+    if input.get_view("action").is_none() { return with_field(input, "action", .Str(member.clone())).encode() }
+    // An existing action keeps its position.
+    let full = std.json.object()
+    if input is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if name == "action" { full.push(name, .Str(member.clone())) } else { full.push(name, values.get(i)) }
+        }
+    }
+    full.finish().encode()
+}
+
+priv fn claude_member_metadata(caller: std.json.Value, toolset: str) -> std.json.Value {
+    let fields = with_field(.Null, "toolsetName", .Str(toolset.clone()))
+    if (caller.get("anthropic") ?? .Null).get_view("caller") is .Some(value) { fields = with_field(fields, "caller", value) }
+    with_field(.Null, "anthropic", fields)
+}
+
+priv fn claude_toolset_of(names: HostedNames, name: str, metadata: std.json.Value) -> Option<str> {
+    if names.toolsets.contains(name) { return .Some("computer") }
+    ((metadata.get("anthropic") ?? .Null).get("toolsetName") ?? .Null).as_str()
+}
+
+priv fn named_toolset(metadata: std.json.Value, toolset: str) -> std.json.Value {
+    let settings = with_field(metadata.get("anthropic") ?? .Null, "toolsetName", .Str(toolset.clone()))
+    with_field(metadata, "anthropic", settings)
+}
+
+// Claude only accepts objects. Any other input is wrapped.
+priv fn claude_call_input(arguments: str) -> std.json.Value {
+    let input = std.json.Value.parse(arguments) ?? .Str(arguments.clone())
+    if input is .Str(text) {
+        let nested = std.json.Value.parse(text) ?? .Null
+        if nested.is_object() { return nested }
+    }
+    if input.is_object() { input } else { with_field(.Null, "rawInvalidInput", input) }
+}
+
+priv fn claude_status_shape() -> str { r#"{"obj":{"status?":{"in":["running","completed","failed"]}}}"# }
+
+// Prepares saved calls and results of client tools. History calls a toolset
+// with an action, while Claude expects the member's own name.
+priv fn claude_client_history(mut turns: Vec<Message>, mut state: ToolEncoding) fails { Error } {
+    for turn in mut turns {
+        for call in mut turn.calls {
+            if call.provider_executed { continue }
+            let input = claude_call_input(call.arguments)
+            call.arguments = input.encode()
+            let .Some(toolset) = claude_toolset_of(state.names, call.name, call.provider_metadata) else { continue }
+            if (input.get("action") ?? .Null).as_str() is .Some(action) { call.name = action.clone() }
+            else {
+                claude_prompt_warning(mut state, "toolset tool call for tool ${call.name} is missing the action")
+                call.name = toolset.clone()
+            }
+            call.provider_metadata = named_toolset(call.provider_metadata, toolset)
+        }
+        for result in mut turn.results {
+            let status = json_text(checked_options(result.provider_metadata, "anthropic", claude_status_shape())?, "status")
+            if result.anthropic_status.is_none() {
+                result.anthropic_status = match status {
+                    "running" => .Some(.Running), "completed" => .Some(.Completed), "failed" => .Some(.Failed), _ => .None,
+                }
+            }
+            let .Some(toolset) = claude_toolset_of(state.names, result.name, result.provider_metadata) else { continue }
+            result.provider_metadata = named_toolset(result.provider_metadata, toolset)
+        }
+    }
+}
+
+priv fn sent_toolset(metadata: std.json.Value) -> Option<str> {
+    ((metadata.get("anthropic") ?? .Null).get("toolsetName") ?? .Null).as_str()
+}

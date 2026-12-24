@@ -1,0 +1,64 @@
+namespace genai
+
+// Asks for a click, then reads its result from the next request.
+priv layer ScreenReplies(member: str): Transport {
+    fn post(request: Request) -> Response {
+        let body = std.json.Value.parse(request.body) ?? .Null
+        let messages = body.get("messages") ?? .Null
+        let head = r#"{"id":"msg","type":"message","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":3,"output_tokens":2},"#
+        if messages.len() == 1 {
+            let call = "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"$member\",\"toolset_name\":\"computer\",\"input\":{\"coordinate\":[1,2]}}"
+            return Response { status: 200, body: "$head\"stop_reason\":\"tool_use\",\"content\":[$call]}" }
+        }
+        // Claude gets the member's own name back.
+        let sent = ((messages.at(1) ?? .Null).get("content") ?? .Null).at(0) ?? .Null
+        assert json_text(sent, "name") == "left_click" && json_text(sent, "toolset_name") == "computer"
+        let result = ((messages.at(2) ?? .Null).get("content") ?? .Null).at(0) ?? .Null
+        assert json_text(result, "toolset_name") == "computer" && json_text(result, "content") == "clicked"
+        Response { status: 200, body: "$head\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}" }
+    }
+}
+
+priv layer HostScreen: Tools {
+    fn execute(call: ToolCall) -> str {
+        assert call.name == "screen"
+        let input = std.json.Value.parse(call.arguments) ?? .Null
+        assert json_text(input, "action") == "left_click" && (input.get("coordinate") ?? .Null).len() == 2
+        std.json.encode("clicked")
+    }
+}
+
+priv fn screen_run(member: str) -> AgentRun needs { std.tasks.Tasks } fails { Error } {
+    let options = Options.sdk()
+    options.tools = [provider_tool("anthropic.computer_toolset_20260801", "screen", .Null)]
+    let model = Model { provider: .Anthropic, id: "claude-opus-5-5", api_key: "test" }
+    provide { ScreenReplies(member.clone()), HostScreen, DefaultMiddleware } {
+        run_agent(model, [Message { role: .User, text: "Hi" }], AgentOptions { options, recover_invalid_tools: true, max_steps: 4 })?
+    }
+}
+
+test "an agent runs a member of Claude's computer toolset as an action" {
+    provide { std.tasks.PoolTasks } {
+        let run = screen_run("left_click")?
+        assert run.steps.len() == 2 && run.steps[1].text == "done"
+    }
+}
+
+test "a member that the toolset lacks fails the response" {
+    provide { std.tasks.PoolTasks } {
+        assert (try screen_run("fly")).err() == .Some(Error.InvalidResponse)
+    }
+}
+
+test "saved calls reach Claude as objects" {
+    assert claude_call_input(r#"{"a":1}"#).encode() == r#"{"a":1}"#
+    assert claude_call_input(r#""{\"a\":1}""#).encode() == r#"{"a":1}"#
+    assert claude_call_input("[1]").encode() == r#"{"rawInvalidInput":[1]}"#
+    assert claude_call_input("{").encode() == r#"{"rawInvalidInput":"{"}"#
+}
+
+test "the member name replaces an action in place" {
+    let input = std.json.Value.parse(r#"{"action":"mine","text":"a"}"#)?
+    assert claude_member_input("key", input)? == r#"{"action":"key","text":"a"}"#
+    assert (try claude_member_input("key", .Null)).is_err()
+}
