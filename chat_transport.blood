@@ -6,6 +6,8 @@ pub enum ChatProtocol { Data, Text }
 pub struct HttpChatTransport {
     pub api: str = "/api/chat",
     pub protocol: ChatProtocol = .Data,
+    pub credentials: Option<str> = .None,
+    pub resume_stream_is_replay: bool = true,
     pub headers: std.json.Value = .Null,
     pub body: std.json.Value = .Null,
 }
@@ -13,6 +15,7 @@ pub struct HttpChatTransport {
 pub struct ChatRequest {
     pub id: str,
     pub messages: Vec<std.json.Value> = [],
+    pub metadata: Option<std.json.Value> = .None,
     pub trigger: str = "submit-message",
     pub message_id: Option<str> = .None,
     pub headers: std.json.Value = .Null,
@@ -27,16 +30,38 @@ priv fn overlay(target: std.json.Value, changes: std.json.Value) -> std.json.Val
     output
 }
 
+priv fn chat_header(mut headers: Map<str,str>, key: str, raw: std.json.Value) fails { Error } {
+    if raw.is_null() { return }
+    let name = std.text.ascii_lower_str(key)
+    let .Some(value) = raw.as_str() else { fail .InvalidInput("header") }
+    if name.is_empty() || !is_visible(name) || name.contains(":") || name.starts_with("@") ||
+        value.contains("\r") || value.contains("\n") || value.contains("\0") { fail .InvalidInput("header") }
+    headers.insert(name, value.clone())
+}
+
 priv fn normalized_headers(mut headers: Map<str,str>, fields: std.json.Value) fails { Error } {
     if fields.is_null() { return }
-    let .Object { keys, values } = fields else { fail .InvalidInput("headers") }
-    for i in 0..keys.len() {
-        let name = std.text.ascii_lower_str(keys[i])
-        let .Some(value) = values[i].as_str() else { fail .InvalidInput("header") }
-        if name.is_empty() || !is_visible(name) || name.contains(":") || name.starts_with("@") ||
-            value.contains("\r") || value.contains("\n") { fail .InvalidInput("header") }
-        headers.insert(name, value.trim())
+    if fields is .List(items) {
+        for i in 0..items.len() {
+            let pair = items.get(i)
+            if !pair.is_array() || pair.len() != 2 { fail .InvalidInput("header") }
+            let .Some(key) = (pair.at(0) ?? .Null).as_str() else { fail .InvalidInput("header") }
+            chat_header(mut headers, key, pair.at(1) ?? .Null)?
+        }
+        return
     }
+    let .Object { keys, values } = fields else { fail .InvalidInput("headers") }
+    for i in 0..keys.len() { chat_header(mut headers, keys[i], values[i])? }
+}
+
+// Fetch trims only HTTP whitespace when materializing Headers. Request
+// hooks still receive the caller's original values.
+priv fn trim_header(value: str) -> str {
+    let a: u64 = 0
+    let b = value.len()
+    while a < b && (value.byte(a) == 32 || value.byte(a) == 9) { a += 1 }
+    while b > a && (value.byte(b-1) == 32 || value.byte(b-1) == 9) { b -= 1 }
+    value[a..b].clone()
 }
 
 priv fn chat_headers(base: std.json.Value, changes: std.json.Value, post: bool) -> Vec<str> fails { Error } {
@@ -45,35 +70,46 @@ priv fn chat_headers(base: std.json.Value, changes: std.json.Value, post: bool) 
     normalized_headers(mut fields, base)?
     normalized_headers(mut fields, changes)?
     let result: Vec<str> = []
-    for key in fields.keys_view() {
+    let keys: Vec<str> = []
+    for key in fields.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    for key in keys {
         let value = fields.get(key) ?? ""
-        result.push("$key: $value")
+        result.push("$key: ${trim_header(value)}")
     }
     result
 }
 
-pub fn HttpChatTransport.prepare(client: HttpChatTransport, chat: ChatRequest) -> Request fails { Error } {
-    let body = overlay(client.body, chat.body)
-    body = with_field(body, "id", .Str(chat.id.clone()))
+priv fn chat_body(base: std.json.Value, chat: ChatRequest) -> std.json.Value {
+    let body = with_field(base, "id", .Str(chat.id.clone()))
     body = with_field(body, "trigger", .Str(chat.trigger.clone()))
     body = with_field(body, "messages", .List(chat.messages.items.clone()))
     if chat.message_id is .Some(id) { body = with_field(body, "messageId", .Str(id.clone())) }
     else { body = without_fields(body, ["messageId"]) }
+    body
+}
+
+pub fn HttpChatTransport.prepare(client: HttpChatTransport, chat: ChatRequest) -> Request fails { Error } {
+    let body = chat_body(overlay(client.body, chat.body), chat)
     Request { url: client.api.clone(), headers: chat_headers(client.headers, chat.headers, true)?, body: body.encode() }
 }
 
 pub fn HttpChatTransport.reconnect_request(client: HttpChatTransport, chat: ChatRequest) -> Request fails { Error } {
     if chat.id == "." || chat.id == ".." { fail .InvalidInput("chatId") }
-    let api = client.api
+    let url = reconnect_url(client.api, chat.id)
+    Request { url, headers: chat_headers(client.headers, chat.headers, false)?, body: "" }
+}
+
+priv fn reconnect_url(api: str, chat_id: str) -> str {
     let cut = std.num.min(api.find("?") ?? api.len(), api.find("#") ?? api.len())
     let url = api[0..cut].clone()
     if !url.ends_with("/") { url.push("/") }
     let id = ""
-    std.enc.push_percent(mut id, chat.id, .Component)
+    std.enc.push_percent(mut id, chat_id, .Component)
     url.push(id.replace("%21","!").replace("%27","'").replace("%28","(").replace("%29",")").replace("%2A","*"))
     url.push("/stream")
     url.push(api[cut..api.len()])
-    Request { url, headers: chat_headers(client.headers, chat.headers, false)?, body: "" }
+    url
 }
 
 /// Supply arbitrary wire chunks, including UTF-8 characters split across reads.

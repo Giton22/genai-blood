@@ -1,0 +1,60 @@
+namespace parity
+
+priv layer DynamicChat(move changes: std.json.Value): genai.ChatHooks {
+    fn resolve_body(_base: std.json.Value) -> std.json.Value { changes.get("baseBody") ?? .Null }
+    fn resolve_headers(_base: std.json.Value) -> std.json.Value { changes.get("baseHeaders") ?? .Null }
+    fn resolve_credentials(_base: Option<str>) -> Option<str> { (changes.get("credentials") ?? .Null).as_str() }
+    fn prepare(operation: genai.ChatOperation, context: std.json.Value) -> genai.ChatOverrides {
+        let custom = changes.get("prepared") ?? .Null
+        if custom.as_str() == .Some("echo") {
+            if operation == .Send { return genai.ChatOverrides { body: .Some(context.clone()) } }
+            return genai.ChatOverrides { api: .Some(context.encode()) }
+        }
+        genai.ChatOverrides {
+            api: (custom.get("api") ?? .Null).as_str(),
+            headers: (try custom.get("headers")).ok(),
+            body: (try custom.get("body")).ok(),
+            credentials: (custom.get("credentials") ?? .Null).as_str(),
+        }
+    }
+}
+
+priv fn test_chat_fetch(input: std.json.Value) -> str fails { genai.SDKError, genai.Error } {
+    let client = genai.HttpChatTransport {
+        api: (input.get("api") ?? .Null).as_str() ?? "/api/chat",
+        protocol: if (input.get("text") ?? .Null).as_bool() ?? false { .Text } else { .Data },
+        resume_stream_is_replay: (input.get("replay") ?? .Null).as_bool() ?? true,
+    }
+    let chat = genai.ChatRequest {
+        id: (input.get("id") ?? .Null).as_str() ?? "test",
+        headers: input.get("headers") ?? .Null, body: input.get("body") ?? .Null,
+        message_id: (input.get("messageId") ?? .Null).as_str(),
+        trigger: (input.get("trigger") ?? .Null).as_str() ?? "submit-message",
+        metadata: (try input.get("metadata")).ok(),
+        messages: if input.get_view("messages") is .Some(items) {
+            std.json.decode<Vec<std.json.Value>>(items.encode()) catch { _ => fail .InvalidInput("messages") }
+        } else { [] },
+    }
+    let operation = if (input.get("reconnect") ?? .Null).as_bool() ?? false { genai.ChatOperation.Reconnect } else { genai.ChatOperation.Send }
+    provide { DynamicChat(input.clone()) } {
+        let plan = client.fetch_plan(chat, operation)?
+        let status = (input.get("status") ?? .Null).as_u64() ?? 200
+        let present = (input.get("present") ?? .Null).as_bool() ?? true
+        let active = plan.check_response(status, present, (input.get("errorBody") ?? .Null).as_str() ?? "")?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("active", active)
+        if client.protocol == .Data { w.field_bool("replay", client.resume_stream_is_replay) }
+        w.field_str("method", if operation == .Send { "POST" } else { "GET" })
+        w.field_opt("credentials", plan.credentials)
+        w.field("headers", plan.request.headers)
+        if plan.request.url.starts_with("{") {
+            w.field("url",std.json.Value.parse(plan.request.url) catch { _ => fail .InvalidOutput })
+        } else { w.field_str("url", plan.request.url) }
+        if operation == .Send {
+            w.field("body",std.json.Value.parse(plan.request.body) catch { _ => fail .InvalidOutput })
+        }
+        w.end_object()
+        w.finish()
+    }
+}

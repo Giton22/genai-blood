@@ -1,0 +1,167 @@
+namespace genai
+
+/// A prepared body or header set replaces the corresponding default. A
+/// reconnect uses no body and a supplied URL is already the complete URL.
+pub struct ChatOverrides {
+    pub api: Option<str> = .None,
+    pub headers: Option<std.json.Value> = .None,
+    pub body: Option<std.json.Value> = .None,
+    pub credentials: Option<str> = .None,
+}
+
+pub service ChatHooks {
+    fn resolve_body(base: std.json.Value) -> std.json.Value fails { Error } { base.clone() }
+    fn resolve_headers(base: std.json.Value) -> std.json.Value fails { Error } { base.clone() }
+    fn resolve_credentials(base: Option<str>) -> Option<str> fails { Error } { base.clone() }
+    fn prepare(_operation: ChatOperation, _context: std.json.Value) -> ChatOverrides fails { Error } { ChatOverrides {} }
+}
+
+pub layer DefaultChatHooks: ChatHooks {}
+
+pub struct ChatFetchPlan {
+    pub operation: ChatOperation,
+    pub request: Request,
+    /// Browsers interpret this mode. The host fetch adapter owns cookie storage.
+    pub credentials: Option<str>,
+}
+
+priv fn chat_hook_context(client: HttpChatTransport, chat: ChatRequest, operation: ChatOperation,
+    body: std.json.Value, headers: std.json.Value, credentials: Option<str>) -> std.json.Value
+{
+    let context = std.json.object()
+    context.push("api", .Str(client.api.clone()))
+    context.push("id", .Str(chat.id.clone()))
+    context.push("body", body)
+    context.push("headers", headers)
+    if credentials is .Some(mode) { context.push("credentials", .Str(mode.clone())) }
+    if chat.metadata is .Some(metadata) { context.push("requestMetadata", metadata) }
+    if operation == .Send {
+        context.push("messages", .List(chat.messages.items.clone()))
+        context.push("trigger", .Str(chat.trigger.clone()))
+        if chat.message_id is .Some(id) { context.push("messageId", .Str(id.clone())) }
+    }
+    context.finish()
+}
+
+pub fn HttpChatTransport.fetch_plan(client: HttpChatTransport, chat: ChatRequest, operation: ChatOperation)
+    -> ChatFetchPlan needs { ChatHooks } fails { Error, SDKError }
+{
+    let base = ChatHooks.resolve_body(client.body)?
+    let fields = ChatHooks.resolve_headers(client.headers)?
+    let credentials = ChatHooks.resolve_credentials(client.credentials)?
+    let body = overlay(overlay(std.json.object().finish(), base), chat.body)
+    let map: Map<str,str> = Map.new()
+    normalized_headers(mut map, fields)?
+    normalized_headers(mut map, chat.headers)?
+    let entries = std.json.object()
+    for key in map.keys_view() { entries.push(key, .Str(map.get(key) ?? "")) }
+    let headers = entries.finish()
+    let context = chat_hook_context(client, chat, operation, body, headers, credentials)
+    let changes = ChatHooks.prepare(operation, context)?
+    let url = if changes.api is .Some(api) { api.clone() }
+        else if operation == .Send { client.api.clone() }
+        else {
+            if chat.id == "." || chat.id == ".." {
+                fail SDKError.invalid_argument("chatId", .Str(chat.id.clone()),
+                    "Chat IDs must not be \".\" or \"..\" when using the default reconnect URL.")
+            }
+            reconnect_url(client.api, chat.id)
+        }
+    let payload = ""
+    if operation == .Send {
+        if changes.body is .Some(value) { payload = value.encode() }
+        else { payload = chat_body(body, chat).encode() }
+    }
+    let selected = changes.headers ?? headers
+    if changes.credentials.is_some() { credentials = changes.credentials.clone() }
+    ChatFetchPlan { operation, credentials,
+        request: Request { url, headers: chat_headers(.Null, selected, operation == .Send)?, body: payload } }
+}
+
+/// Status errors intentionally include only the selected URL, status and
+/// response text. The request can contain prompts or sensitive metadata.
+pub fn ChatFetchPlan.check_response(plan: ChatFetchPlan, status: u64, present: bool, error_body: str = "") -> bool fails { SDKError } {
+    if status < 200 || status >= 300 {
+        let body = if !present || status == 304 { "" } else { error_body.clone() }
+        let details = std.json.object()
+        details.push("url", .Str(plan.request.url.clone()))
+        details.push("statusCode", .Number(std.json.Number { text: std.text.show(status) }))
+        details.push("responseBody", .Str(body.clone()))
+        let message = if body.is_empty() { "Failed to fetch the chat response." } else { body.clone() }
+        fail SDKError.api_call(message, details.finish())
+    }
+    HttpChatTransport {}.require_body(status, plan.operation, present)?
+}
+
+pub service ChatListener {
+    fn on_chunk(chunk: std.json.Value) fails { Error }
+    fn cancelled() -> bool { false }
+}
+
+pub service ChatFetch {
+    /// Read exchange.plan, call begin once, then feed bytes until EOF. Return
+    /// immediately when begin returns false or a listener stops the stream.
+    fn fetch(mut exchange: ChatExchange) fails { Error, SDKError }
+}
+
+pub struct ChatExchange {
+    pub plan: ChatFetchPlan,
+    priv decoder: ChatDecoder,
+    priv available: Option<bool> = .None,
+}
+
+pub fn ChatExchange.begin(mut exchange: ChatExchange, status: u64, present: bool, error_body: str = "") -> bool
+    needs { ChatListener } fails { Error, SDKError }
+{
+    if exchange.available.is_some() { fail .ProtocolError }
+    if ChatListener.cancelled() { fail .Cancelled }
+    let available = exchange.plan.check_response(status, present, error_body)?
+    exchange.available = .Some(available)
+    available
+}
+
+priv fn publish_chat(batch: ChatBatch) needs { ChatListener } fails { Error, SDKError } {
+    for chunk in batch.chunks {
+        if ChatListener.cancelled() { fail .Cancelled }
+        ChatListener.on_chunk(chunk)?
+    }
+    if batch.failure is .Some(issue) { fail issue.clone() }
+}
+
+pub fn ChatExchange.feed(mut exchange: ChatExchange, bytes: [u8]) needs { ChatListener } fails { Error, SDKError } {
+    if exchange.available != .Some(true) { fail .ProtocolError }
+    if ChatListener.cancelled() { fail .Cancelled }
+    publish_chat(exchange.decoder.push_checked(bytes)?)?
+}
+
+/// Returns false only for a reconnect with no active response (HTTP 204).
+pub fn HttpChatTransport.stream_chat(client: HttpChatTransport, chat: ChatRequest, operation: ChatOperation = .Send)
+    -> bool needs { ChatHooks, ChatFetch, ChatListener } fails { Error, SDKError }
+{
+    if ChatListener.cancelled() { fail .Cancelled }
+    let plan = client.fetch_plan(chat, operation)?
+    let exchange = ChatExchange { plan: move plan, decoder: ChatDecoder.new(client.protocol) }
+    if ChatListener.cancelled() { fail .Cancelled }
+    ChatFetch.fetch(mut exchange)?
+    let .Some(available) = exchange.available else { fail .ProtocolError }
+    if !available { return false }
+    if ChatListener.cancelled() { fail .Cancelled }
+    publish_chat(exchange.decoder.finish_checked()?)?
+    true
+}
+
+/// Adapter for the existing buffered Blood transport. For streaming HTTP
+/// reads or browser credential modes provide a host-specific ChatFetch.
+pub layer BufferedChatFetch: ChatFetch needs { Transport, ChatListener } {
+    fn fetch(mut exchange: ChatExchange) fails { Error, SDKError } {
+        if exchange.plan.credentials is .Some(mode) {
+            if mode != "omit" { fail .Unsupported("chat credentials") }
+        }
+        let response = if exchange.plan.operation == .Send {
+            Transport.post(exchange.plan.request)?
+        } else { Transport.get(exchange.plan.request)? }
+        if exchange.begin(response.status, true, response.body)? {
+            exchange.feed(std.bytes.of_str(response.body).view_of())?
+        }
+    }
+}

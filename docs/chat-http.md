@@ -1,0 +1,35 @@
+# Chat HTTP requests in Blood
+
+Use `HttpChatTransport.stream_chat` for incremental UI events. A host supplies `ChatHooks`, `ChatFetch` and `ChatListener`. The built-in buffered adapter uses the existing `Transport` service. Here is a listener that prints decoded chunks as JSON lines.
+
+```blood
+namespace app
+
+priv layer PrintChunks: genai.ChatListener needs { std.sys.Stdio } {
+    fn on_chunk(chunk: std.json.Value) fails { genai.Error } {
+        std.sys.Stdio.write_out("${chunk.encode()}\n") catch { _ => fail .ConsumerFailed }
+    }
+}
+
+pub fn send(client: genai.HttpChatTransport, chat: genai.ChatRequest)
+    needs { genai.Transport, std.sys.Stdio } fails { genai.Error, genai.SDKError }
+{
+    provide { genai.DefaultChatHooks, PrintChunks, genai.BufferedChatFetch } {
+        let _ = client.stream_chat(chat)?
+    }
+}
+```
+
+Pass `.Reconnect` as the second argument to `stream_chat` to issue a GET. A return value of `false` means the server reported no active stream with HTTP 204.
+
+## Request hooks
+
+The client resolves body, headers and credentials on each call, then passes a JSON context to `ChatHooks.prepare`. The context contains the API URL, chat ID, merged body and lowercased headers, along with any credentials mode and request metadata. A send also includes the messages, trigger and optional message ID. A hook returns `ChatOverrides`. Replacement headers or body fields take the place of the complete corresponding object. A replacement reconnect URL is used as supplied. Without one, the client escapes the chat ID and appends the stream path before any query or fragment.
+
+Use `client.fetch_plan(chat, operation)?` to inspect the prepared request in a test. Treat the plan and hook context as sensitive. HTTP failures include the selected URL, status and response body. The library omits request body values from those errors.
+
+## Streaming transport
+
+A custom `ChatFetch.fetch` reads `exchange.plan`, calls `exchange.begin(status, present, error_body)?`, then calls `exchange.feed(bytes)?` for each response read. Stop on a false return from `begin` or any failure. A normal return from `fetch` closes the decoder. Implement `ChatListener.cancelled` to stop between reads or events. A host doing blocking I/O must handle cancellation of that I/O itself.
+
+Browser credentials are a host responsibility. The buffered adapter accepts omitted credentials or `"omit"`. A host adapter can implement `"include"` and `"same-origin"`. See [chat decoding](text-middleware.md#http-chat-responses) for standalone byte processing.
