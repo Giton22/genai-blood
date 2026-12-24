@@ -237,6 +237,171 @@ add({content:[
   ]},
 ],
 secondContent:[{type:'text',text:'ok'}]});
+// Code execution server calls, result variants and errors.
+const codeCall=(over={})=>({type:'server_tool_use',id:'ce_1',name:'code_execution',
+  input:{code:'print(1)'},...over});
+const codeResult=(content,over={})=>({type:'code_execution_tool_result',tool_use_id:'ce_1',
+  content,...over});
+const codeOut=(over={})=>({type:'code_execution_result',stdout:'1',stderr:'',return_code:0,
+  content:[{type:'code_execution_output',file_id:'f1'}],...over});
+const bashCall=(over={})=>({type:'server_tool_use',id:'ce_2',name:'bash_code_execution',
+  input:{command:'echo hi'},...over});
+const bashResult=(content,over={})=>({type:'bash_code_execution_tool_result',tool_use_id:'ce_2',
+  content,...over});
+const bashOut=(over={})=>({type:'bash_code_execution_result',content:[
+  {type:'bash_code_execution_output',file_id:'f2'}],stdout:'hi',stderr:'',return_code:0,...over});
+const editorCall=(over={})=>({type:'server_tool_use',id:'ce_3',name:'text_editor_code_execution',
+  input:{command:'view',path:'a.txt'},...over});
+const editorResult=(content,over={})=>({type:'text_editor_code_execution_tool_result',
+  tool_use_id:'ce_3',content,...over});
+const viewOut=(over={})=>({type:'text_editor_code_execution_view_result',content:'hello',
+  file_type:'text',num_lines:1,start_line:1,total_lines:1,...over});
+
+add({content:[codeCall(),codeResult(codeOut())]});
+add({content:[codeCall(),codeResult(codeOut({content:undefined}))]});
+add({content:[codeCall(),codeResult({type:'encrypted_code_execution_result',
+  encrypted_stdout:'enc',stderr:'err',return_code:2,content:[]})]});
+add({content:[codeCall(),codeResult({type:'code_execution_tool_result_error',
+  error_code:'execution_time_exceeded'})]});
+add({content:[
+  {type:'text',text:'before'},codeCall(),codeResult(codeOut()),
+  {type:'text',text:'after'},
+]});
+// Inline input and programmatic-tool-call type are preserved or injected.
+add({content:[
+  codeCall({input:{type:'programmatic-tool-call',code:'print(2)'}}),
+  codeResult(codeOut()),
+]});
+add({content:[
+  codeCall({input:{code:'print(3)'}}),
+  codeResult(codeOut()),
+],streams:[
+  {content:[
+    codeCall({input:{code:'print(3)'},__inline:true}),
+    codeResult(codeOut()),
+  ]},
+  {content:[
+    codeCall({input:{code:'print(3)'},__deltas:['{"code":','"print(3)"}']}),
+    codeResult(codeOut()),
+  ]},
+  {content:[
+    codeCall({input:{code:'print(3)'},__deltas:['','{"code":"print(3)"}']}),
+    codeResult(codeOut()),
+  ]},
+  {content:[
+    codeCall({input:null,__startInput:null,__deltas:['{"code":"print(3)"}']}),
+    codeResult(codeOut()),
+  ]},
+  {content:[
+    codeCall({input:{},__startInput:{},__deltas:[]}),
+    codeResult(codeOut()),
+  ]},
+]});
+add({content:[bashCall(),bashResult(bashOut())]});
+add({content:[bashCall(),bashResult(bashOut({content:[]}))]});
+add({content:[bashCall(),bashResult({type:'bash_code_execution_tool_result_error',
+  error_code:'invalid_tool_input'})]});
+add({content:[
+  bashCall({input:{command:'ls'}}),
+  bashResult(bashOut()),
+],streams:[
+  {content:[bashCall({input:{command:'ls'},__inline:true}),bashResult(bashOut())]},
+  {content:[bashCall({input:{command:'ls'},__deltas:['{"command":"ls"}']}),
+    bashResult(bashOut())]},
+  {content:[bashCall({input:null,__startInput:null,__deltas:['{"command":"ls"}']}),
+    bashResult(bashOut())]},
+  {content:[bashCall({input:{},__startInput:{},__deltas:[]}),bashResult(bashOut())]},
+]});
+add({content:[editorCall(),editorResult(viewOut())]});
+add({content:[codeCall({input:null}),codeResult(codeOut())]});
+add({content:[{type:'server_tool_use',id:'ce_1',name:'code_execution'},codeResult(codeOut())],
+  streams:[{content:[codeCall({input:null,__startInput:null,__deltas:['{"code":"print(1)"}']}),
+    codeResult(codeOut())]}]});
+add({content:[bashCall({input:null}),bashResult(bashOut())]});
+add({content:[{type:'server_tool_use',id:'ce_2',name:'bash_code_execution'},bashResult(bashOut())],
+  streams:[{content:[bashCall({input:null,__startInput:null,__deltas:['{"command":"echo hi"}']}),
+    bashResult(bashOut())]}]});
+add({content:[
+  bashCall({input:{command:'ls'}}),
+  bashResult(bashOut()),
+  {type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}},
+],streams:[
+  {content:[bashCall({input:{command:'ls'},__inline:true}),bashResult(bashOut()),
+    {type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}}]},
+],secondContent:[{type:'text',text:'ok'}]});
+add({content:[
+  editorCall({input:{command:'create',path:'a.txt',file_text:null}}),
+  editorResult({type:'text_editor_code_execution_create_result',is_file_update:false}),
+  {type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}},
+],streams:[
+  {content:[
+    editorCall({input:{command:'create',path:'a.txt',file_text:null},__inline:true}),
+    editorResult({type:'text_editor_code_execution_create_result',is_file_update:false}),
+    {type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}},
+  ]},
+],secondContent:[{type:'text',text:'ok'}]});
+add({content:[editorCall({input:{command:'create',path:'a.txt',file_text:'new'}}),
+  editorResult({type:'text_editor_code_execution_create_result',is_file_update:true})]});
+add({content:[editorCall({input:{command:'str_replace',path:'a.txt',old_str:'a',new_str:'b'}}),
+  editorResult({type:'text_editor_code_execution_str_replace_result',lines:['new'],
+    new_lines:1,new_start:1,old_lines:1,old_start:1})]});
+add({content:[editorCall(),editorResult({type:'text_editor_code_execution_tool_result_error',
+  error_code:'file_not_found'})]});
+add({content:[
+  editorCall(),
+  editorResult(viewOut()),
+],streams:[
+  {content:[editorCall({input:{command:'view',path:'a.txt'},__inline:true}),
+    editorResult(viewOut())]},
+  {content:[editorCall({input:{command:'view',path:'a.txt'},
+    __deltas:['{"command":"view","path":"a.txt"}']}),editorResult(viewOut())]},
+  {content:[editorCall({input:{command:'view',path:'a.txt'},
+    __deltas:['{"command":','"view","path":"a.txt"}']}),editorResult(viewOut())]},
+]});
+// Code execution results and callers return in the next request.
+for (const [call,result] of [
+  [codeCall(),codeResult(codeOut())],
+  [codeCall(),codeResult({type:'encrypted_code_execution_result',
+    encrypted_stdout:'enc',stderr:'',return_code:0,content:[]})],
+  [codeCall(),codeResult({type:'code_execution_tool_result_error',error_code:'unavailable'})],
+  [bashCall(),bashResult(bashOut())],
+  [bashCall(),bashResult({type:'bash_code_execution_tool_result_error',
+    error_code:'too_many_requests'})],
+  [editorCall(),editorResult(viewOut())],
+  [editorCall({input:{command:'create',path:'a.txt'}}),
+    editorResult({type:'text_editor_code_execution_create_result',is_file_update:false})],
+  [editorCall({input:{command:'str_replace',path:'a.txt',old_str:'a',new_str:'b'}}),
+    editorResult({type:'text_editor_code_execution_str_replace_result',lines:null,
+      new_lines:null,new_start:null,old_lines:null,old_start:null})],
+  [editorCall(),editorResult({type:'text_editor_code_execution_tool_result_error',
+    error_code:'file_not_found'})],
+]) {
+  add({content:[call,result,{type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}}],
+    secondContent:[{type:'text',text:'ok'}]});
+}
+add({content:[
+  codeCall({caller:{type:'code_execution_20260120',tool_id:'ce_parent'}}),
+  codeResult(codeOut()),
+  {type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}},
+],streams:[{content:[
+  codeCall({caller:{type:'code_execution_20260120',tool_id:'ce_parent'}}),
+  codeResult(codeOut()),
+  {type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}},
+]}],secondContent:[{type:'text',text:'ok'}]});
+// Code execution blocks interleaved with local calls and failures.
+add({content:[
+  codeCall(),
+  codeResult(codeOut()),
+  bashCall(),
+  bashResult(bashOut()),
+  {type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}},
+],secondContent:[{type:'text',text:'ok'}]});
+add({content:[codeCall(),codeResult(codeOut())],streams:[
+  {content:[{type:'text',text:'before'},codeCall()],options:{omitEnd:true}},
+  {content:[codeCall(),codeResult(codeOut())],options:{error:err()}},
+  {content:[codeCall(),codeResult(codeOut())],options:{omitEnd:true}},
+],secondContent:[{type:'text',text:'ok'}]});
+
 // Truncated and failed streams with server blocks.
 add({content:[
   webCall(),

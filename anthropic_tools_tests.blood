@@ -81,6 +81,116 @@ test "Anthropic buffered server web tools map calls, results, sources and follow
     assert json_text(content.at(9) ?? .Null, "type") == "text"
 }
 
+test "Anthropic buffered code execution blocks map calls, results and follow-up blocks" {
+    let body = r#"{"id":"msg","model":"claude-sonnet-4-5","type":"message","role":"assistant","usage":{"input_tokens":3,"output_tokens":1},"stop_reason":"end_turn","content":[
+      {"type":"server_tool_use","id":"ce_1","name":"code_execution","input":{"code":"print(1)"}},
+      {"type":"code_execution_tool_result","tool_use_id":"ce_1","content":{"type":"code_execution_result","stdout":"1","stderr":"","return_code":0,"content":[{"type":"code_execution_output","file_id":"f1"}]}},
+      {"type":"server_tool_use","id":"ce_2","name":"bash_code_execution","input":{"command":"ls"}},
+      {"type":"bash_code_execution_tool_result","tool_use_id":"ce_2","content":{"type":"bash_code_execution_result","content":[],"stdout":"","stderr":"","return_code":0}},
+      {"type":"server_tool_use","id":"ce_3","name":"text_editor_code_execution","input":{"command":"view","path":"a.txt"}},
+      {"type":"text_editor_code_execution_tool_result","tool_use_id":"ce_3","content":{"type":"text_editor_code_execution_view_result","content":"hello","file_type":"text","num_lines":1,"start_line":1,"total_lines":1}},
+      {"type":"server_tool_use","id":"ce_4","name":"code_execution","input":{"code":"bad"}},
+      {"type":"code_execution_tool_result","tool_use_id":"ce_4","content":{"type":"code_execution_tool_result_error","error_code":"execution_time_exceeded"}},
+      {"type":"server_tool_use","id":"ce_5","name":"bash_code_execution","input":{"command":"bad"}},
+      {"type":"bash_code_execution_tool_result","tool_use_id":"ce_5","content":{"type":"bash_code_execution_tool_result_error","error_code":"invalid_tool_input"}}
+    ]}"#
+    let step = parse_adapter_result(.Anthropic, Response { status:200, body }, true, "", true)?
+    assert step.calls.len() == 5 && step.provider_results.len() == 5
+    for call in step.calls {
+        assert call.name == "code_execution" && call.provider_executed
+    }
+    assert step.calls[0].arguments == r#"{"type":"programmatic-tool-call","code":"print(1)"}"#
+    assert step.calls[1].arguments == r#"{"type":"bash_code_execution","command":"ls"}"#
+    assert step.calls[2].arguments == r#"{"type":"text_editor_code_execution","command":"view","path":"a.txt"}"#
+    assert step.provider_results[0].after_calls == 1 && !step.provider_results[0].is_error
+    assert json_text(step.provider_results[0].value, "type") == "code_execution_result" &&
+        json_text(step.provider_results[0].value, "stdout") == "1" &&
+        (step.provider_results[0].value.get("content") ?? .Null).len() == 1 &&
+        json_text((step.provider_results[0].value.get("content") ?? .Null).at(0) ?? .Null, "file_id") == "f1"
+    assert !step.provider_results[1].is_error &&
+        json_text(step.provider_results[1].value, "type") == "bash_code_execution_result" &&
+        (step.provider_results[1].value.get("content") ?? .Null).len() == 0
+    assert !step.provider_results[2].is_error &&
+        json_text(step.provider_results[2].value, "type") == "text_editor_code_execution_view_result" &&
+        json_text(step.provider_results[2].value, "content") == "hello"
+    assert step.provider_results[3].is_error &&
+        json_text(step.provider_results[3].value, "type") == "code_execution_tool_result_error" &&
+        json_text(step.provider_results[3].value, "errorCode") == "execution_time_exceeded"
+    assert !step.provider_results[4].is_error &&
+        json_text(step.provider_results[4].value, "type") == "bash_code_execution_tool_result_error" &&
+        json_text(step.provider_results[4].value, "error_code") == "invalid_tool_input"
+
+    let model = Model { provider:.Anthropic, id:"claude-sonnet-4-5", api_key:"test" }
+    let assistant = Message { role:.Assistant, text:step.text.clone(), response_text:step.response_text.clone(),
+        calls:step.calls.clone(), provider_results:step.provider_results.clone() }
+    let history: Vec<Message> = [Message { role:.User, text:"Ask" }, assistant, Message { role:.User, text:"Next" }]
+    let request = prepare(model, history, Options.sdk())?
+    let sent = std.json.Value.parse(request.body)?
+    let content = ((sent.get("messages") ?? .Null).at(1) ?? .Null).get("content") ?? .Null
+    assert content.len() == 10
+    assert json_text(content.at(0) ?? .Null, "type") == "server_tool_use" &&
+        json_text(content.at(0) ?? .Null, "name") == "code_execution" &&
+        json_text((content.at(0) ?? .Null).get("input") ?? .Null, "code") == "print(1)"
+    assert json_text(content.at(1) ?? .Null, "type") == "code_execution_tool_result" &&
+        json_text((content.at(1) ?? .Null).get("content") ?? .Null, "type") == "code_execution_result"
+    assert json_text(content.at(2) ?? .Null, "name") == "bash_code_execution" &&
+        json_text((content.at(2) ?? .Null).get("input") ?? .Null, "command") == "ls"
+    assert json_text(content.at(3) ?? .Null, "type") == "bash_code_execution_tool_result" &&
+        json_text((content.at(3) ?? .Null).get("content") ?? .Null, "type") == "bash_code_execution_result"
+    assert json_text(content.at(4) ?? .Null, "name") == "text_editor_code_execution" &&
+        json_text(content.at(5) ?? .Null, "type") == "text_editor_code_execution_tool_result"
+    assert json_text((content.at(7) ?? .Null).get("content") ?? .Null, "type") == "code_execution_tool_result_error" &&
+        json_text((content.at(7) ?? .Null).get("content") ?? .Null, "error_code") == "execution_time_exceeded"
+    assert json_text((content.at(9) ?? .Null).get("content") ?? .Null, "type") == "bash_code_execution_tool_result_error" &&
+        json_text((content.at(9) ?? .Null).get("content") ?? .Null, "error_code") == "invalid_tool_input"
+}
+
+test "Anthropic streamed code execution maps injected types inline inputs and results" {
+    let chunks: Vec<str> = [
+        anthropic_tool_test_sse(r#"{"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"ce_1","name":"code_execution","input":{}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":"}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"print(1)\"}"}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":0}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":1,"content_block":{"type":"code_execution_tool_result","tool_use_id":"ce_1","content":{"type":"code_execution_result","stdout":"1","stderr":"","return_code":0}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":1}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"ce_2","name":"bash_code_execution","input":{"command":"ls"}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":2}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":3,"content_block":{"type":"bash_code_execution_tool_result","tool_use_id":"ce_2","content":{"type":"bash_code_execution_tool_result_error","error_code":"invalid_tool_input"}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":3}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":4,"content_block":{"type":"server_tool_use","id":"ce_3","name":"text_editor_code_execution","input":{}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"view\",\"path\":\"a.txt\"}"}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":4}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":5,"content_block":{"type":"text_editor_code_execution_tool_result","tool_use_id":"ce_3","content":{"type":"text_editor_code_execution_create_result","is_file_update":true}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":5}"#),
+        anthropic_tool_test_sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#),
+        anthropic_tool_test_sse(r#"{"type":"message_stop"}"#),
+    ]
+    let model = Model { provider:.Anthropic, id:"claude-sonnet-4-5", api_key:"test" }
+    provide { Silent, MockStream(move chunks) } {
+        let step = stream_text(model, [Message { role:.User, text:"Ask" }], Options.sdk())?
+        assert step.calls.len() == 3 && step.provider_results.len() == 3
+        assert step.calls[0].name == "code_execution" && step.calls[0].provider_executed
+        assert step.calls[0].arguments == r#"{"type": "programmatic-tool-call","code":"print(1)"}"#
+        assert step.calls[1].arguments == r#"{"command":"ls"}"#
+        assert step.calls[2].arguments == r#"{"type": "text_editor_code_execution","command":"view","path":"a.txt"}"#
+        assert step.provider_results[0].after_calls == 1 && !step.provider_results[0].is_error
+        assert step.provider_results[1].after_calls == 2 && !step.provider_results[1].is_error &&
+            json_text(step.provider_results[1].value, "type") == "bash_code_execution_tool_result_error"
+        assert step.provider_results[2].after_calls == 3 && !step.provider_results[2].is_error &&
+            json_text(step.provider_results[2].value, "type") == "text_editor_code_execution_create_result"
+        let parsed = std.json.Value.parse(step.calls[0].arguments)?
+        assert json_text(parsed, "type") == "programmatic-tool-call" && json_text(parsed, "code") == "print(1)"
+        let messages = step_response_messages(step, [], true)?
+        let content = messages[0].get("content") ?? .Null
+        assert content.len() == 7
+        assert json_text(content.at(1) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(2) ?? .Null, "type") == "tool-result" &&
+            json_text(content.at(5) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(6) ?? .Null, "type") == "tool-result"
+    }
+}
+
 test "Anthropic streamed server web tools emit provider results and sources in order" {
     let chunks: Vec<str> = [
         anthropic_tool_test_sse(r#"{"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}}"#),

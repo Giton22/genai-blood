@@ -150,12 +150,119 @@ priv fn anthropic_web_fetch_result(block: std.json.Value, after_calls: u64) -> O
     })
 }
 
+priv fn anthropic_typed_input(prefix_type: str, value: std.json.Value) -> std.json.Value {
+    let type_value: std.json.Value = .Str(prefix_type.clone())
+    if value.is_object() && value.get_view("type").is_some() {
+        type_value = value.get("type") ?? std.json.Value.Null
+    }
+    let out = std.json.object()
+    out.push("type", type_value)
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key != "type" { out.push(key, values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+priv fn anthropic_code_rows(value: std.json.Value) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    if value.is_array() {
+        for i in 0..value.len() {
+            rows.push(project_fields(value.at(i) ?? .Null, ["type", "file_id"]))
+        }
+    }
+    .List(rows.items)
+}
+
+priv fn anthropic_code_execution_result(block: std.json.Value, after_calls: u64) -> Option<ProviderResult> {
+    let content = block.get("content") ?? std.json.Value.Null
+    let kind = json_text(content, "type")
+    if kind == "code_execution_tool_result_error" {
+        let out = std.json.object()
+        out.push("type", .Str("code_execution_tool_result_error"))
+        if content.get_view("error_code").is_some() { out.push("errorCode", content.get("error_code") ?? .Null) }
+        return .Some(ProviderResult {
+            after_calls,
+            id: json_text(block, "tool_use_id"),
+            name: "code_execution",
+            is_error: true,
+            value: out.finish(),
+            provider_metadata: .Null,
+        })
+    }
+    if kind != "code_execution_result" && kind != "encrypted_code_execution_result" { return .None }
+    let out = std.json.object()
+    out.push("type", .Str(kind.clone()))
+    if kind == "code_execution_result" {
+        if content.get_view("stdout").is_some() { out.push("stdout", content.get("stdout") ?? .Null) }
+    } else if content.get_view("encrypted_stdout").is_some() {
+        out.push("encrypted_stdout", content.get("encrypted_stdout") ?? .Null)
+    }
+    if content.get_view("stderr").is_some() { out.push("stderr", content.get("stderr") ?? .Null) }
+    if content.get_view("return_code").is_some() { out.push("return_code", content.get("return_code") ?? .Null) }
+    out.push("content", anthropic_code_rows(content.get("content") ?? std.json.Value.Null))
+    .Some(ProviderResult {
+        after_calls,
+        id: json_text(block, "tool_use_id"),
+        name: "code_execution",
+        is_error: false,
+        value: out.finish(),
+        provider_metadata: .Null,
+    })
+}
+
+priv fn anthropic_code_shell_result(block: std.json.Value, after_calls: u64) -> Option<ProviderResult> {
+    let content = block.get("content") ?? std.json.Value.Null
+    let kind = json_text(content, "type")
+    let value = if kind == "bash_code_execution_result" {
+        let out = std.json.object()
+        out.push("type", .Str(kind.clone()))
+        if content.get_view("content").is_some() { out.push("content", anthropic_code_rows(content.get("content") ?? .Null)) }
+        if content.get_view("stdout").is_some() { out.push("stdout", content.get("stdout") ?? .Null) }
+        if content.get_view("stderr").is_some() { out.push("stderr", content.get("stderr") ?? .Null) }
+        if content.get_view("return_code").is_some() { out.push("return_code", content.get("return_code") ?? .Null) }
+        out.finish()
+    } else if kind == "bash_code_execution_tool_result_error" || kind == "text_editor_code_execution_tool_result_error" {
+        let out = std.json.object()
+        out.push("type", .Str(kind.clone()))
+        if content.get_view("error_code").is_some() { out.push("error_code", content.get("error_code") ?? .Null) }
+        out.finish()
+    } else if kind == "text_editor_code_execution_view_result" || kind == "text_editor_code_execution_create_result" ||
+        kind == "text_editor_code_execution_str_replace_result" {
+        project_fields(content, ["type", "content", "file_type", "num_lines", "start_line", "total_lines",
+            "is_file_update", "lines", "new_lines", "new_start", "old_lines", "old_start"])
+    } else { return .None }
+    .Some(ProviderResult {
+        after_calls,
+        id: json_text(block, "tool_use_id"),
+        name: "code_execution",
+        is_error: false,
+        value,
+        provider_metadata: .Null,
+    })
+}
+
 // Buffered server_tool_use blocks. Only mapped provider tools produce calls.
 priv fn anthropic_server_call_value(block: std.json.Value) -> Option<ToolCall> {
-    let name = json_text(block, "name")
-    if name != "web_search" && name != "web_fetch" { return .None }
-    let input: std.json.Value = if block.get_view("input").is_some() { block.get("input") ?? std.json.Value.Null } else { std.json.Value.Null }
-    let arguments = if block.get_view("input").is_some() { input.encode() } else { "" }
+    let original = json_text(block, "name")
+    let is_web = original == "web_search" || original == "web_fetch"
+    let is_code = original == "code_execution" || original == "bash_code_execution" ||
+        original == "text_editor_code_execution"
+    if !is_web && !is_code { return .None }
+    let has_input = block.get_view("input").is_some()
+    let input: std.json.Value = if has_input { block.get("input") ?? std.json.Value.Null } else { std.json.Value.Null }
+    let name = if is_web { original.clone() } else { "code_execution" }
+    let arguments = if is_web {
+        if has_input { input.encode() } else { "" }
+    } else if original == "code_execution" {
+        if input.is_object() && input.get_view("code").is_some() && input.get_view("type").is_none() {
+            anthropic_typed_input("programmatic-tool-call", input).encode()
+        } else if has_input { input.encode() } else { "" }
+    } else {
+        anthropic_typed_input(original, input).encode()
+    }
     .Some(ToolCall {
         id: json_text(block, "id"),
         name,
@@ -165,20 +272,40 @@ priv fn anthropic_server_call_value(block: std.json.Value) -> Option<ToolCall> {
     })
 }
 
+priv struct AnthropicServerStart {
+    call: ToolCall,
+    input_type: Option<str>,
+}
+
 // Streamed server tool calls can carry input on content_block_start, use
 // input_json_delta, or use the "{}" fallback when the block closes empty.
-priv fn anthropic_start_server_call(block: std.json.Value) -> Option<ToolCall> {
-    let name = json_text(block, "name")
-    if name != "web_search" && name != "web_fetch" { return .None }
+priv fn anthropic_stream_server_call(block: std.json.Value, name: str, input_type: Option<str>) -> AnthropicServerStart {
     let raw: std.json.Value = if block.get_view("input").is_some() { block.get("input") ?? std.json.Value.Null } else { std.json.Value.Null }
     let arguments = if raw.is_object() && raw.len() > 0 { raw.encode() } else { "" }
-    .Some(ToolCall {
-        id: json_text(block, "id"),
-        name,
-        arguments,
-        provider_executed: true,
-        provider_metadata: anthropic_caller_from_value(block),
-    })
+    AnthropicServerStart {
+        call: ToolCall {
+            id: json_text(block, "id"),
+            name: name.clone(),
+            arguments,
+            provider_executed: true,
+            provider_metadata: anthropic_caller_from_value(block),
+        },
+        input_type: input_type.clone(),
+    }
+}
+
+priv fn anthropic_start_server_call(block: std.json.Value) -> Option<AnthropicServerStart> {
+    let original = json_text(block, "name")
+    if original == "web_search" || original == "web_fetch" {
+        return .Some(anthropic_stream_server_call(block, original, .None))
+    }
+    if original == "code_execution" {
+        return .Some(anthropic_stream_server_call(block, "code_execution", .Some("programmatic-tool-call")))
+    }
+    if original == "bash_code_execution" || original == "text_editor_code_execution" {
+        return .Some(anthropic_stream_server_call(block, "code_execution", .Some(original.clone())))
+    }
+    .None
 }
 
 priv fn anthropic_has_provider_call(calls: Vec<ToolCall>) -> bool {
@@ -204,7 +331,7 @@ priv fn anthropic_provider_stream_part(result: ProviderResult, call: Option<Tool
     part.push("toolCallId", .Str(result.id.clone()))
     part.push("toolName", .Str(result.name.clone()))
     if call is .Some(found) {
-        let input = tool_input(found) catch { _ => .Null }
+        let input = tool_input(found.clone()) catch { _ => std.json.Value.Str(found.arguments.clone()) }
         part.push("input", input)
     }
     if result.is_error { part.push("error", result.value) }

@@ -500,6 +500,25 @@ priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block
         stream.result.provider_results.push(result)
         return true
     }
+    if block_type == "code_execution_tool_result" {
+        if anthropic_code_execution_result(value, after) is .Some(result) {
+            let call = pending_call_by_id(stream, result.id.clone())
+            let part = anthropic_provider_stream_part(result.clone(), call)
+            emit_provider_part(mut stream, part)
+            stream.result.provider_results.push(result)
+        }
+        return true
+    }
+    if block_type == "bash_code_execution_tool_result" ||
+        block_type == "text_editor_code_execution_tool_result" {
+        if anthropic_code_shell_result(value, after) is .Some(result) {
+            let call = pending_call_by_id(stream, result.id.clone())
+            let part = anthropic_provider_stream_part(result.clone(), call)
+            emit_provider_part(mut stream, part)
+            stream.result.provider_results.push(result)
+        }
+        return true
+    }
     false
 }
 
@@ -553,7 +572,9 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
     } else if kind == "content_block_start" {
         let block = root.field("content_block")?
         let block_type = block.str_or("type", "")?
-        if stream.sdk && (block_type == "web_search_tool_result" || block_type == "web_fetch_tool_result") {
+        if stream.sdk && (block_type == "web_search_tool_result" || block_type == "web_fetch_tool_result" ||
+            block_type == "code_execution_tool_result" || block_type == "bash_code_execution_tool_result" ||
+            block_type == "text_editor_code_execution_tool_result") {
             let _ = stream.anthropic_result_start(block_type, block)?
         }
         if stream.sdk && (block_type == "thinking" || block_type == "redacted_thinking") {
@@ -567,10 +588,12 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         if stream.sdk && block_type == "server_tool_use" {
             let index = root.field("index")?.as_u64()?
             let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
-            if anthropic_start_server_call(value) is .Some(call) {
+            if anthropic_start_server_call(value) is .Some(start) {
+                let call = start.call.clone()
                 let initial = call.arguments.clone()
-                stream.pending.push(PendingCall { index, call: call.clone(), first_delta: initial.is_empty() })
-                stream.response_provider_start(call)
+                stream.pending.push(PendingCall { index, call, first_delta: initial.is_empty(),
+                    provider_tool_input_type: start.input_type })
+                stream.response_provider_start(start.call)
             }
         }
         if block_type == "tool_use" {
@@ -632,8 +655,15 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             let index = root.field("index")?.as_u64()?
             for entry in mut stream.pending {
                 if !entry.resumed && entry.index == index {
-                    if entry.call.provider_executed && entry.call.arguments.is_empty() {
-                        entry.call.arguments = "{}"
+                    if entry.call.provider_executed {
+                        if entry.call.arguments.is_empty() { entry.call.arguments = "{}" }
+                        if entry.call.name == "code_execution" {
+                            let parsed: std.json.Value = std.json.Value.parse(entry.call.arguments) catch { _ => std.json.Value.Null }
+                            if parsed.is_object() && parsed.get_view("code").is_some() &&
+                                parsed.get_view("type").is_none() {
+                                entry.call.arguments = anthropic_typed_input("programmatic-tool-call", parsed).encode()
+                            }
+                        }
                     }
                     stream.input_closed = true
                     break
