@@ -121,13 +121,18 @@ export async function execute(request, catalog, signal) {
     case 'evaluation': {
       const evaluate = operation === 'decision' ? ai.experimental_decide : ai.experimental_evaluate;
       const result = await evaluate({...options,model:target(operation === 'decision' ?
-        'decisionModel':'evaluationModel'),state:input.state,questions:input.questions});
-      return {answers:result.answers,usage:result.usage,warnings:result.warnings};
+        'decisionModel':'evaluationModel'),state:input.state,questions:input.questions,
+        maxOutputTokens:input.maxOutputTokens,reasoning:input.reasoning});
+      return {answers:result.answers,usage:result.usage,warnings:result.warnings,
+        ...(result.rounding != null && {rounding:result.rounding}),
+        ...(result.providerMetadata != null && {providerMetadata:result.providerMetadata})};
     }
     case 'extraction': {
       const result = await ai.experimental_extract({...options,model:target('extractionModel'),
-        state:input.state,fields:input.fields,referenceDate:input.referenceDate});
-      return {answers:result.answers,usage:result.usage,warnings:result.warnings};
+        state:input.state,fields:input.fields,referenceDate:input.referenceDate,
+        maxOutputTokens:input.maxOutputTokens,reasoning:input.reasoning});
+      return {answers:result.answers,usage:result.usage,warnings:result.warnings,
+        ...(result.providerMetadata != null && {providerMetadata:result.providerMetadata})};
     }
     case 'video':
       return media((await ai.experimental_generateVideo({...options,model:target('videoModel'),

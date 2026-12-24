@@ -85,19 +85,7 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
             w.field_str("audio", data)
             w.field_str("mediaType", audio_type(data, "audio/wav")?)
         },
-        "decision" | "evaluation" | "extraction" => {
-            if !string_fields(input, ["state"]) { fail .Unsupported("multimodal state") }
-            w.key("stateParts")
-            w.begin_array()
-            w.begin_object()
-            w.field_str("type", "text")
-            w.field_str("text", json_text(input, "state"))
-            w.end_object()
-            w.end_array()
-            let field = if op == "extraction" { "fields" } else { "questions" }
-            copy_setting(mut w, input, field, field)?
-            if op == "extraction" { copy_setting(mut w, input, "referenceDate", "referenceDate")? }
-        },
+        "decision" | "evaluation" | "extraction" => write_answer_state(mut w, input, op == "extraction")?,
         _ => fail .Unsupported(op.clone()),
     }
     w.end_object()
@@ -147,8 +135,9 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
         },
         _ => {
             let .Some(schema) = validation else { fail .InvalidResponse }
-            let answers = schema.parse_rounded(reply.get("answers") ?? .Null, reply.get("rounding") ?? .Null) catch { _ => fail .InvalidOutput }
-            answer_result(with_field(reply, "answers", answers))?
+            let raw = gateway_answers(reply, schema.extraction)?
+            let answers = schema.parse_rounded(raw, reply.get("rounding") ?? .Null) catch { _ => fail .InvalidOutput }
+            answer_result(with_field(reply, "answers", answers), schema.extraction)?
         },
     }
 }
@@ -164,7 +153,7 @@ priv fn video_result(body: str) -> str fails { Error } {
     project_fields(video, ["data","mediaType"]).encode()
 }
 
-priv fn answer_result(reply: std.json.Value) -> str fails { Error } {
+priv fn answer_result(reply: std.json.Value, extraction: bool) -> str fails { Error } {
     let .Some(answers) = reply.get_view("answers") else { fail .InvalidResponse }
     let usage = reply.get("usage") ?? .Null
     let input = (usage.get("inputTokens") ?? .Null).as_u64()
@@ -178,11 +167,16 @@ priv fn answer_result(reply: std.json.Value) -> str fails { Error } {
     w.field_opt("outputTokens", output)
     if input.is_some() && output.is_some() { w.field_u64("totalTokens", token_sum(input ?? 0, output ?? 0)?) }
     w.end_object()
-    if reply.get_view("warnings") is .Some(warnings) { w.field("warnings", warnings) }
-    else {
-        w.key("warnings")
-        w.begin_array()
-        w.end_array()
+    let warnings = reply.get("warnings") ?? .Null
+    w.key("warnings")
+    w.begin_array()
+    if warnings is .List(items) {
+        for i in 0..items.len() { w.value(gateway_answer_warning(items.get(i), extraction)?) }
+    } else if !warnings.is_null() { fail .InvalidResponse }
+    w.end_array()
+    copy_setting(mut w, reply, "providerMetadata", "providerMetadata")?
+    if !extraction && reply.get_view("rounding") is .Some(rounding) {
+        w.field("rounding", project_fields(rounding, ["probabilityDecimals","scoreDecimals"]))
     }
     w.end_object()
     w.finish()

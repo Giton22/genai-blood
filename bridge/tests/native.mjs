@@ -43,7 +43,42 @@ const row={type:'text',id:'r',model:'openai/demo',prompt:'Hi'};
 const pending={status:'pending',requestCounts:{pending:1,completed:0,failed:1,total:2}};
 const batchLines = [{id:'r',type:'text',status:'succeeded',result:gateway},
   ...['cancelled','failed','expired'].map(status=>({id:status,type:'text',status,error:{message:'failure'}}))];
+function answerCases() {
+  const cases=[];
+  const data={type:'file',data:'AAE=',filename:'a.bin',mediaType:'application/octet-stream'};
+  const png={...data,data:{type:'data',data:pngHeader},providerOptions:{demo:{tag:'x'}}};
+  const text={type:'text',text:'Hi 🌸'};
+  const json={type:'json',value:{list:[1,2]}};
+  const states=['', {a:'Hi',n:2}, [], [text,json,text], [data], [png], [json,data,text,png],
+    [{...data,data:'data:text/plain;base64,SGk=',mediaType:'text/plain'}]];
+  const settings={maxOutputTokens:32,reasoning:'low'};
+  const warnings=[{type:'unsupported',feature:'reasoning',details:'disabled',unknown:'drop'},
+    {type:'compatibility',feature:'output'},{type:'deprecated',setting:'old',message:'old option'},{type:'other',message:'ok'}];
+  const providerMetadata={gateway:{model:'demo'}};
+  const list={type:'list',items:'text',instructions:'Names?'};
+  const fields={names:list};
+  const found={answers:{names:{type:'list',value:['Ada'],items:[{confidence:0.9,source:null,extra:1}],
+    pNull:null,confidence:null,unknown:'drop'}},warnings:[...warnings,{type:'unknown',hint:'new'}],providerMetadata};
+  for(const state of states) {
+    for(const mode of ['decision','evaluation']) {
+      cases.push([mode,{...decision,...settings,state},{...answer,providerMetadata,warnings}]);
+    }
+    cases.push(['extraction',{...settings,state,fields},found]);
+  }
+  for(const value of [{gateway:'id'},{type:'reference',reference:{gateway:'id'}}]) {
+    const state=[{...data,data:value}];
+    cases.push(['extraction',{fields,state},{answers:{names:{type:'list',value:['Ada'],items:[
+      {source:{type:'file',part:0,extra:1},confidence:null}]}},usage:{inputTokens:null,outputTokens:4},warnings:null}]);
+  }
+  cases.push(['decision',{state:[text],questions:{score:{type:'score',criteria:['low','mid','high']}}},
+    {answers:{score:{type:'score',score:1,probabilities:{0:.33,1:.33,2:.33},ignored:true}},
+      rounding:{probabilityDecimals:2,extra:1},warnings:[]}]);
+  cases.push(['extraction',{state:[text],fields:{x:{type:'text'}}},
+    {answers:{x:{type:'text',value:null,guess:'Hi',source:{type:'text',part:0,start:0,end:5,extra:1},confidence:null}}}]);
+  return cases;
+}
 const gatewayCases = [
+  ...answerCases(),
   ['batch-start',{requests:[row]},{batchId:'b1',status:'pending'}],
   ['batch-start',{requests:[{...row,system:'be kind',maxOutputTokens:12,temperature:0.3},{...row,id:'q'}]},
     {...pending,batchId:'b1'}],

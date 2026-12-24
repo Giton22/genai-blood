@@ -1,0 +1,139 @@
+namespace genai
+
+// Only inline data and extraction provider references can be sent to these
+// Gateway endpoints. Never dereference URLs while building the state.
+priv fn gateway_state_file(part: std.json.Value, extraction: bool) -> std.json.Value fails { Error } {
+    check_metadata(part)?
+    let file = schema_fields(part, ["mediaType"], ["filename"])?
+    let data = part.get("data") ?? .Null
+    if data.as_str() is .Some(text) {
+        if text.starts_with("data:") {
+            data = with_field(with_field(.Null, "type", .Str("url")), "url", .Str(text.clone()))
+        } else {
+            data = with_field(with_field(.Null, "type", .Str("data")), "data", data)
+        }
+    } else if json_text(data, "type") == "url" {
+        if !json_text(data, "url").starts_with("data:") { fail .Unsupported("URL file state") }
+    } else {
+        data = file_data(data, false, false)?
+        if data.get_view("type").is_none() {
+            data = with_field(with_field(.Null, "type", .Str("reference")), "reference", data)
+        }
+        let kind = json_text(data, "type")
+        if kind != "data" && !(extraction && kind == "reference") { fail .Unsupported("Gateway file state") }
+    }
+    normalized_file(with_field(file, "data", data), "gateway")?
+}
+
+priv fn write_answer_state(mut w: std.json.Writer, input: std.json.Value, extraction: bool) fails { Error } {
+    let .Some(state) = input.get_view("state") else { fail .InvalidInput("state") }
+    w.key("stateParts")
+    w.begin_array()
+    if state is .List(parts) {
+        for i in 0..parts.len() {
+            let part = parts.get(i)
+            match json_text(part, "type") {
+                "text" | "json" => w.value(part),
+                "file" => w.value(gateway_state_file(part, extraction)?),
+                _ => fail .InvalidInput("state part"),
+            }
+        }
+    } else {
+        w.begin_object()
+        if state.as_str() is .Some(text) {
+            w.field_str("type", "text")
+            w.field_str("text", text)
+        } else if state.is_object() {
+            w.field_str("type", "json")
+            w.field("value", state)
+        } else { fail .InvalidInput("state") }
+        w.end_object()
+    }
+    w.end_array()
+    let key = if extraction { "fields" } else { "questions" }
+    copy_setting(mut w, input, key, key)?
+    if extraction { copy_setting(mut w, input, "referenceDate", "referenceDate")? }
+    if input.get_view("maxOutputTokens") is .Some(limit) {
+        let n = limit.as_f64() ?? 0.0
+        if n < 1.0 || n != n.floor() { fail .InvalidInput("maxOutputTokens") }
+        w.field("maxOutputTokens", limit)
+    }
+    copy_setting(mut w, input, "reasoning", "reasoning")?
+}
+
+priv fn gateway_source_fields(mut item: std.json.Value, raw: std.json.Value) fails { Error } {
+    mapped_field(mut item, raw, "confidence", "confidence")
+    let source = raw.get("source") ?? .Null
+    if source.is_null() { return }
+    let data = match json_text(source, "type") {
+        "text" => project_fields(source, ["type","part","start","end"]),
+        "file" => project_fields(source, ["type","part"]),
+        _ => fail .InvalidResponse,
+    }
+    item = with_field(item, "source", data)
+}
+
+priv fn gateway_extracted(raw: std.json.Value) -> std.json.Value fails { Error } {
+    let item = project_fields(raw, ["type","value"])
+    mapped_field(mut item, raw, "pNull", "pNull")
+    if json_text(raw, "type") == "list" {
+        mapped_field(mut item, raw, "confidence", "confidence")
+        let entries = raw.get("items") ?? .Null
+        if !entries.is_null() {
+            let .List(items) = entries else { fail .InvalidResponse }
+            let metadata: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let entry = items.get(i)
+                if !entry.is_object() { fail .InvalidResponse }
+                let normalized = std.json.object().finish()
+                gateway_source_fields(mut normalized, entry)?
+                metadata.push(move normalized)
+            }
+            item = with_field(item, "items", .List(metadata.items))
+        }
+    } else {
+        mapped_field(mut item, raw, "guess", "guess")
+        gateway_source_fields(mut item, raw)?
+    }
+    item
+}
+
+priv fn gateway_answers(reply: std.json.Value, extraction: bool) -> std.json.Value fails { Error } {
+    let .Object { keys, values } = reply.get("answers") ?? .Null else { fail .InvalidResponse }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let raw = values[i]
+        let kind = json_text(raw, "type")
+        if kind == "refusal" { out.push(keys[i], project_fields(raw, ["type"])) }
+        else if extraction { out.push(keys[i], gateway_extracted(raw)?) }
+        else {
+            let answer = match kind {
+                "choice" => project_fields(raw, ["type","choice","probabilities"]),
+                "score" => project_fields(raw, ["type","score","probabilities"]),
+                "boolean" => project_fields(raw, ["type","probability"]),
+                _ => fail .InvalidResponse,
+            }
+            out.push(keys[i], answer)
+        }
+    }
+    out.finish()
+}
+
+priv fn gateway_answer_warning(warning: std.json.Value, extraction: bool) -> std.json.Value fails { Error } {
+    match json_text(warning, "type") {
+        "compatibility" | "unsupported" => {
+            if string_fields(warning, ["feature"]) && optional_string(warning, "details") {
+                return project_fields(warning, ["type","feature","details"])
+            }
+        },
+        "deprecated" => {
+            if string_fields(warning, ["setting","message"]) { return project_fields(warning, ["type","setting","message"]) }
+        },
+        "other" => {
+            if string_fields(warning, ["message"]) { return project_fields(warning, ["type","message"]) }
+        },
+        _ => {},
+    }
+    if !extraction { fail .InvalidResponse }
+    with_field(with_field(.Null, "type", .Str("other")), "message", .Str("Unknown warning: ${warning.encode()}"))
+}

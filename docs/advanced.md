@@ -464,11 +464,15 @@ Pass an endpoint, a [Preview variant](../preview.blood) and a JSON object string
 
 | Operation | Input fields |
 | --- | --- |
-| `.Decision`, `.Evaluation` | `state`, `questions` |
-| `.Extraction` | `state`, `fields`, optional `referenceDate` |
+| `.Decision`, `.Evaluation` | `state`, `questions`, optional `maxOutputTokens` and `reasoning` |
+| `.Extraction` | `state`, `fields`, optional `referenceDate`, `maxOutputTokens` and `reasoning` |
 | `.BatchStart`, `.BatchList` | `requests` for start, optional `limit` and `cursor` for list |
 | `.BatchStatus`, `.BatchResults`, `.BatchCancel` | `batch` reference. Results buffer up to 10,000 rows. |
 | `.VideoStart`, `.VideoStatus` | `prompt` and optional `duration` for start, `operation` for status |
 | `.Realtime` | `events` to send and terminal event type `until`, optional `sessionConfig` and `intent`. The exchange closes after the terminal event or fails after 1,024 events. |
+
+Gateway accepts a string, a JSON object or an ordered array of text, JSON and inline file parts as `state`. Extraction also supports provider file references. The native adapter does not fetch remote files. For text sources, offsets count UTF-16 code units within the indicated state part. For example, the `a` in `🌸a` occupies the range from 2 to 3.
+
+Decision and extraction results include `answers`, `usage` and `warnings`, plus `providerMetadata` when available. Decisions also return the model's declared `rounding`. To validate a model reply independently with typed errors, set `AnswerSchema.state` and the optional `reference_date`, then use `parse` or `parse_rounded`. The preview API retains its existing `genai.Error` contract.
 
 For a persistent WebSocket, the JS module also exports `openRealtime`. The Blood worker only supports a bounded exchange. All provider and media tests use synthetic fixtures or local servers.
