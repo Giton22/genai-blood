@@ -1,0 +1,79 @@
+namespace genai
+
+/// A changed request body, and the warnings that the change caused.
+pub struct CompatibleBody {
+    pub body: std.json.Value,
+    pub warnings: Vec<std.json.Value> = [],
+}
+
+/// Host functions that adapt an OpenAI-compatible server.
+pub struct CompatibleHooks {
+    /// Changes the request body just before it is sent.
+    pub transform_body: Option<fn(std.json.Value) -> CompatibleBody> = .None,
+    /// Reads provider metadata from a whole response body. Null adds nothing.
+    pub metadata: Option<fn(std.json.Value) -> std.json.Value> = .None,
+    /// Reads provider metadata from the valid chunks of a stream, in order.
+    pub stream_metadata: Option<fn(Vec<std.json.Value>) -> std.json.Value> = .None,
+    /// Turns the server's `usage`, or null, into the SDK's model usage. `.None`
+    /// keeps the usual conversion.
+    pub convert_usage: Option<fn(std.json.Value) -> Option<std.json.Value>> = .None,
+}
+
+// Reads what the host functions want before anything uses the token counts.
+priv fn apply_compatible_hooks(mut result: Generation, options: Options, found: std.json.Value) {
+    let usage = std.json.Value.parse(result.raw_usage ?? "null") ?? .Null
+    if !found.is_null() {
+        let name = compatible_metadata_name(options)
+        let metadata = js_spread(with_field(.Null,name,std.json.object().finish()),found)
+        let fields = chat_predictions(metadata.get(name) ?? .Null,usage)
+        result.provider_metadata = js_spread(metadata,with_field(.Null,name,fields))
+    }
+    let .Some(convert) = options.compatible_hooks.convert_usage else { return }
+    let .Some(counts) = convert(usage) else { return }
+    // The predictions come from the server's own counts.
+    if result.provider_metadata.is_null() {
+        result.provider_metadata = with_field(.Null,compatible_metadata_name(options),chat_predictions(std.json.object().finish(),usage))
+    }
+    let input = counts.get("inputTokens") ?? .Null
+    let output = counts.get("outputTokens") ?? .Null
+    result.input_tokens = (input.get("total") ?? .Null).as_u64()
+    result.cached_tokens = (input.get("cacheRead") ?? .Null).as_u64()
+    result.cache_write_tokens = (input.get("cacheWrite") ?? .Null).as_u64()
+    result.output_tokens = (output.get("total") ?? .Null).as_u64()
+    result.reasoning_tokens = (output.get("reasoning") ?? .Null).as_u64()
+    let raw = counts.get("raw") ?? .Null
+    result.raw_usage = if raw.is_null() { .None } else { .Some(raw.encode()) }
+    result.converted_usage = counts.clone()
+}
+
+// The SDK's usage from the counts that a host function returned.
+priv fn converted_sdk_usage(counts: std.json.Value) -> std.json.Value fails { Error } {
+    let input = counts.get("inputTokens") ?? .Null
+    let output = counts.get("outputTokens") ?? .Null
+    let usage = std.json.object().finish()
+    mapped_field(mut usage,input,"total","inputTokens")
+    usage = with_field(usage,"inputTokenDetails",renamed_counts(input,[("noCache","noCacheTokens"),("cacheRead","cacheReadTokens"),("cacheWrite","cacheWriteTokens")]))
+    mapped_field(mut usage,output,"total","outputTokens")
+    usage = with_field(usage,"outputTokenDetails",renamed_counts(output,[("text","textTokens"),("reasoning","reasoningTokens")]))
+    let sent = (input.get("total") ?? .Null).as_u64()
+    let received = (output.get("total") ?? .Null).as_u64()
+    if sent.is_some() || received.is_some() {
+        usage = with_field(usage,"totalTokens",.Number(std.json.Number { text: "${token_sum(sent ?? 0,received ?? 0)?}" }))
+    }
+    mapped_field(mut usage,counts,"raw","raw")
+    usage
+}
+
+// `{...target, ...changes}`: a repeated key keeps its first position.
+priv fn js_spread(target: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    let fields = BodyFields {}
+    spread_body_keys(mut fields,target)
+    spread_body_keys(mut fields,changes)
+    body_value(fields)
+}
+
+priv fn renamed_counts(source: std.json.Value, names: Vec<(str,str)>) -> std.json.Value {
+    let target = std.json.object().finish()
+    for (from,to) in names { mapped_field(mut target,source,from,to) }
+    target
+}

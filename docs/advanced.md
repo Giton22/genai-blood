@@ -122,6 +122,8 @@ options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"serviceTier":
 
 OpenAI Chat and Responses read the `openai` key, and Gemini reads `google`. A compatible model reads `openaiCompatible` and its `Options.compatible_name`, in camel case; options the SDK does not know under that name go into the request body unchanged. Set `Options.compatible_include_usage` to ask a compatible server for token usage in streams. Blood applies the SDK's rules for the chosen model. It checks option values before sending, picks the thinking mode or effort and the token limit, and adds Claude's beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
 
+`Options.compatible_hooks` adapts an OpenAI-compatible server. `transform_body` changes the request body and can add warnings, like `transformRequestBody`. `metadata` and `stream_metadata` read provider metadata from a response body or from the chunks of a stream, like `metadataExtractor`. `convert_usage` replaces the token counts, like `convertUsage`. To send a file URL that such a server supports, set `supported_by_model` on the entries of `Model.prompt_downloads` before you download the rest.
+
 For Claude, set `includePings` to `true` to receive `ping` parts from streams through `Observer.on_model_part`. UI streams leave them out, as the SDK does.
 
 A Gemini model ID can be a path such as `tunedModels/my-model`. Gemma has no system instruction, so its first user turn starts with the instructions. A `google.continuationToken` option resumes a response and takes precedence over `Options.continuation_token`.

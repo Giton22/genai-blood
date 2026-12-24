@@ -134,7 +134,16 @@ pub struct Stream {
     priv emitted: bool = false,
     priv sdk: bool = false,
     priv replayable: bool = false,
+    /// Retries that are left: the host's fixed number, and one on its request.
+    priv automatic_left: bool = false,
+    priv request_left: bool = false,
+    /// The host's answer, once it was asked about an error.
+    priv retry_asked: Option<bool> = .None,
     priv raw_chunks: bool = false,
+    /// Valid chunks kept for a host function that reads metadata from them.
+    priv keeps_chunks: bool = false,
+    priv chunks: Vec<std.json.Value> = [],
+    priv parallel: Vec<ParallelInput> = [],
     priv check_early_error: bool = false,
     priv held_frames: Vec<str> = [],
     priv response_wait: Option<u64> = .None,
@@ -261,6 +270,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.keeps_logprobs = model.provider is .Responses && wants_logprobs(options)
         stream.parts = parts
         stream.raw_chunks = parts && options.include.raw_chunks
+        stream.keeps_chunks = model.provider is .Compatible { .. } && options.compatible_hooks.stream_metadata.is_some()
         stream.check_early_error = model.provider is .OpenAI | .Responses | .Anthropic
         if previews.agent_parts {
             stream.agent_start = .Some(agent_step_start(request,metadata))
@@ -297,7 +307,9 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if model.provider is .Compatible { .. } { stream.provider_id = "txt-0" }
         }
         stream.replayable = options.stream_retries.is_some()
-        stream.automatic_retry = options.max_retries > 0
+        stream.automatic_left = retry.automatic < (options.stream_retries ?? 0)
+        stream.request_left = !retry.callback_used
+        stream.automatic_retry = retry.call.errors.len() < retry.call.max_retries
         stream.report_errors = options.report_stream_errors || stream.sdk
         request.attempt = attempt
         stream.pipeline = text_pipeline(options.transforms)?
@@ -366,6 +378,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             report_stream_error(mut stream,terminal)?
             stream.flush_responses_sources()?
+            stream.flush_parallel_inputs()?
             if !stream.response_failed {
                 stream.result.finish_reason = if format == .Responses && terminal.kind == .Some(.StreamProvider) { .Some("error") } else { .None }
             }
@@ -379,7 +392,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.begin_step()?
                 stream.flush_deferred()?
             }
-            if stream.parts && format == .Anthropic && !stream.done &&
+            // A reported error already ends the model call.
+            if stream.parts && format == .Anthropic && !stream.done && stream.result.stream_error.is_none() &&
                 ((!stream.message_started && !stream.emitted) || !stream.saw_output) {
                 if !stream.raw_prefix.is_empty() { stream.begin_step()? }
                 let message = if !stream.message_started && !stream.emitted && !stream.pinged {
@@ -395,6 +409,9 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             stream.begin_step()?
             stream.flush_deferred()?
             stream.flush_responses_sources()?
+            stream.flush_parallel_inputs()?
+            // Claude's stop reason only counts once the message has stopped.
+            if format == .Anthropic && !stream.done && stream.result.stream_error.is_some() { stream.result.finish_reason = .None }
         }
         if !stream.done && !stream.report_errors { fail .InvalidResponse }
         if stream.report_errors && stream.result.stream_error.is_none() {
@@ -438,6 +455,10 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 fail .InvalidResponse
             }
             stream.result.calls.push(pending.call.clone())
+        }
+        if model.provider is .Compatible { .. } {
+            let found: std.json.Value = if options.compatible_hooks.stream_metadata is .Some(read) { read(stream.chunks).clone() } else { .Null }
+            apply_compatible_hooks(mut stream.result,options,found)
         }
         if previews.agent_parts && stream.started_step {
             // Chat flushes completed calls after the final argument fragments.
@@ -580,16 +601,34 @@ pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { E
     }
 }
 
+// Whether another attempt can replace this one after the error.
+priv fn Stream.may_replay(mut stream: Stream, issue: SDKError) -> bool needs { Observer } {
+    if !stream.replayable { return false }
+    if stream.automatic_left { return true }
+    let asked = Observer.retry_stream(issue)
+    stream.retry_asked = .Some(asked)
+    asked && stream.request_left
+}
+
+// Without another attempt, the stream continues after the error.
+priv fn Stream.end_replay(mut stream: Stream) needs { Observer } fails { Error } {
+    if !stream.replayable { return }
+    stream.replayable = false
+    if !stream.deferred.is_empty() { stream.begin_step()? }
+    stream.flush_deferred()?
+}
+
 priv fn Stream.invalid_event(mut stream: Stream, move issue: SDKError) needs { Observer } fails { Error } {
     if stream.sdk && stream.format == .Anthropic && !stream.emitted && !stream.message_started {
         stream.result.stream_error = .Some(SDKError { name: "Error", message: "Expected a normalized Anthropic stream error" })
         fail .StreamFailed
     }
     stream.invalid_frame = true
-    if stream.replayable {
+    if stream.may_replay(issue) {
         stream.result.stream_error = .Some(move issue)
         fail .StreamFailed
     }
+    stream.end_replay()?
     stream.begin_step()?
     report_stream_error(mut stream,issue)?
     stream.result.stream_error = .Some(issue)
@@ -665,6 +704,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
                 if invalid_wire(stream.event_schema,value) is .Some(issue) {
                     return stream.invalid_event(wire_error(stream,value,issue))?
                 }
+                if stream.keeps_chunks { stream.chunks.push(value.clone()) }
                 error_field = wire_error_field(provider,stream.event_schema,value)
                 if provider is .OpenAI && !error_field &&
                     (value.get_view("usage").is_some() || chat_has_logprobs(value)) {
@@ -685,10 +725,12 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             // still belongs to the outer loop before any remaining frames.
             let responses = stream.format == .Responses && (stream.emitted || stream.response_released)
             if stream.event_provider is .Some(provider) &&
-                (provider is .Compatible { .. } || (provider is .OpenAI && stream.emitted) || responses) {
+                (provider is .Compatible { .. } | .Gemini || (provider is .OpenAI && stream.emitted) || responses ||
+                    (provider is .Anthropic && stream.message_started)) {
                 if frame_failure(provider,stream.response_url,stream.response_body,stream) is .Some(issue) {
                     if issue.kind.is_none() { stream.invalid_frame = true }
-                    if !stream.replayable && (stream.emitted || !stream.automatic_retry || !json_flag(issue.details,"isRetryable")) {
+                    if (stream.emitted || provider is .Anthropic || !stream.automatic_retry || !json_flag(issue.details,"isRetryable")) && !stream.may_replay(issue) {
+                        stream.end_replay()?
                         if responses && !stream.response_failed { stream.result.finish_reason = .Some("error") }
                         return stream.invalid_event(issue.clone())?
                     }
@@ -848,6 +890,18 @@ priv fn Stream.flush_responses_sources(mut stream: Stream) needs { Observer } fa
     }
     if stream.parts { stream.begin_step()? }
     for i in first..stream.result.sources.len() { stream.deliver_source(i)? }
+}
+
+// A stream can end inside a wrapper. Its input is still reported.
+priv fn Stream.flush_parallel_inputs(mut stream: Stream) needs { Observer } fails { Error } {
+    let held = std.mem.take(mut stream.parallel)
+    held.sort_by(compare_parallel)
+    for entry in held {
+        stream.output_arguments(Fragment { index: entry.index, delta: "", id: entry.id.clone(), name: "parallel" })?
+        for delta in entry.deltas {
+            stream.output_arguments(Fragment { index: entry.index, delta: delta.clone(), id: entry.id.clone(), explicit_delta: true })?
+        }
+    }
 }
 
 priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs { Observer } fails { Error } {

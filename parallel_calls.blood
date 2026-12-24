@@ -1,0 +1,199 @@
+namespace genai
+
+// OpenAI models can wrap several function calls in one call to a tool named
+// `parallel` that nobody declared. The host sees the calls inside. A chained
+// request sends the wrapper back with one output for all of them.
+
+/// The original wrapper of one expanded call.
+priv struct ParallelOrigin {
+    item: str,
+    call_id: str,
+    name: str,
+    /// Only the first call keeps the wrapper's input.
+    input: Option<str> = .None,
+    index: u64,
+    count: u64,
+}
+
+priv struct ParallelGroup {
+    origin: ParallelOrigin,
+    results: Map<u64,ToolResult>,
+    invalid: bool = false,
+    called: bool = false,
+    answered: bool = false,
+}
+
+/// A wrapper that is being streamed. Its input is held until it ends.
+priv struct ParallelInput {
+    index: u64,
+    id: str,
+    deltas: Vec<str> = [],
+    async_call: Option<bool> = .None,
+}
+
+priv fn hidden_parallel_call(names: HostedNames, name: str) -> bool { name == "parallel" && !names.functions.contains("parallel") }
+
+/// The calls inside a wrapper, or nothing if it is not a usable wrapper.
+priv fn parallel_calls(names: HostedNames, call: ToolCall) -> Vec<ToolCall> {
+    if !hidden_parallel_call(names,call.name) { return [] }
+    let .Ok(input) = try parse_json(call.arguments) else { return [] }
+    let uses = input.get("tool_uses") ?? .Null
+    if !uses.is_array() { return [] }
+    let item = json_text(call.provider_metadata.get("openai") ?? .Null,"itemId")
+    let calls: Vec<ToolCall> = []
+    for i in 0..uses.len() {
+        let entry = uses.at(i) ?? .Null
+        let recipient = json_text(entry,"recipient_name")
+        let parameters = entry.get("parameters") ?? .Null
+        if !recipient.starts_with("functions.") || !(parameters.is_object() || parameters.is_array()) { return [] }
+        let name = recipient["functions.".len()..recipient.len()].clone()
+        if name.is_empty() || !names.functions.contains(name) { return [] }
+        let origin = std.json.object()
+        origin.push("itemId",.Str(item.clone()))
+        origin.push("toolCallId",.Str(call.id.clone()))
+        origin.push("toolName",.Str(call.name.clone()))
+        if i == 0 { origin.push("input",.Str(call.arguments.clone())) }
+        origin.push("index",.Number(std.json.Number { text: "$i" }))
+        origin.push("count",.Number(std.json.Number { text: "${uses.len()}" }))
+        calls.push(ToolCall { id: "${call.id}_$i", name, arguments: js_json(parameters),
+            provider_metadata: with_field(.Null,"openai",with_field(.Null,"parallelToolCall",origin.finish())) })
+    }
+    calls
+}
+
+// Reports a finished wrapper as its calls, or as the call it is.
+priv fn finish_parallel_input(mut stream: Stream, index: u64, call: ToolCall) {
+    let held: Vec<str> = []
+    let kept: Vec<ParallelInput> = []
+    for entry in std.mem.take(mut stream.parallel) {
+        if entry.index == index { held = entry.deltas.clone() } else { kept.push(entry.clone()) }
+    }
+    stream.parallel = move kept
+    let calls = parallel_calls(stream.names,call)
+    if calls.is_empty() {
+        if held.is_empty() && !call.arguments.is_empty() { held.push(call.arguments.clone()) }
+        parallel_input(mut stream,index,call,held)
+        return
+    }
+    for i in 0..calls.len() {
+        // Every call needs its own index. Output positions stay below 2^32.
+        let input = calls[i].arguments.clone()
+        parallel_input(mut stream,index + i*4294967296,calls[i],[move input])
+    }
+}
+
+priv fn compare_parallel(a: ParallelInput, b: ParallelInput) -> std.Ordering { a.index.cmp(b.index) }
+
+priv fn parallel_input(mut stream: Stream, index: u64, call: ToolCall, deltas: Vec<str>) {
+    stream.pending.push(PendingCall { index, call: call.clone() })
+    stream.result.calls.push(call.clone())
+    stream.fragments.push(Fragment { index, delta: "", id: call.id.clone(), name: call.name.clone(), complete: deltas.is_empty() })
+    for i in 0..deltas.len() {
+        stream.fragments.push(Fragment { index, delta: deltas[i].clone(), id: call.id.clone(), explicit_delta: true, complete: i+1 == deltas.len() })
+    }
+}
+
+priv fn position_number(value: std.json.Value) -> Option<u64> {
+    let .Some(number) = value.as_f64() else { return .None }
+    if number < 0.0 || !whole_number(value) { return .None }
+    .Some(number.to_u64())
+}
+
+priv fn parallel_origin(metadata: std.json.Value) -> Option<ParallelOrigin> {
+    let data = (metadata.get("openai") ?? .Null).get("parallelToolCall") ?? .Null
+    if !string_fields(data,["itemId","toolCallId","toolName"]) || !optional_string(data,"input") { return .None }
+    let .Some(index) = position_number(data.get("index") ?? .Null) else { return .None }
+    let .Some(count) = position_number(data.get("count") ?? .Null) else { return .None }
+    if count <= index { return .None }
+    .Some(ParallelOrigin { item: json_text(data,"itemId"), call_id: json_text(data,"toolCallId"), name: json_text(data,"toolName"),
+        input: (data.get("input") ?? .Null).as_str(), index, count })
+}
+
+priv fn same_parallel_call(a: ParallelOrigin, b: ParallelOrigin) -> bool {
+    a.item == b.item && a.call_id == b.call_id && a.name == b.name && a.count == b.count &&
+        (a.input.is_none() || b.input.is_none() || a.input == b.input)
+}
+
+/// Finds the wrappers whose calls all have one result.
+priv fn parallel_groups(messages: Vec<Message>) -> Vec<ParallelGroup> {
+    let groups: Vec<ParallelGroup> = []
+    for message in messages {
+        for result in message.results {
+            let .Some(origin) = parallel_origin(result.provider_metadata) else { continue }
+            let found = false
+            for group in mut groups {
+                if group.origin.call_id != origin.call_id { continue }
+                found = true
+                if !same_parallel_call(group.origin,origin) || group.results.contains(origin.index) { group.invalid = true; continue }
+                group.results.insert(origin.index,result.clone())
+                if group.origin.input.is_none() { group.origin.input = origin.input.clone() }
+            }
+            if found { continue }
+            let results: Map<u64,ToolResult> = Map.new()
+            results.insert(origin.index,result.clone())
+            groups.push(ParallelGroup { origin, results })
+        }
+    }
+    let complete: Vec<ParallelGroup> = []
+    for group in move groups {
+        if !group.invalid && group.results.len() == group.origin.count && group.origin.input.is_some() { complete.push(move group) }
+    }
+    complete
+}
+
+priv fn parallel_group(state: ToolEncoding, metadata: std.json.Value) -> Option<u64> {
+    if state.parallel.is_empty() { return .None }
+    let .Some(origin) = parallel_origin(metadata) else { return .None }
+    for i in 0..state.parallel.len() { if same_parallel_call(state.parallel[i].origin,origin) { return .Some(i) } }
+    .None
+}
+
+/// Writes the wrapper for its first call. A conversation already has it.
+priv fn write_parallel_call(mut w: std.json.Writer, conversation: bool, group: u64, mut state: ToolEncoding) {
+    if state.parallel[group].called { return }
+    state.parallel[group].called = true
+    if conversation { return }
+    let origin = state.parallel[group].origin
+    w.begin_object()
+    w.field_str("type","function_call")
+    w.field_str("call_id",origin.call_id)
+    w.field_str("name",origin.name)
+    w.field_str("arguments",origin.input ?? "")
+    w.end_object()
+}
+
+/// Writes one output for all calls of the wrapper, in their original order.
+priv fn write_parallel_result(mut w: std.json.Writer, model: Model, options: Options, group: u64, mut state: ToolEncoding) fails { Error } {
+    if state.parallel[group].answered { return }
+    state.parallel[group].answered = true
+    let id = state.parallel[group].origin.call_id.clone()
+    let results: Vec<ToolResult> = []
+    for i in 0..state.parallel[group].origin.count {
+        if (try state.parallel[group].results.get(i)) is .Ok(result) { results.push(result) }
+    }
+    let blocks: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    let marked = false
+    for result in results {
+        let written = std.json.Writer.new()
+        write_function_result(mut written,.Responses,result,mut state)?
+        let output = written_value(move written).get("output") ?? .Null
+        let block = compatible_block("input_text","text",.Null)
+        if output.is_array() && result.kind != .Content {
+            // One marked text part.
+            block = output.at(0) ?? .Null
+            marked = true
+            output = block.get("text") ?? .Null
+        }
+        let line = output.as_str() ?? js_json(output)
+        block = js_spread(block,with_field(.Null,"text",.Str(if lines.is_empty() { line.clone() } else { "\n$line" })))
+        lines.push(line)
+        blocks.push(block)
+    }
+    w.begin_object()
+    w.field_str("type","function_call_output")
+    w.field_str("call_id",id)
+    if marked { w.field("output",blocks) } else { w.field_str("output",std.text.join(lines,"\n")) }
+    w.end_object()
+    for result in results { write_result_tools(mut w,model,result,options,mut state)? }
+}

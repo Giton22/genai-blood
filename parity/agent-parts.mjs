@@ -797,6 +797,25 @@ export async function testResponsesGrace(compare){
   await compare('agent-parts',cases,capture,project);
 }
 
+// After the last replay, a stream continues after its error like one without replays.
+export async function testExhaustedStreams(compare){
+  const cases=[],failures={chat:{error:{message:'failure',type:'fatal',code:400}},compatible:{error:{message:'failure',type:'fatal',code:400}},
+    responses:{type:'error',sequence_number:1,error:{type:'server_error',code:'x',message:'failure',param:null}},anthropic:{type:'error',error:{type:'api_error',message:'failure'}},gemini:{error:{code:400,message:'failure',status:'INVALID_ARGUMENT'}}};
+  for(const [provider,id] of Object.entries(ids)){
+    const a={id:'a',args:['{"city":"Rome"}']},ok=stream(provider,['ok']);
+    for(const blocks of [['ok'],['before',a,'after']]){
+      const events=stream(provider,blocks).body.trim().split('\n\n');
+      const last=['chat','compatible'].includes(provider)?events.length:events.length-1;
+      for(const bad of ['data: {bad',provider==='gemini'?'data: {"candidates":5}':'data: {"type":5}','data: '+JSON.stringify(failures[provider])])for(let i=0;i<=last;i++)for(const twice of [false,true]){
+        const broken=[...events.slice(0,i),bad,...events.slice(i)];
+        if(twice)broken.splice(-1,0,bad);
+        const first={...ok,body:broken.join('\n\n')+'\n\n'};
+        cases.push({provider,id,retry:true,inspectContent:true,first:{attempts:[first,first,ok]},second:{attempts:[ok,ok]}});
+      }
+    }
+  }
+  for(let i=0;i<cases.length;i+=40)await compare('agent-parts',cases.slice(i,i+40),capture,project);
+}
 export async function testMalformedEvents(compare){
   const cases=[];
   for(const [provider,id] of Object.entries(ids)){

@@ -1,0 +1,37 @@
+namespace genai
+
+priv fn wrapped_call(uses: str) -> ToolCall {
+    let origin = with_field(.Null,"openai",with_field(.Null,"itemId",.Str("fc")))
+    ToolCall { id: "p", name: "parallel", arguments: "{\"tool_uses\":[$uses]}", provider_metadata: origin }
+}
+
+test "a wrapper opens only if every call inside is a declared function" {
+    let names = HostedNames { functions: ["lookup"] }
+    let good = r#"{"recipient_name":"functions.lookup","parameters":{"b":1.0,"1":2}}"#
+    let calls = parallel_calls(names,wrapped_call("$good,$good"))
+    assert calls.len() == 2 && calls[1].id == "p_1" && calls[1].name == "lookup" && calls[1].arguments == r#"{"1":2,"b":1}"#
+    assert parallel_calls(names,wrapped_call("$good,{\"recipient_name\":\"functions.other\",\"parameters\":{}}")).is_empty()
+    assert parallel_calls(names,wrapped_call("")).is_empty()
+    assert parallel_calls(HostedNames { functions: ["lookup","parallel"] },wrapped_call(good)).is_empty()
+}
+
+test "a chained request sends one wrapper and one output" {
+    let names = HostedNames { functions: ["lookup"] }
+    let use = r#"{"recipient_name":"functions.lookup","parameters":{}}"#
+    let calls = parallel_calls(names,wrapped_call("$use,$use"))
+    let results: Vec<ToolResult> = []
+    // The results arrive in reverse.
+    for i in [1u64,0] {
+        results.push(ToolResult { id: calls[i].id.clone(), name: "lookup", json: "$i", provider_metadata: calls[i].provider_metadata.clone() })
+    }
+    let messages: Vec<Message> = [Message { role: .Assistant, calls }, Message { role: .User, results }]
+    let model = Model { provider: .Responses, id: "gpt-5", api_key: "test" }
+    let options = Options.sdk()
+    options.provider_settings = std.json.Value.parse(r#"{"openai":{"previousResponseId":"r"}}"#)?
+    let input = std.json.Value.parse(prepare(model,messages,options)?.body)?.get("input") ?? .Null
+    assert input.len() == 2 && json_text(input.at(0) ?? .Null,"name") == "parallel"
+    assert json_text(input.at(1) ?? .Null,"call_id") == "p" && json_text(input.at(1) ?? .Null,"output") == "0\n1"
+    // Without a chain, every call is sent by itself.
+    let plain = std.json.Value.parse(prepare(model,messages,Options.sdk())?.body)?.get("input") ?? .Null
+    assert plain.len() == 4
+}

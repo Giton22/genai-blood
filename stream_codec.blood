@@ -354,6 +354,11 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
             }
             if item_type == "function_call" {
                 let index = root.field("output_index")?.as_u64()?
+                if stream.sdk && hidden_parallel_call(stream.names, item.field("name")?.as_str()?) {
+                    let async_call: Option<bool> = if item.opt_field("async")? is .Some(flag) { .Some(flag.as_bool()?) } else { .None }
+                    stream.parallel.push(ParallelInput { index, id: item.field("call_id")?.as_str()?, async_call })
+                    return ""
+                }
                 fragment(mut stream, index, item.field("call_id")?.as_str()?, item.field("name")?.as_str()?,
                     if stream.sdk { "" } else { item.str_or("arguments", "")? })
                 if stream.sdk && item.opt_field("async")? is .Some(flag) {
@@ -380,8 +385,15 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
                     for entry in stream.pending {
                         if entry.index == index { fallback = entry.async_call }
                     }
-                    stream.result.calls.push(response_function_call(item, fallback)?)
-                    stream.input_closed = true
+                    for entry in stream.parallel { if entry.index == index { fallback = entry.async_call } }
+                    let call = response_function_call(item, fallback)?
+                    let started = false
+                    for entry in stream.pending { if entry.index == index { started = true } }
+                    if !started && hidden_parallel_call(stream.names, call.name) { finish_parallel_input(mut stream, index, call) }
+                    else {
+                        stream.result.calls.push(call)
+                        stream.input_closed = true
+                    }
                 } else {
                     let index = root.opt_u64("output_index")? ?? 0
                     stream.response_provider_done(item, index)?
@@ -390,7 +402,15 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
             ""
         },
         "response.function_call_arguments.delta" => {
-            response_input_delta(mut stream, root.field("output_index")?.as_u64()?, root.field("delta")?.as_str()?)
+            let index = root.field("output_index")?.as_u64()?
+            let delta = root.field("delta")?.as_str()?
+            for entry in mut stream.parallel {
+                if entry.index == index {
+                    entry.deltas.push(delta.clone())
+                    return ""
+                }
+            }
+            response_input_delta(mut stream, index, delta)
             ""
         },
         "response.custom_tool_call_input.delta" => {
@@ -1059,12 +1079,13 @@ priv struct Fragment {
     text: bool = false,
 }
 
-// The SDK also forwards empty deltas.
+// The SDK also forwards empty deltas, and ignores those of an unannounced call.
 priv fn response_input_delta(mut stream: Stream, index: u64, delta: str) {
-    if !stream.sdk || !delta.is_empty() { return fragment(mut stream, index, "", "", delta) }
+    if !stream.sdk { return fragment(mut stream, index, "", "", delta) }
     for entry in stream.pending {
         if entry.resumed || entry.index != index { continue }
-        stream.fragments.push(Fragment { index, delta: "", id: entry.call.id.clone(), explicit_delta: true })
+        if delta.is_empty() { stream.fragments.push(Fragment { index, delta: "", id: entry.call.id.clone(), explicit_delta: true }) }
+        else { fragment(mut stream, index, "", "", delta) }
         return
     }
 }

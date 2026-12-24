@@ -59,6 +59,7 @@ priv fn write_response_input(mut w: std.json.Writer, model: Model, messages: Vec
     let role = if state.openai is .Some(call) { call.system_mode.clone() } else if reasons { "developer" } else { "system" }
     write_instructions(mut w, model, options, role, mut state)?
     let seen: Set<str> = Set.new()
+    if history.conversation || history.chained { state.parallel = parallel_groups(messages) }
     for message in messages {
         if message.system {
             write_system_message(mut w, model, message, options, role, mut state)?
@@ -220,7 +221,12 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool, names: Hoste
                 after_calls: after, approval_id, call_id })
         } else if kind == "function_call" {
             result.finish = .ToolCalls
-            if sdk && item.opt_str("id")?.is_some() { result.calls.push(response_function_call(item, .None)?) }
+            if sdk && item.opt_str("id")?.is_some() {
+                let call = response_function_call(item, .None)?
+                let inner = parallel_calls(names, call)
+                if inner.is_empty() { result.calls.push(call) }
+                for wrapped in move inner { result.calls.push(move wrapped) }
+            }
             else { read_call(mut result, item.field("call_id")?.as_str()?, item.field("name")?.as_str()?, item.field("arguments")?.as_str()?) }
         } else if annotations_enabled {
             let value = responses_cursor_value(item)?
@@ -265,7 +271,7 @@ priv fn write_response_function(mut w: std.json.Writer, call: ToolCall, name: st
     let settings = call.provider_metadata.get("openai") ?? .Null
     if settings.is_object() {
         let input = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidInput("arguments") }
-        w.field_str("arguments", input.encode())
+        w.field_str("arguments", js_json(input))
         if (settings.get("async") ?? .Null).as_bool() is .Some(flag) { w.field_bool("async", flag) }
         if (settings.get("namespace") ?? .Null).as_str() is .Some(group) { w.field_str("namespace", group) }
         write_response_caller(mut w, call.provider_metadata)
@@ -340,6 +346,10 @@ priv fn write_response_stored_result(mut w: std.json.Writer, result: ProviderRes
 
 // Follows the SDK's order of checks for calls in an assistant message.
 priv fn write_response_stored_call(mut w: std.json.Writer, call: ToolCall, message: Message, history: ResponseHistory, mut sent: Set<str>, mut state: ToolEncoding) fails { Error } {
+    if parallel_group(state, call.provider_metadata) is .Some(group) {
+        write_parallel_call(mut w, history.conversation, group, mut state)
+        return
+    }
     let id: Option<str> = ((call.provider_metadata.get("openai") ?? .Null).get("itemId") ?? .Null).as_str()
     if history.conversation && id.is_some() { return }
     let wire = wire_tool_name(state.names, call.name)
