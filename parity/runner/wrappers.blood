@@ -1,0 +1,60 @@
+namespace parity
+
+priv layer EchoBackend: genai.Backend {
+    fn invoke(endpoint: genai.Endpoint, _operation: str, payload: str) -> str {
+        assert endpoint.provider == "raw"
+        assert endpoint.model == "original"
+        payload.clone()
+    }
+}
+
+priv fn transform(ctx: genai.ModelContext, params: std.json.Value) -> Result<std.json.Value,genai.Error> {
+    let before = (params.get("before") ?? .Null).as_str() ?? ""
+    let output = std.json.object()
+    output.push("before", .Str("$before/${ctx.provider}:${ctx.model}"))
+    .Ok(output.finish())
+}
+
+priv fn after_hook(ctx: genai.ModelContext, params: std.json.Value, value: std.json.Value) -> Result<std.json.Value,genai.Error> {
+    let output = std.json.object()
+    output.push("model", .Str(ctx.model.clone()))
+    output.push("params", params)
+    output.push("result", value)
+    .Ok(output.finish())
+}
+
+priv fn cached(_ctx: genai.ModelContext, _params: std.json.Value) -> Result<Option<std.json.Value>,genai.Error> {
+    .Ok(.Some(.Str("hit")))
+}
+
+priv fn test_wrapper(input: std.json.Value) -> str fails { genai.Error } {
+    let operation = (input.at(0) ?? .Null).as_str() ?? "text"
+    let direct = (input.at(1) ?? .Null).as_bool() ?? false
+    let layers: Vec<genai.ModelHook> = []
+    for name in ["outer","inner"] {
+        let hook = genai.ModelHook { model: .Some(name.clone()), provider: .Some("wrapped"),
+            transform: .Some(transform), after: .Some(after_hook) }
+        if name == "inner" && ((input.at(2) ?? .Null).as_bool() ?? false) { hook.intercept = .Some(cached) }
+        layers.push(move hook)
+    }
+    let endpoint = genai.Endpoint { provider: "raw", model: "original" }
+    let family: genai.ModelFamily = match operation { "embed" => .Embedding, "image" => .Image, _ => .Language }
+    let provider = genai.ProviderMiddleware { language: layers.clone(), image: layers.clone() }
+    let model = if direct { genai.WrappedModel { endpoint: endpoint.clone(), middleware: layers.clone() } }
+        else { provider.wrap(endpoint, family) }
+    if (input.at(3) ?? .Null).as_bool() ?? false {
+        model.provider_id = .Some("explicit")
+        model.model_id = .Some("override")
+    }
+    let visible = model.identity(operation)
+    provide { EchoBackend } {
+        let value = model.call(operation, std.json.object().finish())?
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.value(visible.provider)
+        w.value(visible.model)
+        w.value(value)
+        w.end_array()
+        w.finish()
+    }
+}

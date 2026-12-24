@@ -1,0 +1,105 @@
+namespace genai
+
+/// Metadata visible to one middleware layer describes the next model inward.
+/// The underlying endpoint remains fixed even when a display ID is overridden.
+pub struct ModelContext {
+    pub provider: str,
+    pub model: str,
+    pub operation: str,
+}
+
+pub struct ModelHook {
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub defaults: Option<std.json.Value> = .None,
+    pub transform: Option<fn(ModelContext, std.json.Value) -> Result<std.json.Value,Error>> = .None,
+    pub intercept: Option<fn(ModelContext, std.json.Value) -> Result<Option<std.json.Value>,Error>> = .None,
+    pub after: Option<fn(ModelContext, std.json.Value, std.json.Value) -> Result<std.json.Value,Error>> = .None,
+}
+
+pub struct WrappedModel {
+    pub endpoint: Endpoint,
+    pub middleware: Vec<ModelHook> = [],
+    pub provider_id: Option<str> = .None,
+    pub model_id: Option<str> = .None,
+}
+
+pub struct ProviderMiddleware {
+    pub language: Vec<ModelHook> = [],
+    pub image: Vec<ModelHook> = [],
+}
+
+pub fn ProviderMiddleware.wrap(middleware: ProviderMiddleware, endpoint: Endpoint, family: ModelFamily) -> WrappedModel {
+    let model = WrappedModel { endpoint: endpoint.clone() }
+    if family == .Language { model.middleware = middleware.language.clone() }
+    if family == .Image { model.middleware = middleware.image.clone() }
+    model
+}
+
+priv fn model_stack(model: WrappedModel, operation: str) -> Vec<ModelContext> {
+    let stack: Vec<ModelContext> = []
+    let ctx = ModelContext { provider: model.endpoint.provider.clone(), model: model.endpoint.model.clone(), operation: operation.clone() }
+    let i = model.middleware.len()
+    while i > 0 {
+        stack.push(ctx.clone())
+        i -= 1
+        let hook = model.middleware[i]
+        ctx.provider = (model.provider_id ?? hook.provider ?? ctx.provider).clone()
+        ctx.model = (model.model_id ?? hook.model ?? ctx.model).clone()
+    }
+    stack.push(move ctx)
+    stack
+}
+
+pub fn WrappedModel.identity(model: WrappedModel, operation: str) -> ModelContext {
+    model_stack(model, operation)[model.middleware.len()].clone()
+}
+
+priv fn hook_result(move result: Result<std.json.Value,Error>) -> std.json.Value fails { Error } {
+    match move result {
+        .Ok(value) => move value,
+        .Err(err) => fail err,
+    }
+}
+
+/// Each hook sees its own transformed parameters on the return path. A cache
+/// hit bypasses inner hooks and the backend, then unwinds the outer hooks.
+pub fn WrappedModel.call(model: WrappedModel, operation: str, input: std.json.Value) -> std.json.Value
+    needs { Backend } fails { Error }
+{
+    let stack = model_stack(model, operation)
+    let params = input.clone()
+    let snapshots: Vec<std.json.Value> = []
+    let response: Option<std.json.Value> = .None
+    for i in 0..model.middleware.len() {
+        let hook = model.middleware[i]
+        let ctx = stack[model.middleware.len() - 1 - i]
+        if hook.defaults is .Some(settings) { params = default_settings(settings, params) }
+        if hook.transform is .Some(transform) { params = hook_result(transform(ctx, params).clone())? }
+        if hook.intercept is .Some(intercept) {
+            match intercept(ctx, params).clone() {
+                .Err(err) => fail err.clone(),
+                .Ok(.Some(hit)) => {
+                    response = .Some(hit.clone())
+                    break
+                },
+                .Ok(.None) => {},
+            }
+        }
+        snapshots.push(params.clone())
+    }
+    if response.is_none() {
+        let raw = model.endpoint.call(operation, params.encode())?
+        response = .Some(std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail .InvalidResponse })
+    }
+    let value = response ?? .Null
+    let j = snapshots.len()
+    while j > 0 {
+        j -= 1
+        if model.middleware[j].after is .Some(after) {
+            let ctx = stack[model.middleware.len() - 1 - j]
+            value = hook_result(after(ctx, snapshots[j], value).clone())?
+        }
+    }
+    value
+}

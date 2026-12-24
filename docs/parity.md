@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 70 verified, 131 partial, 22 delegated and 36 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 70 verified, 135 partial, 22 delegated and 32 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -87,6 +87,7 @@ The 259 entries currently include 70 verified, 131 partial, 22 delegated and 36 
 - **Native media stream processing** compares visible events, finish data and errors for 25 scripted V4 speech, translation and transcription streams. `MediaStream.new` takes `MediaOperation` and initial response metadata. Transport setup, bidirectional input, concurrent promise ownership and provider cancellation are still host responsibilities.
 - **Native steering** compares 48 `generateText` runs for delivery step numbers, duplicates, new messages during a run, removed prompts, truncation and stop conditions. The agent accepts text with explicit IDs at step boundaries. Mid-request interrupts and multimodal steering remain open.
 - **Native provider registry** compares 396 cases per registry export across all 11 model and resource families with four separators, alias resolution, fallback and error fields. Results are Blood endpoints scoped to configured backends. JavaScript factory objects and registration middleware remain distinct.
+- **Native model wrappers** compare 24 paired hook compositions covering model and provider overrides, request and response order, short circuits, and provider-level passthrough. `WrappedModel` wraps JSON `Backend` operations. It does not expose a JavaScript continuation, override all model capabilities or wrap live streams.
 
 ## Version matrix
 

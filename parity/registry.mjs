@@ -23,3 +23,24 @@ export function testRegistry(compare) {
     });
   }
 }
+
+export async function testWrappers(compareAsync) {
+  const cases=['text','stream','embed','image'].flatMap(op=>[true,false].flatMap(direct=>
+    [true,false].flatMap(cache=>(direct?[true,false]:[false]).map(override=>[op,direct,cache,override]))));
+  await compareAsync('wrap',cases,async ([op,direct,cache,override])=>{
+    const method = op==='stream'?'doStream':op==='embed'?'doEmbed':'doGenerate';
+    const factory = op==='embed'?'embeddingModel':op==='image'?'imageModel':'languageModel';
+    const model = {provider:'raw',modelId:'original',specificationVersion:'v4',[method]:async params=>params};
+    const provider = {specificationVersion:'v4',[factory]:()=>model};
+    const middleware=['outer','inner'].map(name=>({
+      specificationVersion:'v4',overrideModelId:()=>name,overrideProvider:()=>'wrapped',
+      transformParams:({model,params})=>({before:(params.before??'')+'/'+model.provider+':'+model.modelId}),
+      [method.replace('do','wrap')]:async args=>cache && name==='inner'?'hit':
+        {model:args.model.modelId,params:args.params,result:await args[method]()},
+    }));
+    const wrapper = op==='embed'?ai.wrapEmbeddingModel:op==='image'?ai.wrapImageModel:ai.wrapLanguageModel;
+    const wrapped = direct ? wrapper({model,middleware,...(override?{modelId:'override',providerId:'explicit'}:{})})
+      :ai.wrapProvider({provider,languageModelMiddleware:middleware,imageModelMiddleware:middleware})[factory]('original');
+    return [wrapped.provider,wrapped.modelId,await wrapped[method]({})];
+  });
+}
