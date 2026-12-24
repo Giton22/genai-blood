@@ -9,7 +9,21 @@ pub struct ModelContext {
     pub capabilities: std.json.Value = .Null,
 }
 
+/// The first call receives Start. Each requested invocation resumes the
+/// same wrapper with its own state and the next model's result or failure.
+pub enum ModelStep {
+    Start,
+    Resume { state: std.json.Value, outcome: Result<std.json.Value,Error> },
+}
+
+pub enum ModelAction {
+    Invoke { operation: str, state: std.json.Value },
+    Return { value: std.json.Value },
+    Reject { error: Error },
+}
+
 pub struct ModelHook {
+    pub around: Option<fn(ModelContext, std.json.Value, ModelStep) -> ModelAction> = .None,
     pub provider: Option<str> = .None,
     pub model: Option<str> = .None,
     pub capabilities: std.json.Value = .Null,
@@ -97,7 +111,7 @@ priv fn model_stack(model: WrappedModel, operation: str) -> Vec<ModelContext> {
             describe_model(mut ctx, fields, project_fields(hook.capabilities, fields))
         }
         if hook.describe is .Some(describe) {
-            let values = describe(ctx).clone()
+            let values = describe(stack[stack.len() - 1]).clone()
             describe_model(mut ctx, fields, values)
         }
         ctx.provider = (model.provider_id ?? hook.provider ?? ctx.provider).clone()
@@ -124,12 +138,42 @@ pub fn WrappedModel.call(model: WrappedModel, operation: str, input: std.json.Va
     needs { Backend } fails { Error }
 {
     let stack = model_stack(model, operation)
+    invoke_model(model, stack, 0, operation, input)?
+}
+
+priv fn run_wrapper(model: WrappedModel, stack: Vec<ModelContext>, next: u64,
+    ctx: ModelContext, params: std.json.Value) -> std.json.Value
+    needs { Backend } fails { Error }
+{
+    let .Some(around) = model.middleware[next - 1].around else { fail .InvalidInput("middleware") }
+    let step = ModelStep.Start
+    loop {
+        match around(ctx, params, step).clone() {
+            .Return { value } => return value.clone(),
+            .Reject { error } => fail error.clone(),
+            .Invoke { operation, state } => {
+                if operation != ctx.operation {
+                    let language = (model.family ?? ModelFamily.Language) == .Language
+                    if !language || (ctx.operation != "text" && ctx.operation != "stream") ||
+                        (operation != "text" && operation != "stream") { fail .InvalidInput("middleware operation") }
+                }
+                let outcome = try invoke_model(model, stack, next, operation, params)
+                step = .Resume { state: state.clone(), outcome: move outcome }
+            },
+        }
+    }
+}
+
+priv fn invoke_model(model: WrappedModel, stack: Vec<ModelContext>, start: u64,
+    operation: str, input: std.json.Value) -> std.json.Value needs { Backend } fails { Error }
+{
     let params = input.clone()
     let snapshots: Vec<std.json.Value> = []
     let response: Option<std.json.Value> = .None
-    for i in 0..model.middleware.len() {
+    for i in start..model.middleware.len() {
         let hook = model.middleware[i]
-        let ctx = stack[model.middleware.len() - 1 - i]
+        let ctx = stack[model.middleware.len() - 1 - i].clone()
+        ctx.operation = operation.clone()
         if hook.defaults is .Some(settings) { params = default_settings(settings, params) }
         if hook.transform is .Some(transform) { params = hook_result(transform(ctx, params).clone())? }
         if hook.intercept is .Some(intercept) {
@@ -143,6 +187,10 @@ pub fn WrappedModel.call(model: WrappedModel, operation: str, input: std.json.Va
             }
         }
         snapshots.push(params.clone())
+        if !hook.around.is_none() {
+            response = .Some(run_wrapper(model, stack, i + 1, ctx, params)?)
+            break
+        }
     }
     if response.is_none() {
         let raw = model.endpoint.call(operation, params.encode())?
@@ -152,8 +200,9 @@ pub fn WrappedModel.call(model: WrappedModel, operation: str, input: std.json.Va
     let j = snapshots.len()
     while j > 0 {
         j -= 1
-        if model.middleware[j].after is .Some(after) {
-            let ctx = stack[model.middleware.len() - 1 - j]
+        if model.middleware[start + j].after is .Some(after) {
+            let ctx = stack[model.middleware.len() - 1 - start - j].clone()
+            ctx.operation = operation.clone()
             value = hook_result(after(ctx, snapshots[j], value).clone())?
         }
     }

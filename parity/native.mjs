@@ -376,6 +376,7 @@ await (await import('./steering.mjs')).testSteering(compareAsync);
 (await import('./provider-resolve.mjs')).testProviders(compare);
 await (await import('./registry.mjs')).testWrappers(compareAsync);
 await (await import('./registry-middleware.mjs')).testRegistryMiddleware(compareAsync);
+await (await import('./around.mjs')).testAround(compareAsync);
 await (await import('./chat-http.mjs')).testHttp(compareAsync);
 await (await import('./chat-decoder.mjs')).testChatDecoder(compareAsync);
 await (await import('./chat-fetch.mjs')).testChatFetch(compareAsync);

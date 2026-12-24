@@ -96,6 +96,25 @@ assert selected.endpoint.model == "gpt-4.1-mini"
 
 For a single provider, `ProviderMiddleware.select` returns an optional wrapped model for the factories exposed by `wrapProvider`. For direct embedding middleware, use `WrappedModel` with `family: .Some(.Embedding)`. Set `WrappedModel.capabilities` to a JSON object with the underlying model's supported URLs, batch limits or input flags. Each hook can supply `capabilities` or a pure `describe` callback that receives the inner model and returns overrides. An omitted key inherits its value. A null image file or mask flag clears it. Model IDs and provider names affect visible metadata only. The backend receives the original endpoint.
 
+### Calling the next model from a hook
+
+Set `ModelHook.around` to a function that receives the inner model context, transformed parameters and a `ModelStep`. For example, this hook answers a buffered stream request through the text operation and propagates the result or error.
+
+```blood
+priv fn use_text(ctx: genai.ModelContext, _params: std.json.Value, step: genai.ModelStep) -> genai.ModelAction {
+    if step is .Resume { outcome, .. } {
+        return match outcome {
+            .Ok(value) => genai.ModelAction.Return { value: value.clone() },
+            .Err(err) => genai.ModelAction.Reject { error: err.clone() },
+        }
+    }
+    let op = if ctx.operation == "stream" { "text" } else { ctx.operation.clone() }
+    .Invoke { operation: op, state: .Null }
+}
+```
+
+The first step is `.Start`. Each `.Invoke` runs the remaining layers again with the same transformed parameters. The hook receives its own JSON state and the inner result on `.Resume`. Use a counter in that state to bound retries. Only language models can switch operations between `text` and `stream`. A cache hit from `intercept` skips the same layer's `around` and `after`. Otherwise `after` runs once on a successful return. These hooks exchange JSON backend values. Live stream events use `Observer`.
+
 For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. Version checks on aliases concern model selection. Backend calls use the Blood endpoint protocol.
 
 ### File and skill uploads
