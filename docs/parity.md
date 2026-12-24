@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 40 verified, 52 partial, 28 delegated and 139 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 40 verified, 57 partial, 26 delegated and 136 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -54,6 +54,8 @@ The 259 entries currently include 40 verified, 52 partial, 28 delegated and 139 
 - [History operations](../history.blood) accept SDK model messages as `Vec<std.json.Value>` and preserve arbitrary JSON fields. Tests cover summary extraction, custom and system prefixes, deferred results, approvals, orphan tool runs, token counts, current-turn retention, [tool result transforms and pruning](../history_tools.blood). Use nonnegative integer limits and pure callbacks. `PruneRule.keep_last = 0` removes all selected calls.
 
 - [TokenUsage](../usage.blood) supports nonnegative counts, labels, step numbers, SDK snapshots, reset, last and totals. Explicit totals override the sum. The provider fixtures check Anthropic cache accounting and Gemini tool and reasoning token counts.
+
+- [UIReader](../ui_reader.blood) is a native consumer of decoded UI chunks. [EventDecoder](../events.blood) handles split UTF-8 SSE for both provider and UI streams. Tests compare all snapshots for nine sequences with both JS entry points, including approval, denial, errors, preliminary outputs, reset and metadata. The reader assumes valid chunk shapes and stops on errors. [Partial JSON](../partial.blood) supports incremental strings, literals, numbers and nested containers. Invalid prefixes, lone surrogate escapes, callbacks and reconnection state still have gaps.
 
 ## Version matrix
 

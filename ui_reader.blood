@@ -1,0 +1,205 @@
+namespace genai
+
+/// Incremental consumer for decoded UI message chunks. Push returns true when
+/// the SDK would publish a new assistant snapshot.
+pub struct UIReader {
+    priv id: str = "",
+    priv metadata: Option<std.json.Value> = .None,
+    priv parts: Vec<std.json.Value> = [],
+    priv active: Map<str, u64>,
+    priv step: u64 = 0,
+    pub aborted: bool = false,
+    pub finish_reason: Option<str> = .None,
+}
+
+pub fn UIReader.new() -> UIReader { UIReader { active: Map.new() } }
+
+pub fn UIReader.snapshot(reader: UIReader) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("id", .Str(reader.id.clone()))
+    obj.push("role", .Str("assistant"))
+    if reader.metadata is .Some(m) { obj.push("metadata", m) }
+    obj.push("parts", .List(reader.parts.items.clone()))
+    obj.finish()
+}
+
+priv fn merge_properties(before: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    if !before.is_object() || !changes.is_object() { return changes.clone() }
+    let obj = std.json.object()
+    if before is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if changes.get_view(keys.get(i)).is_none() { obj.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if before.get_view(keys.get(i)) is .Some(old) {
+                obj.push(keys.get(i), merge_properties(old, values.get(i)))
+            } else { obj.push(keys.get(i), values.get(i)) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn without_fields(value: std.json.Value, fields: Vec<str>) -> std.json.Value {
+    let obj = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !fields.contains(keys.get(i)) { obj.push(keys.get(i), values.get(i)) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn copy_json_field(mut target: std.json.Value, source: std.json.Value, key: str) {
+    if source.get_view(key) is .Some(v) { target = with_field(target, key, v) }
+}
+
+priv fn UIReader.text_part(mut r: UIReader, chunk: std.json.Value, kind: str) fails { Error } {
+    let id = json_text(chunk, "id")
+    let category = if kind.starts_with("text-") { "text" } else { "reasoning" }
+    let key = "$category:$id"
+    if kind.ends_with("-start") {
+        let obj = std.json.object()
+        obj.push("type", .Str(category.clone()))
+        if category == "reasoning" { obj.push("id", .Str(id.clone())) }
+        obj.push("text", .Str(""))
+        obj.push("state", .Str("streaming"))
+        r.active.insert(key.clone(), r.parts.len())
+        r.parts.push(obj.finish())
+    }
+    let .Some(index) = r.active.lookup(key) else { fail .ProtocolError }
+    let part = r.parts[index].clone()
+    if kind.ends_with("-delta") {
+        let text = json_text(part, "text")
+        text.push(json_text(chunk, "delta"))
+        part = with_field(part, "text", .Str(text))
+    } else if kind.ends_with("-end") {
+        part = with_field(part, "state", .Str("done"))
+        let _ = r.active.remove(key)
+    }
+    copy_json_field(mut part, chunk, "providerMetadata")
+    r.parts[index] = move part
+}
+
+priv fn UIReader.tool_index(r: UIReader, chunk: std.json.Value, response: bool) -> Option<u64> {
+    for i in 0..r.parts.len() {
+        let part = r.parts[i]
+        if !is_tool_ui_part(part) { continue }
+        if response {
+            if part.get_view("approval") is .Some(approval) {
+                if json_text(approval, "id") == json_text(chunk, "approvalId") { return .Some(i) }
+            }
+        } else if json_text(part, "toolCallId") == json_text(chunk, "toolCallId") { return .Some(i) }
+    }
+    .None
+}
+
+priv fn UIReader.tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) fails { Error } {
+    let state = match kind {
+        "tool-input-start" | "tool-input-delta" => "input-streaming",
+        "tool-input-available" => "input-available",
+        "tool-approval-request" => "approval-requested",
+        "tool-approval-response" => "approval-responded",
+        "tool-output-available" => "output-available",
+        "tool-input-error" | "tool-output-error" => "output-error",
+        "tool-output-denied" => "output-denied",
+        _ => fail .ProtocolError,
+    }
+    let index = r.tool_index(chunk, kind == "tool-approval-response") ?? r.parts.len()
+    let fresh = index == r.parts.len()
+    let part = std.json.object().finish()
+    if fresh {
+        if !kind.starts_with("tool-input-") || kind == "tool-input-delta" { fail .ProtocolError }
+        let name = json_text(chunk, "toolName")
+        if json_flag(chunk, "dynamic") {
+            part = with_field(part, "type", .Str("dynamic-tool"))
+            part = with_field(part, "toolName", .Str(name.clone()))
+        } else { part = with_field(part, "type", .Str("tool-$name")) }
+        copy_json_field(mut part, chunk, "toolCallId")
+    } else { part = r.parts[index].clone() }
+    part = with_field(part, "state", .Str(state))
+    if kind == "tool-input-delta" {
+        let raw = json_text(part, "rawInput")
+        raw.push(json_text(chunk, "inputTextDelta"))
+        let parsed = parse_partial_json(.Some(raw.clone()))
+        part = with_field(part, "rawInput", .Str(raw))
+        if parsed.value is .Some(value) { part = with_field(part, "input", value) }
+    } else if kind.starts_with("tool-approval-") {
+        let approval = std.json.object().finish()
+        approval = with_field(approval, "id", .Str(json_text(chunk, "approvalId")))
+        for key in ["approved", "reason", "signature"] { copy_json_field(mut approval, chunk, key) }
+        part = with_field(part, "approval", approval)
+    } else {
+        part = without_fields(part, ["rawInput", "errorText", "preliminary", "output"])
+        for key in ["input", "output", "errorText", "providerExecuted", "title", "toolMetadata", "preliminary"] {
+            copy_json_field(mut part, chunk, key)
+        }
+    }
+    if chunk.get_view("providerMetadata") is .Some(meta) {
+        let key = if kind.starts_with("tool-output-") { "resultProviderMetadata" } else { "callProviderMetadata" }
+        part = with_field(part, key, meta)
+    }
+    if fresh { r.parts.push(move part) } else { r.parts[index] = move part }
+}
+
+pub fn UIReader.push(mut r: UIReader, chunk: std.json.Value) -> bool fails { Error } {
+    let kind = json_text(chunk, "type")
+    match kind {
+        "start" | "finish" | "message-metadata" => {
+            let publish = false
+            if kind == "start" && chunk.get_view("messageId").is_some() {
+                let id = json_text(chunk, "messageId")
+                if !r.id.is_empty() && id != r.id { r = UIReader.new() }
+                r.id = id.clone()
+                publish = true
+            }
+            if kind == "finish" && chunk.get_view("finishReason").is_some() {
+                r.finish_reason = .Some(json_text(chunk, "finishReason"))
+            }
+            if chunk.get_view("messageMetadata") is .Some(meta) {
+                if !meta.is_null() {
+                    r.metadata = .Some(merge_properties(r.metadata ?? .Null, meta))
+                    publish = true
+                }
+            }
+            return publish
+        },
+        "start-step" => {
+            r.parts.push(with_field(.Null, "type", .Str("step-start")))
+            r.step = r.parts.len()
+            return false
+        },
+        "finish-step" => {
+            r.active = Map.new()
+            return false
+        },
+        "reset-step" => {
+            r.active = Map.new()
+            r.parts = r.parts.slice(0, r.step)
+        },
+        "text-start" | "text-delta" | "text-end" | "reasoning-start" | "reasoning-delta" | "reasoning-end" =>
+            r.text_part(chunk, kind)?,
+        "error" => fail .StreamFailed,
+        "abort" => {
+            r.aborted = true
+            return false
+        },
+        "file" | "reasoning-file" | "custom" | "source-url" | "source-document" => r.parts.push(chunk.clone()),
+        _ => {
+            if is_data_ui_part(chunk) {
+                if json_flag(chunk, "transient") { return false }
+                if chunk.get_view("id").is_some() {
+                    for i in 0..r.parts.len() {
+                        if json_text(r.parts[i], "type") == kind && json_text(r.parts[i], "id") == json_text(chunk, "id") {
+                            r.parts[i] = chunk.clone()
+                            return true
+                        }
+                    }
+                }
+                r.parts.push(chunk.clone())
+            } else { r.tool_part(chunk, kind)? }
+        },
+    }
+    true
+}

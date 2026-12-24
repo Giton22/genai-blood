@@ -1,0 +1,70 @@
+namespace genai
+
+/// Incremental SSE framing shared by provider streams and UI clients.
+pub struct EventDecoder {
+    priv line: std.bytes.Bytes,
+    priv data: str = "",
+    priv has_data: bool = false,
+    priv after_cr: bool = false,
+    priv first: bool = true,
+    priv size: u64 = 0,
+    pub done: bool = false,
+}
+
+pub fn EventDecoder.new() -> EventDecoder { EventDecoder { line: std.bytes.Bytes.new() } }
+
+priv fn event_byte(mut d: EventDecoder, b: u8) -> Option<str> fails { Error } {
+    if d.after_cr {
+        d.after_cr = false
+        if b == '\n' { return .None }
+    }
+    if d.size >= 16777216 { fail .InvalidResponse }
+    d.size += 1
+    if b != '\r' && b != '\n' {
+        d.line.push_byte(b)
+        return .None
+    }
+    d.after_cr = b == '\r'
+    let line = d.line.to_str() catch { std.Malformed { .. } => fail .InvalidResponse }
+    d.line.clear()
+    if d.first && line.len() >= 3 && line.byte(0) == 239 && line.byte(1) == 187 && line.byte(2) == 191 { line = line[3..line.len()].clone() }
+    d.first = false
+    if line.is_empty() {
+        d.size = 0
+        if d.has_data {
+            d.has_data = false
+            return .Some(std.mem.take(mut d.data))
+        }
+    } else if line == "data" || line.starts_with("data:") {
+        if d.has_data { d.data.push("\n") }
+        d.has_data = true
+        let start: u64 = if line == "data" { 4 } else if line.starts_with("data: ") { 6 } else { 5 }
+        d.data.push(line[start..line.len()])
+    }
+    .None
+}
+
+pub fn EventDecoder.feed(mut d: EventDecoder, bytes: [u8]) -> Vec<std.json.Value> fails { Error } {
+    let chunks: Vec<std.json.Value> = []
+    for b in bytes {
+        if d.done { break }
+        let .Some(data) = event_byte(mut d, b)? else { continue }
+        if data == "[DONE]" {
+            d.done = true
+            break
+        }
+        chunks.push(std.json.Value.parse(data) catch { std.json.Bad { .. } => fail .InvalidResponse })
+    }
+    chunks
+}
+
+pub fn json_to_sse(value: std.json.Value) -> str { "data: ${value.encode()}\n\n" }
+
+/// Feed a bounded HTTP body chunk and return each newly published snapshot.
+pub fn UIReader.feed(mut reader: UIReader, mut decoder: EventDecoder, bytes: [u8]) -> Vec<std.json.Value> fails { Error } {
+    let messages: Vec<std.json.Value> = []
+    for chunk in decoder.feed(bytes)? {
+        if reader.push(chunk)? { messages.push(reader.snapshot()) }
+    }
+    messages
+}

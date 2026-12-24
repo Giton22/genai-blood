@@ -41,9 +41,7 @@ priv fn wire(provider: Provider) -> Wire fails { Error } {
 pub struct Stream {
     priv format: Wire,
     priv result: Generation = Generation { text: "" },
-    priv line: std.bytes.Bytes,
-    priv data: str = "",
-    priv after_cr: bool = false,
+    priv events: EventDecoder,
     priv done: bool = false,
     priv emitted: bool = false,
     priv structured: bool = false,
@@ -54,7 +52,7 @@ pub struct Stream {
 }
 
 priv fn new_stream(format: Wire) -> Stream {
-    Stream { format, line: std.bytes.Bytes.new() }
+    Stream { format, events: EventDecoder.new() }
 }
 
 pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Generation
@@ -96,54 +94,34 @@ pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { E
     for b in chunk {
         // Stop at the same protocol boundary regardless of network chunk size.
         if stream.done { return }
-        if stream.after_cr {
-            stream.after_cr = false
-            if b == '\n' { continue }
-        }
-        if b == '\r' || b == '\n' {
-            stream.after_cr = b == '\r'
-            let line = stream.line.to_str() catch {
-                std.Malformed { .. } => fail .InvalidResponse,
-            }
-            stream.line.clear()
-            stream.accept_line(line)?
-        } else {
-            stream.line.push_byte(b)
-        }
+        if event_byte(mut stream.events, b)? is .Some(data) { stream.accept_data(data)? }
     }
 }
 
-priv fn Stream.accept_line(mut stream: Stream, line: str) needs { Observer } fails { Error } {
-    if line.starts_with("data:") {
-        if !stream.data.is_empty() { stream.data.push("\n") }
-        let start: u64 = if line.starts_with("data: ") { 6 } else { 5 }
-        stream.data.push(line[start..line.len()])
-    } else if line.is_empty() && !stream.data.is_empty() {
-        let data: str = std.mem.take(mut stream.data)
-        if Observer.cancelled() { fail .Cancelled }
-        if stream.format == .Chat && data == "[DONE]" {
-            stream.done = true
-            return
-        }
-        let delta: str = try { decode_event(mut stream, data)? } catch {
-            std.json.Bad { .. } => fail .InvalidResponse,
-            _ => ?,
-        }
-        for fragment in stream.fragments {
-            stream.emitted = true
-            Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })?
-        }
-        stream.fragments.clear()
-        if !delta.is_empty() {
-            stream.emitted = true
-            stream.result.text.push(delta)
-            Observer.on_event(.Delta(move delta))?
-            if stream.structured {
-                if partial_json(stream.result.text) is .Some(json) {
-                    if json != stream.preview {
-                        stream.preview = json.clone()
-                        Observer.on_event(.Partial(json.clone()))?
-                    }
+priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fails { Error } {
+    if Observer.cancelled() { fail .Cancelled }
+    if stream.format == .Chat && data == "[DONE]" {
+        stream.done = true
+        return
+    }
+    let delta: str = try { decode_event(mut stream, data)? } catch {
+        std.json.Bad { .. } => fail .InvalidResponse,
+        _ => ?,
+    }
+    for fragment in stream.fragments {
+        stream.emitted = true
+        Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })?
+    }
+    stream.fragments.clear()
+    if !delta.is_empty() {
+        stream.emitted = true
+        stream.result.text.push(delta)
+        Observer.on_event(.Delta(move delta))?
+        if stream.structured {
+            if partial_json(stream.result.text) is .Some(json) {
+                if json != stream.preview {
+                    stream.preview = json.clone()
+                    Observer.on_event(.Partial(json.clone()))?
                 }
             }
         }

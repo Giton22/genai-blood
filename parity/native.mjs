@@ -116,3 +116,51 @@ compare('usage',[initial.toJSON(),{records:[]}],snapshot=>{
   ledger.reset();
   return {...result,reset:ledger.totals};
 });
+
+const prefixes = [null,'','invalid','{"a":-','{}extra','[1,2}','[1,2.','{foo'];
+for (const value of [{a:[true,false,null,'hé🌏"\\\n',-3.1],b:{x:1}},'abc',-15.321,[],[1,2],true]) {
+  const text = [...JSON.stringify(value)];
+  for (let n=1;n<=text.length;n++) prefixes.push(text.slice(0,n).join(''));
+}
+for(const sdk of [ai,ui]){
+  const expected = new Map(await Promise.all(prefixes.map(async s=>
+    [s,JSON.parse(JSON.stringify(await sdk.parsePartialJson(s??undefined)))])));
+  compare('partial',prefixes,s=>expected.get(s));
+}
+
+const streamCases = [
+  [{type:'start',messageId:'a',messageMetadata:{model:{name:'demo'}}},{type:'start-step'},
+   {type:'reasoning-start',id:'r'},{type:'text-start',id:'t'},{type:'text-delta',id:'t',delta:'🌎'},
+   {type:'reasoning-delta',id:'r',delta:'hmm'},{type:'reasoning-end',id:'r'},
+   {type:'text-end',id:'t'},{type:'finish-step'},
+   {type:'message-metadata',messageMetadata:{model:{id:42}}},{type:'finish',finishReason:'stop'},
+   {type:'start',messageId:'b'}],
+  [{type:'start-step'},{type:'data-x',id:'key',data:1},{type:'data-x',id:'key',data:2},
+   {type:'data-x',transient:true,data:3},{type:'reset-step'},{type:'abort'}],
+  [{type:'file',mediaType:'image/png',url:'https://example.com/image'},
+   {type:'source-url',sourceId:'src',title:'source',url:'https://example.com'},
+   {type:'source-document',sourceId:'doc',mediaType:'text/plain',title:'Doc'}],
+];
+for (const dynamic of [true,false]) {
+  const toolCallId = 'c', toolName = 'get-data';
+  const base = [{type:'tool-input-start',toolCallId,toolName,dynamic},
+    {type:'tool-input-delta',toolCallId,inputTextDelta:'{"name":'},
+    {type:'tool-input-delta',toolCallId,inputTextDelta:'"abc"}'},
+    {type:'tool-input-available',toolCallId,toolName,dynamic,input:{name:'abc'}}];
+  const request = {type:'tool-approval-request',toolCallId,approvalId:'approval'};
+  streamCases.push([...base,request,{...response,approved:true},
+      {type:'tool-output-available',toolCallId,output:1,preliminary:true},
+      {type:'tool-output-available',toolCallId,output:2}],
+    [...base,request,{type:'tool-output-denied',toolCallId}],
+    [...base,{type:'tool-output-error',toolCallId,errorText:'bad'}]);
+}
+for(const sdk of [ai,ui]){
+  const expected = new Map();
+  for(const chunks of streamCases){
+    const snapshots = [];
+    for await(const message of sdk.readUIMessageStream({stream:ReadableStream.from(structuredClone(chunks)),terminateOnError:true}))
+      snapshots.push(JSON.parse(JSON.stringify(message)));
+    expected.set(chunks,snapshots);
+  }
+  compare('reader',streamCases,c=>expected.get(c));
+}

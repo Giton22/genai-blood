@@ -1,0 +1,103 @@
+namespace genai
+
+pub struct PartialJson {
+    pub state: str,
+    pub value: Option<std.json.Value> = .None,
+}
+
+/// Display-only JSON prefixes. Always validate the original complete input before dispatch.
+pub fn parse_partial_json(input: Option<str>) -> PartialJson {
+    let .Some(s) = input else { return PartialJson { state: "undefined-input" } }
+    if (try std.json.Value.parse(s)) is .Ok(v) {
+        return PartialJson { state: "successful-parse", value: .Some(v.clone()) }
+    }
+    let repaired = repair_prefix(s)
+    if (try std.json.Value.parse(repaired)) is .Ok(v) {
+        return PartialJson { state: "repaired-parse", value: .Some(v.clone()) }
+    }
+    PartialJson { state: "failed-parse" }
+}
+
+@derive(Copy, Eq)
+priv enum PrefixState { Value, Key, Colon, After }
+
+priv fn repair_prefix(s: str) -> str {
+    let closers: Vec<str> = []
+    let end: u64 = 0
+    let i: u64 = 0
+    let state = PrefixState.Value
+    let suffix = ""
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
+        if state == .After && closers.is_empty() { break }
+        if c == '}' || c == ']' {
+            if closers.is_empty() { break }
+            let last = closers[closers.len() - 1]
+            if last.byte(0) != c { break }
+            if state != .After && (end == 0 || (s.byte(end - 1) != '{' && s.byte(end - 1) != '[')) { break }
+            let _ = closers.pop() ?? ""
+            end = i
+            state = .After
+        } else if state == .After && c == ',' {
+            state = if closers[closers.len() - 1] == "}" { .Key } else { .Value }
+        } else if state == .Colon && c == ':' {
+            state = .Value
+        } else if (state == .Key || state == .Value) && c == '"' {
+            let key = state == .Key
+            if !key {
+                end = i
+                suffix = "\""
+            }
+            while i < s.len() {
+                let b = s.byte(i)
+                i += 1
+                if b == '"' {
+                    suffix = ""
+                    state = if key { .Colon } else { .After }
+                    if !key { end = i }
+                    break
+                }
+                if b == '\\' {
+                    if i == s.len() { break }
+                    let size: u64 = if s.byte(i) == 'u' { 5 } else { 1 }
+                    if i + size > s.len() {
+                        i = s.len()
+                        break
+                    }
+                    i += size
+                }
+                if !key { end = i }
+            }
+        } else if state == .Value && (c == '{' || c == '[') {
+            if closers.len() >= 512 { return "" }
+            closers.push(if c == '{' { "}" } else { "]" })
+            state = if c == '{' { .Key } else { .Value }
+            end = i
+        } else if state == .Value && (c == 't' || c == 'f' || c == 'n') {
+            let literal = if c == 't' { "true" } else if c == 'f' { "false" } else { "null" }
+            let start = i - 1
+            while i < s.len() && i - start < literal.len() && s.byte(i) == literal.byte(i - start) { i += 1 }
+            end = i
+            if i - start != literal.len() {
+                if i == s.len() { suffix = literal[i - start..literal.len()].clone() }
+                break
+            }
+            state = .After
+        } else if state == .Value && (c == '-' || (c >= '0' && c <= '9')) {
+            if c != '-' { end = i }
+            while i < s.len() {
+                let b = s.byte(i)
+                if b >= '0' && b <= '9' { end = i + 1 }
+                else if !(b == '.' || b == '-' || b == 'e' || b == 'E') { break }
+                i += 1
+            }
+            state = .After
+        } else { break }
+    }
+    let out = s[0..s.floor_char_boundary(end)].clone()
+    out.push(suffix)
+    while !closers.is_empty() { out.push(closers.pop() ?? "") }
+    out
+}
