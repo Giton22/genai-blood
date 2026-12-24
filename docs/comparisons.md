@@ -85,3 +85,5 @@
 - **Gemini and Claude settings** compare generation config, labels, cache control, safety rules, thinking levels and budgets, service tiers, and combined Anthropic beta headers including task budgets. [The option matrix](native.md#text-generation-settings) covers all eight endpoints. These cases use injected replies and do not establish hosted model support.
 
 - **Multipart prompt history** compares [user and assistant turns](../text_turns.blood) on all eight native text adapters. The 45 comparisons cover adjacent messages, multipart text, assistant prefixes, and inline PNGs as image, data URL and file parts. Native rejects remote URLs and non-image files here.
+
+- **Active tool filtering.** [The SDK 7.1.20 comparison](../parity/active-catalog.mjs) checks both export names in 1,022 cases. [ActiveToolCatalog](../active_catalog.blood) tracks shared declaration identity through retention, replacement, release and removal. Tests cover absent tools, omitted, empty, repeated and unknown active names, local, dynamic and provider tools. Hosts manage pending calls explicitly. Automatic async tool scheduling is a separate agent gap.

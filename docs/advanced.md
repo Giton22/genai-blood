@@ -92,6 +92,8 @@ The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremen
 
 Replace `DefaultMiddleware` to prepare each step, observe usage and finish reasons, request cancellation between operations or stop after a tool batch. The host chooses how to export telemetry. Cancellation cannot undo side effects or interrupt an already running synchronous tool.
 
+For a serialized SDK tool set, use `ActiveToolCatalog.new(catalog)?` and `catalog.active(names)`. Call `retain(name)?` while a provider call is outstanding and `release(name)` when it settles. A nonempty allowlist can keep a retained provider tool available. Replacing or removing the declaration clears its retention, even if a replacement has the same schema. An empty list selects nothing. This filter does not grant permission to execute a local tool.
+
 Use `Options.active_tools` to restrict the current step to an explicit list of names. The SDK-style `AgentOptions.stop_when` accepts a list of conditions such as `[.StepCount(4), .HasToolCall(["lookup", "search"])]`. The first match ends the run after the tool batch. The maximum step count still applies. Read `run.usage.snapshot()` to persist per-step usage and `genai.TokenUsage.restore(snapshot)?` to resume accounting.
 
 ### Stream an agent to a UI client
