@@ -10,7 +10,7 @@ import {completionGate,resumeSettings} from './agent-resume.mjs';
 
 const wallMs=1700000000123;
 
-async function capture(input){
+export async function capture(input){
   const OriginalDate=globalThis.Date;
   const previous=Object.getOwnPropertyDescriptor(performance,'now');
   let sample=0;
@@ -77,6 +77,7 @@ async function run(input,delays,source){
     for(const {request,response:{messages,...response},providerMetadata} of result.steps){
       trace.push(['metadata',{request,response,providerMetadata}]);
     }
+    if(input.inspectSources)for(const step of result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,result.steps);
     for(const step of result.steps)trace.push(['messages',step.response.messages]);
     for(const step of result.steps)trace.push(['timing',step.performance]);
@@ -85,6 +86,7 @@ async function run(input,delays,source){
   const result=await agent.stream({prompt:'Hi'});
   for await(const part of result.fullStream)trace.push(['part',part]);
   if(trace.some(([kind,event])=>kind==='part'&&event.type==='finish-step')){
+    if(input.inspectSources)for(const step of await result.steps)trace.push(['sources',step.sources]);
     if(input.inspectContent)contentSummary(trace,await result.steps);
     for(const step of await result.steps)trace.push(['messages',step.response.messages]);
     if(input.include)for(const step of await result.steps)trace.push(['request',step.request]);
@@ -100,7 +102,7 @@ async function run(input,delays,source){
   return trace;
 }
 
-function project([,...trace]){
+export function project([,...trace]){
   const requests=[],parts=[],approvals=new Map(),textIds=new Map(),responseIds=new Set();
   for(const [kind,event] of trace){
     if(kind==='post'||kind==='wait'){requests.push(event);continue}
@@ -118,7 +120,7 @@ function project([,...trace]){
         }
       }
     }
-    if(kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
+    if(kind==='sources'||kind==='step'||kind==='timing'||kind==='request'||kind==='messages'){parts.push([kind,event]);continue}
     assert.ok(kind==='part'||kind==='metadata');
     if(event.id?.startsWith('aitxt-')&&/^(text|reasoning)-/.test(event.type)){
       assert.match(event.id,/^aitxt-[a-zA-Z0-9]{24}$/);

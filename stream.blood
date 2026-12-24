@@ -34,6 +34,7 @@ pub service Observer {
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
     /// Override with generate_id() for random Chat IDs when wire IDs are missing or reused.
     fn new_tool_call_id(serial: u64) -> str fails { Error } { local_chat_id(serial) }
+    fn new_source_id(_serial: u64) -> Option<str> fails { Error } { .None }
     /// SDK tool-result parts emitted while an agent tool is still running.
     fn on_preliminary_tool_result(_part: std.json.Value) fails { Error } {}
     fn on_model_start() fails { Error } {}
@@ -586,6 +587,12 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         },
         _ => ?,
     }
+    if stream.sdk {
+        for i in first_source..stream.result.sources.len() {
+            let id = Observer.new_source_id(stream.used_ids.len())?
+            identify_source(mut stream.result.sources[i],mut stream.used_ids,id,i)
+        }
+    }
     if stream.response_released && !stream.started_step && stream.result.response_id.is_some() {
         stream.begin_step()?
     }
@@ -626,10 +633,11 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         if defer_parts { stream.deferred.push(.Boundary { boundary: stream.boundary, id: stream.provider_id.clone(), phase: stream.response_phase.clone() }) }
         else { stream.text_boundary(stream.boundary)? }
     }
-    for i in first_source..stream.result.sources.len() {
-        stream.emitted = true
-        if defer_parts { stream.deferred.push(.Source(i)) }
-        else { Observer.on_source(stream.result.sources[i])? }
+    if !stream.sdk {
+        for i in first_source..stream.result.sources.len() {
+            stream.emitted = true
+            Observer.on_source(stream.result.sources[i])?
+        }
     }
     for fragment in stream.fragments {
         stream.emitted = true
@@ -641,6 +649,14 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         }
     }
     stream.fragments.clear()
+    // Chat citations follow any tool inputs from the same frame.
+    if stream.sdk && stream.format != .Gemini {
+        for i in first_source..stream.result.sources.len() {
+            stream.emitted = true
+            if defer_parts { stream.deferred.push(.Source(i)) }
+            else { stream.deliver_source(i)? }
+        }
+    }
     if !delta.is_empty() {
         stream.emitted = true
         if defer_parts { stream.deferred.push(.Text(move delta)) }
@@ -662,6 +678,13 @@ priv enum DeferredPart {
     GoogleText { text: str, signature: Option<str>, thought: bool }, GoogleEnd,
     InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str> }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
+}
+
+priv fn Stream.deliver_source(mut stream: Stream, index: u64) needs { Observer } fails { Error } {
+    if Observer.cancelled() { fail .Cancelled }
+    if stream.agent_start.is_some() || (stream.closed_inputs > 0 && Observer.ordered_inputs()) {
+        stream.emit_part(stream.result.sources[index].clone())?
+    } else { Observer.on_source(stream.result.sources[index])? }
 }
 
 priv fn Stream.flush_deferred(mut stream: Stream) needs { Observer } fails { Error } {
@@ -726,7 +749,7 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                 stream.response_phase = move phase
                 stream.text_boundary(boundary)?
             },
-            .Source(index) => Observer.on_source(stream.result.sources[index])?,
+            .Source(index) => stream.deliver_source(index)?,
             .Arguments(fragment) => stream.output_arguments(fragment)?,
             .Text(delta) => stream.accept_text(move delta)?,
         }

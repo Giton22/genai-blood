@@ -1,0 +1,39 @@
+namespace genai
+
+priv layer SourceIDs(move body: str): Transport {
+    fn new_source_id(_serial: u64) -> Option<str> { .Some("fixed") }
+    fn post(_request: Request) -> Response { Response { status:200, body:body.clone() } }
+}
+
+test "Chat citations are distinct even if a host generates the same ID twice" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    let note = r#"{"type":"url_citation","url_citation":{"url":"https://example.test","title":"Note","start_index":0,"end_index":2}}"#
+    let body = "{\"choices\":[{\"index\":0,\"message\":{\"content\":\"ok\",\"annotations\":[$note,$note]},\"finish_reason\":\"stop\"}]}"
+    provide { SourceIDs(body.clone()) } {
+        let options = Options.sdk()
+        options.include.response_body = true
+        let result = generate_text_checked(model,"hello",options)?
+        assert result.sources.len() == 2 && result.text == "ok"
+        assert json_text(result.sources[0],"id") == "fixed"
+        assert json_text(result.sources[1],"id") == "fixed-1"
+        assert result.response_body == std.json.Value.parse(body)?
+        assert !step_response_messages(result,[],false)?[0].encode().contains("example.test")
+    }
+}
+
+priv layer RejectCitation: Observer {
+    fn on_event(_event: Event) {}
+    fn on_source(source: std.json.Value) fails { Error } {
+        assert json_text(source,"title") == "Note"
+        fail .ConsumerFailed
+    }
+}
+
+test "Chat source sinks can stop a stream at a citation" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    let frame = r#"{"choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"title":"Note","url":"https://example.test","start_index":0,"end_index":2}}]}}]}"#
+    let chunks: Vec<str> = ["data: $frame\n\ndata: [DONE]\n\n"]
+    provide { RejectCitation, MockStream(move chunks) } {
+        assert (try stream_text(model,history(),Options.sdk())).err() == .Some(Error.ConsumerFailed)
+    }
+}

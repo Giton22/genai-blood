@@ -340,3 +340,5 @@
 - **Chat tool streams** — 228 comparisons exercise delayed names, repeated and missing IDs, conflicting labels, indexed and mixed ordering, quoted braces, raw chunks, retry buffering, signatures, reasoning replay and tool errors. Random call IDs are checked for uniqueness and normalized consistently across events, timing keys, messages and subsequent requests. Another 80 comparisons exercise invalid input types, and 16 check compatible reasoning in supplied assistant histories.
 
 - **Buffered Chat tool calls** — 40 comparisons check absent, null and empty tool IDs, multiple calls, compatible reasoning and signatures, and both settings of response body capture. They verify the same generated ID in tool results, assistant history, execution timings and the following request.
+
+- **Chat and Gemini sources** — 312 comparisons check buffered and streamed step sources, full agent events, UI source opt-in, repeated citations, image attribution, document filenames, tool inputs and raw chunks. Source IDs must remain unique and match across the emitted events and the final step records.

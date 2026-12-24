@@ -464,6 +464,7 @@ await (await import('./agent-parts.mjs')).testChatToolDeltas(compareAsync);
 await (await import('./agent-parts.mjs')).testBufferedChatTools(compareAsync);
 await (await import('./agent-parts.mjs')).testChatToolTypes(compareAsync);
 await (await import('./agent-parts.mjs')).testChatUsage(compareAsync);
+await (await import('./source-parts.mjs')).testSources(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testResponsesAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testFinishGuards(compareAsync);

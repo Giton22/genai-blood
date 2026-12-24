@@ -50,7 +50,8 @@ export async function run(input) {
       return trace;
     }
     const result = await agent.stream({prompt:'Hi'});
-    for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r',sendReasoning:input.sendReasoning})) trace.push(['ui',part]);
+    for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r',sendReasoning:input.sendReasoning,
+      sendSources:input.sendSources})) trace.push(['ui',part]);
     trace.push(['done',null]);
     let steps;
     try { steps = await result.steps; }
@@ -66,6 +67,7 @@ export async function run(input) {
 
 function recordStep(trace,step,input) {
   trace.push(['messages',step.response.messages]);
+  if(input.inspectSources)trace.push(['sources',step.sources]);
   trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage]);
   if(input.releaseAfter)for(const part of step.content){
     if(part.type==='tool-result'||part.type==='tool-error')trace.push(['output',part]);
