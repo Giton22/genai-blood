@@ -1,0 +1,44 @@
+namespace genai
+
+priv layer RepeatedChatID: Observer {
+    fn on_event(_event: Event) {}
+    fn new_tool_call_id(_serial: u64) -> str { "same" }
+}
+
+test "Chat deduplicates generated tool IDs and keeps unfinished inputs out of results" {
+    provide { RepeatedChatID } {
+        let stream = new_stream(.Chat)
+        stream.sdk = true
+        stream.event_provider = .Some(.OpenAI)
+        let _ = stream.chat_tools.history.insert("same")
+        let part = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{}"}}]}}]}"#
+        stream.feed("data: $part\n\ndata: $part\n\n")?
+        assert stream.pending.len() == 2 && stream.result.calls.is_empty()
+        assert stream.pending[0].call.id == "same-1"
+        assert stream.pending[1].call.id == "same-2"
+        assert stream.pending[1].call.generated_id
+    }
+}
+
+test "Chat ignores conflicting continuations and preserves the original public ID" {
+    provide { Silent } {
+        let stream = new_stream(.Chat)
+        stream.sdk = true
+        stream.event_provider = .Some(.OpenAI)
+        let first = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"lookup","arguments":"{"}},{"index":1,"id":"b","function":{"name":"lookup","arguments":"{"}}]}}]}"#
+        let next = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"a","function":{"arguments":"bad"}},{"index":0,"id":"alias","function":{"arguments":"}"}},{"index":1,"function":{"arguments":"}"}}]}}]}"#
+        stream.feed("data: $first\n\ndata: $next\n\n")?
+        assert stream.pending.len() == 2
+        assert stream.pending[0].call.id == "a" && stream.pending[0].call.arguments == "{}"
+        assert stream.pending[1].call.id == "b" && stream.pending[1].call.arguments == "{}"
+    }
+}
+
+test "Compatible streams with no eventual function name cannot dispatch any calls" {
+    let model = Model { provider:.Compatible("https://example.test/v1"), id:"demo", api_key:"test" }
+    let data = r#"{"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"{}"}},{"index":1,"id":"b","function":{"name":"lookup","arguments":"{}"}}]}}]}"#
+    let chunks: Vec<str> = ["data: $data\n\ndata: [DONE]\n\n"]
+    provide { Silent, MockStream(move chunks) } {
+        assert (try stream_text(model,history(),Options.sdk())).err() == .Some(Error.InvalidResponse)
+    }
+}

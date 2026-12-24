@@ -2,7 +2,7 @@ namespace genai
 
 /// Extract only incremental visible text. Completion frames may repeat
 /// everything generated so far. They contribute metadata only.
-priv fn decode_event(mut stream: Stream, data: str, error_field: bool) -> str fails { std.json.Bad, Error } {
+priv fn decode_event(mut stream: Stream, data: str, error_field: bool) -> str needs { Observer } fails { std.json.Bad, Error } {
     let source = std.json.Cursor.new(data)
     // Validate the entire event before any provider fields mutate the step.
     let empty = source.next_doc()?.is_none()
@@ -21,7 +21,7 @@ priv fn decode_event(mut stream: Stream, data: str, error_field: bool) -> str fa
     }
 }
 
-priv fn Stream.chat_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad } {
+priv fn Stream.chat_delta(mut stream: Stream, root: std.json.Cursor) -> str needs { Observer } fails { std.json.Bad, Error } {
     chat_metadata(mut stream.result, root, stream.agent_start.is_some(),stream.sdk)?
     let choices = root.field("choices")?
     let first = choices.next_elem()?
@@ -38,9 +38,15 @@ priv fn Stream.chat_delta(mut stream: Stream, root: std.json.Cursor) -> str fail
             }
         }
         if delta.opt_field("tool_calls")? is .Some(calls) {
-            if compatible { queue_part(mut stream,.ReasonEnd(.Null)) }
             let entries = calls
+            let first_call = true
             while entries.next_elem()? is .Some(call) {
+                if stream.event_provider is .Some(.OpenAI) || compatible {
+                    if compatible && first_call { queue_part(mut stream,.ReasonEnd(.Null)) }
+                    first_call = false
+                    chat_tool_delta(mut stream,call,compatible)?
+                    continue
+                }
                 let f = call.field("function")?
                 fragment(mut stream, call.field("index")?.as_u64()?, call.str_or("id", "")?,
                     f.str_or("name", "")?, f.str_or("arguments", "")?)
@@ -359,8 +365,14 @@ priv fn Stream.gemini_delta(mut stream: Stream, root: std.json.Cursor) -> str fa
     chunk.text.clone()
 }
 
-priv struct PendingCall { index: u64, call: ToolCall, resumed: bool = false, async_call: Option<bool> = .None }
-priv struct Fragment { index: u64, delta: str, metadata: std.json.Value = .Null, complete: bool = false, id: str = "", name: str = "" }
+priv struct PendingCall {
+    index: u64, call: ToolCall, resumed: bool = false, async_call: Option<bool> = .None,
+    chat_order: f64 = 0.0, sequence: u64 = 0,
+}
+priv struct Fragment {
+    index: u64, delta: str, metadata: std.json.Value = .Null, complete: bool = false,
+    id: str = "", name: str = "", explicit_delta: bool = false,
+}
 
 priv fn fragment(mut stream: Stream, index: u64, id: str, name: str, args: str) {
     for entry in mut stream.pending {

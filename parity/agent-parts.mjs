@@ -180,6 +180,84 @@ export async function testAgentParts(compare){
   await compare('agent-parts',cases,capture,project);
 }
 
+// Random tool IDs must be unique and consistent through the next request.
+function projectChatTools(trace){
+  const generated=new Map(),seen=new Set();
+  for(const [kind,event] of trace.slice(1)){
+    if(kind!=='part'||event.type!=='tool-input-start')continue;
+    assert.ok(event.id && !seen.has(event.id),'duplicate or empty tool ID');
+    seen.add(event.id);
+    if(!['a','b','c','alias'].includes(event.id)){
+      assert.match(event.id,/^[a-zA-Z0-9]{16}$/);
+      generated.set(event.id,'generated-call-'+generated.size);
+    }
+  }
+  const normalized=JSON.parse(JSON.stringify(trace,(key,v)=>{
+    // The timing map uses the same IDs as keys. Keep every duration and
+    // verify its key matches the ID announced in the input-start event.
+    if(key==='toolExecutionMs' && v!=null){
+      return Object.fromEntries(Object.entries(v).map(([id,ms])=>{
+        assert.ok(seen.has(id),'timing for an unknown tool ID');
+        return [generated.get(id)??id,ms];
+      }));
+    }
+    if(typeof v!=='string')return v;
+    if(generated.has(v))return generated.get(v);
+    for(const [id,token] of generated)if(v===JSON.stringify(id))return JSON.stringify(token);
+    return v;
+  }));
+  return project(normalized);
+}
+
+export async function testChatToolDeltas(compare){
+  const city=name=>JSON.stringify({city:name}),rome=city('Rome'),oslo=city('Oslo');
+  const call=(index,id,args,name='lookup',signature)=>({index,id,type:'function',
+    function:{name,arguments:args},extra_content:signature?{google:{thought_signature:signature}}:undefined});
+  const more=(index,args,id)=>call(index,id,args,null);
+  const a=call(0,'a',rome),b=call(1,'b',oslo);
+  const start=call(0,'a','{"city":'),end=more(0,'"Rome"}');
+  for(const provider of ['chat','compatible']){
+    const cases=[],id=ids[provider];
+    const patterns=[
+      [a,b],[b,a],[[b,a]],[start,end],[start,call(0,'a','"Rome"}')],
+      [start,more(0,''),end],[start,call(0,'alias',''),more(0,'"Rome"}','alias')],
+      [start,more(0,'"Ro','alias'),more(0,'me"}','alias')],
+      [a,call(0,'b',oslo)],[a,call(0,'b',''),more(0,oslo,'b')],
+      [call(0,'a','{"city":"}'),call(0,'a','[town]"}')],
+      [call(0,'a','{"city":"a\\'),call(0,'a','"}'),more(0,'b"}')],
+      [call(0,'a','{"city":"'),call(0,'b','{"city":"'),more(0,'ignored'),
+        more(0,'Rome"}','a'),more(0,'Oslo"}','b')],
+      [call(0,'a','{"city":"'),call(1,'b','{"city":"'),more(0,'ignored','b'),
+        more(0,'Rome"}','a'),more(1,'Oslo"}','b')],
+      [a,call(1,'a',oslo)],[a,call(0,'a',oslo)],[call(0,undefined,rome)],
+      [call(0,'  ',rome)],[call(0,'a',rome,'  '),b],
+      [start,call(0,null,'"Rome"}','  ')],[start,b,end],[start,more(0,'null','alias'),more(0,'}','a')],
+    ];
+    if(provider==='compatible')patterns.push(
+      [call(undefined,'a',rome),call(undefined,'b',oslo)],
+      [call(null,'a','{"city":'),more(undefined,'"Rome"}')],
+      [call(undefined,'a','{"city":'),more(null,'"Rome"}','a')],
+      [b,call(undefined,'c',rome),a],[call(1,'a','{"city":'),more(undefined,'"Rome"}','a')],
+      [more(0,'{"city":','a'),call(0,null,'"Rome"}')],
+      [more(0,'{"city":','a'),b,more(0,'"Ro'),call(0,'alias','me"}')],
+      [more(0,'{"city":'),call(0,'a','"Rome"}')],
+      [call(0,'a',rome,'lookup','sig')],[call(0,'a','{',null,'sig'),call(0,null,'"city":"Rome"}')],
+      [call(null,'a',rome,'lookup','sig')],[more(0,'','a'),{reasoning:'thinking'},a],
+      [call(null,'a','{"city":"'),call(null,'b','{"city":"'),more(null,'ignored'),
+        more(null,'Rome"}','a'),more(null,'Oslo"}','b')]);
+    for(const pattern of patterns){
+      const frames=pattern.map(item=>({choices:[{index:0,delta:item.reasoning?item:
+        {tool_calls:Array.isArray(item)?item:[item]}}]}));
+      frames.push({choices:[{index:0,delta:{},finish_reason:'tool_calls'}]});
+      for(const retry of [false,true])for(const rawChunks of [false,true]){
+        cases.push({provider,id,retry,include:{rawChunks,requestBody:true,requestMessages:true},
+          first:{attempts:[events(frames)]},second:{attempts:[stream(provider,['ok'])]}});
+      }
+    }
+    for(let i=0;i<cases.length;i+=40)await compare('agent-parts',cases.slice(i,i+40),capture,projectChatTools);
+  }
+}
+
 export async function testChatContent(compare){
   const thought={type:'thinking',thinking:[{type:'text',text:'why'},null,{type:'image'},{type:'text',text:'?'}]};
   const a={type:'text',text:'a'},b={type:'text',text:'b'};

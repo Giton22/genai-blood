@@ -32,6 +32,8 @@ pub service Observer {
         _context: Option<std.json.Value>) fails { Error } {}
     fn on_input_preview(_name: str, _id: str, _delta: str, _start: bool, _history: Vec<Message>) fails { Error } {}
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
+    /// Override with generate_id() for random Chat IDs when wire IDs are missing or reused.
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { local_chat_id(serial) }
     /// SDK tool-result parts emitted while an agent tool is still running.
     fn on_preliminary_tool_result(_part: std.json.Value) fails { Error } {}
     fn on_model_start() fails { Error } {}
@@ -78,6 +80,7 @@ priv fn wire(provider: Provider) -> Wire fails { Error } {
 pub struct Stream {
     priv format: Wire,
     priv chat_metadata: ChatMetadata = ChatMetadata {},
+    priv chat_tools: ChatTracker = ChatTracker {},
     priv event_schema: std.json.Value = .Null,
     priv event_provider: Option<Provider> = .None,
     priv invalid_frame: bool = false,
@@ -226,6 +229,12 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             stream.previews.allowed = previews.allowed.clone()
             stream.previews.contexts = previews.contexts.clone()
         }
+        if stream.sdk && format == .Chat {
+            stream.chat_tools.provider = options.compatible_name.clone()
+            for message in messages {
+                for call in message.calls { let _ = stream.chat_tools.history.insert(call.id.clone()) }
+            }
+        }
         if stream.sdk && format == .Gemini {
             for message in messages {
                 for call in message.calls { let _ = stream.google.ids.insert(call.id.clone()) }
@@ -253,6 +262,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if previews.agent_parts { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
         if Observer.cancelled() { fail .Cancelled }
+        if outcome.is_ok() && stream.chat_tools.waiting.len() > 0 { fail .InvalidResponse }
+        if stream.chat_tools.indexed && stream.chat_tools.labels.len() > 1 { stream.pending.sort_by(compare_chat_calls) }
         let missing_finish = outcome.is_ok() && stream.report_errors && stream.result.stream_error.is_none() &&
             format == .Chat && stream.result.finish_reason.is_none() && model.provider is .Compatible { .. }
         let failure: Option<SDKError> = .None
@@ -940,7 +951,7 @@ priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { 
         if stream.agent_start.is_some() { decorate_input_start(mut part,stream.input_tools,fragment.name) }
         stream.emit_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
     }
-    if !fragment.delta.is_empty() {
+    if !fragment.delta.is_empty() || fragment.explicit_delta {
         let part = v4_delta("tool-input-delta", fragment.id, fragment.delta)
         if !fragment.metadata.is_null() { part = with_field(part, "providerMetadata", fragment.metadata) }
         stream.emit_part(move part)?
