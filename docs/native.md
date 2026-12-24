@@ -44,6 +44,12 @@ Set `Options.report_stream_errors` to receive partial results on recoverable str
 
 A `MAX_TOKENS` response stops the call. If `Generation.continuation_token` is present, resume by passing it to `Options.continuation_token` with the original history and a higher cumulative `max_tokens`. `Generation.initial_prompt_tokens` reports the first request's prompt count for an automatically continued answer when available. `input_tokens` includes repeated prompt billing. For typed calls, `Generation.provider_metadata` contains a `google` object with grounding, URL context, safety ratings, prompt feedback, finish message, usage and available service tier. Continued responses include one grounding entry per request. The Native endpoint's short text result exposes the cumulative usage and omits the resume and metadata fields.
 
+### Gemini source citations
+
+Typed results include `Generation.sources` for grounded URLs and documents. The buffered API keeps repeated sources in provider order. Streaming deduplicates URLs, document locations and file search records across requests. The IDs are local to the generation. Store them with your message ID when combining responses.
+
+Implement `Observer.on_source` to receive each streamed citation. For UI streams, return `true` from `UISink.send_sources()` to emit `source-url` and `source-document` frames. Plain text omits them. Image citations point to the attribution page.
+
 ### Model selection
 
 ```blood

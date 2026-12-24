@@ -1,0 +1,52 @@
+namespace genai
+
+priv fn source_media_type(uri: str) -> str {
+    if uri.ends_with(".pdf") { return "application/pdf" }
+    if uri.ends_with(".txt") { return "text/plain" }
+    if uri.ends_with(".doc") { return "application/msword" }
+    if uri.ends_with(".docx") { return "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+    if uri.ends_with(".md") || uri.ends_with(".markdown") { return "text/markdown" }
+    "application/octet-stream"
+}
+
+// IDs are unique within the generation. Identity for deduplication comes
+// from the original location, never the displayed filename.
+priv fn google_sources(mut sources: Vec<std.json.Value>, fields: std.json.Value, mut seen: Set<str>, streaming: bool) {
+    let .Some(grounding) = fields.get_view("groundingMetadata") else { return }
+    let .Some(chunks) = grounding.get_view("groundingChunks") else { return }
+    let .List(items) = chunks else { return }
+    for i in 0..items.len() {
+        let chunk = items.get(i)
+        let kind = ""
+        for key in ["web", "image", "retrievedContext", "maps"] {
+            if (chunk.get(key) ?? .Null).is_object() { kind = key.clone(); break }
+        }
+        let .Some(info) = chunk.get_view(kind) else { continue }
+        let uri = json_text(info, if kind == "image" { "sourceUri" } else { "uri" })
+        let store = json_text(info, "fileSearchStore")
+        let title = (info.get("title") ?? .Null).as_str()
+        let row = std.json.object()
+        row.push("type", .Str("source"))
+        row.push("id", .Str("gemini-source-${sources.len()}"))
+        if kind == "retrievedContext" && !uri.starts_with("https://") && !uri.starts_with("http://") {
+            if uri.is_empty() && store.is_empty() { continue }
+            let label = title ?? "Unknown Document"
+            let path = if uri.is_empty() { store.clone() } else { uri.clone() }
+            let key: Vec<str> = if uri.is_empty() { ["file-search", path.clone(), label.clone()] }
+                                else { ["document", path.clone()] }
+            if streaming && !seen.insert(std.json.encode(key)) { continue }
+            let pieces = path.split("/")
+            row.push("sourceType", .Str("document"))
+            row.push("mediaType", .Str(source_media_type(uri)))
+            row.push("title", .Str(label.clone()))
+            row.push("filename", .Str(pieces[pieces.len() - 1].clone()))
+        } else {
+            if uri.is_empty() && kind == "maps" { continue }
+            if streaming && !seen.insert("url:$uri") { continue }
+            row.push("sourceType", .Str("url"))
+            row.push("url", .Str(uri.clone()))
+            if title is .Some(value) { row.push("title", .Str(value.clone())) }
+        }
+        sources.push(row.finish())
+    }
+}
