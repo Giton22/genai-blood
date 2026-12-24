@@ -34,7 +34,8 @@ export async function request(input){
     }}});
   const config={model,...(input.messages?{messages:input.messages}:{prompt:'Hi'}),allowSystemInMessages:input.trusted,maxRetries:0,...input.settings,instructions:input.instructions,
     providerOptions:input.providerOptions,output:input.output?outputFixture(input.output):undefined,toolChoice:input.toolChoice,
-    tools:input.tools?{lookup:tool({inputSchema:z.object({city:z.string()}),strict:input.strict})}:undefined};
+    tools:input.tools?Object.fromEntries(Object.entries(input.tools===true?{lookup:undefined}:input.tools).map(([name,providerOptions])=>
+      [name,tool({inputSchema:z.object({city:z.string()}),strict:input.strict,providerOptions})])):undefined};
   let failure;
   try {
     if(!input.stream)await generateText(config);

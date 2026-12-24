@@ -1,0 +1,149 @@
+namespace genai
+
+// Options of the SDK prompt message that this message came from.
+priv fn message_level(message: Message) -> std.json.Value {
+    let count = message.turn_options.len()
+    if count == 0 { .Null } else { message.turn_options[count-1].options.clone() }
+}
+
+priv fn breakpoint_option(options: std.json.Value) -> std.json.Value {
+    (options.get("openai") ?? .Null).get("promptCacheBreakpoint") ?? .Null
+}
+
+// Fields that a compatible server receives as they are.
+priv fn compatible_extra(options: std.json.Value) -> std.json.Value {
+    let extra = options.get("openaiCompatible") ?? .Null
+    if extra is .Object { keys, .. } { if keys.len() > 0 { return extra.clone() } }
+    .Null
+}
+
+priv fn sent_breakpoint(options: std.json.Value, state: ToolEncoding) -> std.json.Value {
+    if state.drops_breakpoints { .Null } else { breakpoint_option(options) }
+}
+
+// A tool output part as Chat writes it for a model without breakpoints.
+priv fn without_breakpoint(part: std.json.Value) -> std.json.Value {
+    let options = part.get("providerOptions") ?? .Null
+    if breakpoint_option(options).is_null() { return part.clone() }
+    let own = without_fields(options.get("openai") ?? .Null, ["promptCacheBreakpoint"])
+    replaced_field(part, "providerOptions", replaced_field(options, "openai", own))
+}
+
+// Like with_field, but the field keeps its place.
+priv fn replaced_field(value: std.json.Value, name: str, replacement: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i], if keys[i] == name { replacement } else { values[i] }) }
+    out.finish()
+}
+
+priv fn marked_text(kind: str, text: str, mark: std.json.Value) -> std.json.Value {
+    let block = compatible_block(kind, "text", .Str(text.clone()))
+    if mark.is_null() { block } else { with_field(block, "prompt_cache_breakpoint", mark) }
+}
+
+// Text on its own, or as the only block when it ends a cached prefix.
+priv fn marked_content(kind: str, text: str, mark: std.json.Value) -> std.json.Value {
+    if mark.is_null() { return .Str(text.clone()) }
+    let blocks: Vec<std.json.Value> = [marked_text(kind, text, mark)]
+    .List(blocks.items)
+}
+
+// What the options of a user part add to its block.
+priv fn part_extra(provider: Provider, options: std.json.Value, breakpoints: bool) -> std.json.Value {
+    if provider is .Compatible { .. } { return compatible_extra(options) }
+    if !breakpoints || !(provider is .OpenAI | .Responses) { return .Null }
+    let mark = breakpoint_option(options)
+    if mark.is_null() { .Null } else { with_field(.Null, "prompt_cache_breakpoint", mark) }
+}
+
+// The text parts of a Chat assistant message, if one of them has a breakpoint.
+priv fn marked_answer(message: Message, state: ToolEncoding) -> Option<std.json.Value> {
+    if state.drops_breakpoints || message.role != .Assistant || !current_response_items(message) { return .None }
+    let blocks: Vec<std.json.Value> = []
+    let marked = false
+    for item in message.response_text {
+        if item.reasoning_provider.is_some() || item.custom_kind.is_some() || item.provider_item.is_some() { continue }
+        let mark = breakpoint_option(item.provider_metadata)
+        if !mark.is_null() { marked = true }
+        blocks.push(marked_text("text", item.text, mark))
+    }
+    if marked { .Some(.List(blocks.items)) } else { .None }
+}
+
+// The participant name of a Chat message.
+priv fn chat_name(provider: Provider, message: Message) -> Option<str> fails { Error } {
+    if !(provider is .OpenAI) { return .None }
+    let settings = checked_options(message_level(message), "openai", r#"{"obj":{"name?":"str"}}"#)?
+    (settings.get("name") ?? .Null).as_str()
+}
+
+priv fn result_breakpoint(result: ToolResult, state: ToolEncoding) -> std.json.Value {
+    let mark = sent_breakpoint(result.output_provider_options, state)
+    if mark.is_null() { sent_breakpoint(result.provider_metadata, state) } else { mark }
+}
+
+priv fn marks_output(output: std.json.Value) -> bool {
+    if json_text(output, "type") != "content" { return !breakpoint_option(output.get("providerOptions") ?? .Null).is_null() }
+    let parts = output.get("value") ?? .Null
+    for i in 0..parts.len() {
+        if !breakpoint_option((parts.at(i) ?? .Null).get("providerOptions") ?? .Null).is_null() { return true }
+    }
+    false
+}
+
+priv fn marks_part(part: std.json.Value) -> bool {
+    !breakpoint_option(part.get("providerOptions") ?? .Null).is_null() || marks_output(part.get("output") ?? .Null)
+}
+
+priv fn marks_breakpoint(message: Message) -> bool {
+    for turn in message.turn_options { if !breakpoint_option(turn.options).is_null() { return true } }
+    for options in message.part_options { if !breakpoint_option(options).is_null() { return true } }
+    for item in message.response_text {
+        if !breakpoint_option(item.provider_metadata).is_null() { return true }
+        if item.provider_item is .Some(entry) { if marks_part(entry.source) { return true } }
+    }
+    for call in message.calls { if !breakpoint_option(call.provider_metadata).is_null() { return true } }
+    for result in message.provider_results { if !breakpoint_option(result.provider_metadata).is_null() { return true } }
+    for result in message.results {
+        if !breakpoint_option(result.provider_metadata).is_null() { return true }
+        // An output that cannot be read fails when it is written.
+        if (try result.output()).ok() is .Some(output) { if marks_output(output) { return true } }
+    }
+    false
+}
+
+// Notes breakpoints that this model rejects. The writers then leave them out.
+priv fn note_breakpoints(model: Model, messages: Vec<Message>, options: Options, mut state: ToolEncoding) {
+    if !(model.provider is .OpenAI | .Responses) || !openai_model(model.id).rejects_breakpoints { return }
+    state.drops_breakpoints = true
+    let marked = options.system_options.any({ entry => !breakpoint_option(entry).is_null() }) || messages.any({ message => marks_breakpoint(message) })
+    if marked {
+        state.warnings.push(sdk_warning("unsupported", "promptCacheBreakpoint",
+            "This model does not support prompt cache breakpoints, so they were not sent."))
+    }
+}
+
+priv fn written_value(move w: std.json.Writer) -> std.json.Value { std.json.Value.parse(w.finish()) ?? .Null }
+
+priv fn write_instructions(mut w: std.json.Writer, model: Model, options: Options, role: str, mut state: ToolEncoding) fails { Error } {
+    for message in system_texts(options) { write_system_message(mut w, model, message, options, role, mut state)? }
+}
+
+priv fn write_system_message(mut w: std.json.Writer, model: Model, message: Message, options: Options, role: str, mut state: ToolEncoding) fails { Error } {
+    let given = message_level(message)
+    if model.provider is .Responses { if write_response_update(mut w, model, message, options, mut state)? { return } }
+    let name = chat_name(model.provider, message)?
+    if role == "remove" {
+        state.warnings.push(openai_message_warning("system messages are removed for this model"))
+        return
+    }
+    let turn = with_field(.Null, "role", .Str(role.clone()))
+    if name is .Some(text) { turn = with_field(turn, "name", .Str(text.clone())) }
+    if model.provider is .Compatible { .. } {
+        w.value(overlay(with_field(turn, "content", .Str(message.text.clone())), compatible_extra(given)))
+        return
+    }
+    let kind = if model.provider is .Responses { "input_text" } else { "text" }
+    w.value(with_field(turn, "content", marked_content(kind, message.text, sent_breakpoint(given, state))))
+}

@@ -7,15 +7,6 @@ priv fn write_system_block(mut w: std.json.Writer, text: str, anthropic: bool) {
     w.end_object()
 }
 
-priv fn write_system_messages(mut w: std.json.Writer, options: Options, reasoning: bool) {
-    write_system_turns(mut w, options, if reasoning { "developer" } else { "system" })
-}
-
-priv fn write_system_turns(mut w: std.json.Writer, options: Options, role: str) {
-    if !options.system.is_empty() { write_message(mut w,role,options.system) }
-    for block in options.system_blocks { write_message(mut w,role,block) }
-}
-
 priv fn write_message(mut w: std.json.Writer, role: str, text: str) {
     w.begin_object()
     w.field_str("role", role)
@@ -37,7 +28,7 @@ priv fn write_turn(mut w: std.json.Writer, model: Model, message: Message, optio
     }
     if message.system {
         let role = if state.openai is .Some(call) { call.system_mode.clone() } else if openai_reasoning(model) { "developer" } else { "system" }
-        return write_system_message(mut w, message, role, mut state)
+        return write_system_message(mut w, model, message, options, role, mut state)?
     }
     // An unsupported server block still separated adjacent user turns
     // before Anthropic removed the empty assistant message.
@@ -54,16 +45,37 @@ priv fn write_turn(mut w: std.json.Writer, model: Model, message: Message, optio
         else { for result in message.results { write_tool_result(mut w, model.provider, result, mut state)? } }
         return
     }
+    let name = chat_name(model.provider, message)?
+    if name.is_some() && message.role == .User && (!message.results.is_empty() || !message.provider_approvals.is_empty()) {
+        state.warnings.push(sdk_warning("unsupported", "message name on tool messages", ""))
+    }
     if !message.provider_approvals.is_empty() && message.results.is_empty() { return }
+    if model.provider is .Compatible { .. } && message.results.is_empty() {
+        let single = message.role == .User && message.parts.is_empty() && message.attachments.is_empty() && !message.no_content
+        let given: std.json.Value = if !single { message_level(message) } else if message.part_options.is_empty() { .Null } else { message.part_options[0].clone() }
+        let extra = compatible_extra(given)
+        if !extra.is_null() {
+            let turn = std.json.Writer.new()
+            write_chat_turn(mut turn, model.provider, message, name, mut state)?
+            w.value(overlay(written_value(move turn), extra))
+            return
+        }
+    }
+    write_chat_turn(mut w, model.provider, message, name, mut state)?
+}
+
+priv fn write_chat_turn(mut w: std.json.Writer, provider: Provider, message: Message, name: Option<str>, mut state: ToolEncoding) fails { Error } {
     if !message.calls.is_empty() || !message.results.is_empty() {
-        write_exchange(mut w, model.provider, message, mut state)?
+        write_exchange(mut w, provider, message, mut state, name)?
         return
     }
     let role = if message.role == .User { "user" } else { "assistant" }
     w.begin_object()
     w.field_str("role", role)
-    write_content(mut w, model.provider, message)
-    if model.provider is .Compatible { .. } { write_compatible_reasoning(mut w,message) }
+    w.field_opt("name", name)
+    if provider is .OpenAI && marked_answer(message, state) is .Some(blocks) { w.field("content", blocks) }
+    else { write_content(mut w, provider, message, .None, !state.drops_breakpoints) }
+    if provider is .Compatible { .. } { write_compatible_reasoning(mut w,message) }
     w.end_object()
 }
 
@@ -98,8 +110,8 @@ priv fn write_chat(mut w: std.json.Writer, model: Model, messages: Vec<Message>,
     if model.provider is .Anthropic { return write_claude_messages(mut w, model, messages, options, mut state)? }
     w.key("messages")
     w.begin_array()
-    if state.openai is .Some(call) { write_system_mode(mut w, options, call.system_mode, mut state) }
-    else { write_system_messages(mut w,options,reasoning) }
+    let role = if state.openai is .Some(call) { call.system_mode.clone() } else if reasoning { "developer" } else { "system" }
+    write_instructions(mut w, model, options, role, mut state)?
     let user_block = false
     for message in messages {
         for file in message.attachments {

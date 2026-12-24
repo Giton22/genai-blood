@@ -10,13 +10,9 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
         history = call.history
         compacts = call.compacts
         write_fields(mut w, call.body)
-        w.key("input")
-        w.begin_array()
-        if call.effort_update is .Some(effort) {
-            let update = with_field(.Null, "type", .Str("configuration_update"))
-            w.value(with_field(update, "reasoning", with_field(.Null, "effort", .Str(effort.clone()))))
-        }
-        write_system_mode(mut w, options, call.system_mode, mut state)
+        let allowed = call.settings.get("allowedTools") ?? .Null
+        // A choice that leaves no tool fails before anything in the history does.
+        if !allowed.is_null() && !options.tools.is_empty() { let _ = response_allowed_tools(options, allowed, mut (ToolEncoding {}))? }
     } else {
         if options.max_tokens > 0 { w.field_u64("max_output_tokens", options.max_tokens) }
         write_sampling(mut w, model, options)
@@ -27,24 +23,47 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
                 w.field("include", include)
             }
         }
-        w.key("input")
-        w.begin_array()
-        write_system_messages(mut w,options,reasons)
     }
     for tool in options.tools {
         let settings = tool.provider_options.get("openai") ?? .Null
         if (settings.get("outputSchema") ?? .Null).is_object() { state.output_schemas.push(tool.name.clone()) }
     }
+    let first: Option<str> = .None
+    if state.openai is .Some(call) { first = call.effort_update.clone() }
+    w.key("input")
+    if first.is_none() && !sends_updates(messages, options) {
+        w.begin_array()
+        write_response_input(mut w, model, messages, options, history, reasons, mut state)?
+        if compacts { w.value(with_field(.Null, "type", .Str("compaction_trigger"))) }
+        w.end_array()
+        return
+    }
+    // Updates depend on the items around them, so they are settled at the end.
+    let input = std.json.Writer.new()
+    input.begin_array()
+    write_response_input(mut input, model, messages, options, history, reasons, mut state)?
+    input.end_array()
+    let items = settled_updates(model, written_value(move input), first)?
+    w.begin_array()
+    for i in 0..items.len() { w.value(items.at(i) ?? .Null) }
+    if compacts { w.value(with_field(.Null, "type", .Str("compaction_trigger"))) }
+    w.end_array()
+}
+
+priv fn write_response_input(mut w: std.json.Writer, model: Model, messages: Vec<Message>, options: Options, history: ResponseHistory,
+    reasons: bool, mut state: ToolEncoding) fails { Error }
+{
+    let role = if state.openai is .Some(call) { call.system_mode.clone() } else if reasons { "developer" } else { "system" }
+    write_instructions(mut w, model, options, role, mut state)?
     let seen: Set<str> = Set.new()
     for message in messages {
         if message.system {
-            let role = if state.openai is .Some(call) { call.system_mode.clone() } else if reasons { "developer" } else { "system" }
-            write_system_message(mut w, message, role, mut state)
+            write_system_message(mut w, model, message, options, role, mut state)?
             continue
         }
         if message.no_content && message.role == .Assistant { continue }
         if !message.provider_approvals.is_empty() || !message.results.is_empty() {
-            write_response_decisions(mut w,message,history,mut seen,mut state)?
+            write_response_decisions(mut w,model,message,options,history,mut seen,mut state)?
             continue
         }
         if !message.response_text.is_empty() || !message.provider_results.is_empty() ||
@@ -58,11 +77,20 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
         }
         w.begin_object()
         w.field_str("role", if message.role == .User { "user" } else { "assistant" })
-        write_content(mut w, .Responses, message)
+        note_video_breakpoints(message, mut state)
+        write_content(mut w, .Responses, message, .None, !state.drops_breakpoints)
         w.end_object()
     }
-    if compacts { w.value(with_field(.Null, "type", .Str("compaction_trigger"))) }
-    w.end_array()
+    finish_response_history(mut state)
+}
+
+priv fn note_video_breakpoints(message: Message, mut state: ToolEncoding) {
+    for file in message.attachments {
+        if json_text(file.block, "type") != "input_video_reference" || file.position >= message.part_options.len() { continue }
+        if sent_breakpoint(message.part_options[file.position], state).is_null() { continue }
+        state.warnings.push(sdk_warning("unsupported", "promptCacheBreakpoint on video inputs",
+            "OpenAI input_video_reference items do not support prompt_cache_breakpoint."))
+    }
 }
 
 priv fn responses_metadata(mut result: Generation, root: std.json.Cursor, read_identity: bool = true) fails { std.json.Bad } {
@@ -346,7 +374,7 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, history: 
             if item.reasoning_provider.is_some() {
                 can_reference = true
                 if (history.conversation || history.chained) && !response_item_id(item).is_empty() { continue }
-                write_response_summary(mut w, item, stored, mut groups)
+                write_response_summary(mut w, item, stored, mut groups, mut state)
                 continue
             }
             if history.conversation && !item.item_id.is_empty() { continue }

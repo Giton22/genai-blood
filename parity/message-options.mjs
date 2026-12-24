@@ -118,3 +118,105 @@ export async function testClaudeHistory(compare){
   }
   await compareRequests(compare,rows);
 }
+
+const openai=options=>({providerOptions:{openai:options}}),mark=(value={mode:'explicit'})=>openai({promptCacheBreakpoint:value});
+const audio=options=>({type:'file',mediaType:'audio/wav',data:'UklGRg==',...options}),clip=options=>({type:'file',mediaType:'video/mp4',data:{type:'reference',reference:{openai:'file-1'}},...options});
+const outputs=(options,link)=>[{type:'text',value:'ok',...options},{type:'json',value:{a:1},...options},{type:'error-text',value:'no',...options},{type:'error-json',value:{b:2},...options},{type:'execution-denied',reason:'no',...options},
+  {type:'content',value:[{type:'text',text:'a'},{type:'text',text:'b',...options},{type:'file',mediaType:'image/png',data:{type:'data',data:'aGk='},...options}]},
+  {type:'content',value:[{type:'file',mediaType:'application/pdf',data:link?{type:'url',url:'https://example.com/a.pdf'}:{type:'data',data:'JVBERi0='},...options},{type:'file',mediaType:'image/png',data:{type:'reference',reference:{openai:'file-1'}},...options}]}];
+
+/** OpenAI breakpoints and names on instructions, messages, parts and tool results. */
+export async function testOpenAIMessageOptions(compare){
+  const rows=[];
+  for(const provider of ['chat','responses'])for(const id of ['gpt-6-astra','gpt-5.5','house-model']){
+    const add=(messages,extra={})=>rows.push({provider,id,messages,...extra});
+    for(const options of [mark(),mark({mode:'explicit',ttl:'30m'}),mark(null),mark('x'),mark(false),openai({}),openai({name:'Ann'}),openai({name:''}),openai({name:1}),openai({name:null}),
+      openai({name:'Ann',promptCacheBreakpoint:{mode:'explicit'},imageDetail:'low'}),{providerOptions:{anthropic:{promptCacheBreakpoint:{},name:'Ann'}}}]){
+      for(const content of ['Hi',[text('a',options)],[text('a'),text('b',options)],[],[pdf(options)],[image(options),text('a')],[pdf({data:'file-1',...options})]]){
+        add([user(content)]);add([user(content,options)]);
+      }
+      add([user([audio(options),clip(options)])],{id:'gpt-6.3-astra'});
+      for(const content of ['Hello',[text('a',options),text('b')],[text('',options)],[text('a'),call('a',options)],[text('x',options),call('a'),text('y')],[call('a')],[think({}),text('x',options)],[{...think({}),...options},text('x')],
+        search(options,{}),search({},options),[text('x',openai({itemId:'m',...options.providerOptions.openai}))]]){
+        const ids=(Array.isArray(content)?content:[]).filter(part=>part.type==='tool-call'&&!part.providerExecuted).map(part=>part.toolCallId);
+        for(const level of [undefined,options])add([user('Hi'),say(content,level),...(ids.length?[tool(ids.map(id=>result(id)))]:[]),user('Again')],{tools:true});
+      }
+      for(const output of outputs(options,provider==='responses'))for(const part of [{},options])for(const last of [undefined,options])add([user('Hi'),say([call('a'),call('b')]),tool([result('a',part,output),result('b')],last)],{tools:true});
+      add([user('Hi',options),user('Again',options),say('One',options),say('Two',options),system('Be kind'),{role:'system',content:'Late',...options},user('More')],{trusted:true});
+      for(const systemMessageMode of [undefined,'remove'])
+        for(const instructions of [{role:'system',content:'Be brief',...options},[{role:'system',content:'One',...options},{role:'system',content:'Two'}],{role:'system',content:'',...options}])rows.push({provider,id,instructions,providerOptions:{openai:{systemMessageMode}}});
+    }
+    for(const odd of [{type:'custom'},{type:'file',mediaType:'text/plain',data:{type:'text',text:'x'}}])add([user('Hi'),say([call('a')]),tool([result('a',{},{type:'content',value:[odd,{type:'text',text:'b'}]})])],{tools:true});
+  }
+  await compareRequests(compare,rows);
+}
+
+/** Responses system messages that change the effort, the answer format or the loaded tools. */
+export async function testOpenAIUpdates(compare){
+  const rows=[],control=(options,content='')=>({role:'system',content,...openai(options)});
+  const format={type:'json_schema',name:'answer',schema:{type:'object',properties:{a:{type:'string'}}}};
+  for(const id of ['gpt-6-astra','gpt-6-sol','gpt-5.5','house-model']){
+    const add=(messages,extra={})=>rows.push({provider:'responses',id,trusted:true,messages,...extra});
+    for(const options of [{reasoningEffortUpdate:'low'},{reasoningEffortUpdate:'none'},{reasoningEffortUpdate:'x'},{reasoningEffortUpdate:null},{textFormatUpdate:{type:'text'}},{textFormatUpdate:format},{textFormatUpdate:{...format,strict:false,description:'d'}},
+      {textFormatUpdate:{type:'json_schema',name:'bad name',schema:{}}},{reasoningEffortUpdate:'high',textFormatUpdate:{type:'text'}},{reasoningEffortUpdate:'low',promptCacheBreakpoint:{mode:'explicit'}}]){
+      for(const content of ['','Be kind'])for(const at of [0,1,3]){
+        const messages=[user('Hi'),say('Hello'),user('Again')];messages.splice(at,0,control(options,content));
+        add(messages);add(messages,{instructions:'Be brief'});add(messages,{settings:{temperature:0.5,topP:0.5}});
+        for(const request of [{reasoningEffortUpdate:'low'},{reasoningEffortUpdate:'high'},{reasoningEffort:'none'},{truncation:'auto'},{reasoningMode:'pro'},{compactionTrigger:true},{systemMessageMode:'remove'}])add(messages,{providerOptions:{openai:request},instructions:request.systemMessageMode&&'Be brief'});
+      }
+    }
+    add([user('Hi'),control({reasoningEffortUpdate:'low'}),control({textFormatUpdate:{type:'text'}}),user('Again')]);
+    add([user('Hi'),control({reasoningEffortUpdate:'low'}),say([]),control({reasoningEffortUpdate:'none'}),user('Again')],{settings:{temperature:0.5}});
+    add([user('Hi')],{instructions:control({reasoningEffortUpdate:'low'})});
+    add([user('Hi')],{instructions:[control({reasoningEffortUpdate:'low'}),{role:'system',content:'Be brief'}],providerOptions:{openai:{reasoningEffortUpdate:'low'}}});
+  }
+  await compareRequests(compare,rows);
+}
+
+/** Tool definitions that Responses history loads from the registered tools. */
+export async function testOpenAILoadedTools(compare){
+  const rows=[],entry=(name,extra)=>({type:'function',name,parameters:{},...extra}),space=(name,...tools)=>({type:'namespace',name,description:'d',tools:tools.map(tool=>entry(tool))});
+  const group={namespace:{name:'maps',description:'Maps'}},other={namespace:{name:'maps',description:'Other'}};
+  const sets=[{lookup:{}},{lookup:openai({omitFromRequestTools:true}).providerOptions,extra:openai({deferLoading:true}).providerOptions},{lookup:openai({allowedCallers:['direct']}).providerOptions,extra:openai({async:true,outputSchema:{type:'object',properties:{a:{type:'string'}}}}).providerOptions},
+    {lookup:openai(group).providerOptions,extra:openai({...group,deferLoading:false}).providerOptions},{lookup:openai({...group,omitFromRequestTools:true}).providerOptions,extra:openai({...other,omitFromRequestTools:true}).providerOptions},
+    {lookup:openai({...group,allowedCallers:['direct'],omitFromRequestTools:true}).providerOptions,extra:openai({...group,allowedCallers:['programmatic']}).providerOptions},
+    {lookup:openai({omitFromRequestTools:true,outputSchema:{type:'object',properties:{a:{type:'string',format:'uri-template'}}}}).providerOptions}];
+  const lists=[[],[entry('lookup')],[entry('extra'),entry('lookup'),entry('lookup')],[entry('gone')],[entry('lookup',{strict:true,defer_loading:true}),entry('lookup',{strict:true,defer_loading:true})],[entry('extra',{defer_loading:false,strict:false})],
+    [space('maps','lookup')],[space('maps','lookup','extra','gone')],[space('maps','gone')],[space('void','lookup')],[{type:'custom',name:'lookup'}],[{type:'custom',name:'lookup',format:{type:'grammar',syntax:'lark',definition:'x'}}],
+    ['a','b','c','d','e','f','n'.repeat(90)].map(name=>entry(name)),[entry('x'.repeat(79)+'\u{1f600}y'),entry('q"\n')],[entry('')],[{type:'function',name:'lookup'}],[entry('lookup',{extra:1})],[{type:'x',name:'lookup'}],[{...space('maps','lookup'),tools:[]}],[{type:'custom',name:'lookup',format:{type:'text',extra:1}}],null,'x'];
+  for(const tools of sets)for(const additionalTools of lists)for(const request of [undefined,{allowedTools:{toolNames:['lookup']}}])for(const strict of [undefined,true]){
+    const extra={provider:'responses',id:'gpt-6-astra',tools,strict,trusted:true,providerOptions:{openai:request}},options=openai({additionalTools});
+    rows.push({...extra,messages:[user('Hi'),{role:'system',content:'',...options},user('Again')]});
+    rows.push({...extra,messages:[user('Hi'),say([call('a'),call('b')]),tool([result('a',options),result('b',options)]),{role:'system',content:'',...options}]});
+    if(strict)rows.push({...extra,messages:[user('Hi'),{role:'system',content:'x',...options}]},{...extra,messages:[user('Hi'),{role:'system',content:'',...openai({additionalTools,reasoningEffortUpdate:'low'})},user('Again')]},
+      {...extra,id:'gpt-5.5',messages:[user('Hi'),say([call('a')]),tool([result('a',options,{type:'execution-denied',reason:'no'})])]});
+  }
+  await compareRequests(compare,rows);
+}
+
+/** Fields that the compatible adapter copies from message and part options. */
+export async function testCompatibleMessageOptions(compare){
+  const rows=[],own=options=>({providerOptions:{openaiCompatible:options}});
+  for(const options of [own({cache_control:{type:'ephemeral'}}),own({name:'Ann',extra:null}),own({}),own({role:'x',content:'y',type:'z'}),own({reasoning_content:'r',tool_calls:1,tool_call_id:'t',text:'u'}),own({thoughtSignature:'s'}),
+    {providerOptions:{google:{thoughtSignature:'s'},openaiCompatible:{extra_content:1}}},{providerOptions:{test:{a:1}}},{providerOptions:{openai:{name:'Ann'}}}])for(const name of ['test','openaiCompatible']){
+    const add=(messages,extra={})=>rows.push({provider:'compatible',compatible:{name},messages,tools:true,...extra});
+    for(const content of ['Hi',[text('a',options)],[text('a'),text('b',options)],[],[pdf(options)],[image(options),text('a')],[image()]]){add([user(content)]);add([user(content,options)]);}
+    for(const content of ['Hello',[text('a',options),text('b')],[],[text('a'),call('a',options)],[call('a'),call('b',options)],[think({}),text('x',options)],[{...think({}),...options},call('a')],search(options,options)]){
+      const ids=(Array.isArray(content)?content:[]).filter(part=>part.type==='tool-call'&&!part.providerExecuted).map(part=>part.toolCallId);
+      for(const level of [undefined,options])add([user('Hi'),say(content,level),...(ids.length?[tool(ids.map(id=>result(id,options)),level)]:[]),user('Again',options)]);
+    }
+    for(const output of outputs(options))add([user('Hi'),say([call('a')]),tool([result('a',options,output)])]);
+    for(const instructions of [{role:'system',content:'Be brief',...options},[{role:'system',content:'One',...options},{role:'system',content:'Two'}],{role:'system',content:'',...options}])add([user('Hi'),{role:'system',content:'Late',...options}],{instructions,trusted:true});
+  }
+  await compareRequests(compare,rows);
+}
+
+/** Reasoning in Responses history: what is sent, and what is reported when it cannot be. */
+export async function testReasoningHistory(compare){
+  const rows=[],plan=(text,options)=>({type:'reasoning',text,...(options&&openai(options))});
+  const parts=[plan('a'),plan('a',{itemId:'r'}),plan('b',{itemId:'r'}),plan('',{itemId:'r'}),plan('',{itemId:'r',reasoningEncryptedContent:'e'}),plan('a',{reasoningEncryptedContent:'e'}),plan('c',{itemId:'s',reasoningEncryptedContent:'e'}),
+    {type:'reasoning',text:'other',providerOptions:{anthropic:{signature:'s'}}}];
+  for(const first of parts)for(const second of [undefined,...parts])for(const request of [{},{store:false},{store:false,previousResponseId:'p'},{store:true,conversation:'c'}])
+    rows.push({provider:'responses',id:'gpt-5.5',providerOptions:{openai:request},messages:[user('Hi'),say([first,...(second?[second]:[]),text('x')]),user('Again')]});
+  await compareRequests(compare,rows);
+}

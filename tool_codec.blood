@@ -27,6 +27,13 @@ priv struct ToolEncoding {
     priv inline_strict: bool = false,
     priv sends_system: bool = false,
     priv output_schemas: Vec<str> = [],
+    // Set when the model rejects prompt cache breakpoints.
+    priv drops_breakpoints: bool = false,
+    // Tools that a Responses history loads: reported warnings and unknown names.
+    priv loaded_notes: Vec<str> = [],
+    priv dropped_tools: Vec<str> = [],
+    // Set when stored history has reasoning that cannot be sent.
+    priv skips_reasoning: bool = false,
 }
 
 priv fn verify_generation(mut result: Generation, options: Options) fails { Error } {
@@ -206,7 +213,7 @@ priv fn openai_tool_arguments(arguments: str) -> str {
     if input.is_object() { arguments.clone() } else { "{}" }
 }
 
-priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message, mut state: ToolEncoding) fails { Error } {
+priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message, mut state: ToolEncoding, name: Option<str> = .None) fails { Error } {
     let chat_api = provider is .OpenAI | .Compatible { .. }
     let responses = provider is .Responses
     let gemini = provider is .Gemini
@@ -221,7 +228,9 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message,
     if chat_api && calling {
         w.begin_object()
         w.field_str("role", "assistant")
-        if !msg.text.is_empty() { w.field_str("content", msg.text) }
+        w.field_opt("name", name)
+        if provider is .OpenAI && marked_answer(msg, state) is .Some(blocks) { w.field("content", blocks) }
+        else if !msg.text.is_empty() { w.field_str("content", msg.text) }
         else { w.field("content", std.json.Value.Null) }
         if provider is .Compatible { .. } { write_compatible_reasoning(mut w,msg) }
         w.key("tool_calls")
@@ -246,6 +255,7 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message,
     for i in 0..msg.calls.len() {
         if interleaved { write_google_items(mut w, msg.response_text, i, mut cursor); note_unsigned_items(mut state, msg.response_text, i) }
         let call = msg.calls[i]
+        if provider is .Compatible { .. } { w.value(compatible_tool_call(call, state)); continue }
         if responses {
             let known = false
             if state.openai is .Some(settings) {
@@ -272,17 +282,8 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message,
         }
         w.field_str("name", call.name)
         if provider is .OpenAI { w.field_str("arguments", openai_tool_arguments(call.arguments)) }
-        else if chat_api { w.field_str("arguments", call.arguments) }
         else { ui_json(mut w, if gemini { "args" } else { "input" }, call.arguments)? }
         if chat_api || gemini { w.end_object() }
-        if provider is .Compatible { .. } {
-            let metadata = call.provider_metadata.get(state.metadata_name) ?? .Null
-            let signature = (metadata.get("thoughtSignature") ?? .Null).as_str() ?? call.thought_signature.clone() ?? ""
-            if !signature.is_empty() {
-                let google = with_field(.Null,"thought_signature",.Str(signature))
-                w.field("extra_content",with_field(.Null,"google",google))
-            }
-        }
         if gemini {
             if call.thought_signature is .Some(signature) {
                 w.field_str("thoughtSignature", signature)
@@ -307,4 +308,15 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message,
 
 priv fn read_call(mut result: Generation, id: str, name: str, arguments: str) {
     result.calls.push(ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })
+}
+
+priv fn compatible_tool_call(call: ToolCall, state: ToolEncoding) -> std.json.Value {
+    let function = with_field(with_field(.Null, "name", .Str(call.name.clone())), "arguments", .Str(call.arguments.clone()))
+    let entry = with_field(.Null, "id", .Str(call.id.clone()))
+    entry = with_field(with_field(entry, "type", .Str("function")), "function", function)
+    entry = overlay(entry, compatible_extra(call.provider_metadata))
+    let metadata = call.provider_metadata.get(state.metadata_name) ?? .Null
+    let signature = (metadata.get("thoughtSignature") ?? .Null).as_str() ?? call.thought_signature.clone() ?? ""
+    if signature.is_empty() { return entry }
+    with_field(entry, "extra_content", with_field(.Null, "google", with_field(.Null, "thought_signature", .Str(signature))))
 }

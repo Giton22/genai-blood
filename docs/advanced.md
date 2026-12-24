@@ -134,6 +134,10 @@ With `Options.sdk()`, messages can be empty, as in the SDK. `Message.no_content`
 
 Pass `allow_system_in_messages: true` to accept system messages inside a trusted conversation. OpenAI, compatible servers and Claude receive a later system message at its place. Google rejects it. On Claude, a system message can also set `clearAt`, `effort` or `toolChanges`. Never accept system messages from user input.
 
+OpenAI Chat and Responses accept `promptCacheBreakpoint` on instructions, parts and tool results. If the model does not support breakpoints, Blood leaves them out and adds one warning. In Chat, `name` sets the participant name of a message. For compatible servers, every field under `openaiCompatible` is copied into the message, part, tool call or tool result it was set on.
+
+A Responses system message with empty text can change the request from that point on. Set `reasoningEffortUpdate`, `textFormatUpdate` or `additionalTools` in its `openai` options. The first two need GPT-6 or later. `additionalTools` also works on tool results. It only selects tools that the request already registers, and Blood sends their registered definitions.
+
 In native code, `Message.system` marks a system message, and `turn_options`, `part_options` and `Options.system_options` hold these options.
 
 With a Responses `conversation`, keep passing the full history. Blood leaves out replies the conversation already holds, using the item IDs stored in each message. With `previousResponseId`, send only the turns after that response.
