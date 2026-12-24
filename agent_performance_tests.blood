@@ -70,3 +70,31 @@ test "tool durations use the worker clock even when the stream clock is stationa
         assert results[0].execution_ms == .Some(1.0) && results[1].execution_ms == .Some(2.0)
     }
 }
+
+priv layer MeasuredBuffered: Transport needs { OutputAudit } {
+    fn monotonic_ns() -> u64 { OutputAudit.count()*1250000 }
+    fn pause(_ms: u64) {
+        for _ in 0..6 { OutputAudit.delivered() }
+    }
+    fn post(request: Request) -> Response {
+        OutputAudit.delivered()
+        if request.attempt == 0 { return Response { status:503, body:"unavailable" } }
+        let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#
+        Response { status:200, body }
+    }
+}
+
+test "buffered agent response time includes the failed request and retry wait" {
+    let model = Model { provider:.OpenAI, id:"demo", api_key:"test" }
+    provide { MeasuredBuffered, Lookup, DefaultMiddleware, std.tasks.PoolTasks,
+        OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)) } {
+        let run = run_agent(model,history(),AgentOptions { options:Options.sdk() })?
+        let metrics = run.steps[0].performance
+        assert metrics.get("responseTimeMs")?.as_f64() == .Some(10.0)
+        assert metrics.get("stepTimeMs")?.as_f64() == .Some(10.0)
+        assert metrics.get("effectiveTotalTokensPerSecond")?.as_f64() == .Some(600.0)
+        assert metrics.get("effectiveOutputTokensPerSecond")?.as_f64() == .Some(200.0)
+        assert metrics.get_view("timeToFirstOutputMs").is_none()
+        assert metrics.get_view("timeBetweenOutputChunksMs").is_none()
+    }
+}

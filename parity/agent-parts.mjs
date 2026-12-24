@@ -3,7 +3,7 @@ import {ToolLoopAgent,stepCountIs,dynamicTool,tool,jsonSchema} from 'ai';
 import {z} from 'zod';
 import {fixtureModel,ids} from './provider-http.mjs';
 import {stream} from './tool-order.mjs';
-import {claude,events,google,responses} from './replay-agent.mjs';
+import {buffered,claude,events,google,responses} from './replay-agent.mjs';
 import {withRetryClock} from './retry.mjs';
 import {completionGate,resumeSettings} from './agent-resume.mjs';
 
@@ -58,6 +58,11 @@ async function run(input,delays){
         return toolCallId;
       }),
     })}});
+  if(input.buffered){
+    const result=await agent.generate({prompt:'Hi'});
+    for(const step of result.steps)trace.push(['timing',step.performance]);
+    return trace;
+  }
   const result=await agent.stream({prompt:'Hi'});
   for await(const part of result.fullStream)trace.push(['part',part]);
   if(input.ticks){
@@ -241,6 +246,28 @@ export async function testAgentTimings(compare){
         add(frames,ticks);
       }
     }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testBufferedPerformance(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    const ok=buffered(provider,['ok']);
+    const failure={status:503,statusText:'Failure',headers:{'content-type':'text/plain'},body:'failure'};
+    const add=(blocks,extra={})=>cases.push({provider,id,buffered:true,
+      first:{attempts:[...(extra.retry?[failure]:[]),buffered(provider,blocks)]},second:{attempts:[ok]},...extra});
+    const ticks=[0,1.25,2.5,4,8,9,10,10.5,14,20,22,32,34,38,51,60,78,79,80,89];
+    for(const blocks of [['ok'],[{id:'a'}],[{id:'failed'}],['text',{id:'a'},{id:'failed'}]]){
+      add(blocks);
+      add(blocks,{ticks});
+      add(blocks,{ticks:[0]});
+      add(blocks,{retry:true,ticks});
+      add(blocks,{dynamic:true,ticks,limit:1});
+    }
+    for(const decision of ['approved','denied','user-approval'])add([{id:'a'}],{decision,ticks});
+    add([{id:'slow'},{id:'fast'}],{releaseAfter:1});
+    add([{id:'slow'},{id:'failed'},{id:'third'}],{releaseAfter:2});
   }
   await compare('agent-parts',cases,capture,project);
 }
