@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 57 verified, 105 partial, 25 delegated and 72 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 57 verified, 107 partial, 23 delegated and 72 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -74,6 +74,8 @@ The 259 entries currently include 57 verified, 105 partial, 25 delegated and 72 
 - [History validation](../validate.blood) compares 115 combinations of malformed messages, tool and approval pairing, system policy, trailing calls and history rewrites. Issue codes, message and part indices, call and approval IDs are checked. English diagnostics and full JS schemas are outside this comparison. Native `prepare` and `prepare_stream` reject unmatched local calls or results before transport.
 
 - [Image codecs](../native_image.blood) compare text-to-image requests and inline binary response fields for OpenAI, xAI and Gemini using opaque test bytes. The native API returns the first image. Hosted URL downloads, editing and multi-image results are unsupported.
+
+- [Native text endpoints](../native_text.blood) compare SDK text calls on eight providers including Gateway V4. The tests check request URLs, authentication and protocol headers, JSON bodies, text, normalized finish reasons and token totals. Gateway identifies the Blood caller in its user agent. Rich provider options, raw metadata and streaming across the extended catalog remain incomplete.
 
 ## Version matrix
 

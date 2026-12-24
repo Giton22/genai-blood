@@ -6,9 +6,12 @@ import { createMistral } from '@ai-sdk/mistral';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { execute } from '../sdk.mjs';
 
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { createGroq } from '@ai-sdk/groq';
+import { createGateway } from '@ai-sdk/gateway';
 import { createXai } from '@ai-sdk/xai';
 
-const factories = {xai:createXai,openai:createOpenAI, cohere:createCohere, mistral:createMistral,
+const factories = {gateway:createGateway,groq:createGroq,anthropic:createAnthropic,xai:createXai,openai:createOpenAI, cohere:createCohere, mistral:createMistral,
   google:createGoogleGenerativeAI};
 const values = ['one','二'];
 const rows = [[1,-0.5],[0.12,3]];
@@ -16,7 +19,33 @@ const embeddings = rows.map(values=>({values}));
 const data = rows.map(embedding=>({embedding}));
 const pngHeader = 'iVBORw0KGgo=';
 const image = {created:123,data:[{b64_json:pngHeader}],output_format:'png'};
+const textInput = {messages:[{role:'user',content:'Hi'}]};
+const chat = {id:'chat',object:'chat.completion',created:1700000000,model:'demo',
+  choices:[{index:0,message:{role:"assistant",content:"hello"},finish_reason:"stop"}],
+  usage:{prompt_tokens:2,completion_tokens:1,total_tokens:3}};
+const response = {id:"resp_demo",created_at:1700000000,model:"demo",object:"response",
+  status:"completed",output:[{id:"msg_demo",status:"completed",type:"message",role:"assistant",content:[
+    {type:"output_text",text:"hello",annotations:[]}]}],
+  usage:{input_tokens:2,output_tokens:1,total_tokens:3}};
+const cohere = {id:"msg",finish_reason:"COMPLETE",message:{role:'assistant',
+  content:[{type:'text',text:'hello'}]},usage:{tokens:{input_tokens:2,output_tokens:1}}};
+const gateway = {content:[{type:'text',text:'hello'}],warnings:[],
+  finishReason:{unified:'stop',raw:'stop'},usage:{inputTokens:{total:2},outputTokens:{total:1}}};
+const anthropic = {id:'demo',type:'message',role:'assistant',model:'claude-sonnet-4-5',
+  content:[{type:'text',text:'hello'}],stop_reason:'end_turn',usage:{input_tokens:2,output_tokens:1}};
+const google = {candidates:[{index:0,finishReason:'STOP',content:{role:'model',
+  parts:[{text:'hello'}]}}],usageMetadata:{promptTokenCount:2,candidatesTokenCount:1,totalTokenCount:3}};
 const fixtures = [
+  ['groq','demo','text',textInput,chat,{}],
+  ['mistral','demo','text',textInput,chat,{}],
+  ['xai','demo','text',textInput,response,{}],
+  ['openai','gpt-4.1-mini','text',textInput,response,{}],
+  ['cohere','demo','text',textInput,cohere,{}],
+  ['google','gemini-2.5-flash','text',textInput,google,{}],
+  ['anthropic','claude-sonnet-4-5','text',textInput,anthropic,{}],
+  ['gateway','openai/gpt-4.1-mini','text',textInput,gateway,{}],
+  ['openai','gpt-4.1-mini','text',{system:'Be helpful',maxOutputTokens:23,messages:[
+    ...textInput.messages,{role:'assistant',content:'Hello'},{role:'user',content:'Again'}]},response,{}],
   ['openai','gpt-image-1','image',{prompt:'demo'},image,{quality:'high',outputFormat:'png'}],
   ['openai','dall-e-3','image',{prompt:'demo'},image,{}],
   ['xai','grok-imagine-image','image',{prompt:'demo'},image,{}],
@@ -37,7 +66,8 @@ const fixtures = [
 function trace(url,headers,body) {
   const h = new Headers(headers);
   return {url, auth:h.get('authorization'), google:h.get('x-goog-api-key'),
-    type:h.get('content-type'), body:JSON.parse(body)};
+    type:h.get('content-type'), anthropic:h.get('x-api-key'), version:h.get('anthropic-version'),
+    gateway:Object.fromEntries([...h].filter(([key])=>key.startsWith('ai-'))),body:JSON.parse(body)};
 }
 
 export async function compareNative(cwd,runner) {
@@ -58,6 +88,17 @@ export async function compareNative(cwd,runner) {
       const i = header.indexOf(':');
       return [header.slice(0,i),header.slice(i+1).trim()];
     }),body));
+    if(provider==='gateway') {
+      // Identify the actual caller in each implementation.
+      assert.equal(recorded[0].body.headers['user-agent'],'genai-blood/0.1.0');
+      assert.equal(requests[0].body.headers['user-agent'],'ai/7.1.20');
+      delete recorded[0].body.headers;
+      delete requests[0].body.headers;
+    }
+    if(operation==='text') {
+      const {inputTokens,outputTokens,totalTokens} = expected.usage;
+      expected.usage = {inputTokens,outputTokens,totalTokens};
+    }
     assert.deepEqual(recorded,requests,provider+' '+operation+' request');
     assert.deepEqual(result,expected,provider+' '+operation+' result');
   }

@@ -20,7 +20,7 @@ pub fn main() fails { genai.Error, std.sys.IoError } {
 }
 ```
 
-Native Blood also supports structured output, tools, agent loops, MCP tool sessions and UI streams. Native adapters handle text embeddings and Cohere reranking. An optional Node worker adds media, uploads, Gateway and preview APIs. See the [usage guide](docs/advanced.md) and [tested coverage](docs/parity.md).
+Native Blood also supports structured output, tools, agent loops, MCP tool sessions and UI streams. Native adapters also handle Gateway, Groq, xAI, Cohere and Mistral text, embeddings, Cohere reranking and single-image generation. An optional Node worker supports additional media, uploads and preview APIs. See the [usage guide](docs/advanced.md) and [tested coverage](docs/parity.md).
 
 ## Try the example
 
@@ -147,6 +147,8 @@ Avoid logging models, request headers, or prompt bodies. The example CLI takes t
 | `InvalidInput(field)` | Fix the named field before sending. |
 | `TransportFailed(exit_code)` | Curl failed. The code is absent for launch or I/O failures. |
 | `Http(status)` | The provider returned a non-2xx response. The body is discarded. |
+| `MissingToolResults` | A local call has no matching result before a new user turn or the end of the request. |
+| `NoImage` | No inline image was returned. |
 | `InvalidResponse` | Malformed JSON or an unexpected response shape. |
 | `NoText(reason)` | No visible text. Use `Options { allow_empty: true }` to retain the result for a filtered response. |
 | `Timeout` | A streaming deadline elapsed. Buffered curl timeouts report exit code 28. |

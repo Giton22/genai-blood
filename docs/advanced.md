@@ -119,6 +119,10 @@ provide { std.sys.Host, genai.Curl, genai.Native("openai", key) } {
 }
 ```
 
+Use `sdk_text(endpoint, prompt)` with `genai.Native` for text on `openai`, `anthropic`, `google`, `xai`, `groq`, `mistral`, `cohere` and `gateway`. For Gateway use a provider-qualified model ID and the Gateway key. Native text accepts provider options only for Gateway. The endpoint contract uses the pinned adapter's default token limit. For explicit control, the lower-level `endpoint.call("text", payload)` accepts a JSON object with `messages` (text user and assistant turns), `system` and `maxOutputTokens`. Set an explicit limit to bound output costs.
+
+`generate_image(endpoint, prompt)` handles single inline results for OpenAI, xAI and Gemini. It never follows returned URLs.
+
 Text embeddings work with `openai`, `cohere`, `mistral` and `google`. The backend splits batches above 2,048, 96, 32 and 100 values respectively. Cohere also supports text reranking. Use SDK-style nested JSON such as `{"openai":{"dimensions":512}}` for `provider_options`. Multimodal embeddings, token accounting and parallel dispatch remain outside this subset.
 
 ## Optional SDK worker

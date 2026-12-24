@@ -1,0 +1,156 @@
+namespace genai
+
+/// Text-only endpoint contract used by sdk_text. Native chat remains the
+/// richer typed entry point for tools, structured output and streaming.
+priv fn native_text(e: Endpoint, key: str, input: std.json.Value, settings: std.json.Value)
+    -> str needs { Transport } fails { Error }
+{
+    let .Some(messages) = input.get_view("messages") else { fail .InvalidInput("messages") }
+    let .List(items) = messages else { fail .InvalidInput("messages") }
+    let turns: Vec<Message> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let role: Role = match json_text(item, "role") {
+            "user" => .User,
+            "assistant" => .Assistant,
+            _ => fail .InvalidInput("role"),
+        }
+        let text = json_text(item, "content")
+        if text.is_empty() { fail .InvalidInput("content") }
+        turns.push(Message { role, text })
+    }
+    if turns.is_empty() { fail .InvalidInput("messages") }
+    let system = json_text(input, "system")
+    let limit = (input.get("maxOutputTokens") ?? .Null).as_u64()
+    let gateway = e.provider == "gateway"
+    if !gateway && settings.len() > 0 { fail .Unsupported("text provider options") }
+    let result = if e.provider == "openai" || e.provider == "anthropic" || e.provider == "google" || e.provider == "xai" {
+        native_standard_text(e, key, turns, system, limit)?
+    } else {
+        extended_text(e, key, turns, system, limit)?
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", result.text)
+    w.field_str("finishReason", finish_label(result.finish))
+    w.key("usage")
+    w.begin_object()
+    w.field_opt("inputTokens", result.input_tokens)
+    w.field_opt("outputTokens", result.output_tokens)
+    if result.input_tokens.is_some() || result.output_tokens.is_some() {
+        w.field_u64("totalTokens", token_sum(result.input_tokens ?? 0, result.output_tokens ?? 0)?)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn anthropic_default_limit(id: str) -> u64 {
+    if id.starts_with("claude-opus-5") || id.starts_with("claude-sonnet-5") || id.starts_with("claude-fable-5") ||
+        id.starts_with("claude-haiku-5") || id.starts_with("claude-opus-4-6") || id.starts_with("claude-opus-4-7") ||
+        id.starts_with("claude-opus-4-8") || id.starts_with("claude-sonnet-4-6") { return 128000 }
+    if id.starts_with("claude-sonnet-4") || id.starts_with("claude-haiku-4-5") || id.starts_with("claude-opus-4-5") { return 64000 }
+    if id.starts_with("claude-opus-4") { return 32000 }
+    4096
+}
+
+priv fn native_standard_text(e: Endpoint, key: str, turns: Vec<Message>, system: str, limit: Option<u64>)
+    -> Generation needs { Transport } fails { Error }
+{
+    let family: Provider = match e.provider {
+        "google" => .Gemini,
+        "anthropic" => .Anthropic,
+        _ => .Responses,
+    }
+    let model = Model { provider: family.clone(), id: e.model.clone(), api_key: key.clone() }
+    let options = Options { system: system.clone(), max_tokens: limit ?? anthropic_default_limit(e.model) }
+    let request = prepare(model, turns, options)?
+    if e.provider == "xai" { request.url = "https://api.x.ai/v1/responses" }
+    if limit.is_none() && !(family is .Anthropic) {
+        let body = std.json.Value.parse(request.body) catch { std.json.Bad { .. } => fail .InvalidInput("body") }
+        if family is .Gemini {
+            let config = body.get("generationConfig") ?? .Null
+            request.body = with_field(body, "generationConfig", without_fields(config, ["maxOutputTokens"])).encode()
+        } else { request.body = without_fields(body, ["max_output_tokens"]).encode() }
+    }
+    parse_result(family, send_once(request)?, true)?
+}
+
+priv fn extended_text(e: Endpoint, key: str, turns: Vec<Message>, system: str, limit: Option<u64>)
+    -> Generation needs { Transport } fails { Error }
+{
+    let url = match e.provider {
+        "mistral" => "https://api.mistral.ai/v1/chat/completions",
+        "groq" => "https://api.groq.com/openai/v1/chat/completions",
+        "cohere" => "https://api.cohere.com/v2/chat",
+        "gateway" => "https://ai-gateway.vercel.sh/v4/ai/language-model",
+        _ => fail .Unsupported(e.provider.clone()),
+    }
+    let gateway = e.provider == "gateway"
+    let headers: Vec<str> = ["Content-Type: application/json", "Authorization: Bearer $key"]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if gateway {
+        headers.push("ai-gateway-auth-method: api-key")
+        headers.push("ai-gateway-protocol-version: 0.0.1")
+        headers.push("ai-language-model-id: ${e.model}")
+        headers.push("ai-language-model-specification-version: 4")
+        headers.push("ai-language-model-streaming: false")
+        w.field_opt("maxOutputTokens", limit)
+        ui_json(mut w, "toolChoice", r#"{"type":"auto"}"#)?
+        ui_json(mut w, "providerOptions", e.provider_options)?
+        ui_json(mut w, "headers", r#"{"user-agent":"genai-blood/0.1.0"}"#)?
+    } else {
+        w.field_str("model", e.model)
+        w.field_opt("max_tokens", limit)
+    }
+    w.key(if gateway { "prompt" } else { "messages" })
+    w.begin_array()
+    if !system.is_empty() { write_message(mut w, "system", system) }
+    for message in turns {
+        w.begin_object()
+        w.field_str("role", if message.role == .User { "user" } else { "assistant" })
+        if gateway || (e.provider == "mistral" && message.role == .User) {
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", message.text)
+            w.end_object()
+            w.end_array()
+        } else { w.field_str("content", message.text) }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let response = send_once(Request { url, headers, body: w.finish() })?
+    if !gateway && e.provider != "cohere" { return parse_result(.OpenAI, response, true)? }
+    try {
+        let source = std.json.Cursor.new(response.body)
+        let .Some(root) = source.next_doc()? else { fail .InvalidResponse }
+        let content = if gateway { root.field("content")? } else { root.field("message")?.field("content")? }
+        let result = Generation { text: "" }
+        while content.next_elem()? is .Some(part) {
+            if part.field("type")?.as_str()? == "text" { result.text.push(part.field("text")?.as_str()?) }
+        }
+        if gateway {
+            result.finish_reason = root.field("finishReason")?.opt_str("unified")?
+            let usage = root.field("usage")?
+            result.input_tokens = usage.field("inputTokens")?.opt_u64("total")?
+            result.output_tokens = usage.field("outputTokens")?.opt_u64("total")?
+        } else {
+            result.finish_reason = root.opt_str("finish_reason")?
+            if root.opt_field("usage")? is .Some(usage) {
+                if usage.opt_field("tokens")? is .Some(tokens) {
+                    result.input_tokens = tokens.opt_u64("input_tokens")?
+                    result.output_tokens = tokens.opt_u64("output_tokens")?
+                }
+            }
+        }
+        if !source.at_end() { fail .InvalidResponse }
+        finalize(move result, true)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidResponse,
+        _ => ?,
+    }
+}
