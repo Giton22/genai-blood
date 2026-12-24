@@ -1,0 +1,246 @@
+namespace genai
+
+priv fn url_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn url_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn url_scheme_end(text: str) -> Option<u64> {
+    if text.is_empty() || !url_alpha(text.byte(0)) { return .None }
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ':' { return .Some(i) }
+        if !(url_alpha(b) || url_digit(b) || b == '+' || b == '-' || b == '.') { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn url_clean(raw: str) -> str {
+    let kept: Vec<u8> = []
+    for j in 0..raw.len() {
+        let b = raw.byte(j)
+        if b == '\t' || b == '\n' || b == '\r' { continue }
+        kept.push(b)
+    }
+    let start: u64 = 0
+    let end = kept.len()
+    while start < end && kept[start] <= 32 { start += 1 }
+    while end > start && kept[end - 1] <= 32 { end -= 1 }
+    let bytes: Vec<u8> = []
+    for j in start..end { bytes.push(kept[j]) }
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => raw.trim() }
+}
+
+priv fn url_find(text: str, from: u64, want: u8) -> u64 {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == want { return i }
+        i += 1
+    }
+    text.len()
+}
+
+priv fn url_find_last(text: str, want: u8) -> Option<u64> {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == want { return .Some(i) }
+    }
+    .None
+}
+
+priv fn url_push_encoded(mut out: str, b: u8) {
+    let hex = "0123456789ABCDEF"
+    out.push("%")
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    out.push(std.text.from_scalar(hex.byte(hi).to_u32()))
+    out.push(std.text.from_scalar(hex.byte(lo).to_u32()))
+}
+
+priv fn url_encode_path(path: str) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let allowed = b >= 33 && b <= 126 && b != '"' && b != '<' && b != '>' && b != '^' &&
+            b != '`' && b != '{' && b != '}'
+        if allowed { out.push(std.text.from_scalar(b.to_u32())) }
+        else { url_push_encoded(mut out, b) }
+    }
+    out
+}
+
+priv fn url_encode_query(query: str) -> str {
+    let out = ""
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        let allowed = b >= 33 && b <= 126 && b != '"' && b != '\'' && b != '<' && b != '>'
+        if allowed { out.push(std.text.from_scalar(b.to_u32())) }
+        else { url_push_encoded(mut out, b) }
+    }
+    out
+}
+
+priv fn url_encode_fragment(fragment: str) -> str {
+    let out = ""
+    for i in 0..fragment.len() {
+        let b = fragment.byte(i)
+        let allowed = b >= 33 && b <= 126 && b != '"' && b != '<' && b != '>' && b != '`'
+        if allowed { out.push(std.text.from_scalar(b.to_u32())) }
+        else { url_push_encoded(mut out, b) }
+    }
+    out
+}
+
+priv fn url_replace_backslashes(path: str) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        out.push(std.text.from_scalar(if b == 92 { 47u32 } else { b.to_u32() }))
+    }
+    out
+}
+
+priv fn url_remove_dot_segments(path: str) -> str {
+    let pieces = path.split("/")
+    let out: Vec<str> = []
+    if pieces.len() > 0 { out.push("") }
+    for i in 1..pieces.len() {
+        let segment = pieces[i]
+        let last = i + 1 == pieces.len()
+        if segment == "." {
+            if last { out.push("") }
+        } else if segment == ".." {
+            if out.len() > 1 { let _ = out.pop() ?? "" }
+            if last { out.push("") }
+        } else {
+            out.push(segment.clone())
+        }
+    }
+    std.text.join(out, "/")
+}
+
+priv fn url_normalize_special(scheme: str, rest: str) -> str fails { Error } {
+    let body = url_replace_backslashes(rest)
+    let i: u64 = 0
+    while i < body.len() && body.byte(i) == '/' { i += 1 }
+    let rest_body = body[i..body.len()].clone()
+    let a_end: u64 = 0
+    while a_end < rest_body.len() {
+        let b = rest_body.byte(a_end)
+        if b == '/' || b == '?' || b == '#' { break }
+        a_end += 1
+    }
+    let authority = rest_body[0..a_end].clone()
+    let tail = rest_body[a_end..rest_body.len()].clone()
+    if authority.is_empty() { fail .InvalidInput("url") }
+    let at = url_find_last(authority, '@')
+    let userinfo = ""
+    let hostport = authority.clone()
+    if at is .Some(position) {
+        userinfo = authority[0..position].clone()
+        hostport = authority[position + 1..authority.len()].clone()
+    }
+    let host = ""
+    let port = ""
+    if !hostport.is_empty() && hostport.byte(0) == '[' {
+        let close = url_find(hostport, 0, ']')
+        if close == hostport.len() { fail .InvalidInput("url") }
+        host = std.text.ascii_lower_str(hostport[0..close + 1].clone())
+        if close + 1 < hostport.len() {
+            if hostport.byte(close + 1) != ':' { fail .InvalidInput("url") }
+            port = hostport[close + 2..hostport.len()].clone()
+        }
+    } else {
+        let colon = url_find_last(hostport, ':')
+        if colon is .Some(position) {
+            host = std.text.ascii_lower_str(hostport[0..position].clone())
+            port = hostport[position + 1..hostport.len()].clone()
+        } else {
+            host = std.text.ascii_lower_str(hostport.clone())
+        }
+    }
+    if host.is_empty() { fail .InvalidInput("url") }
+    let port_text = ""
+    if !port.is_empty() {
+        for j in 0..port.len() {
+            if !url_digit(port.byte(j)) { fail .InvalidInput("url") }
+        }
+        let number = std.num.parse_u64(port.clone()) catch {
+            std.Overflow { .. } => fail .InvalidInput("url"),
+            std.Malformed { .. } => fail .InvalidInput("url"),
+        }
+        if number > 65535 { fail .InvalidInput("url") }
+        let default = (scheme == "http" && number == 80) || (scheme == "https" && number == 443) ||
+            (scheme == "ws" && number == 80) || (scheme == "wss" && number == 443) || (scheme == "ftp" && number == 21)
+        if !default && number != 0 { port_text = "$number" }
+    }
+    let hash_at = url_find(tail, 0, '#')
+    let before_hash = tail[0..hash_at].clone()
+    let hash_part = if hash_at < tail.len() { tail[hash_at..tail.len()].clone() } else { "" }
+    let query_at = url_find(before_hash, 0, '?')
+    let path_part = url_replace_backslashes(before_hash[0..query_at].clone())
+    let query_part = if query_at < before_hash.len() { before_hash[query_at..before_hash.len()].clone() } else { "" }
+    let raw_path = if path_part.is_empty() { "/" } else { url_remove_dot_segments(path_part) }
+    let path = url_encode_path(raw_path)
+    let query = url_encode_query(query_part)
+    let hash = url_encode_fragment(hash_part)
+    let out = "${scheme}://"
+    if !userinfo.is_empty() { out.push(userinfo); out.push("@") }
+    out.push(host)
+    if !port_text.is_empty() { out.push(":"); out.push(port_text) }
+    out.push(path)
+    out.push(query)
+    out.push(hash)
+    out
+}
+
+priv fn url_normalize_file(rest: str) -> str fails { Error } {
+    let body = url_replace_backslashes(rest)
+    let host = ""
+    let tail = ""
+    if body.starts_with("//") {
+        let after = body[2..body.len()].clone()
+        let end: u64 = 0
+        while end < after.len() {
+            let b = after.byte(end)
+            if b == '/' || b == '?' || b == '#' { break }
+            end += 1
+        }
+        host = std.text.ascii_lower_str(after[0..end].clone())
+        tail = after[end..after.len()].clone()
+    } else if body.starts_with("/") {
+        tail = body.clone()
+    } else if body.is_empty() {
+        tail = ""
+    } else {
+        tail = "/${body}"
+    }
+    let hash_at = url_find(tail, 0, '#')
+    let before_hash = tail[0..hash_at].clone()
+    let hash_part = if hash_at < tail.len() { tail[hash_at..tail.len()].clone() } else { "" }
+    let query_at = url_find(before_hash, 0, '?')
+    let path_part = before_hash[0..query_at].clone()
+    let query_part = if query_at < before_hash.len() { before_hash[query_at..before_hash.len()].clone() } else { "" }
+    let raw_path = if path_part.is_empty() { "/" } else { url_remove_dot_segments(path_part) }
+    "file://${host}${url_encode_path(raw_path)}${url_encode_query(query_part)}${url_encode_fragment(hash_part)}"
+}
+
+pub fn ui_normalize_url(raw: str) -> str fails { Error } {
+    let text = url_clean(raw)
+    let .Some(end) = url_scheme_end(text) else { fail .InvalidInput("url") }
+    let scheme = std.text.ascii_lower_str(text[0..end].clone())
+    let rest = text[end + 1..text.len()].clone()
+    if scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp" {
+        return url_normalize_special(scheme, rest)?
+    }
+    if scheme == "file" { return url_normalize_file(rest)? }
+    "${scheme}:$rest"
+}
+
+

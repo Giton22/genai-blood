@@ -17,21 +17,21 @@ pub struct UIChunkOptions {
 
 priv fn ui_error_text(part: std.json.Value, options: UIChunkOptions) -> str {
     let kind = json_text(part, "type")
-    let provider = json_flag(part, "providerExecuted")
+    let provider = ui_json_truthy(part, "providerExecuted")
     let error = part.get("error") ?? .Null
     let redact = options.redact_tool_errors ?? options.on_error.is_some()
-    if (provider && kind == "tool-error") || (!provider && kind != "error" && !redact) {
-        if error.is_null() && !provider { return "unknown error" }
+    if provider && kind == "tool-error" {
         if error.as_str() is .Some(message) { return message.clone() }
         return error.encode()
     }
+    if !provider && kind != "error" && !redact { return ui_error_message_text(error) }
     if options.on_error is .Some(format) { return format(error).clone() }
     "An error occurred."
 }
 
 priv fn ui_tool_chunk(part: std.json.Value, options: UIChunkOptions) -> std.json.Value {
     let kind = json_text(part, "type")
-    let invalid = json_flag(part, "invalid")
+    let invalid = ui_json_truthy(part, "invalid")
     let output_kind = match kind {
         "tool-call" => if invalid { "tool-input-error" } else { "tool-input-available" },
         "tool-result" => "tool-output-available",
@@ -39,18 +39,23 @@ priv fn ui_tool_chunk(part: std.json.Value, options: UIChunkOptions) -> std.json
         _ => "tool-input-start",
     }
     let out = with_field(.Null, "type", .Str(output_kind))
-    mapped_field(mut out, part, if kind == "tool-input-start" { "id" } else { "toolCallId" }, "toolCallId")
+    copy_json_as(mut out, part, if kind == "tool-input-start" { "id" } else { "toolCallId" }, "toolCallId")
     for key in ["providerExecuted", "providerMetadata", "toolMetadata"] { mapped_field(mut out, part, key, key) }
     let tool = options.tools.get(json_text(part, "toolName")) ?? .Null
     if tool.is_null() { mapped_field(mut out, part, "dynamic", "dynamic") }
     else if json_text(tool, "type") == "dynamic" { out = with_field(out, "dynamic", .Bool(true)) }
     if kind == "tool-input-start" || kind == "tool-call" {
-        for key in ["toolName", "title"] { mapped_field(mut out, part, key, key) }
+        copy_json_field(mut out, part, "toolName")
+        mapped_field(mut out, part, "title", "title")
     }
     if kind == "tool-input-start" { mapped_field(mut out, part, "inputEncoding", "inputEncoding") }
     if kind == "tool-call" { copy_json_field(mut out, part, "input") }
     if kind == "tool-error" || (kind == "tool-call" && invalid) {
-        out = with_field(out, "errorText", .Str(ui_error_text(part, options)))
+        if kind == "tool-error" && ui_json_truthy(part, "providerExecuted") && part.get_view("error").is_none() {
+            // SDK JSON.stringify(undefined) leaves errorText undefined, which JSON drops.
+        } else {
+            out = with_field(out, "errorText", .Str(ui_error_text(part, options)))
+        }
     }
     if kind == "tool-result" {
         out = with_field(out, "output", part.get("output") ?? .Null)
@@ -59,66 +64,99 @@ priv fn ui_tool_chunk(part: std.json.Value, options: UIChunkOptions) -> std.json
     out
 }
 
+priv fn ui_chunk_known(kind: str) -> bool {
+    kind == "text-start" || kind == "text-delta" || kind == "text-end" || kind == "reasoning-start" ||
+    kind == "reasoning-delta" || kind == "reasoning-end" || kind == "file" || kind == "reasoning-file" ||
+    kind == "source" || kind == "custom" || kind == "tool-input-start" || kind == "tool-input-delta" ||
+    kind == "tool-call" || kind == "tool-approval-request" || kind == "tool-approval-response" ||
+    kind == "tool-result" || kind == "tool-error" || kind == "tool-output-denied" || kind == "error" ||
+    kind == "steering-message" || kind == "start-step" || kind == "reset-step" || kind == "finish-step" ||
+    kind == "start" || kind == "finish" || kind == "abort" || kind == "tool-input-end" || kind == "ping" ||
+    kind == "raw"
+}
+
 pub fn to_ui_message_chunk(part: std.json.Value, options: UIChunkOptions) -> Option<std.json.Value> fails { Error } {
     let kind = json_text(part, "type")
+    if !ui_chunk_known(kind) { fail .InvalidInput("stream part") }
     if (kind.starts_with("reasoning-") && !options.send_reasoning) ||
        (kind == "source" && !options.send_sources) || (kind == "start" && !options.send_start) ||
        (kind == "finish" && !options.send_finish) { return .None }
     let out = project_fields(part, ["type"])
     match kind {
         "text-start" | "text-end" | "text-delta" | "reasoning-start" | "reasoning-end" | "reasoning-delta" => {
-            mapped_field(mut out, part, "id", "id")
-            if kind.ends_with("-delta") { mapped_field(mut out, part, "text", "delta") }
+            copy_json_field(mut out, part, "id")
+            if kind.ends_with("-delta") { copy_json_as(mut out, part, "text", "delta") }
             if kind == "text-end" { mapped_field(mut out, part, "citations", "citations") }
             mapped_field(mut out, part, "providerMetadata", "providerMetadata")
         },
         "file" | "reasoning-file" => {
             let file = part.get("file") ?? .Null
-            if !string_fields(file, ["mediaType", "base64"]) { fail .InvalidInput("file") }
-            let media = json_text(file, "mediaType")
-            let encoded = json_text(file, "base64")
-            out = with_field(out, "mediaType", .Str(media.clone()))
+            if file.is_null() { fail .InvalidInput("file") }
+            let media = ui_property_string(file, "mediaType")
+            let encoded = ui_property_string(file, "base64")
+            copy_json_field(mut out, file, "mediaType")
             out = with_field(out, "url", .Str("data:$media;base64,$encoded"))
             mapped_field(mut out, part, "providerMetadata", "providerMetadata")
         },
         "source" => {
             let source = json_text(part, "sourceType")
             if source != "url" && source != "document" { return .None }
-            out = source_ui_chunk(part)?
+            let chunk = with_field(.Null, "type", .Str("source-$source"))
+            copy_json_as(mut chunk, part, "id", "sourceId")
+            if source == "url" {
+                copy_json_field(mut chunk, part, "url")
+                copy_json_field(mut chunk, part, "title")
+            } else {
+                copy_json_field(mut chunk, part, "mediaType")
+                copy_json_field(mut chunk, part, "title")
+                copy_json_field(mut chunk, part, "filename")
+            }
+            mapped_field(mut chunk, part, "providerMetadata", "providerMetadata")
+            out = chunk
         },
         "custom" => {
-            mapped_field(mut out, part, "kind", "kind")
+            copy_json_field(mut out, part, "kind")
             mapped_field(mut out, part, "providerMetadata", "providerMetadata")
         },
         "tool-input-start" | "tool-call" | "tool-error" | "tool-result" => out = ui_tool_chunk(part, options),
         "tool-input-delta" => {
-            mapped_field(mut out, part, "id", "toolCallId")
-            mapped_field(mut out, part, "delta", "inputTextDelta")
+            copy_json_as(mut out, part, "id", "toolCallId")
+            copy_json_as(mut out, part, "delta", "inputTextDelta")
         },
         "tool-approval-request" => {
             let call = part.get("toolCall") ?? .Null
-            mapped_field(mut out, call, "toolCallId", "toolCallId")
-            for key in ["approvalId", "reason", "isAutomatic", "signature"] { mapped_field(mut out, part, key, key) }
+            if call.is_null() || !(call.is_object() || call.is_array()) { fail .InvalidInput("toolCall") }
+            copy_json_field(mut out, part, "approvalId")
+            copy_json_field(mut out, call, "toolCallId")
+            for key in ["reason", "isAutomatic", "signature"] { mapped_field(mut out, part, key, key) }
             if options.input_schema_input is .Some(raw) {
-                if !is_deep_equal_data(raw, call.get("input") ?? .Null) { out = with_field(out, "inputSchemaInput", raw) }
+                let differs = if call.get_view("input").is_none() { true }
+                              else { !is_deep_equal_data(raw, call.get("input") ?? .Null) }
+                if differs { out = with_field(out, "inputSchemaInput", raw) }
             }
         },
         "tool-approval-response" => {
-            for key in ["approvalId", "approved", "reason", "providerExecuted"] { mapped_field(mut out, part, key, key) }
+            copy_json_field(mut out, part, "approvalId")
+            copy_json_field(mut out, part, "approved")
+            for key in ["reason", "providerExecuted"] { mapped_field(mut out, part, key, key) }
         },
-        "tool-output-denied" => mapped_field(mut out, part, "toolCallId", "toolCallId"),
+        "tool-output-denied" => copy_json_field(mut out, part, "toolCallId"),
         "error" => out = with_field(out, "errorText", .Str(ui_error_text(part, options))),
         "steering-message" => {
-            mapped_field(mut out, part, "id", "id")
+            copy_json_field(mut out, part, "id")
             out = with_field(out, "parts", steering_ui_parts(part.get("message") ?? .Null)?)
         },
         "start-step" | "reset-step" => {},
         "finish-step" => {
-            for key in ["runningToolResults", "lateToolCallIds"] { mapped_field(mut out, part, key, key) }
+            for key in ["runningToolResults", "lateToolCallIds"] {
+                if part.get_view(key) is .Some(value) && ui_js_truthy(value.to_owned()) {
+                    out = with_field(out, key, value)
+                }
+            }
         },
         "start" | "finish" => {
             if !options.message_metadata.is_null() { out = with_field(out, "messageMetadata", options.message_metadata) }
-            if kind == "finish" { mapped_field(mut out, part, "finishReason", "finishReason") }
+            if kind == "finish" { copy_json_field(mut out, part, "finishReason") }
             else if options.response_message_id is .Some(id) { out = with_field(out, "messageId", .Str(id.clone())) }
         },
         "abort" => return .Some(part.clone()),

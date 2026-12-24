@@ -1,48 +1,114 @@
 namespace genai
 
+priv fn steering_bytes_base64(value: std.json.Value) -> str fails { Error } {
+    let bytes = std.json.decode<Vec<u8>>(value.encode()) catch { _ => fail .InvalidInput("file bytes") }
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
 // Convert serialized file content without fetching remote resources. Supply
 // normalized URL strings for JavaScript URL values and byte arrays for binary data.
 priv fn steering_file(part: std.json.Value) -> std.json.Value fails { Error } {
-    let image = json_text(part, "type") == "image"
+    let kind = json_text(part, "type")
+    let image = kind == "image"
     let data = part.get(if image { "image" } else { "data" }) ?? .Null
-    let media = (part.get("mediaType") ?? .Null).as_str() ?? "image"
-    let file = with_field(.Null, "type", .Str("file"))
-    if !image { mapped_field(mut file, part, "filename", "filename") }
-    let kind = json_text(data, "type")
+    let out_kind = "data"
+    let encoded = ""
     let url = ""
-    if kind == "reference" || (kind.is_empty() && data.is_object()) {
-        let reference = if kind == "reference" { data.get("reference") ?? .Null } else { data.clone() }
-        file = with_field(file, "providerReference", reference)
-    } else {
-        let encoded = ""
-        if kind == "text" {
-            let bytes = std.bytes.of_str(json_text(data, "text"))
-            encoded = std.enc.base64_str(bytes.view_of(), .Standard)
-        } else {
-            let value = match kind {
-                "data" => data.get("data") ?? .Null,
-                "url" => data.get("url") ?? .Null,
-                _ => data.clone(),
-            }
-            if value.is_array() {
-                let bytes = std.json.decode<Vec<u8>>(value.encode()) catch { _ => fail .InvalidInput("file bytes") }
-                encoded = std.enc.base64_str(bytes, .Standard)
-            } else {
-                let .Some(raw) = value.as_str() else { fail .InvalidInput("file data") }
-                if raw.starts_with("data:") {
-                    let pieces = raw.split(",")
-                    if kind == "data" || pieces.len() < 2 { fail .InvalidInput("data URL") }
-                    media = pieces[0].split(";")[0].split(":")[1].clone()
-                    encoded = pieces[1].clone()
-                } else if kind == "url" || (kind.is_empty() && raw.contains(":")) {
-                    url = raw.clone()
-                } else { encoded = raw.clone() }
-            }
+    let media_override: Option<std.json.Value> = .None
+    let reference: Option<std.json.Value> = .None
+    let tagged = false
+    let tag = ""
+    if data.is_object() {
+        if data.get_view("type") is .Some(kind_value) {
+            if kind_value.as_str() is .Some(name) &&
+               (name == "data" || name == "url" || name == "reference" || name == "text") {
+                tagged = true
+                tag = name.clone()
+            } else { fail .InvalidInput("file data") }
         }
-        if url.is_empty() { url = "data:$media;base64,$encoded" }
     }
-    file = with_field(file, "url", .Str(url.clone()))
-    with_field(file, "mediaType", .Str(media.clone()))
+    if tagged {
+        if tag == "data" {
+            let .Some(inner) = data.get_view("data") else { fail .InvalidInput("file data") }
+            if inner.is_str() {
+                let raw = inner.as_str() ?? ""
+                if raw.starts_with("data:") { fail .InvalidInput("data URL") }
+                encoded = raw.clone()
+            } else if inner.is_array() {
+                encoded = steering_bytes_base64(inner.to_owned())?
+            } else { fail .InvalidInput("file data") }
+            out_kind = "data"
+        } else if tag == "text" {
+            let text = if data.get_view("text") is .Some(value) { ui_js_string(value.to_owned()) } else { "" }
+            let bytes = std.bytes.of_str(text)
+            encoded = std.enc.base64_str(bytes.view_of(), .Standard)
+            out_kind = "data"
+        } else if tag == "url" {
+            let .Some(value) = data.get_view("url") else { fail .InvalidInput("file data") }
+            if value.is_null() { fail .InvalidInput("file data") }
+            url = if value.as_str() is .Some(raw) { raw.clone() } else { ui_js_string(value.to_owned()) }
+            out_kind = "url"
+        } else {
+            if data.get_view("reference") is .Some(value) { reference = .Some(value.to_owned()) }
+            out_kind = "reference"
+            url = ""
+        }
+    } else if data.is_str() {
+        let raw = data.as_str() ?? ""
+        match (try ui_normalize_url(raw)) {
+            .Ok(href) => {
+                if href.starts_with("data:") {
+                    let pieces = href.split(",")
+                    let header = if pieces.len() > 0 { pieces[0] } else { "" }
+                    let first = header.split(";")[0]
+                    let segments = first.split(":")
+                    if pieces.len() < 2 || segments.len() < 2 {
+                        encoded = raw.clone()
+                        out_kind = "data"
+                    } else {
+                        media_override = .Some(.Str(segments[1].clone()))
+                        encoded = pieces[1].clone()
+                        out_kind = "data"
+                    }
+                } else {
+                    url = href
+                    out_kind = "url"
+                }
+            },
+            .Err(_) => {
+                encoded = raw.clone()
+                out_kind = "data"
+            },
+        }
+    } else if data.is_array() {
+        encoded = steering_bytes_base64(data)?
+        out_kind = "data"
+    } else if data.is_object() {
+        reference = .Some(data.clone())
+        url = ""
+        out_kind = "reference"
+    } else {
+        fail .InvalidInput("file data")
+    }
+    let media: std.json.Value = .Str("image")
+    if media_override is .Some(value) { media = value.clone() }
+    else if part.get_view("mediaType") is .Some(value) && !value.is_null() { media = value.to_owned() }
+    let file = with_field(.Null, "type", .Str("file"))
+    if kind == "file" {
+        if part.get_view("filename") is .Some(name) && !name.is_null() {
+            file = with_field(file, "filename", name.to_owned())
+        }
+    }
+    if out_kind == "reference" {
+        file = with_field(file, "url", .Str(""))
+        if reference is .Some(value) { file = with_field(file, "providerReference", value) }
+    } else if out_kind == "url" {
+        file = with_field(file, "url", .Str(url.clone()))
+    } else {
+        let media_text = ui_js_string(media.clone())
+        file = with_field(file, "url", .Str("data:$media_text;base64,$encoded"))
+    }
+    with_field(file, "mediaType", media)
 }
 
 priv fn steering_ui_parts(message: std.json.Value) -> std.json.Value fails { Error } {
@@ -50,16 +116,14 @@ priv fn steering_ui_parts(message: std.json.Value) -> std.json.Value fails { Err
     let parts: Vec<std.json.Value> = []
     if content.as_str().is_some() {
         let text = with_field(.Null, "type", .Str("text"))
-        parts.push(with_field(text, "text", content))
+        parts.push(with_field(text, "text", content.clone()))
     } else {
         if !content.is_array() { fail .InvalidInput("steering content") }
         for i in 0..content.len() {
             let .Some(part) = content.at_view(i) else { fail .InvalidInput("steering part") }
-            let out = match json_text(part, "type") {
-                "text" => project_fields(part, ["type", "text"]),
-                "file" | "image" => steering_file(part)?,
-                _ => fail .InvalidInput("steering part"),
-            }
+            let out = if json_text(part, "type") == "text" {
+                project_fields(part, ["type", "text"])
+            } else { steering_file(part)? }
             mapped_field(mut out, part, "providerOptions", "providerMetadata")
             parts.push(move out)
         }

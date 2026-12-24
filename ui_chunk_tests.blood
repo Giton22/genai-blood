@@ -22,6 +22,60 @@ test "UI steering converts binary file input and rejects tagged data URLs in raw
     assert (try to_ui_message_chunk(invalid, UIChunkOptions {})).is_err()
 }
 
+test "UI chunk conversion preserves null required fields and truthy flags" {
+    let start = std.json.Value.parse(r#"{"type":"text-start","id":null}"#)?
+    let converted = to_ui_message_chunk(start, UIChunkOptions {})? ?? .Null
+    assert converted.get_view("id").is_some()
+    assert (converted.get("id") ?? .Bool(true)).is_null()
+    let delta = std.json.Value.parse(r#"{"type":"text-delta","id":"a","text":null}"#)?
+    let converted_delta = to_ui_message_chunk(delta, UIChunkOptions {})? ?? .Null
+    assert (converted_delta.get("delta") ?? .Bool(true)).is_null()
+    let invalid = std.json.Value.parse(r#"{"type":"tool-call","toolCallId":"c","toolName":"run","input":{},"invalid":1,"error":"bad"}"#)?
+    let converted_invalid = to_ui_message_chunk(invalid, UIChunkOptions {})? ?? .Null
+    assert json_text(converted_invalid, "type") == "tool-input-error"
+    let step = std.json.Value.parse(r#"{"type":"finish-step","runningToolResults":false,"lateToolCallIds":0}"#)?
+    let converted_step = to_ui_message_chunk(step, UIChunkOptions {})? ?? .Null
+    assert converted_step.get_view("runningToolResults").is_none()
+    assert converted_step.get_view("lateToolCallIds").is_none()
+    let provider = std.json.Value.parse(r#"{"type":"tool-error","toolCallId":"c","providerExecuted":"yes","error":"x"}"#)?
+    let converted_provider = to_ui_message_chunk(provider, UIChunkOptions { redact_tool_errors: .Some(true) })? ?? .Null
+    assert json_text(converted_provider, "errorText") == "x"
+    let missing_error = std.json.Value.parse(r#"{"type":"tool-error","toolCallId":"c","providerExecuted":true}"#)?
+    let converted_missing = to_ui_message_chunk(missing_error, UIChunkOptions {})? ?? .Null
+    assert converted_missing.get_view("errorText").is_none()
+}
+
+test "UI chunk conversion matches JavaScript coercion for files, sources and steering URLs" {
+    let file = std.json.Value.parse(r#"{"type":"file","file":{"mediaType":null,"base64":null}}"#)?
+    let converted_file = to_ui_message_chunk(file, UIChunkOptions {})? ?? .Null
+    assert (converted_file.get("mediaType") ?? .Bool(true)).is_null()
+    assert json_text(converted_file, "url") == "data:null;base64,null"
+    let missing = std.json.Value.parse(r#"{"type":"file","file":{}}"#)?
+    let converted_missing = to_ui_message_chunk(missing, UIChunkOptions {})? ?? .Null
+    assert converted_missing.get_view("mediaType").is_none()
+    assert json_text(converted_missing, "url") == "data:undefined;base64,undefined"
+    let source = std.json.Value.parse(r#"{"type":"source","sourceType":"url","id":null,"url":null,"title":null}"#)?
+    let converted_source = to_ui_message_chunk(source, UIChunkOptions { send_sources: true })? ?? .Null
+    assert converted_source.get_view("sourceId").is_some()
+    assert (converted_source.get("title") ?? .Bool(true)).is_null()
+    let steering = std.json.Value.parse(r#"{"type":"steering-message","id":null,"message":{"content":[{"type":"text","text":null,"providerOptions":null},{"type":"image","image":"https://example.com","mediaType":null},{"type":"file","data":{"type":"text","text":null},"mediaType":"text/plain"},{"type":"file","data":{"type":"reference"},"mediaType":"text/plain"},{"type":"file","data":"data:","mediaType":"text/plain"}]}}"#)?
+    let converted_steering = to_ui_message_chunk(steering, UIChunkOptions {})? ?? .Null
+    assert (converted_steering.get("id") ?? .Bool(true)).is_null()
+    let parts = converted_steering.get("parts") ?? .Null
+    assert (parts.at(0) ?? .Null).get_view("text").is_some()
+    assert json_text(parts.at(1) ?? .Null, "url") == "https://example.com/"
+    assert json_text(parts.at(2) ?? .Null, "url") == "data:text/plain;base64,bnVsbA=="
+    let reference = parts.at(3) ?? .Null
+    assert json_text(reference, "url") == ""
+    assert reference.get_view("providerReference").is_none()
+    assert json_text(parts.at(4) ?? .Null, "url") == "data:text/plain;base64,data:"
+}
+
+test "UI chunk conversion rejects unknown reasoning chunks even when reasoning is disabled" {
+    let part = std.json.Value.parse(r#"{"type":"reasoning-unknown"}"#)?
+    assert (try to_ui_message_chunk(part, UIChunkOptions { send_reasoning: false })).is_err()
+}
+
 test "UI stream records source failure once and refuses further conversion" {
     let opts = UIChunkOptions {}
     let stream = UIChunkStream.new(move opts, .Null, true)?
