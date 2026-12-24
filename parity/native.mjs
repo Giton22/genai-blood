@@ -167,3 +167,20 @@ for(const sdk of [ai,ui]){
 }
 
 await testSampling(compare);
+
+compare('timeouts',[null,0,500,{}, {totalMs:50,stepMs:15,firstChunkMs:10,chunkMs:8,toolMs:5},
+  {toolMs:200,tools:{lookupMs:0,otherMs:30}},{tools:{otherMs:2}}],value=>[
+  ai.getTotalTimeoutMs(value),ai.getStepTimeoutMs(value),ai.getChunkTimeoutMs(value),
+  ai.getFirstChunkTimeoutMs(value),ai.getToolTimeoutMs(value,'lookup'),ai.getToolTimeoutMs(value,'other'),
+].map(ms=>ms??null));
+compare('conditions',[[],[[]],[['lookup'],[]],[['a'],['b','other']],[[],[],['lookup']]],batches=>{
+  const steps = batches.map(names=>({toolCalls:names.map(toolName=>({toolName}))}));
+  return [ai.isStepCount(1),ai.stepCountIs(2),ai.hasToolCall('lookup','other'),ai.isLoopFinished()]
+    .map(condition=>condition({steps}));
+});
+compare('active',[null,[],['other'],['third','lookup'],['missing','other','other']],activeTools=>{
+  const tools = {lookup:{},other:{},third:{}};
+  const selected = ai.filterActiveTools({tools,activeTools});
+  assert.deepEqual(selected,ai.experimental_filterActiveTools({tools,activeTools}));
+  return Object.keys(selected);
+});

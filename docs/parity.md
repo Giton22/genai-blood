@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 40 verified, 57 partial, 26 delegated and 136 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 49 verified, 56 partial, 26 delegated and 128 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -58,6 +58,8 @@ The 259 entries currently include 40 verified, 57 partial, 26 delegated and 136 
 - [UIReader](../ui_reader.blood) is a native consumer of decoded UI chunks. [EventDecoder](../events.blood) handles split UTF-8 SSE for both provider and UI streams. Tests compare all snapshots for nine sequences with both JS entry points, including approval, denial, errors, preliminary outputs, reset and metadata. The reader assumes valid chunk shapes and stops on errors. [Partial JSON](../partial.blood) supports incremental strings, literals, numbers and nested containers. Invalid prefixes, lone surrogate escapes, callbacks and reconnection state still have gaps.
 
 - [Sampling comparisons](../parity/sampling.mjs) check 426 buffered request bodies across Chat Completions, Responses, Messages and Gemini using two parameter sets, model names from pinned package catalogs and an unknown ID. This includes omitted settings, limits, and system vs developer roles. No live model or warning parity is implied.
+
+- [Controls](../controls.blood) compare SDK timeout getters for integer milliseconds and missing, numeric, global and per-tool overrides. They also compare step counts, multiple latest-step tool names and the never-stop predicate on finite histories. `Options.active_tools` filters local functions. Provider-managed history tools and interrupting a running tool remain unsupported.
 
 ## Version matrix
 

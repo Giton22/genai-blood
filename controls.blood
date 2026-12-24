@@ -1,0 +1,60 @@
+namespace genai
+
+/// Read SDK timeout options without filling absent values with transport defaults.
+priv fn timeout_value(timeout: std.json.Value, key: str) -> Option<u64> {
+    let .Some(value) = timeout.get_view(key) else { return .None }
+    value.as_u64()
+}
+
+pub fn get_total_timeout_ms(timeout: std.json.Value) -> Option<u64> {
+    if timeout.as_u64() is .Some(n) { return .Some(n) }
+    timeout_value(timeout, "totalMs")
+}
+
+pub fn get_step_timeout_ms(timeout: std.json.Value) -> Option<u64> { timeout_value(timeout, "stepMs") }
+pub fn get_chunk_timeout_ms(timeout: std.json.Value) -> Option<u64> { timeout_value(timeout, "chunkMs") }
+pub fn get_first_chunk_timeout_ms(timeout: std.json.Value) -> Option<u64> { timeout_value(timeout, "firstChunkMs") }
+
+pub fn get_tool_timeout_ms(timeout: std.json.Value, name: str) -> Option<u64> {
+    if timeout.get_view("tools") is .Some(tools) {
+        if timeout_value(tools, "${name}Ms") is .Some(n) { return .Some(n) }
+    }
+    timeout_value(timeout, "toolMs")
+}
+
+/// Apply per-request and streaming deadlines. Tool deadlines belong to the tool host.
+pub fn Timeouts.from_json(value: std.json.Value) -> Timeouts {
+    let t = Timeouts {}
+    t.total_ms = get_total_timeout_ms(value) ?? t.total_ms
+    if get_step_timeout_ms(value) is .Some(ms) { t.total_ms = std.num.min(t.total_ms, ms) }
+    t.first_chunk_ms = get_first_chunk_timeout_ms(value) ?? t.first_chunk_ms
+    t.idle_ms = get_chunk_timeout_ms(value) ?? t.idle_ms
+    t
+}
+
+pub fn filter_active_tools(tools: Vec<Tool>, active: Option<Vec<str>>) -> Vec<Tool> {
+    let .Some(names) = active else { return tools.clone() }
+    tools.filter { tool => names.contains(tool.name) }
+}
+
+/// Stop conditions are evaluated after a complete tool batch. LoopFinished
+/// leaves termination to the model, subject to the host's maximum step count.
+pub enum StopCondition {
+    StepCount { count: u64 },
+    HasToolCall { names: Vec<str> },
+    LoopFinished,
+}
+
+pub fn StopCondition.met(condition: StopCondition, steps: Vec<Generation>) -> bool {
+    match condition {
+        .StepCount(count) => steps.len() == count,
+        .LoopFinished => false,
+        .HasToolCall(names) => {
+            if steps.is_empty() { return false }
+            for call in steps[steps.len() - 1].calls {
+                if names.contains(call.name) { return true }
+            }
+            false
+        },
+    }
+}
