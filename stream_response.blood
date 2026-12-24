@@ -1,0 +1,105 @@
+namespace genai
+
+/// HTTP/1.1 response defaults. A host may override Connection for a closing socket.
+pub fn ui_message_stream_headers() -> std.json.Value {
+    let h = std.json.object()
+    h.push("content-type", .Str("text/event-stream"))
+    h.push("cache-control", .Str("no-cache"))
+    h.push("connection", .Str("keep-alive"))
+    h.push("x-vercel-ai-ui-message-stream", .Str("v1"))
+    h.push("x-accel-buffering", .Str("no"))
+    h.finish()
+}
+
+pub struct StreamResponse {
+    pub protocol: ChatProtocol = .Data,
+    pub status: u64 = 200,
+    pub status_text: str = "",
+    pub headers: std.json.Value = .Null,
+    pub keep_alive_ms: Option<u64> = .None,
+}
+
+pub fn StreamResponse.response_headers(response: StreamResponse) -> std.json.Value fails { Error } {
+    if response.status < 200 || response.status > 599 || response.status == 204 || response.status == 205 || response.status == 304 {
+        fail .InvalidInput("status")
+    }
+    for ch in response.status_text.chars() {
+        if (ch < 32 && ch != 9) || ch == 127 || ch > 255 { fail .InvalidInput("statusText") }
+    }
+    let names: Map<str,str> = Map.new()
+    if response.protocol == .Text { names.insert("content-type","text/plain; charset=utf-8") }
+    else { normalized_headers(mut names, ui_message_stream_headers())? }
+    normalized_headers(mut names, response.headers)?
+    let result = std.json.object()
+    for name in names.keys_view() {
+        let value = names.get(name) ?? ""
+        for ch in name.chars() {
+            if !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') &&
+               !r#"!#$%&'*+-.^_`|~"#.contains(std.text.from_scalar(ch)) { fail .InvalidInput("header") }
+        }
+        for ch in value.chars() { if (ch < 32 && ch != 9) || ch == 127 { fail .InvalidInput("header") } }
+        result.push(name, .Str(value.clone()))
+    }
+    result.finish()
+}
+
+@derive(Copy)
+pub struct StreamBody {
+    priv protocol: ChatProtocol,
+    priv interval: Option<u64>,
+    priv last_ms: u64,
+    priv ended: bool = false,
+}
+
+pub fn StreamResponse.open(response: StreamResponse, now_ms: u64) -> StreamBody fails { Error } {
+    let _ = response.response_headers()?
+    if response.keep_alive_ms is .Some(ms) {
+        if ms == 0 || ms > 2147483647 || response.protocol == .Text { fail .InvalidInput("keepAliveMs") }
+    }
+    StreamBody { protocol: response.protocol, interval: response.keep_alive_ms, last_ms: now_ms }
+}
+
+pub fn StreamBody.prelude(body: StreamBody) -> str {
+    if body.interval.is_some() { ": stream-open\n\n" } else { "" }
+}
+
+/// Call on the host's monotonic timer. Skip a heartbeat if the consumer is backed up.
+pub fn StreamBody.tick(mut body: StreamBody, now_ms: u64, ready: bool) -> str {
+    let .Some(interval) = body.interval else { return "" }
+    if body.ended || now_ms < body.last_ms || now_ms - body.last_ms < interval { return "" }
+    body.last_ms = now_ms
+    if ready { ": keep-alive\n\n" } else { "" }
+}
+
+pub fn StreamBody.push(mut body: StreamBody, item: std.json.Value, now_ms: u64) -> str fails { Error } {
+    if body.ended { fail .ProtocolError }
+    body.last_ms = now_ms
+    if body.protocol == .Text {
+        let .Some(text) = item.as_str() else { fail .InvalidInput("text") }
+        return text.clone()
+    }
+    json_to_sse(item)
+}
+
+pub fn StreamBody.finish(mut body: StreamBody) -> str fails { Error } {
+    if body.ended { fail .ProtocolError }
+    body.ended = true
+    if body.protocol == .Text { "" } else { "data: [DONE]\n\n" }
+}
+
+pub fn StreamResponse.pipe(response: StreamResponse, mut source: Readable<std.json.Value>)
+    needs { UISink, std.sys.Clock } fails { Error }
+{
+    let body = response.open(0)?
+    let frame = body.prelude()
+    loop {
+        if UISink.cancelled() { source.cancel(); fail .Cancelled }
+        if !frame.is_empty() {
+            UISink.write(frame) catch { err => { source.cancel(); fail err } }
+        }
+        if body.ended { return }
+        if UISink.cancelled() { source.cancel(); fail .Cancelled }
+        let .Some(item) = source.read()? else { frame = body.finish()?; continue }
+        frame = body.push(item, 0) catch { err => { source.cancel(); fail err } }
+    }
+}

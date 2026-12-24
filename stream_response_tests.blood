@@ -1,0 +1,47 @@
+namespace genai
+
+priv layer ClosedResponse: UISink {
+    fn cancelled() -> bool { true }
+    fn write(_bytes: str) { assert false }
+}
+
+priv layer RefusedResponse: UISink {
+    fn write(bytes: str) fails { Error } {
+        assert bytes == "data: true\n\n"
+        fail .ConsumerFailed
+    }
+}
+
+test "UI response schedules comments after idle intervals and ends exactly once" {
+    let response = StreamResponse { keep_alive_ms: .Some(100) }
+    let body = response.open(30)?
+    assert body.prelude() == ": stream-open\n\n"
+    assert body.tick(129, true) == ""
+    assert body.tick(130, true) == ": keep-alive\n\n"
+    assert body.tick(230, false) == ""
+    assert body.tick(250, true) == ""
+    assert body.push(.Bool(true),300)? == "data: true\n\n"
+    assert body.tick(399, true) == ""
+    assert body.tick(400, true) == ": keep-alive\n\n"
+    assert body.finish()? == "data: [DONE]\n\n"
+    assert body.tick(500, true) == ""
+    assert (try body.finish()).err() == .Some(Error.ProtocolError)
+    assert (try body.push(.Null,550)).err() == .Some(Error.ProtocolError)
+}
+
+test "stream response cancels its reader on disconnect or sink failure" {
+    let response = StreamResponse {}
+    let values: Vec<std.json.Value> = [.Bool(true),.Bool(false)]
+    provide { std.sys.Clock.Fixed } {
+        let first = readable_stream(values.clone())
+        provide { ClosedResponse } {
+            assert (try response.pipe(mut first)).err() == .Some(Error.Cancelled)
+            assert first.read()?.is_none()
+        }
+        let second = readable_stream(move values)
+        provide { RefusedResponse } {
+            assert (try response.pipe(mut second)).err() == .Some(Error.ConsumerFailed)
+            assert second.read()?.is_none()
+        }
+    }
+}
