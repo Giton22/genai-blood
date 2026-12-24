@@ -91,3 +91,27 @@ test "UI sinks without a random service can opt in to one callback replay" {
         assert result.text == r#"{"x":2}"# && result.step_started
     }
 }
+
+// OpenAI can open the stream with an empty chunk and then reject the request.
+priv layer LateRejection: StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let opening = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n"
+        if request.attempt == 0 {
+            stream.feed("${opening}data: {\"error\":{\"message\":\"busy\"}}\n\n")?
+        } else {
+            stream.feed("${opening}data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")?
+        }
+    }
+    fn pause(_ms: u64) {}
+}
+
+test "an error after an empty opening chunk retries the request" {
+    provide { LateRejection, Silent } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let options = Options.sdk()
+        assert stream_text(model, history(), options)?.text == "ok"
+        options.max_retries = 0
+        let .Some(issue) = stream_text(model, history(), options)?.stream_error else { fail Error.InvalidResponse }
+        assert issue.kind == .Some(.ApiCall) && issue.message == "OpenAI stream failed before any output was generated"
+    }
+}

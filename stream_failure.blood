@@ -148,6 +148,15 @@ priv fn responses_error_data(frame: std.json.Value, failed: bool, early: bool) -
     project_fields(frame,["type","sequence_number","code","message","param"])
 }
 
+// Some servers only say that they are busy.
+priv fn known_message_status(message: str) -> u64 {
+    match std.text.ascii_lower_str(trim_header(message)) {
+        "overloaded" | "overloaded error" | "model overloaded" | "service unavailable" => 503,
+        "internal server error" => 500,
+        _ => 0,
+    }
+}
+
 priv fn frame_failure(provider: Provider, url: str, request_body: str, stream: Stream) -> Option<SDKError> {
     let frame = stream.error_frame
     let error = frame.get("error") ?? frame.clone()
@@ -187,17 +196,21 @@ priv fn frame_failure(provider: Provider, url: str, request_body: str, stream: S
         },
         .Compatible { .. } => {
             early = false
-            let inferred: u64 = match std.text.ascii_lower_str(trim_header(message)) {
-                "overloaded" | "overloaded error" | "model overloaded" | "service unavailable" => 503,
-                "internal server error" => 500,
-                _ => 0,
-            }
+            let inferred = known_message_status(message)
             if status == 0 { status = inferred }
             retry = inferred != 0 || retryable(.Http(status))
         },
         .OpenAI | .Responses => {
             if status == 0 { status = openai_stream_status(kind, key) }
             retry = retryable(.Http(status)) && key != "insufficient_quota" && kind != "insufficient_quota"
+            // Chat needs more than a message to recognize an error object.
+            if provider is .OpenAI && !string_fields(error, ["type"]) && error.get_view("code").is_none() && error.get_view("param").is_none() {
+                if early { message = "OpenAI stream failed before any output was generated" }
+                else {
+                    status = known_message_status(message)
+                    retry = status != 0
+                }
+            }
             if provider is .Responses {
                 data = responses_error_data(frame,failed,early)
             }
@@ -217,7 +230,7 @@ priv fn frame_failure(provider: Provider, url: str, request_body: str, stream: S
         if !(provider is .Anthropic) { fields.push("data", data) }
         return .Some(SDKError.api_call(message, fields.finish()))
     }
-    if !kind.is_empty() { fields.push("type", .Str(kind)) }
+    if !kind.is_empty() || (provider is .OpenAI | .Compatible { .. } && string_fields(error, ["type"])) { fields.push("type", .Str(kind)) }
     if !code.is_null() { fields.push("code", code) }
     fields.push("data", data)
     .Some(SDKError.stream_provider(message, fields.finish()))

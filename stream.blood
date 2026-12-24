@@ -136,6 +136,7 @@ pub struct Stream {
     priv replayable: bool = false,
     priv raw_chunks: bool = false,
     priv check_early_error: bool = false,
+    priv held_frames: Vec<str> = [],
     priv response_wait: Option<u64> = .None,
     priv response_released: bool = false,
     priv response_failed: bool = false,
@@ -312,6 +313,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let opened_ms = if previews.agent_parts { StreamTransport.wall_ms() } else { 0 }
         if previews.agent_parts { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
+        if outcome.is_ok() { stream.release_frames()? }
         if Observer.cancelled() { fail .Cancelled }
         if outcome.is_ok() && stream.chat_tools.waiting.len() > 0 { fail .InvalidResponse }
         if stream.chat_tools.indexed && stream.chat_tools.labels.len() > 1 { stream.pending.sort_by(compare_chat_calls) }
@@ -604,8 +606,38 @@ priv fn Stream.transport_part(mut stream: Stream, move part: std.json.Value, wai
     if waits { stream.deferred.push(.Raw(move part)) } else { stream.emit_part(move part)? }
 }
 
+// OpenAI Chat frames before the first output wait, because an error after them
+// still rejects the attempt.
+priv fn holds_chat_frame(stream: Stream, data: str) -> bool {
+    let value = std.json.Value.parse(data) ?? .Null
+    if invalid_wire(stream.event_schema, value).is_some() || wire_error_field(.OpenAI, stream.event_schema, value) { return false }
+    let choices = value.get("choices") ?? .Null
+    for i in 0..choices.len() {
+        let delta = (choices.at(i) ?? .Null).get("delta") ?? .Null
+        for key in ["content", "refusal", "tool_calls", "annotations"] {
+            let field = delta.get(key) ?? .Null
+            if (field.as_str() ?? "").len() > 0 || field.len() > 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn chat_error_frame(stream: Stream, data: str) -> bool {
+    let value = std.json.Value.parse(data) ?? .Null
+    value.is_object() && invalid_wire(stream.event_schema, value).is_none() && wire_error_field(.OpenAI, stream.event_schema, value)
+}
+
+priv fn Stream.release_frames(mut stream: Stream) needs { Observer } fails { Error } {
+    stream.check_early_error = false
+    for frame in std.mem.take(mut stream.held_frames) { stream.accept_data(frame)? }
+}
+
 priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fails { Error } {
     if Observer.cancelled() { fail .Cancelled }
+    if stream.check_early_error && stream.event_provider is .Some(.OpenAI) {
+        if holds_chat_frame(stream, data) { return stream.held_frames.push(data.clone()) }
+        if !chat_error_frame(stream, data) { stream.release_frames()? }
+    }
     if stream.output_progress.started_at is .Some(before) && stream.result.ms_to_first_chunk.is_none() {
         if Observer.object_clock_ms() is .Some(after) && after >= before {
             stream.result.ms_to_first_chunk = .Some(after-before)

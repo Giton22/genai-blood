@@ -93,6 +93,21 @@ export async function testStreamRetry(compareAsync) {
   await compareAsync('retry-stream',cases,stream);
 }
 
+/** OpenAI Chat only recognizes an error object that has a type, a code or a param. */
+export async function testErrorObjects(compareAsync) {
+  const cases = [];
+  const plain = [{},{type:null},{type:''},{type:'x'},{code:null},{code:''},{code:'503'},{code:429},{code:200},{param:null},{param:'p'},{param:{a:1}},{extra:1},
+    {type:null,code:null,param:null},{type:'invalid_request_error',extra:1},{code:'insufficient_quota'},{type:'insufficient_quota',code:null}];
+  const role = {choices:[{index:0,delta:{role:'assistant',content:''},finish_reason:null}]};
+  for (const provider of ['chat','compatible']) for (const fields of plain) for (const message of ['bad','','Overloaded']) {
+    const frame = {error:{message,...fields}};
+    for (const before of [[],[role],[chat('partial')]]) for (const after of [[],[chat('late'),chat('')]])
+      for (const [maxRetries,streamRetries] of [[0],[undefined],[0,1]])
+        cases.push({provider,id:ids[provider],now:Date.UTC(2026,2,1),attempts:[sse(...before,frame,...after),ok,ok],maxRetries,streamRetries,detailed:true});
+  }
+  for (let i = 0; i < cases.length; i += 200) await compareAsync('retry-stream',cases.slice(i,i+200),stream,replayTrace);
+}
+
 // Fetches and callbacks may run ahead of the public stream. Compare order
 // within each interface without imposing cross-interface scheduling.
 function replayTrace([, ...events]) {

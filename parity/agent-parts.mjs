@@ -741,6 +741,28 @@ export async function testRawBoundary(compare){
   await compare('agent-parts',cases,capture,project);
 }
 
+/** Chat frames before the first output, then an end, an answer or a failure. */
+export async function testChatPrefix(compare){
+  const cases=[],chunk=(delta,finish_reason=null,extra={})=>({id:'c',created:123,model:'returned',choices:[{index:0,delta,finish_reason}],...extra});
+  const usage={prompt_tokens:3,completion_tokens:2,total_tokens:5};
+  const prefixes=[[],[chunk({role:'assistant',content:''})],[chunk({role:'assistant'}),chunk({content:'',refusal:''}),chunk({tool_calls:[],annotations:[]})],
+    [{id:'a',choices:[],prompt_filter_results:[]},chunk({role:'assistant',content:''})],[{choices:[],usage}],[chunk({content:''},null,{usage})],[chunk({content:''},'stop')]];
+  const call=chunk({tool_calls:[{index:0,id:'a',type:'function',function:{name:'lookup',arguments:'{"city":"Rome"}'}}]});
+  const error={error:{message:'failure',type:'server_error',code:null,param:null}},fatal={error:{message:'failure',type:'invalid_request_error'}};
+  const link={type:'url_citation',url_citation:{start_index:0,end_index:1,url:'https://a.com/',title:'A'}};
+  const rests=[[],[chunk({content:'ok'}),chunk({},'stop',{usage})],[chunk({},'stop'),{choices:[],usage}],[call,chunk({},'tool_calls')],[chunk({refusal:'no'}),chunk({},'stop')],
+    [chunk({annotations:[link]}),chunk({content:'x'}),chunk({},'stop')],[error],[fatal],[chunk({},'stop'),error],[chunk({content:'x'}),error],[{choices:'bad'}],[{choices:'bad'},chunk({content:'x'}),chunk({},'stop')],
+    [error,chunk({content:'x'}),chunk({},'stop')]];
+  for(const provider of ['chat','compatible'])for(const prefix of prefixes)for(const rest of rests)for(const rawChunks of [false,true])for(const [retry,tail] of [[false,''],[true,''],[false,'data: [DONE]\n\n'],[false,'data: {\n\n']]){
+    const first=events([...prefix,...rest]);
+    cases.push({provider,id:ids[provider],include:{rawChunks},retry,first:{attempts:[{...first,body:first.body+tail},stream(provider,['end'])].slice(0,retry?2:1)},
+      second:{attempts:[stream(provider,['end'])]}});
+  }
+  // Source IDs are random.
+  const sources=trace=>{let count=0;for(const part of trace.parts)if(part.type==='source'){assert.ok(part.id);part.id='source-'+count++}return trace};
+  for(let i=0;i<cases.length;i+=100)await compare('agent-parts',cases.slice(i,i+100),capture,trace=>sources(project(trace)));
+}
+
 export async function testResponsesGrace(compare){
   const cases=[];
   const provider='responses',id=ids.responses;
