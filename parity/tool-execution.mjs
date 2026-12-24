@@ -39,8 +39,16 @@ function agent(model,fixture) {
     for(const name of ['alpha','beta','gamma']) tools[name]=tool({
       inputSchema:jsonSchema({type:'object'}),description:'find '+name,deferLoading:true,
     });
-    for(const {name,maxResults,reverse} of fixture.searches) tools[name]=toolSearch({maxResults,
-      search:reverse?({tools})=>['unknown',...tools.reverse().flatMap(t=>[t.name,t.name])]:undefined});
+    const reversed=({tools})=>['unknown',...tools.reverse().flatMap(t=>[t.name,t.name])];
+    for(const {name,maxResults,reverse,host} of fixture.searches) {
+      const rank=async ({query,tools})=>{
+        await Promise.resolve();
+        if(query==='reject') throw 'ranking failed';
+        if(query==='none') return [];
+        return name==='ranked'?reversed({tools}):['unknown',query,query,'beta'];
+      };
+      tools[name]=toolSearch({maxResults,search:host?rank:reverse?reversed:undefined});
+    }
   }
   return new ToolLoopAgent({model,tools,maxOutputTokens:1024,maxRetries:0,
     toolCallConcurrency:Object.hasOwn(fixture,'toolCallConcurrency')?fixture.toolCallConcurrency:fixture.parallel?2:1,
@@ -93,6 +101,15 @@ function mixedCalls() {
     const query=(id,name,query)=>({id,type:'function',function:{name,arguments:JSON.stringify({query})}});
     const a=query('first','discover','find'), b=query('second','reverse','unmatched');
     for(const calls of [[a,b],[b,call('success'),a],[a,call('fail'),b,call('success')],[b,call('success')]]) {
+      cases.push({searches,calls,toolCallConcurrency});
+    }
+  }
+  for(const toolCallConcurrency of [1,2,4]) {
+    const searches=[{name:'ranked',maxResults:2,host:true},{name:'related',maxResults:1,host:true}];
+    const query=(id,name,query)=>({id,type:'function',function:{name,arguments:JSON.stringify({query})}});
+    const a=query('first','ranked','anything'), b=query('second','related','alpha');
+    const c=query('third','ranked','reject'), d=query('last','related','none');
+    for(const calls of [[a,b],[d,c],[c,call('fail'),a,b],[b,call('success'),c,d,a]]) {
       cases.push({searches,calls,toolCallConcurrency});
     }
   }

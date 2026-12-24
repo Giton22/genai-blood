@@ -198,3 +198,43 @@ test "a concurrent search releases an independent tool and closes its slot on si
         }
     }
 }
+
+priv layer RankingWorkers: Tools needs { OutputAudit, std.sys.Clock } {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+    fn rank_tools(name: str, query: str, candidates: Vec<ToolSummary>) -> Vec<str> {
+        assert candidates.len() == 1
+        assert candidates[0].name == "hidden"
+        assert candidates[0].description == .Some("available")
+        assert query == "lookup-$name"
+        OutputAudit.delivered()
+        for _ in 0..500 {
+            if OutputAudit.count() == 2 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert OutputAudit.count() == 2
+        if name == "second" { return ["disabled"] }
+        ["disabled","hidden","hidden"]
+    }
+}
+
+test "host ranking overlaps independent searches without leaking inactive tools or mixing handles" {
+    let calls: Vec<ToolCall> = []
+    let config = AgentOptions { tool_call_concurrency: .Some(2) }
+    for name in ["first","second"] {
+        config.searches.push(ToolSearch { name: name.clone(), host_rank: true })
+        calls.push(ToolCall { id: name.clone(), name: name.clone(), arguments: with_field(.Null, "query", .Str("lookup-$name")).encode() })
+    }
+    let hidden = Tool { name: "hidden", description: "available", defer_loading: true, schema: r#"{"type":"object"}"# }
+    let disabled = Tool { name: "disabled", description: "private", defer_loading: true, schema: r#"{"type":"object"}"# }
+    let options = Options { tools: [hidden,disabled], active_tools: .Some(["first","second","hidden"]) }
+    let loaded: Set<str> = Set.new()
+    let messages = history()
+    let tools = agent_tools(mut options, mut messages, mut loaded, config)?
+    provide { std.sys.Host, std.tasks.PoolTasks, DefaultMiddleware, TwoSteps, BufferedDriver,
+        OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)), RankingWorkers } {
+        if std.tasks.Tasks.width() < 2 { return }
+        let outputs = execute_batch(calls, tools, config, ToolDescriptions {})?
+        assert outputs[0].id == "first" && outputs[0].json == r#"{"tools":[{"name":"hidden","description":"available"}]}"#
+        assert outputs[1].id == "second" && outputs[1].json == r#"{"tools":[]}"#
+    }
+}
