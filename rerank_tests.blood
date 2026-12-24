@@ -30,3 +30,46 @@ test "pre-cancelled reranking skips nonempty model calls" {
         fail Error.InvalidResponse
     }
 }
+
+priv layer MalformedRanking(move body: str): ParallelTransport {
+    fn post(request: Request) -> Response {
+        assert request.url == "https://api.cohere.com/v2/rerank"
+        assert request.attempt == 0
+        Response { body: body.clone(), status: 200 }
+    }
+}
+
+test "checked native reranking validates raw spans even without a metadata request" {
+    let endpoint = Endpoint { provider: "cohere", model: "test" }
+    for body in [r#"{"results":[{"index":0,"relevance_score":1,"relevant_spans":[{"start":1}]}]}"#,
+        r#"{"results":[],"id":2}"#, r#"{"results":[{"index":"0","relevance_score":1}]}"#, "bad"] {
+        provide { std.sys.Host, MalformedRanking(body.clone()), NativeCohereReranking("synthetic") } {
+            rerank_checked(endpoint, "q", [.Str("a")], RerankOptions { max_retries: 0 }) catch {
+                SDKError { name, message, .. } => {
+                    assert name == "AI_APICallError" && message == "Invalid JSON response"
+                    continue
+                },
+                _ => ?,
+            }
+            fail Error.InvalidResponse
+        }
+    }
+}
+
+test "checked native reranking rejects mismatched providers and invalid span options locally" {
+    provide { std.sys.Host, NoProviderRequest, NativeCohereReranking("synthetic") } {
+        for provider in ["cohere","other"] {
+            let model = Endpoint { provider: provider.clone(), model: "demo",
+                provider_options: r#"{"cohere":{"relevantSpans":{"maxSpans":"bad"}}}"# }
+            rerank_checked(model, "q", [.Str("a")]) catch {
+                SDKError { name, message, .. } => {
+                    if provider == "cohere" { assert name == "AI_InvalidArgumentError" }
+                    else { assert message == "Unsupported reranking provider." }
+                    continue
+                },
+                _ => ?,
+            }
+            fail Error.InvalidResponse
+        }
+    }
+}

@@ -54,6 +54,20 @@ Use `rerank_checked(endpoint, query, documents, options)?` with a [RerankingMode
 
 `RerankResult.json()` includes the original documents, scores with original indices and documents, the response and any provider metadata. Call `reranked_documents()` to retrieve just the ordered documents. Implement `observe()` and `event(name, event)` to receive lifecycle events, including warnings. Only send events to trusted handlers since they can contain raw headers and documents. Custom models implement `pause(ms)` for retry delays and `cancelled()` for cancellation checks between calls.
 
+For Cohere, provide `NativeCohereReranking` with `ParallelCurl` or your own `ParallelTransport`. For example, with a model ID and key supplied by your application,
+
+```blood
+provide { std.sys.Host, genai.ParallelCurl, genai.NativeCohereReranking(key) } {
+    let endpoint = genai.Endpoint { provider: "cohere", model: model_id }
+    let documents: Vec<std.json.Value> = [.Str("The train arrives at noon."), .Str("The stop is on Main Street.")]
+    let result = genai.rerank_checked(endpoint, "Where is the stop?", documents, genai.RerankOptions { top_n: .Some(1) })?
+    let ordered = result.reranked_documents()
+    assert ordered.len() <= documents.len()
+}
+```
+
+Set `provider_options` to a JSON object such as `{"cohere":{"relevantSpans":{"threshold":0.5,"maxSpans":3}}}` on models supporting spans. Read the resulting per-document spans in `provider_metadata` under `cohere.relevantSpans`. Cohere receives object documents as JSON strings. A custom transport can opt into callbacks with `observe_reranking()` and `reranking_event(name, event)`.
+
 ## Embedding results and batch limits
 
 For OpenAI, Google, Cohere or Mistral, use `NativeEmbedding` with `ParallelCurl` or your own `ParallelTransport`. This separate HTTP service allows concurrent calls without changing existing implementations of `Transport`. The provider ID must match the one supplied with the key.

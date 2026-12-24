@@ -1,0 +1,92 @@
+namespace genai
+
+priv fn rank_numbers(value: std.json.Value, fields: Vec<str>, required: bool) -> bool {
+    if !value.is_object() { return false }
+    for field in fields {
+        if value.get_view(field) is .Some(v) {
+            if v.as_f64().is_none() { return false }
+        } else if required { return false }
+    }
+    true
+}
+
+priv fn cohere_rank_batch(body: std.json.Value, include_spans: bool) -> RerankBatch fails { Error } {
+    let results = body.get("results") ?? .Null
+    if !results.is_array() { fail .InvalidResponse }
+    let batch = RerankBatch {}
+    let regions: Vec<std.json.Value> = []
+    for i in 0..results.len() {
+        let .Some(row) = results.at_view(i) else { fail .InvalidResponse }
+        if !rank_numbers(row, ["index","relevance_score"], true) { fail .InvalidResponse }
+        let index = row.get("index") ?? .Null
+        let mapped = with_field(.Null, "index", index)
+        mapped_field(mut mapped, row, "relevance_score", "relevanceScore")
+        batch.ranking.push(move mapped)
+        let spans = row.get("relevant_spans") ?? .Null
+        if !spans.is_null() && !spans.is_array() { fail .InvalidResponse }
+        let items: Vec<std.json.Value> = []
+        for j in 0..spans.len() {
+            let .Some(span) = spans.at_view(j) else { fail .InvalidResponse }
+            if !rank_numbers(span, ["start","end","score"], true) { fail .InvalidResponse }
+            if include_spans { items.push(project_fields(span, ["start","end","score"])) }
+        }
+        if include_spans {
+            regions.push(with_field(with_field(.Null, "index", index), "spans", .List(items.items)))
+        }
+    }
+    if include_spans { batch.provider_metadata = with_field(.Null, "cohere", with_field(.Null, "relevantSpans", .List(regions.items))) }
+    batch
+}
+
+pub layer NativeCohereReranking(move key: str): RerankingModel needs { ParallelTransport } {
+    fn provider_name(_endpoint: Endpoint) -> str { "cohere.reranking" }
+    fn observe() -> bool { ParallelTransport.observe_reranking() }
+    fn event(name: str, event: std.json.Value) { ParallelTransport.reranking_event(name, event) }
+    fn cancelled() -> bool { ParallelTransport.cancelled() }
+    fn pause(ms: u64) { ParallelTransport.pause(ms) }
+    fn do_rerank(endpoint: Endpoint, call: RerankCall) -> RerankBatch fails { SDKError } {
+        if endpoint.provider != "cohere" { fail SDKError { name: "Error", message: "Unsupported reranking provider." } }
+        if key.is_empty() || !is_visible(key) { fail SDKError.load_api_key("Missing or invalid API key.") }
+        if endpoint.model.is_empty() || !is_visible(endpoint.model) {
+            fail SDKError.invalid_argument("model", .Str(endpoint.model.clone()), "Missing or invalid model ID.")
+        }
+        let settings = call.provider_options.get("cohere") ?? std.json.object().finish()
+        if !rank_numbers(settings, ["maxTokensPerDoc","priority"], false) ||
+            (settings.get_view("relevantSpans") is .Some(spans) && !rank_numbers(spans, ["threshold","maxSpans"], false)) {
+            fail SDKError.invalid_argument("providerOptions", settings, "Invalid cohere provider options.")
+        }
+        let objects = call.document_type() == "object"
+        let documents = if objects { call.documents.map { doc => std.json.Value.Str(doc.encode()) } } else { call.documents.clone() }
+        let input = with_field(.Null, "documents", .List(documents.items))
+        input = with_field(input, "query", .Str(call.query.clone()))
+        if call.top_n is .Some(n) { input = with_field(input, "topN", .Number(std.json.Number { text: "$n" })) }
+        let post = cohere_rerank_request(endpoint, input, settings) catch {
+            _ => fail SDKError.invalid_argument("providerOptions", settings, "Invalid cohere provider options."),
+        }
+        let fields: Map<str,str> = Map.new()
+        normalized_headers(mut fields, call.headers) catch {
+            _ => fail SDKError.invalid_argument("headers", .Null, "Invalid HTTP headers."),
+        }
+        let headers = std.json.object()
+        for name in fields.keys_view() { headers.push(name, .Str(fields.get(name) ?? "")) }
+        if (try fields.get("user-agent")).ok().is_none() { headers.push("user-agent", .Str("ai-sdk-cohere/4.0.104")) }
+        let request = provider_json_request("cohere", key, post, headers.finish(), call.attempt)?
+        let response = provider_json_post("cohere", request)?
+        let body = parse_json(response.body) catch { _ => fail invalid_http_json(request, response) }
+        let batch = cohere_rank_batch(body, settings.get_view("relevantSpans").is_some()) catch {
+            _ => fail invalid_http_json(request, response),
+        }
+        let metadata = std.json.object()
+        if body.get_view("id") is .Some(id) && !id.is_null() {
+            if !id.is_str() { fail invalid_http_json(request, response) }
+            metadata.push("id", id)
+        }
+        metadata.push("headers", if response.headers.is_null() { std.json.object().finish() } else { response.headers.clone() })
+        metadata.push("body", body)
+        batch.response = metadata.finish()
+        if objects {
+            batch.warnings.push(std.json.Value.parse(r#"{"type":"compatibility","feature":"object documents","details":"Object documents are converted to strings."}"#) ?? .Null)
+        }
+        batch
+    }
+}

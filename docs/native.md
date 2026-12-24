@@ -19,6 +19,8 @@ Call `endpoint.capabilities()?` to inspect the backend's operation names. Availa
 
 The [checked embedding API](advanced.md#embedding-results-and-batch-limits) adds response metadata, retry handling and provider-specific batch limits. The [adapter comparisons](../bridge/tests/embedding.mjs) cover OpenAI, Mistral, Google and Cohere, including Google and Cohere multimodal requests.
 
+The [checked reranking API](advanced.md#reranking-results) supports Cohere text and object documents, provider metadata, warnings and retries. The [Cohere comparisons](../bridge/tests/rerank.mjs) include relevant spans and raw response bodies.
+
 ### Text generation settings
 
 Set `Endpoint.provider_options` to a JSON string keyed by provider, for example `r#"{"openai":{"store":false,"reasoningEffort":"high"}}"#`. Both `sdk_text` and `endpoint.call("text", payload)` read these options. The latter also accepts [sampling fields](advanced.md) and returns text, finish reason and token usage including available cache, reasoning and raw provider details.
