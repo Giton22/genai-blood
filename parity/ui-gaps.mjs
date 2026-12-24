@@ -174,66 +174,41 @@ async function sdkChatFetch(input) {
   }
 }
 
+// AbstractChat over a custom transport. Each row holds the state after an
+// action and the callbacks it caused. Chunks without a live response are not sent.
 async function sdkChatSession(input) {
+  let controller, events = [], rejected = false;
   const state = {
-    status:'ready',
-    messages: structuredClone(input.messages ?? []),
+    status:'ready', error:undefined, messages:structuredClone(input.messages ?? []),
     pushMessage(m){ this.messages.push(m); },
     popMessage(){ this.messages.pop(); },
     replaceMessage(i,m){ this.messages[i]=m; },
     snapshot:x=>structuredClone(x),
   };
-  let controller;
-  const operations = [];
-  const transport = {
-    sendMessages: async () => new ReadableStream({start(c){ controller = c; }}),
-  };
-  const chat = new ai.AbstractChat({id:'chat',state,transport,generateId:()=>'fallback'});
+  const chat = new ai.AbstractChat({id:'chat',state,generateId:()=>'fallback',
+    transport:{sendMessages:async()=>new ReadableStream({start(c){ controller = c; }})},
+    onFinish:event=>{ events.push(plain(event)); },
+    onError:error=>{ events.push({error:plain(error)}); }});
+  const start = operation => { operation.catch(error=>{
+    if (error.name !== 'AI_InvalidArgumentError') throw error;
+    rejected = true;
+  }); };
   const rows = [];
-  const settle = async () => { await new Promise(resolve=>setImmediate(resolve)); };
-  const record = () => rows.push({
-    status:state.status,
-    messages:structuredClone(state.messages),
-    hasError:state.error != null,
-  });
-  for (const action of input.actions ?? []) {
-    const kind = action.kind;
-    if (kind === 'send') {
-      operations.push(chat.sendMessage(structuredClone(action.message)));
-      await settle();
-    } else if (kind === 'edit') {
-      const message = structuredClone(action.message);
-      operations.push(chat.sendMessage(message));
-      await settle();
-    } else if (kind === 'regen') {
-      const opts = {};
-      if (Object.prototype.hasOwnProperty.call(action,'id')) opts.messageId = action.id;
-      operations.push(chat.regenerate(opts));
-      await settle();
-    } else if (kind === 'chunk') {
-      controller.enqueue(structuredClone(action.chunk));
-      await settle();
-    } else if (kind === 'chunks') {
-      for (const chunk of action.chunks) controller.enqueue(structuredClone(chunk));
-      await settle();
-    } else if (kind === 'stop') {
-      await chat.stop();
-      await settle();
-    } else if (kind === 'finish') {
-      controller.close();
-      await settle();
-      await settle();
-    } else if (kind === 'clear') {
-      chat.clearError();
-    }
-    record();
+  for (const action of input.actions) {
+    const kind = action.kind, live = ['submitted','streaming'].includes(chat.status);
+    if (kind === 'send' || kind === 'edit') start(chat.sendMessage(structuredClone(action.message)));
+    else if (kind === 'continue') start(chat.sendMessage());
+    else if (kind === 'regen') start(chat.regenerate('id' in action ? {messageId:action.id} : {}));
+    else if (kind === 'stop') await chat.stop();
+    else if (kind === 'clear') chat.clearError();
+    else if (live && kind === 'chunk') controller.enqueue(structuredClone(action.chunk));
+    else if (live && kind === 'finish') controller.close();
+    else if (live && kind === 'disconnect') controller.error(new TypeError('network error'));
+    await settle();
+    rows.push(structuredClone({status:state.status,messages:state.messages,failure:plain(state.error),events,rejected}));
+    events = []; rejected = false;
   }
   return rows;
-}
-
-function projectChatSession(rows) {
-  if (!Array.isArray(rows)) return rows;
-  return rows.map(row=>({status:row.status,messages:row.messages,hasError:Boolean(row.hasError)}));
 }
 
 class FakeWebSocket {
@@ -404,6 +379,45 @@ function readerCases() {
   return cases;
 }
 
+function sessionCases(user,assistant,reply) {
+  const cases = [], chunk = value => ({kind:'chunk',chunk:value}), send = {kind:'send',message:user};
+  const add = (actions,messages=[]) => cases.push({what:'chat-session',messages,actions});
+  const start = reply[0], ends = ['finish','stop','disconnect'].map(kind=>({kind}));
+  const answered = {...assistant,parts:[{type:'tool-run',toolCallId:'c',state:'approval-responded',input:{},approval:{id:'p',approved:true}}]};
+  // Every way to end a response, after each chunk of a reply.
+  for (const end of ends) for (let i=0;i<=reply.length;i++) {
+    add([send,...reply.slice(0,i).map(chunk),end,{kind:'clear'},{kind:'send',message:{...user,id:'u2'}},chunk(start),{kind:'finish'}]);
+    add([{kind:'regen'},...reply.slice(0,i).map(chunk),end],[user,assistant]);
+  }
+  // Chunks that a custom transport may produce.
+  const call = {type:'tool-input-available',toolCallId:'c',toolName:'run',input:{}};
+  for (const first of [undefined,start,{type:'start'},{type:'start',messageId:null},{type:'start',messageMetadata:{a:1}},{type:'start',messageId:''}])
+    for (const extra of [[],[{type:'future',x:1}],[{type:'tool-future',toolCallId:'c'}],[{type:'error',errorText:'boom'}],[{type:'error',errorText:''}],
+      [{type:'abort',reason:'stopped'}],[{type:'message-metadata',messageMetadata:{b:2}},{type:'message-metadata',messageMetadata:null}],
+      [{type:'text-delta',id:'z',delta:'x'}],[{type:'tool-output-available',toolCallId:'z',output:1}],[{type:'tool-approval-response',approvalId:'z',approved:true}],
+      [call,{...call,toolCallId:'d',providerExecuted:'yes'}],[{type:'data-x',data:1,transient:true},{type:'data-x',id:null,data:2}],
+      [{type:'text-start',id:'t'},{type:'start',messageId:'renamed'},{type:'text-delta',id:'t',delta:'x'}],
+      [{type:'finish',finishReason:null}],[{type:'finish',finishReason:'interrupted'}],[{type:'finish',finishReason:'length',messageMetadata:{z:1}}]])
+      add([send,...(first ? [first] : []),...extra,{type:'text-start',id:'late'}].map(item=>item.kind ? item : chunk(item)).concat({kind:'finish'}));
+  // Edits, regeneration and continuation, including unknown targets.
+  const edited = {role:'user',parts:[{type:'text',text:'Edited'}]}, history = [user,assistant,{...user,id:'u2'},{...assistant,id:'r2'}];
+  for (const messages of [history,[user],[assistant]]) {
+    for (const [id,messageId] of [['u','u'],['new','u'],['u2','u2'],['x','missing'],['r','r'],['u','u2']])
+      add([{kind:'edit',message:{...edited,id,messageId}},chunk(start),{kind:'finish'}],messages);
+    for (const id of [undefined,null,'u','r','u2','r2','missing',''])
+      add([id === undefined ? {kind:'regen'} : {kind:'regen',id},chunk(start),{kind:'finish'}],messages);
+    add([{kind:'continue'},chunk({type:'text-start',id:'t'}),{kind:'finish'}],messages);
+  }
+  add([{kind:'regen'}]); add([{kind:'regen',id:'r'}]); add([{kind:'stop'}]); add([{kind:'clear'},{kind:'stop'}],history);
+  for (const messages of [[user,answered],[user,answered,{...user,id:'u2'}]]) for (const end of ends)
+    add([{kind:'continue'},chunk({type:'tool-output-available',toolCallId:'c',output:1}),end],messages);
+  // Errors before output, retries after an error and a stop twice.
+  add([send,chunk({type:'error',errorText:'a'}),{kind:'regen'},...reply.map(chunk),{kind:'finish'}]);
+  add([send,chunk({type:'error',errorText:'a'}),{kind:'stop'},{kind:'clear'},{kind:'clear'}]);
+  add([send,{kind:'stop'},{kind:'stop'},{kind:'regen'},chunk(start),{kind:'disconnect'},{kind:'stop'}]);
+  return cases;
+}
+
 export async function testUIGaps(compare, compareAsync) {
   // Group 1: toUIMessageStream / createUIMessageStream edges.
   const start = {type:'start'}, step = {type:'start-step'}, done = {type:'finish-step'};
@@ -497,6 +511,10 @@ export async function testUIGaps(compare, compareAsync) {
       {baseBody:{a:1},body:{b:2},headers:{x:3,y:[1,2],z:{a:1}}},
       {baseBody:{a:1},body:{b:2},headers:{'__proto__':'hidden',x:4}},
       {baseBody:{a:1},body:{b:2},credentials:null,prepared:{body:'px'}},
+      ...['.','..','a/b','...'].flatMap(id=>[{id},{id,reconnect:true},{id,reconnect:true,prepared:{api:'/custom'}},{id,reconnect:true,prepared:{api:null}}]),
+      ...[{status:204},{status:404},{status:500,errorBody:'gone'},{present:false}].flatMap(reply=>[reply,{...reply,reconnect:true}]),
+      {prepared:{api:''}},{prepared:{}},{prepared:null},{prepared:{credentials:''}},{credentials:''},
+      {baseHeaders:{'Content-Type':'text/x'}},{baseHeaders:{'content-type':null}},{prepared:{body:{},headers:{}}},{prepared:{headers:{'Content-Type':'a'}}},
     ]) {
       fetchGaps.push({what:'chat-fetch',useClient,...baseChat,...submit});
     }
@@ -536,31 +554,7 @@ export async function testUIGaps(compare, compareAsync) {
     {type:'text-delta',id:'t',delta:'new'},{type:'text-end',id:'t'},
     {type:'finish-step'},{type:'finish',finishReason:'stop'},
   ];
-  const sessionCases = [];
-  const session = (actions,messages=[]) => sessionCases.push({what:'chat-session',messages,actions});
-  session([{kind:'send',message:user},{kind:'chunk',chunk:{type:'future-chunk',x:1}},
-    {kind:'chunk',chunk:startChunk},{kind:'chunk',chunk:{type:'text-start',id:'t'}},
-    {kind:'chunk',chunk:{type:'text-delta',id:'t',delta:'x'}},{kind:'finish'}]);
-  session([{kind:'send',message:user},{kind:'chunk',chunk:{type:'future-chunk'}},
-    {kind:'finish'}]);
-  session([{kind:'send',message:user},{kind:'chunk',chunk:startChunk},
-    {kind:'chunk',chunk:{type:'start-step'}},
-    {kind:'chunk',chunk:{type:'tool-input-available',toolCallId:'c',toolName:'run',input:{},
-      providerExecuted:'yes'}},
-    {kind:'chunk',chunk:{type:'finish'}},{kind:'finish'}]);
-  session([{kind:'send',message:user},{kind:'chunk',chunk:startChunk},
-    {kind:'chunk',chunk:{type:'error',errorText:'boom'}},{kind:'stop'},{kind:'clear'}]);
-  session([{kind:'send',message:user},{kind:'chunk',chunk:startChunk},
-    {kind:'chunk',chunk:{type:'abort',reason:'stopped'}},{kind:'finish'}]);
-  session([{kind:'send',message:user},{kind:'chunk',chunk:startChunk},
-    {kind:'chunk',chunk:{type:'message-metadata',messageMetadata:{a:1}}},
-    {kind:'chunk',chunk:{type:'message-metadata',messageMetadata:{b:2}}},{kind:'finish'}]);
-  session([{kind:'send',message:user},...textChunks.map(chunk=>({kind:'chunk',chunk})),
-    {kind:'finish'},{kind:'regen',id:'r'},{kind:'finish'}]);
-  session([{kind:'send',message:user},{kind:'finish'},
-    {kind:'edit',message:{id:'u',messageId:'u',role:'user',parts:[{type:'text',text:'Edited'}]}}]);
-  session([{kind:'send',message:user},{kind:'stop'}],[user,assistant]);
-  await compareAsync('ui-gaps',sessionCases,sdkChatSession,projectChatSession);
+  await compareAsync('ui-gaps',sessionCases(user,assistant,textChunks),sdkChatSession);
 
   // Group 3: WebSocket client receiving and request validation.
   const chunkFrames = [

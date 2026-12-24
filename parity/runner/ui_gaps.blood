@@ -240,47 +240,70 @@ priv fn uig_status_name(status: genai.ChatStatus) -> str {
     }
 }
 
+priv fn uig_chat_row(state: genai.ChatState, events: Vec<std.json.Value>, rejected: bool) -> std.json.Value {
+    let row = std.json.object()
+    row.push("status", .Str(uig_status_name(state.status)))
+    row.push("messages", .List(state.messages.items.clone()))
+    let failure: std.json.Value = .Null
+    if state.failure() is .Some(issue) { failure = issue.json() }
+    else if state.error is .Some(genai.Error.TransportFailed { .. }) { failure = uig_network_error() }
+    row.push("failure", failure)
+    row.push("events", .List(events.items.clone()))
+    row.push("rejected", .Bool(rejected))
+    row.finish()
+}
+
+// The host names its own connection error. The fixture uses this one.
+priv fn uig_network_error() -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", .Str("TypeError"))
+    out.push("message", .Str("network error"))
+    out.finish()
+}
+
+priv fn uig_chat_error(error: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("error", error)
+    out.finish()
+}
+
 priv fn uig_chat_session_inner(input: std.json.Value) -> str fails { genai.Error } {
     let state = genai.ChatState.new("chat")
-    if input.get_view("messages") is .Some(raw) {
-        state.messages = std.json.decode<Vec<std.json.Value>>(raw.encode()) catch { _ => fail .InvalidInput("messages") }
-    }
+    let history = input.get("messages") ?? .Null
+    for i in 0..history.len() { state.messages.push(history.at(i) ?? .Null) }
     let actions = input.get("actions") ?? .Null
-    let w = std.json.Writer.new()
-    w.begin_array()
+    let rows: Vec<std.json.Value> = []
     for i in 0..actions.len() {
         let action = actions.at(i) ?? .Null
         let kind = (action.get("kind") ?? .Null).as_str() ?? ""
-        let error_tag = ""
-        if kind == "send" {
-            let _ = state.submit(action.get("message") ?? .Null, false, "fallback")?
-        } else if kind == "edit" {
-            let _ = state.submit(action.get("message") ?? .Null, true, "fallback")?
-        } else if kind == "regen" {
-            let id = (action.get("id") ?? .Null).as_str()
-            let _ = state.regenerate(id, "fallback")?
-        } else if kind == "chunk" {
-            let _ = state.push(action.get("chunk") ?? .Null) catch { err => { error_tag = uig_error_tag(err); false } }
-        } else if kind == "chunks" {
-            let chunks = action.get("chunks") ?? .Null
-            for j in 0..chunks.len() {
-                let _ = state.push(chunks.at(j) ?? .Null) catch { err => { error_tag = uig_error_tag(err); false } }
-                if !error_tag.is_empty() { break }
-            }
-        } else if kind == "stop" || kind == "finish" {
-            state.stop()
-        } else if kind == "clear" {
-            state.clear_error()
-        } else { fail .InvalidInput("action") }
-        w.begin_object()
-        w.field_str("status", uig_status_name(state.status))
-        w.key("messages")
-        w.value(state.messages)
-        w.field_bool("hasError", state.error.is_some())
-        w.end_object()
+        let message = action.get("message") ?? .Null
+        let live = state.status == .Submitted || state.status == .Streaming
+        let events: Vec<std.json.Value> = []
+        let rejected = false
+        match kind {
+            "send" | "edit" => rejected = (try state.submit(message, kind == "edit", "fallback")).is_err(),
+            "regen" => rejected = (try state.regenerate((action.get("id") ?? .Null).as_str(), "fallback")).is_err(),
+            "continue" => rejected = (try state.continue_chat("fallback")).is_err(),
+            "clear" => state.clear_error(),
+            "chunk" => if live {
+                if (try state.push(action.get("chunk") ?? .Null)).is_err() {
+                    if state.failure() is .Some(issue) { events.push(uig_chat_error(issue.json())) }
+                    events.push(state.finish_event(.Failed))
+                }
+            },
+            "disconnect" => if live {
+                state.disconnect()?
+                events.push(uig_chat_error(uig_network_error()))
+                events.push(state.finish_event(.Disconnected))
+            },
+            _ => {
+                state.stop()
+                if live { events.push(state.finish_event(if kind == "stop" { .Stopped } else { .Completed })) }
+            },
+        }
+        rows.push(uig_chat_row(state, events, rejected))
     }
-    w.end_array()
-    w.finish()
+    std.json.Value.List(rows.items).encode()
 }
 
 priv fn uig_chat_session(input: std.json.Value) -> str {

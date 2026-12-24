@@ -3,12 +3,18 @@ namespace genai
 @derive(Copy, Eq)
 pub enum ChatStatus { Ready, Submitted, Streaming, Error }
 
+/// How a response ended.
+@derive(Copy, Eq)
+pub enum ChatEnd { Completed, Stopped, Disconnected, Failed }
+
 /// An application-owned UI history. One request may publish chunks at a time.
 pub struct ChatState {
     pub id: str,
     pub messages: Vec<std.json.Value> = [],
     pub status: ChatStatus = .Ready,
     pub error: Option<Error> = .None,
+    // The chunk that failed the response, for the error text shown to the user.
+    priv rejected: Option<SDKError> = .None,
     priv reader: UIReader,
     priv resumable: bool = false,
     priv replay_start: bool = false,
@@ -49,10 +55,12 @@ priv fn ChatState.begin(mut state: ChatState, trigger: str, message_id: Option<s
     state.reader.id = response_id.clone()
     state.status = .Submitted
     state.error = .None
+    state.rejected = .None
     ChatRequest { id: state.id.clone(), messages: state.messages.clone(), trigger: trigger.clone(), message_id: message_id.clone() }
 }
 
-/// Set edit to replace an existing user message and discard later turns.
+/// Set edit to replace an existing user message and discard later turns. The
+/// message names its target in `messageId`, or in `id` when it keeps its ID.
 pub fn ChatState.submit(mut state: ChatState, message: std.json.Value, edit: bool, response_id: str) -> ChatRequest fails { Error } {
     chat_check_idle(state)?
     let id = json_text(message, "id")
@@ -61,6 +69,7 @@ pub fn ChatState.submit(mut state: ChatState, message: std.json.Value, edit: boo
         fail .InvalidInput("message")
     }
     if edit {
+        if (message.get("messageId") ?? .Null).as_str() is .Some(target) { id = target.clone() }
         let index = state.find_message(id)?
         if json_text(state.messages[index], "role") != "user" { fail .InvalidInput("messageId") }
         state.messages = state.messages.slice(0, index)
@@ -97,6 +106,7 @@ pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails
             restore_chat_approval(mut state)
             state.status = .Error
             state.error = .Some(err.clone())
+            state.rejected = .Some(chunk_issue(chunk))
             fail err
         },
     }
@@ -152,6 +162,25 @@ pub fn ChatState.stop(mut state: ChatState) {
     state.shared = false
     state.sent_approval = .None
     if state.status != .Error { state.status = .Ready }
+}
+
+/// The error text from the server, or the reason a chunk could not be used.
+pub fn ChatState.failure(state: ChatState) -> Option<SDKError> {
+    if state.status != .Error { return .None }
+    state.rejected.clone()
+}
+
+/// The finish callback payload. Read it when the response ends, before the
+/// next request. The message holds every part received, also without a write.
+pub fn ChatState.finish_event(state: ChatState, end: ChatEnd) -> std.json.Value {
+    let event = std.json.object()
+    event.push("message", state.reader.snapshot())
+    event.push("messages", .List(state.messages.items.clone()))
+    event.push("isAbort", .Bool(end == .Stopped))
+    event.push("isDisconnect", .Bool(end == .Disconnected))
+    event.push("isError", .Bool(end == .Disconnected || end == .Failed))
+    if state.reader.finish_reason is .Some(reason) { event.push("finishReason", .Str(reason.clone())) }
+    event.finish()
 }
 
 pub fn ChatState.clear_error(mut state: ChatState) {

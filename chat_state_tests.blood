@@ -134,3 +134,48 @@ test "a tool answer given after a disconnect survives a resumed step boundary" {
     let parts = chat.messages[1].get("parts") ?? .Null
     assert parts.len() == 1 && json_text(parts.at(0) ?? .Null, "state") == "output-available"
 }
+
+test "a finish event reports how the response ended and keeps unwritten parts" {
+    let user = std.json.Value.parse(r#"{"role":"user","id":"u","parts":[{"type":"text","text":"Hi"}]}"#)?
+    let chat = ChatState.new("chat")
+    let _ = chat.submit(user, false, "reply")?
+    let _ = chat.push(std.json.Value.parse(r#"{"type":"start-step"}"#)?)?
+    let _ = chat.push(std.json.Value.parse(r#"{"type":"finish","finishReason":"length"}"#)?)?
+    chat.stop()
+    let done = chat.finish_event(.Completed)
+    assert json_text(done, "finishReason") == "length" && !json_flag(done, "isError")
+    assert done.get("message")?.get("parts")?.len() == 1
+    assert done.get("messages")?.len() == 1
+    assert json_flag(chat.finish_event(.Stopped), "isAbort")
+    let _ = chat.regenerate(.None, "reply")?
+    assert (try chat.push(std.json.Value.parse(r#"{"type":"error","errorText":"No credit"}"#)?)).is_err()
+    assert chat.failure().is_some()
+    if chat.failure() is .Some(issue) { assert issue.message == "No credit" }
+    let failed = chat.finish_event(.Failed)
+    assert json_flag(failed, "isError") && !json_flag(failed, "isDisconnect")
+    chat.clear_error()
+    assert chat.failure().is_none()
+    let _ = chat.regenerate(.None, "reply")?
+    chat.disconnect()?
+    assert chat.failure().is_none() && json_flag(chat.finish_event(.Disconnected), "isDisconnect")
+}
+
+test "an edit can target a message and give it a new ID" {
+    let user = std.json.Value.parse(r#"{"role":"user","id":"u","parts":[{"type":"text","text":"Hi"}]}"#)?
+    let chat = ChatState.new("chat")
+    chat.messages.push(user)
+    let edit = std.json.Value.parse(r#"{"role":"user","id":"new","messageId":"u","parts":[{"type":"text","text":"Edited"}]}"#)?
+    let request = chat.submit(edit, true, "reply")?
+    assert request.message_id == .Some("u")
+    assert chat.messages.len() == 1 && json_text(chat.messages[0], "id") == "new"
+    chat.stop()
+    assert (try chat.submit(edit, true, "reply")).err() == .Some(Error.InvalidInput("messageId"))
+}
+
+test "a custom transport chunk with an unknown type is ignored" {
+    let chat = ChatState.new("chat")
+    let user = std.json.Value.parse(r#"{"role":"user","id":"u","parts":[{"type":"text","text":"Hi"}]}"#)?
+    let _ = chat.submit(user, false, "reply")?
+    assert !chat.push(std.json.Value.parse(r#"{"type":"tool-future","toolCallId":"c"}"#)?)?
+    assert chat.status == .Submitted && chat.messages.len() == 1
+}
