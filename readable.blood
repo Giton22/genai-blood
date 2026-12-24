@@ -1,0 +1,98 @@
+namespace genai
+
+/// A replayable sequence. Each reader has its own cursor, delay and cancellation state.
+pub struct Replay<T> {
+    pub chunks: Vec<T>,
+    pub initial_delay_ms: Option<u64> = .Some(0),
+    pub chunk_delay_ms: Option<u64> = .Some(0),
+    pub failure: Option<Error> = .None,
+}
+
+pub struct Readable<T> {
+    priv source: Replay<T>,
+    priv index: u64 = 0,
+    priv ended: bool = false,
+}
+
+pub fn Replay.reader<T: std.Clone>(source: Replay<T>) -> Readable<T> {
+    Readable { source: source.clone() }
+}
+
+pub fn readable_stream<T>(move values: Vec<T>) -> Readable<T> {
+    Readable { source: Replay { chunks: move values, initial_delay_ms: .None, chunk_delay_ms: .None } }
+}
+
+pub fn Readable.cancel<T>(mut reader: Readable<T>) {
+    reader.ended = true
+    reader.source.chunks.clear()
+}
+
+pub fn Readable.next_delay_ms<T>(reader: Readable<T>) -> Option<u64> {
+    if reader.ended || reader.index >= reader.source.chunks.len() { return .None }
+    if reader.index == 0 { reader.source.initial_delay_ms } else { reader.source.chunk_delay_ms }
+}
+
+pub fn Readable.read<T: std.Clone>(mut reader: Readable<T>) -> Option<T> needs { std.sys.Clock } fails { Error } {
+    if reader.ended { return .None }
+    if reader.index >= reader.source.chunks.len() {
+        reader.ended = true
+        if reader.source.failure is .Some(err) { fail err.clone() }
+        return .None
+    }
+    if reader.next_delay_ms() is .Some(ms) {
+        if ms > 9223372036854 { fail .InvalidInput("delay") }
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    }
+    let item = reader.source.chunks.get_cloned(reader.index)
+    reader.index += 1
+    item
+}
+
+pub fn Readable.collect<T: std.Clone>(mut reader: Readable<T>) -> Vec<T> needs { std.sys.Clock } fails { Error } {
+    let chunks: Vec<T> = []
+    loop {
+        let .Some(item) = reader.read()? else { break }
+        chunks.push(move item)
+    }
+    chunks
+}
+
+pub fn consume_stream<T: std.Clone>(mut reader: Readable<T>, aborted: || -> bool, on_error: |Error| -> ())
+    needs { std.sys.Clock }
+{
+    loop {
+        if aborted() {
+            reader.cancel()
+            return
+        }
+        match (try reader.read()) {
+            .Ok(.Some(_)) => {},
+            .Ok(.None) => return,
+            .Err(err) => {
+                on_error(err)
+                return
+            },
+        }
+    }
+}
+
+/// Queue typed work in submission order. A failure is reported for its own job.
+pub struct SerialJobExecutor<T> {
+    priv jobs: Vec<T> = [],
+}
+
+pub fn SerialJobExecutor.new<T>() -> SerialJobExecutor<T> { SerialJobExecutor {} }
+
+pub fn SerialJobExecutor.run<T>(mut executor: SerialJobExecutor<T>, move job: T) {
+    executor.jobs.push(move job)
+}
+
+pub fn SerialJobExecutor.idle<T>(executor: SerialJobExecutor<T>) -> bool { executor.jobs.is_empty() }
+
+pub fn SerialJobExecutor.wait_for_idle<T,U>(mut executor: SerialJobExecutor<T>, work: |T| -> Result<U,Error> from { work })
+    -> Vec<Result<U,Error>>
+{
+    let results = executor.jobs.map(work)
+    executor.jobs.clear()
+    results
+}

@@ -331,3 +331,26 @@ await compareAsync('smooth',smoothInputs.flatMap(parts=>[['word',parts],['line',
 await (await import('./tool-catalog.mjs')).testCatalog(compare, compareAsync);
 await (await import('./webhook.mjs')).testWebhook(compareAsync);
 (await import('./messages.mjs')).testSchemas(compare);
+const sequences = [[],[null],[{},'a',true,1,['x'],null]];
+for(const factory of [ai.simulateReadableStream,mocks.simulateReadableStream]){
+  await compareAsync('replay',sequences.flatMap(items=>[[items,0,0],[items,10,5],[items,null,2]]),
+    async ([chunks,initialDelayInMs,chunkDelayInMs])=>{
+      const delays = [];
+      const stream = factory({chunks,initialDelayInMs,chunkDelayInMs,_internal:{delay:async ms=>delays.push(ms)}});
+      return [delays,await mocks.convertReadableStreamToArray(stream),
+        await Array.fromAsync(mocks.convertArrayToAsyncIterable(chunks)),
+        await mocks.convertReadableStreamToArray(mocks.convertArrayToReadableStream(chunks))];
+    });
+}
+await compareAsync('jobs',[[],['a'],['fail'],['a','b','fail','c','fail','d']],async jobs=>{
+  const queue=new ai.SerialJobExecutor();
+  const order=[];
+  const results=jobs.map(job=>queue.run(async ()=>{
+    await Promise.resolve();
+    order.push(job);
+    if(job==='fail') throw Error(job);
+  }).then(()=>job,()=>null));
+  await queue.waitForIdle();
+  assert.deepEqual(order,jobs);
+  return Promise.all(results);
+});
