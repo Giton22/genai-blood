@@ -385,6 +385,22 @@ let next = genai.resume_agent(model, mut run, answers, config)?
 
 The caller handles both `genai.SDKError` and `genai.Error`. Validation errors leave the pending decisions available for correction. The run consumes decisions before tool dispatch so failure cannot silently repeat an action. Persist consumption across processes and enforce idempotency at the tool for side effects. Keep approval secrets server-side and never accept a replacement run from a client.
 
+### Context-dependent descriptions
+
+Use `Options.descriptions` to supply a local callback and a JSON context per tool. The callback receives `.None` if the tool has no context entry and `.Some(.Null)` for JSON null. It returns the text that the provider or search client can see. Keep sensitive data out of that text.
+
+```blood
+fn lookup_description(context: Option<std.json.Value>) -> str {
+    let data = context ?? .Null
+    let city = (data.get("city") ?? .Null).as_str() ?? "the selected city"
+    "Look up weather in $city"
+}
+```
+
+Add `genai.ToolDescription { name: "lookup", describe: lookup_description }` to `options.descriptions.callbacks`. Set `options.descriptions.contexts` to a JSON object such as `{"lookup":{"city":"Rome"}}`. The host can replace contexts in `Middleware.prepare` on each step. Searching deferred tools evaluates their descriptions when the search runs.
+
+Use `options.descriptions.realtime_tools(options.tools)` for typed Blood tools or `options.descriptions.realtime_definitions(catalog)` for a mixed catalog with resolved JSON schemas. Realtime definitions skip provider-defined tools. Pass `options.descriptions.catalog(options.tools)` to `fingerprint_tools` to fingerprint the callback's presence without evaluating it.
+
 ### Deferred tools
 
 Set `Tool.defer_loading` and supply `AgentOptions.search = .Some(genai.ToolSearch {})`. The built-in search considers active deferred tools that share a caller with the search tool. For local callers, supply an announcement callback. Use `ToolRoutes.check_search` to validate discovery routes and get an SDK error before starting the agent.

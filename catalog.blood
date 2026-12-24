@@ -2,6 +2,14 @@ namespace genai
 
 /// Prepare a serializable SDK tool catalog from Blood function tools.
 pub fn tool_catalog(tools: Vec<Tool>) -> std.json.Value fails { Error } {
+    ToolDescriptions {}.catalog(tools)?
+}
+
+/// A callback is represented by its kind only. Building a fingerprint never
+/// invokes it or includes any context data in the catalog.
+pub fn ToolDescriptions.catalog(descriptions: ToolDescriptions, tools: Vec<Tool>) -> std.json.Value fails { Error } {
+    let names: Set<str> = Set.new()
+    for entry in descriptions.callbacks { let _ = names.insert(entry.name.clone()) }
     let catalog = std.json.object()
     for tool in tools {
         let item = std.json.object()
@@ -9,7 +17,11 @@ pub fn tool_catalog(tools: Vec<Tool>) -> std.json.Value fails { Error } {
         if tool.title is .Some(title) { item.push("title", .Str(title.clone())) }
         if tool.strict is .Some(strict) { item.push("strict", .Bool(strict)) }
         if !tool.metadata.is_null() { item.push("metadata", tool.metadata) }
-        if !tool.description.is_empty() { item.push("description", .Str(tool.description.clone())) }
+        if names.contains(tool.name) {
+            item.push("description", with_field(.Null, "type", .Str("function")))
+        } else if tool.description_present || !tool.description.is_empty() {
+            item.push("description", .Str(tool.description.clone()))
+        }
         let schema = std.json.Value.parse(tool.schema) catch { std.json.Bad { .. } => fail .InvalidTool(tool.name.clone()) }
         item.push("inputSchema", schema)
         if tool.output_schema is .Some(output) { item.push("outputSchema", output) }
@@ -19,19 +31,54 @@ pub fn tool_catalog(tools: Vec<Tool>) -> std.json.Value fails { Error } {
 }
 
 pub fn realtime_tool_definitions(catalog: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    resolved_realtime_tools(catalog, ToolDescriptions {})?
+}
+
+/// Resolve callbacks on a mixed SDK catalog. Provider tools are skipped before
+/// accessing the description or input schema.
+pub fn ToolDescriptions.realtime_definitions(descriptions: ToolDescriptions, catalog: std.json.Value)
+    -> Vec<std.json.Value> fails { ErrorCause } {
+    let .Object { keys, values } = catalog else { fail .Exception { name: "TypeError", message: "Expected a tool catalog" } }
+    let definitions: Vec<std.json.Value> = []
+    for position in catalog_positions(catalog) {
+        let i = position.index
+        if realtime_definition(descriptions, keys[i], values[i])? is .Some(item) { definitions.push(item.clone()) }
+    }
+    definitions
+}
+
+priv fn realtime_definition(descriptions: ToolDescriptions, name: str, tool: std.json.Value)
+    -> Option<std.json.Value> fails { ErrorCause } {
+    if tool.get_view("type") is .Some(kind) {
+        let label = kind.as_str() ?? kind.encode()
+        if label == "provider" { return .None }
+        if label != "function" && label != "dynamic" {
+            fail .Exception { name: "Error", message: "Unsupported tool type: $label" }
+        }
+    }
+    let item = std.json.object()
+    item.push("type", .Str("function"))
+    item.push("name", .Str(name.clone()))
+    if description_callback(descriptions, name) is .Some(text) {
+        item.push("description", .Str(text.clone()))
+    } else if tool.get_view("description") is .Some(description) {
+        if !description.is_str() { fail .Exception { name: "TypeError", message: "tool.description is not a function" } }
+        item.push("description", description)
+    }
+    let .Some(schema) = tool.get_view("inputSchema") else {
+        fail .Exception { name: "TypeError", message: "Expected a resolved input schema" }
+    }
+    item.push("parameters", schema)
+    .Some(item.finish())
+}
+
+priv fn resolved_realtime_tools(catalog: std.json.Value, descriptions: ToolDescriptions) -> Vec<std.json.Value> fails { Error } {
     let .Object { keys, values } = catalog else { fail .InvalidInput("tools") }
     let definitions: Vec<std.json.Value> = []
-    for i in 0..keys.len() {
-        let kind = json_text(values[i], "type")
-        if kind == "provider" { continue }
-        if kind != "" && kind != "function" && kind != "dynamic" { fail .InvalidTool(keys[i].clone()) }
-        let .Some(schema) = values[i].get_view("inputSchema") else { fail .InvalidTool(keys[i].clone()) }
-        let item = std.json.object()
-        item.push("type", .Str("function"))
-        item.push("name", .Str(keys[i].clone()))
-        if values[i].get_view("description") is .Some(description) { item.push("description", description) }
-        item.push("parameters", schema)
-        definitions.push(item.finish())
+    for position in catalog_positions(catalog) {
+        let i = position.index
+        let definition = realtime_definition(descriptions, keys[i], values[i]) catch { _ => fail .InvalidTool(keys[i].clone()) }
+        if definition is .Some(item) { definitions.push(item.clone()) }
     }
     definitions
 }
@@ -41,7 +88,7 @@ priv fn canonical_json(value: std.json.Value) -> str {
     if value is .Object { keys, .. } {
         let names: Vec<str> = []
         for i in 0..keys.len() { names.push(keys[i].clone()) }
-        names.sort()
+        names.sort_by(compare_utf16)
         for key in names {
             let field = value.get(key) ?? .Null
             entries.push("${std.json.encode(key)}:${canonical_json(field)}")
@@ -59,7 +106,8 @@ priv fn canonical_json(value: std.json.Value) -> str {
 pub fn fingerprint_tools(catalog: std.json.Value) -> std.json.Value fails { Error } {
     let .Object { keys, values } = catalog else { fail .InvalidInput("tools") }
     let fingerprints = std.json.object()
-    for i in 0..keys.len() {
+    for position in catalog_positions(catalog) {
+        let i = position.index
         let tool = values[i]
         let description = std.json.object()
         let text = tool.get("description") ?? .Null
@@ -95,15 +143,16 @@ pub fn detect_tool_drift(current: std.json.Value, baseline: std.json.Value) -> T
     let .Object { keys, values } = current else { fail .InvalidInput("current") }
     let .Object { keys: previous, .. } = baseline else { fail .InvalidInput("baseline") }
     let drift = ToolDrift {}
-    for i in 0..keys.len() {
+    for position in catalog_positions(current) {
+        let i = position.index
         if baseline.get_view(keys[i]) is .Some(old) {
             if old.as_str() != values[i].as_str() { drift.changed.push(keys[i].clone()) }
         } else {
             drift.added.push(keys[i].clone())
         }
     }
-    for i in 0..previous.len() {
-        let key = previous[i]
+    for position in catalog_positions(baseline) {
+        let key = previous[position.index]
         if current.get_view(key).is_none() { drift.removed.push(key.clone()) }
     }
     drift

@@ -1,0 +1,46 @@
+namespace genai
+
+priv fn forbidden_description(_context: Option<std.json.Value>) -> str {
+    assert false
+    ""
+}
+
+priv fn scoped_description(context: Option<std.json.Value>) -> str {
+    let data = context ?? .Null
+    json_text(data, "description")
+}
+
+test "inactive tools and fingerprints do not execute callbacks or serialize local context" {
+    let opts = Options.sdk()
+    opts.tools = [Tool { name: "skip", schema: r#"{"type":"object"}"# }, lookup_tool()]
+    opts.active_tools = .Some(["lookup"])
+    opts.descriptions.contexts = std.json.Value.parse(r#"{"lookup":{"description":"available today","private":"local-only"}}"#)?
+    opts.descriptions.callbacks = [
+        ToolDescription { name: "lookup", describe: scoped_description },
+        ToolDescription { name: "skip", describe: forbidden_description },
+    ]
+    let catalog = opts.descriptions.catalog(opts.tools)?
+    assert !catalog.encode().contains("local-only") && !catalog.encode().contains("available today")
+    let original = fingerprint_tools(catalog)?
+    let providers: Vec<Provider> = [.OpenAI,.Responses,.Anthropic,.Gemini]
+    for provider in move providers {
+        let model = Model { provider, id: "demo", api_key: "test" }
+        let request = prepare(model, history(), opts)?
+        let stream = prepare_stream(model, history(), opts)?
+        assert request.body.contains("available today") && stream.body.contains("available today")
+        assert !request.body.contains("local-only") && !stream.body.contains("local-only")
+    }
+    opts.descriptions.contexts = .Null
+    let changed = fingerprint_tools(opts.descriptions.catalog(opts.tools)?)?
+    assert detect_tool_drift(original, changed)?.changed.is_empty()
+    let resolved = opts.descriptions.realtime_tools([lookup_tool()])?
+    assert (resolved[0].get("description") ?? .Null).as_str() == .Some("")
+}
+
+test "realtime provider entries skip description callbacks and array indices come first" {
+    let descriptions = ToolDescriptions { callbacks: [ToolDescription { name: "remote", describe: forbidden_description }] }
+    let catalog = std.json.Value.parse(r#"{"remote":{"type":"provider"},"last":{"inputSchema":{}},"01":{"inputSchema":{}},"9":{"inputSchema":{}},"2":{"inputSchema":{}}}"#)?
+    let definitions = descriptions.realtime_definitions(catalog) catch { _ => fail Error.InvalidOutput }
+    let ordered = definitions.map { item => json_text(item, "name") }
+    assert std.text.join(ordered, ",") == "2,9,last,01"
+}
