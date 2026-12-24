@@ -4,16 +4,21 @@ namespace genai
 /// everything generated so far. They contribute metadata only.
 priv fn decode_event(mut stream: Stream, data: str) -> str fails { std.json.Bad, Error } {
     let source = std.json.Cursor.new(data)
-    let .Some(root) = source.next_doc()? else { fail .InvalidResponse }
+    // Validate the entire event before any provider fields mutate the step.
+    let empty = source.next_doc()?.is_none()
+    if empty || !source.at_end() {
+        // Obtain the same syntax diagnostic as the buffered JSON decoder.
+        let _ = std.json.Value.parse(data)?
+        fail .InvalidResponse
+    }
+    let root = std.json.Cursor.new(data)
     if root.opt_field("error")?.is_some() { fail .StreamFailed }
-    let text = match stream.format {
+    match stream.format {
         .Chat => stream.chat_delta(root)?,
         .Anthropic => stream.anthropic_delta(root)?,
         .Responses => stream.responses_delta(root)?,
         .Gemini => stream.gemini_delta(root)?,
     }
-    if !source.at_end() { fail .InvalidResponse }
-    text
 }
 
 priv fn Stream.chat_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad } {
@@ -60,6 +65,7 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
             if item.str_or("type", "")? == "message" {
                 stream.boundary = .Start
                 if stream.sdk {
+                    restart_text_after_error(mut stream)
                     stream.provider_id = item.str_or("id", "0")?
                     stream.response_phase = item.opt_str("phase")?
                 }
@@ -207,6 +213,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.held_text.push(block.str_or("text", "")?)
                 return ""
             }
+            restart_text_after_error(mut stream)
             stream.boundary = .Start
             if stream.parts {
                 let index = root.field("index")?.as_u64()?
@@ -265,6 +272,8 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         }
     } else if kind == "message_stop" {
         stream.done = true
+        // A recoverable parse error can precede a valid usage and stop frame.
+        if stream.sdk { generation_metadata(mut stream.result,.Anthropic,"") }
         if !stream.output_from_tool && stream.result.finish_reason != .Some("pause_turn") && stream.result.finish_reason != .Some("tool_use") {
             return std.mem.take(mut stream.held_text)
         }

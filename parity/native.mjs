@@ -453,6 +453,7 @@ await (await import('./agent-parts.mjs')).testAgentMessages(compareAsync);
 await (await import('./agent-parts.mjs')).testAgentRawChunks(compareAsync);
 await (await import('./agent-parts.mjs')).testRawBoundary(compareAsync);
 await (await import('./agent-parts.mjs')).testResponsesGrace(compareAsync);
+await (await import('./agent-parts.mjs')).testMalformedEvents(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testResponsesAgents(compareAsync);
 await (await import('./replay-agent.mjs')).testFinishGuards(compareAsync);

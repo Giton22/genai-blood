@@ -460,3 +460,29 @@ export async function testResponsesGrace(compare){
   add([{at:0,data:data(progress)},{at:60,data:data(created)},{at:63,checkpoint:true,data:bytes}]);
   await compare('agent-parts',cases,capture,project);
 }
+
+export async function testMalformedEvents(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    const partial=provider==='responses'?responses(['seen']).slice(0,2):
+      provider==='anthropic'?claude(['seen']).slice(0,3):
+      provider==='gemini'?[{candidates:[{index:0,content:{role:'model',parts:[{text:'seen'}]}}]}]:
+        [{choices:[{index:0,delta:{content:'seen'}}]}];
+    const ok=stream(provider,['ok']);
+    for(const text of ['{"bad":','{','not json','','  ','{} {}','{"error":{}} trailing']){
+      for(const prefix of [[],partial]){
+        const row=events(prefix);
+        row.body+='data: '+text+'\n\n';
+        for(const rawChunks of [false,true]){
+          const add=(attempts,retry=false)=>cases.push({provider,id,include:{rawChunks},retry,first:{attempts},second:{attempts:[]}});
+          add([row]);
+          add([row,ok],true);
+          add([row,row],true);
+          add([{...row,body:row.body+ok.body}]);
+          add([{...row,body:row.body+'data: {\n\n'}]);
+        }
+      }
+    }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
