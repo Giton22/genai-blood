@@ -19,7 +19,6 @@ pub struct MediaStream {
     priv cause: Option<std.json.Value> = .None,
     priv completion: Option<std.json.Value> = .None,
     priv audio: bool = false,
-    priv closed: bool = false,
 }
 
 pub fn MediaStream.new(operation: MediaOperation, response: std.json.Value) -> MediaStream {
@@ -57,6 +56,11 @@ pub fn MediaStreamError.failure_value(issue: MediaStreamError) -> std.json.Value
     if issue.name == "AI_StreamProviderError" {
         if issue.cause is .Some(value) { if !value.is_null() { return value.clone() } }
     }
+    if issue.name == "Error" || issue.name == "InvalidCharacterError" {
+        let result = std.json.object()
+        result.push("message", .Str(issue.message.clone()))
+        return result.finish()
+    }
     issue.sdk_error().json()
 }
 
@@ -75,7 +79,9 @@ priv fn MediaStream.complete(s: MediaStream, part: std.json.Value) -> std.json.V
     let fields = std.json.object()
     let empty: Vec<std.json.Value> = []
     fields.push("warnings", s.warnings ?? .List(empty.items))
-    fields.push("providerMetadata", part.get("providerMetadata") ?? std.json.object().finish())
+    let provider_meta: std.json.Value = std.json.object().finish()
+    if part.get_view("providerMetadata") is .Some(value) && !value.is_null() { provider_meta = value.to_owned() }
+    fields.push("providerMetadata", provider_meta)
     if s.operation == .Translation {
         fields.push("response", s.response)
     } else {
@@ -97,7 +103,9 @@ priv fn MediaStream.complete(s: MediaStream, part: std.json.Value) -> std.json.V
         },
         .Speech => {
             if !s.audio { fail s.missing() }
-            summary = with_field(summary, "usage", part.get("usage") ?? std.json.object().finish())
+            let usage: std.json.Value = std.json.object().finish()
+            if part.get_view("usage") is .Some(value) && !value.is_null() { usage = value.to_owned() }
+            summary = with_field(summary, "usage", usage)
         },
     }
     summary
@@ -111,22 +119,38 @@ priv fn MediaStream.audio_event(mut s: MediaStream, part: std.json.Value) -> Opt
     if s.operation != .Speech { return .None }
     let audio = part.get("audio") ?? .Null
     let bytes = if audio is .Str(encoded) {
-        decode_base64(encoded) catch { _ => fail s.failure("AI_InvalidStreamPartError", "Invalid base64 audio.") }
+        sdk_atob(encoded, true) catch {
+            issue => fail s.failure(issue.name.clone(), issue.message.clone())
+        }
     } else {
         std.json.decode<Vec<u8>>(audio.encode()) catch { _ => fail s.failure("AI_InvalidStreamPartError", "Invalid audio bytes.") }
     }
-    if bytes.is_empty() && part.get_view("providerMetadata").is_none() { return .None }
+    let has_meta = part.get_view("providerMetadata") is .Some(value) && !value.is_null()
+    if bytes.is_empty() && !has_meta { return .None }
     if !bytes.is_empty() { s.audio = true }
     let data = bytes.map { b => std.json.Value.Number(std.json.Number { text: "$b" }) }
-    let item = project_fields(part, ["type","id","audioFormat","providerMetadata"])
-    .Some(with_field(item, "audio", .List(data.items)))
+    let item = std.json.object()
+    item.push("type", .Str("audio"))
+    if part.get_view("id") is .Some(id) && !id.is_null() { item.push("id", id.to_owned()) }
+    item.push("audio", .List(data.items))
+    if part.get_view("audioFormat") is .Some(format) { item.push("audioFormat", format.to_owned()) }
+    if part.get_view("providerMetadata") is .Some(meta) && !meta.is_null() { item.push("providerMetadata", meta.to_owned()) }
+    .Some(item.finish())
 }
 
 pub fn MediaStream.push(mut s: MediaStream, part: std.json.Value) -> Option<std.json.Value> fails { MediaStreamError } {
-    if s.closed || s.completion.is_some() { fail s.failure("AI_InvalidStreamPartError", "Stream ended.") }
     let kind = json_text(part, "type")
     match kind {
-        "stream-start" => { if s.warnings.is_none() { s.warnings = (try part.get("warnings")).ok() } },
+        "stream-start" => {
+            s.warnings = (try part.get("warnings")).ok()
+            if s.completion.is_some() {
+                let current = s.completion ?? .Null
+                let empty: Vec<std.json.Value> = []
+                let next: std.json.Value = .List(empty.items)
+                if part.get_view("warnings") is .Some(value) { next = value.to_owned() }
+                s.completion = .Some(with_field(current, "warnings", next))
+            }
+        },
         "response-metadata" => {
             for key in ["timestamp","modelId","headers","body"] {
                 if key == "body" && s.operation != .Speech { continue }
@@ -143,22 +167,29 @@ pub fn MediaStream.push(mut s: MediaStream, part: std.json.Value) -> Option<std.
         "audio" => return s.audio_event(part)?,
         "transcript-delta" | "transcript-partial" | "transcript-final" => {
             if s.operation == .Transcription { return .Some(part.clone()) }
+            if s.operation == .Translation {
+                let message = "Unsupported part type: ${js_string(part)}"
+                fail s.failure("Error", message)
+            }
         },
         "output-text-delta" | "output-text-final" | "source-transcript-delta" |
         "source-transcript-partial" | "source-transcript-final" => {
             if s.operation == .Translation { return .Some(part.clone()) }
         },
         "finish" => {
-            s.closed = true
             s.completion = .Some(s.complete(part)?)
         },
-        _ => fail s.failure("AI_InvalidStreamPartError", "Unsupported stream part."),
+        _ => {
+            if s.operation == .Translation {
+                let message = "Unsupported part type: ${js_string(part)}"
+                fail s.failure("Error", message)
+            }
+        },
     }
     .None
 }
 
 pub fn MediaStream.finish(mut s: MediaStream) -> std.json.Value fails { MediaStreamError } {
-    s.closed = true
     let .Some(summary) = s.completion else { fail s.missing() }
     summary.clone()
 }

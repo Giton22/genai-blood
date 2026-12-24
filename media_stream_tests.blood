@@ -1,0 +1,97 @@
+namespace genai
+
+priv fn media_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+test "MediaStream speech audio omits null fields and finish defaults metadata" {
+    let initial = media_json(r#"{"timestamp":"1970-01-01T00:00:00.000Z","modelId":"m"}"#)?
+    let stream = MediaStream.new(.Speech, initial)
+    let part = media_json(r#"{"type":"audio","id":null,"audio":"AQI=","audioFormat":{"type":"pcm"},"providerMetadata":null}"#)?
+    let event = stream.push(part)?
+    match event {
+        .Some(value) => {
+            assert value.get_view("id").is_none() && value.get_view("providerMetadata").is_none()
+            let audio = value.get("audio") ?? .Null
+            assert audio.len() == 2 && (audio.at(0) ?? .Null).as_u64() == .Some(1)
+        },
+        .None => assert false,
+    }
+    let empty = media_json(r#"{"type":"audio","audio":"","providerMetadata":null}"#)?
+    assert stream.push(empty)?.is_none()
+    let marked = media_json(r#"{"type":"audio","audio":"","providerMetadata":{"x":{}}}"#)?
+    assert stream.push(marked)?.is_some()
+    let finish = media_json(r#"{"type":"finish","usage":null,"durationInSeconds":4,"providerMetadata":null}"#)?
+    stream.push(finish)?
+    let summary = stream.finish()?
+    assert summary.get_view("usage") is .Some(usage) && usage.is_object() && usage.len() == 0
+    assert summary.get_view("providerMetadata") is .Some(meta) && meta.is_object() && meta.len() == 0
+}
+
+test "MediaStream updates finish summary and warnings after later parts" {
+    let initial = media_json(r#"{"timestamp":"1970-01-01T00:00:00.000Z","modelId":"m"}"#)?
+    let stream = MediaStream.new(.Speech, initial)
+    let audio = media_json(r#"{"type":"audio","audio":"AQI=","audioFormat":{"type":"pcm"}}"#)?
+    stream.push(audio)?
+    let first = media_json(r#"{"type":"finish","usage":{"seconds":4},"providerMetadata":{"x":{"y":true}}}"#)?
+    stream.push(first)?
+    let late = media_json(r#"{"type":"finish","usage":null,"providerMetadata":{"late":{"x":1}}}"#)?
+    stream.push(late)?
+    let warnings = media_json(r#"{"type":"stream-start","warnings":[{"type":"other","message":"after"}]}"#)?
+    stream.push(warnings)?
+    let unknown = media_json(r#"{"type":"unknown","rawValue":1}"#)?
+    assert stream.push(unknown)?.is_none()
+    let summary = stream.finish()?
+    assert summary.get_view("providerMetadata") is .Some(meta) && meta.get_view("late").is_some()
+    assert summary.get_view("usage") is .Some(usage) && usage.is_object() && usage.len() == 0
+    assert summary.get_view("warnings") is .Some(list) && list.len() == 1
+}
+
+test "MediaStream ignores unknown speech and transcription parts but rejects translation parts" {
+    let initial = media_json(r#"{"timestamp":"1970-01-01T00:00:00.000Z","modelId":"m"}"#)?
+    let unknown = media_json(r#"{"type":"unknown","text":"x"}"#)?
+    let speech = MediaStream.new(.Speech, initial)
+    assert speech.push(unknown)?.is_none()
+    let transcription = MediaStream.new(.Transcription, initial)
+    assert transcription.push(unknown)?.is_none()
+    let translation = MediaStream.new(.Translation, initial)
+    match (try translation.push(unknown)) {
+        .Ok(_) => assert false,
+        .Err(issue) => {
+            assert issue.name == "Error"
+            assert issue.message == "Unsupported part type: [object Object]"
+        },
+    }
+}
+
+test "MediaStream translation and transcription default provider metadata and audio bytes" {
+    let initial = media_json(r#"{"timestamp":"1970-01-01T00:00:00.000Z","modelId":"m"}"#)?
+    let translation = MediaStream.new(.Translation, initial)
+    let text = media_json(r#"{"type":"output-text-final","text":"hi"}"#)?
+    assert translation.push(text)?.is_some()
+    let tfinish = media_json(r#"{"type":"finish","usage":null,"sourceText":"hi","outputText":"bonjour","providerMetadata":null}"#)?
+    translation.push(tfinish)?
+    let tsummary = translation.finish()?
+    assert tsummary.get_view("providerMetadata") is .Some(meta) && meta.is_object() && meta.len() == 0
+    assert tsummary.get_view("usage") is .Some(.Null)
+    let transcription = MediaStream.new(.Transcription, initial)
+    let transcript = media_json(r#"{"type":"transcript-final","text":"hi"}"#)?
+    assert transcription.push(transcript)?.is_some()
+    let nfinish = media_json(r#"{"type":"finish","text":"hi","segments":[],"language":"en","providerMetadata":null}"#)?
+    transcription.push(nfinish)?
+    let nsummary = transcription.finish()?
+    assert nsummary.get_view("providerMetadata") is .Some(meta) && meta.is_object() && meta.len() == 0
+}
+
+test "MediaStream speech invalid base64 reports atob message" {
+    let initial = media_json(r#"{"timestamp":"1970-01-01T00:00:00.000Z","modelId":"m"}"#)?
+    let stream = MediaStream.new(.Speech, initial)
+    let bad = media_json(r#"{"type":"audio","audio":"AQI=AQ==","audioFormat":{"type":"pcm"}}"#)?
+    match (try stream.push(bad)) {
+        .Ok(_) => assert false,
+        .Err(issue) => {
+            assert issue.name == "InvalidCharacterError"
+            assert issue.message == "Invalid character"
+        },
+    }
+}

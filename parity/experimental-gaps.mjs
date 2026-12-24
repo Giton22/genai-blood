@@ -1,4 +1,5 @@
 import * as ai from 'ai';
+import * as mocks from 'ai/test';
 import { createGateway } from '@ai-sdk/gateway';
 import { createOpenAI } from '@ai-sdk/openai';
 
@@ -108,6 +109,7 @@ export async function testExperimentalGaps(compare, compareAsync) {
   globalThis.AI_SDK_LOG_WARNINGS = false;
   try {
     await testBatchGaps(compareAsync, compare);
+    await testMediaGaps(compareAsync);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = logging;
@@ -280,4 +282,107 @@ async function testBatchGaps(compareAsync) {
   add('openai', 'batch-cancel', { batch: openaiBatch }, { body: JSON.stringify(job({ request_counts: { total: 'bad' } })) });
 
   await compareAsync('experimental', cases, batchReference, projectBlood);
+}
+
+async function testMediaGaps(compareAsync) {
+  const initial = { timestamp: new Date(0).toISOString(), modelId: 'mock-model-id' };
+  const metadata = { type: 'response-metadata', modelId: 'specific', headers: { test: 'yes' }, body: { info: true } };
+  const audioPart = { type: 'audio', id: 'a', audio: 'AQI=', audioFormat: { type: 'pcm', sampleRate: 24000 } };
+  const finishBase = { type: 'finish', usage: { seconds: 4 }, durationInSeconds: 4, providerMetadata: { x: { y: true } } };
+  const end = {
+    speech: finishBase,
+    translate: { ...finishBase, sourceText: 'hi', outputText: 'salut' },
+    transcribe: { ...finishBase, text: 'hi', segments: [], language: 'en' },
+  };
+  const ops = {
+    speech: [ai.experimental_streamSpeech, mocks.Experimental_MockStreamingSpeechModelV4],
+    translate: [ai.streamSpeechTranslation, mocks.Experimental_MockSpeechTranslationModelV4],
+    transcribe: [ai.streamTranscription, mocks.MockTranscriptionModelV4],
+  };
+  const cases = [];
+  const add = (op, parts, init = initial) => cases.push([op, init, parts]);
+
+  for (const op of ['speech', 'translate', 'transcribe']) {
+    const finish = end[op];
+    const successParts = op === 'speech' ? [audioPart]
+      : op === 'translate' ? [{ type: 'output-text-final', text: 'salut' }, audioPart]
+      : [{ type: 'transcript-final', text: 'hi' }];
+    for (const override of [{ usage: null }, { providerMetadata: null }, { usage: null, providerMetadata: null },
+      { usage: {}, providerMetadata: {} }]) {
+      add(op, [...successParts, { ...finish, ...override }]);
+    }
+    add(op, [...successParts, { type: 'finish', providerMetadata: null }]);
+    add(op, [...successParts, { type: 'finish', usage: null }]);
+    add(op, [{ type: 'stream-start', warnings: [] }, { type: 'stream-start', warnings: [{ type: 'other', message: 'late' }] }, ...successParts, finish]);
+    add(op, [{ type: 'response-metadata', timestamp: null, modelId: null, headers: null, body: null }, metadata, ...successParts, finish]);
+    add(op, [metadata, { type: 'response-metadata', timestamp: null, modelId: null, headers: null, body: null }, ...successParts, finish]);
+    add(op, [...successParts, finish, { type: 'raw', rawValue: { after: 1 } }]);
+    add(op, [...successParts, finish, ...successParts]);
+    add(op, [...successParts, finish, { ...finish, providerMetadata: { late: { x: 1 } } }]);
+    add(op, [...successParts, finish, { type: 'error', error: 'late' }]);
+    add(op, [...successParts, finish, { type: 'stream-start', warnings: [{ type: 'other', message: 'after' }] }]);
+    add(op, [{ type: 'stream-start', warnings: [] }, ...successParts, finish, { type: 'stream-start', warnings: [{ type: 'other', message: 'after' }] }]);
+    for (const type of ['unknown', 'transcript-delta', 'transcript-final', 'output-text-final',
+      'source-transcript-final', 'response-metadata']) {
+      add(op, [...successParts, { type, text: 'x', rawValue: 1 }, finish]);
+    }
+    for (const error of [null, false, 0, '', { code: 400 }, ['x']]) {
+      add(op, [...successParts, { type: 'error', error }]);
+      add(op, [audioPart, { type: 'error', error }, finish]);
+      add(op, [...successParts, { type: 'error', error }, finish]);
+    }
+    add(op, [{ type: 'error', error: 'before' }, { type: 'finish' }]);
+  }
+
+  add('speech', [{ ...audioPart, id: null }, finishBase]);
+  add('speech', [{ ...audioPart, id: '' }, finishBase]);
+  add('speech', [{ type: 'audio', audio: 'AQI=' }, finishBase]);
+  add('speech', [{ type: 'audio', audio: 'AQI=', audioFormat: null }, finishBase]);
+  add('speech', [{ type: 'audio', audio: '', providerMetadata: null }, finishBase]);
+  add('speech', [{ type: 'audio', audio: '', providerMetadata: {} }, finishBase]);
+  add('speech', [{ type: 'audio', audio: '', providerMetadata: { x: {} } }, finishBase]);
+  add('speech', [{ ...audioPart, providerMetadata: null }, finishBase]);
+  add('speech', [{ ...audioPart, providerMetadata: {} }, finishBase]);
+  add('speech', [{ type: 'audio', audio: 'AQI', audioFormat: { type: 'pcm' } }, finishBase]);
+  for (const audio of ['AQI=AQ==', 'no!', 'A', '====', 'A===', 'AQI=AQI=', 'AQI=,', '-_8=', 'a b\nc']) {
+    add('speech', [{ type: 'audio', audio, audioFormat: { type: 'pcm' } }, finishBase]);
+  }
+
+  for (const finish of [
+    { type: 'finish', sourceText: null, outputText: 'hi', providerMetadata: {} },
+    { type: 'finish', sourceText: 'hi', outputText: null, providerMetadata: {} },
+    { type: 'finish', sourceText: 'hi', outputText: '', providerMetadata: {} },
+    { type: 'finish', sourceText: 'hi', providerMetadata: {} },
+    { type: 'finish', outputText: 'hi', usage: null, providerMetadata: {} },
+    { type: 'finish', outputText: 'hi', durationInSeconds: null, providerMetadata: {} },
+  ]) add('translate', [{ type: 'output-text-final', text: 'hi' }, finish]);
+  add('translate', [audioPart, { type: 'finish', providerMetadata: {} }]);
+  add('translate', [{ type: 'audio', audio: '', providerMetadata: null }, { type: 'finish', providerMetadata: {} }]);
+
+  for (const finish of [
+    { type: 'finish', text: 'hi', segments: null, language: null, durationInSeconds: null, providerMetadata: {} },
+    { type: 'finish', text: 'hi', providerMetadata: null },
+    { type: 'finish', text: 'hi', segments: [{ text: 'a', startSecond: 0, endSecond: 1, extra: 1 }], providerMetadata: {} },
+  ]) add('transcribe', [{ type: 'transcript-final', text: 'hi' }, finish]);
+  for (const type of ['transcript-delta', 'transcript-partial', 'transcript-final', 'raw']) {
+    add('transcribe', [{ type, text: 'hi', rawValue: { a: 1 } }, { type: 'finish', text: 'hi', segments: [], language: 'en', providerMetadata: {} }]);
+  }
+
+  await compareAsync('media', cases, async ([op, , parts]) => {
+    const [factory, Model] = ops[op];
+    const model = new Model({ doStream: async () => ({ stream: ReadableStream.from(parts) }) });
+    const result = factory({ model, text: 'fixture', audio: ReadableStream.from([]), targetLanguage: 'en',
+      inputAudioFormat: { type: 'pcm' }, onError: () => {}, _internal: { currentDate: () => new Date(0) } });
+    const events = [];
+    try {
+      for await (const event of result.fullStream) {
+        events.push(event.audio instanceof Uint8Array ? { ...event, audio: Array.from(event.audio) } : event);
+      }
+      const summary = {};
+      for (const key of Object.keys(result)) if (!key.endsWith('Stream')) summary[key] = await result[key];
+      return { events, summary };
+    } catch (error) {
+      return { events, error: error instanceof Error ? { ...error, message: error.message } : error };
+    }
+  });
 }
