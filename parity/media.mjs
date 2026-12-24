@@ -33,9 +33,12 @@ async function compareMedia(compareAsync) {
   };
   for (const [op,[,,chunks,end]] of Object.entries(ops)) {
     for(const parts of [[],[finish],[end],chunks,[...chunks,end],[...base,...chunks,end],
-      [...chunks,{type:'finish'}], [...base,finish]]) cases.push([op,initial,parts]);
+      [...chunks,{type:'finish'}], [...base,finish],...([null,false,{code:503},0,"",["first"]].map(error=>[metadata,{type:"error",error}]))]) cases.push([op,initial,parts]);
   }
   cases.push(['translate',initial,[audio,finish]]);
+  for (const error of [null,false,0,'','failed',{code:502},['retry']]) {
+    cases.push(['speech',initial,[...base,audio,{type:'error',error}]]);
+  }
   await compareAsync('media',cases,async ([op,,parts])=>{
     const [factory,Model] = ops[op];
     const model = new Model({doStream:async()=>({stream:ReadableStream.from(parts)})});
@@ -50,7 +53,7 @@ async function compareMedia(compareAsync) {
       for(const key of Object.keys(result)) if (!key.endsWith('Stream')) summary[key]=await result[key];
       return {events,summary};
     } catch (err) {
-      return {events,error:err.name,message:err.message};
+      return {events,error:err instanceof Error ? {...err,message:err.message} : err};
     }
   });
 }
