@@ -1,0 +1,144 @@
+namespace genai
+
+/// Restrict custom ranking to names and descriptions of eligible tools.
+@derive(std.Json)
+pub struct ToolSummary {
+    pub name: str,
+    pub description: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ToolMatches {
+    pub tools: Vec<ToolSummary> = [],
+}
+
+pub struct ToolSearch {
+    pub name: str = "tool_search",
+    pub max_results: u64 = 5,
+    pub rank: Option<fn(str, Vec<ToolSummary>) -> Vec<str>> = .None,
+}
+
+pub fn ToolSearch.definition(search: ToolSearch) -> Tool fails { Error } {
+    if search.name.is_empty() || search.max_results == 0 || search.max_results > 9007199254740991 {
+        fail .InvalidInput("tool search")
+    }
+    let count = if search.max_results == 5 { "five" } else { "${search.max_results}" }
+    let intro = if search.rank.is_none() { "Search for tools by keywords in their names and descriptions." } else { "Search for tools matching a query." }
+    Tool {
+        name: search.name.clone(),
+        description: "${intro} Returns up to ${count} matching tools. Matches become available on the next model step, after this execution finishes. Wait for their tool definitions before calling the discovered tools. If no tools match, try different keywords.",
+        schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1}},"required":["query"],"additionalProperties":false}"#,
+    }
+}
+
+priv fn keywords(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let index: u64 = 0
+    let split_upper = false
+    for c in text.chars() {
+        let lower = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        let upper = c >= 'A' && c <= 'Z'
+        let separator = !lower && !upper && (c < 128 || whitespace(c))
+        if separator || (split_upper && upper) {
+            if index > start { words.push(std.text.ascii_lower_str(text[start..index].clone())) }
+            start = index
+        }
+        index += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if separator { start = index }
+        split_upper = lower
+    }
+    if start < index { words.push(std.text.ascii_lower_str(text[start..index].clone())) }
+    words
+}
+
+priv fn keyword_rank(query: str, candidates: Vec<ToolSummary>) -> Vec<str> {
+    let terms: Vec<str> = []
+    for word in keywords(query) { if !terms.contains(word) { terms.push(word.clone()) } }
+    let scores: Vec<u64> = []
+    let best: u64 = 0
+    for tool in candidates {
+        let name = keywords(tool.name)
+        let description = keywords(tool.description ?? "")
+        let score: u64 = 0
+        for term in terms {
+            if name.contains(term) { score += 2 }
+            if description.contains(term) { score += 1 }
+        }
+        scores.push(score)
+        best = std.num.max(best, score)
+    }
+    let names: Vec<str> = []
+    while best > 0 {
+        let next: u64 = 0
+        for i in 0..scores.len() {
+            if scores[i] == best { names.push(candidates[i].name.clone()) }
+            if scores[i] < best { next = std.num.max(next, scores[i]) }
+        }
+        best = next
+    }
+    names
+}
+
+pub fn ToolSearch.find(search: ToolSearch, query: str, active: Vec<Tool>) -> ToolMatches fails { Error } {
+    let _ = search.definition()?
+    if query.is_empty() { fail .InvalidInput("query") }
+    let available: Vec<ToolSummary> = []
+    for tool in active {
+        if tool.defer_loading && tool.name != search.name {
+            let item = ToolSummary { name: tool.name.clone() }
+            if !tool.description.is_empty() { item.description = .Some(tool.description.clone()) }
+            available.push(move item)
+        }
+    }
+    let rank = search.rank ?? keyword_rank
+    let seen: Set<str> = Set.new()
+    let result = ToolMatches {}
+    for name in rank(query, available) {
+        if !seen.insert(name.clone()) { continue }
+        for item in available {
+            if name == item.name {
+                result.tools.push(item.clone())
+                break
+            }
+        }
+        if result.tools.len() == search.max_results { break }
+    }
+    result
+}
+
+priv fn restore_tools(mut loaded: Set<str>, history: Vec<Message>, search: Option<ToolSearch>) {
+    let calls: Map<str, str> = Map.new()
+    for message in history {
+        for call in message.calls { let _ = calls.insert(call.id.clone(), call.name.clone()) }
+        for result in message.results {
+            if (try calls.get(result.id)).ok() == .Some(result.name.clone()) { let _ = loaded.insert(result.name.clone()) }
+            let .Some(s) = search else { continue }
+            if result.name != s.name { continue }
+            let .Ok(matches) = try std.json.decode<ToolMatches>(result.json) else { continue }
+            for item in matches.tools { let _ = loaded.insert(item.name.clone()) }
+        }
+    }
+}
+
+pub fn ToolMatches.json(matches: ToolMatches) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("tools")
+    writer.begin_array()
+    for item in matches.tools {
+        writer.begin_object()
+        writer.field_str("name", item.name)
+        writer.field_opt("description", item.description)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
+    writer.finish()
+}
+
+priv fn discover(call: ToolCall, active: Vec<Tool>, search: ToolSearch) -> ToolResult fails { Error } {
+    let args = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => fail .InvalidTool(call.name.clone()) }
+    let matches = search.find(json_text(args, "query"), active)?
+    ToolResult { id: call.id.clone(), name: call.name.clone(), json: matches.json() }
+}

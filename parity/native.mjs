@@ -327,3 +327,5 @@ const smoothInputs = [
 await compareAsync('smooth',smoothInputs.flatMap(parts=>[['word',parts],['line',parts]]),
   async ([chunking,parts])=>Array.fromAsync(ReadableStream.from(parts)
     .pipeThrough(ai.smoothStream({chunking,delayInMs:null})({tools:{}}))));
+
+await (await import('./tool-catalog.mjs')).testCatalog(compare, compareAsync);

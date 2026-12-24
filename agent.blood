@@ -1,6 +1,7 @@
 namespace genai
 
 pub struct AgentOptions {
+    pub search: Option<ToolSearch> = .None,
     pub max_steps: u64 = 20,
     pub stop_when: Vec<StopCondition> = [],
     pub parallel: bool = false,
@@ -43,12 +44,16 @@ priv fn check_cancel() needs { Middleware, AgentDriver } fails { Error } {
     if Middleware.cancelled() || AgentDriver.cancelled() { fail .Cancelled }
 }
 
-priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool) -> Vec<ToolResult>
+priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool, active: Vec<Tool>, search: Option<ToolSearch>) -> Vec<ToolResult>
     needs { Tools, std.tasks.Tasks, Middleware, AgentDriver } fails { Error }
 {
     let results: Vec<ToolResult> = []
     check_cancel()?
-    if parallel && calls.len() > 1 {
+    let has_search = false
+    if search is .Some(s) {
+        for call in calls { if call.name == s.name { has_search = true } }
+    }
+    if parallel && !has_search && calls.len() > 1 {
         let outcomes: Vec<Result<ToolResult, Error>> = std.tasks.par_map(calls.view_of()) { call => try invoke(call) }
         for outcome in move outcomes {
             match move outcome {
@@ -59,6 +64,12 @@ priv fn execute_batch(calls: Vec<ToolCall>, parallel: bool) -> Vec<ToolResult>
     } else {
         for call in calls {
             check_cancel()?
+            if search is .Some(s) {
+                if call.name == s.name {
+                    results.push(discover(call, active, s)?)
+                    continue
+                }
+            }
             results.push(invoke(call)?)
         }
     }
@@ -89,12 +100,23 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
 {
     if config.max_steps == 0 { fail .InvalidInput("max_steps") }
     let session = ToolSession.new()
+    let loaded: Set<str> = Set.new()
     let run = AgentRun { history: history.clone() }
     for i in 0..config.max_steps {
         check_cancel()?
         let options = config.options.clone()
         Middleware.prepare(i, mut run.history, mut options)?
         check_cancel()?
+        if config.search is .Some(search) {
+            for tool in options.tools {
+                if tool.name == search.name { fail .InvalidInput("duplicate search tool") }
+            }
+            options.tools.push(search.definition()?)
+        }
+        let eligible = filter_active_tools(options.tools, options.active_tools)
+        restore_tools(mut loaded, run.history, config.search)
+        options.tools = eligible.filter { tool => !tool.defer_loading || loaded.contains(tool.name) }
+        options.active_tools = .None
         let step = AgentDriver.generate(model, run.history, options)?
         let info = StepInfo {
             step: i, finish: step.finish, input_tokens: step.input_tokens,
@@ -106,14 +128,13 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
         run.output_tokens = totals.output_tokens
         Middleware.observe(info)
         check_cancel()?
-        let active = filter_active_tools(options.tools, options.active_tools)
-        let calls = session.authorize(active, step.calls)?
+        let calls = session.authorize(options.tools, step.calls)?
         step.calls = calls.clone()
         run.history.push(Message { role: .Assistant, text: step.text.clone(), calls: calls.clone() })
         run.steps.push(move step)
         AgentDriver.inputs(calls)?
         if calls.is_empty() { return run }
-        let results = execute_batch(calls, config.parallel)?
+        let results = execute_batch(calls, config.parallel, eligible, config.search)?
         AgentDriver.outputs(results)?
         run.history.push(Message { role: .User, results })
         if Middleware.stop(info) {

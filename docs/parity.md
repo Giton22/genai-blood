@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 57 verified, 110 partial, 23 delegated and 69 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 57 verified, 111 partial, 23 delegated and 68 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -78,6 +78,7 @@ The 259 entries currently include 57 verified, 110 partial, 23 delegated and 69 
 - [Native text endpoints](../native_text.blood) compare SDK text calls on eight providers including Gateway V4. The tests check request URLs, authentication and protocol headers, JSON bodies, text, normalized finish reasons and token totals. Gateway identifies the Blood caller in its user agent. Rich provider options, raw metadata and streaming across the extended catalog remain incomplete.
 
 - [Stream utilities](../smooth.blood) compare word and line splitting, metadata, ping and ID boundaries. The host owns pacing. `stream_text_low_memory` delivers plain text once and retains usage and finish data. It still retains content for tools, schemas or transforms and shares the normal transport size limit.
+- **Native tool discovery** compares the search definition and ranked output in 42 `generateText` cases. Agents restore results from history and enforce active tool and approval restrictions. The built-in tokenizer folds ASCII case. Unicode classification, sandbox callers and async ranking remain open.
 
 ## Version matrix
 
