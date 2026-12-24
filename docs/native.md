@@ -83,6 +83,19 @@ registry.register_custom("team", move models)
 let endpoint = registry.resolve(.Language, "team:fast")?
 ```
 
+Set `registry.middleware` before calling `registry.model` to apply language or image hooks after model selection. Use `resolve` when you need the original endpoint.
+
+```blood
+registry.middleware = genai.ProviderMiddleware {
+    language: [genai.ModelHook { model: .Some("assistant") }],
+}
+let selected = registry.model(.Language, "team:fast")?
+assert selected.identity("text").model == "assistant"
+assert selected.endpoint.model == "gpt-4.1-mini"
+```
+
+For a single provider, `ProviderMiddleware.select` returns an optional wrapped model for the factories exposed by `wrapProvider`. For direct embedding middleware, use `WrappedModel` with `family: .Some(.Embedding)`. Set `WrappedModel.capabilities` to a JSON object with the underlying model's supported URLs, batch limits or input flags. Each hook can supply `capabilities` or a pure `describe` callback that receives the inner model and returns overrides. An omitted key inherits its value. A null image file or mask flag clears it. Model IDs and provider names affect visible metadata only. The backend receives the original endpoint.
+
 For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. Version checks on aliases concern model selection. Backend calls use the Blood endpoint protocol.
 
 ### File and skill uploads

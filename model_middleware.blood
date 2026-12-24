@@ -6,11 +6,16 @@ pub struct ModelContext {
     pub provider: str,
     pub model: str,
     pub operation: str,
+    pub capabilities: std.json.Value = .Null,
 }
 
 pub struct ModelHook {
     pub provider: Option<str> = .None,
     pub model: Option<str> = .None,
+    pub capabilities: std.json.Value = .Null,
+    /// A pure projection of the next model. Return provider, modelId or
+    /// family-specific capability fields to override their inherited values.
+    pub describe: Option<fn(ModelContext) -> std.json.Value> = .None,
     pub defaults: Option<std.json.Value> = .None,
     pub transform: Option<fn(ModelContext, std.json.Value) -> Result<std.json.Value,Error>> = .None,
     pub intercept: Option<fn(ModelContext, std.json.Value) -> Result<Option<std.json.Value>,Error>> = .None,
@@ -19,6 +24,8 @@ pub struct ModelHook {
 
 pub struct WrappedModel {
     pub endpoint: Endpoint,
+    pub family: Option<ModelFamily> = .None,
+    pub capabilities: std.json.Value = .Null,
     pub middleware: Vec<ModelHook> = [],
     pub provider_id: Option<str> = .None,
     pub model_id: Option<str> = .None,
@@ -30,20 +37,69 @@ pub struct ProviderMiddleware {
 }
 
 pub fn ProviderMiddleware.wrap(middleware: ProviderMiddleware, endpoint: Endpoint, family: ModelFamily) -> WrappedModel {
-    let model = WrappedModel { endpoint: endpoint.clone() }
+    let model = WrappedModel { endpoint: endpoint.clone(), family: .Some(family) }
     if family == .Language { model.middleware = middleware.language.clone() }
     if family == .Image { model.middleware = middleware.image.clone() }
     model
 }
 
+/// Resolve aliases before applying the registry's language and image hooks.
+pub fn ProviderRegistry.model(registry: ProviderRegistry, family: ModelFamily, id: str) -> WrappedModel fails { SDKError } {
+    registry.middleware.wrap(registry.resolve(family, id)?, family)
+}
+
+/// The SDK's wrapProvider exposes fewer factories than a provider registry.
+pub fn ProviderMiddleware.select(middleware: ProviderMiddleware, entry: ProviderEntry, family: ModelFamily, id: str) -> Option<WrappedModel> {
+    if family == .Video || family == .Decision || family == .Extraction { return .None }
+    let resource = family == .Files || family == .Skills
+    let .Some(endpoint) = provider_endpoint(entry, family, if resource { "" } else { id.clone() }) else { return .None }
+    .Some(middleware.wrap(endpoint, family))
+}
+
+priv fn capability_names(family: ModelFamily) -> Vec<str> {
+    match family {
+        .Language => ["supportedUrls"],
+        .Image => ["maxImagesPerCall","supportsFileInputs","supportsMaskInputs"],
+        .Embedding => ["maxEmbeddingsPerCall","supportsParallelCalls","maxInputBytesPerCall"],
+        _ => [],
+    }
+}
+
+priv fn describe_model(mut ctx: ModelContext, fields: Vec<str>, values: std.json.Value) {
+    ctx.provider = (values.get("provider") ?? .Null).as_str() ?? ctx.provider.clone()
+    ctx.model = (values.get("modelId") ?? .Null).as_str() ?? ctx.model.clone()
+    for key in fields {
+        if key == "maxInputBytesPerCall" { continue }
+        if values.get_view(key) is .Some(value) {
+            if value is .Null {
+                if key == "supportsFileInputs" || key == "supportsMaskInputs" {
+                    ctx.capabilities = without_fields(ctx.capabilities, [key.clone()])
+                }
+            } else {
+                ctx.capabilities = with_field(ctx.capabilities, key, value)
+            }
+        }
+    }
+}
+
 priv fn model_stack(model: WrappedModel, operation: str) -> Vec<ModelContext> {
     let stack: Vec<ModelContext> = []
-    let ctx = ModelContext { provider: model.endpoint.provider.clone(), model: model.endpoint.model.clone(), operation: operation.clone() }
+    let family = model.family ?? match operation { "embed" => ModelFamily.Embedding, "image" => ModelFamily.Image, _ => ModelFamily.Language }
+    let fields = capability_names(family)
+    let ctx = ModelContext { provider: model.endpoint.provider.clone(), model: model.endpoint.model.clone(),
+        operation: operation.clone(), capabilities: project_fields(model.capabilities, fields) }
     let i = model.middleware.len()
     while i > 0 {
         stack.push(ctx.clone())
         i -= 1
         let hook = model.middleware[i]
+        if hook.capabilities.is_object() {
+            describe_model(mut ctx, fields, project_fields(hook.capabilities, fields))
+        }
+        if hook.describe is .Some(describe) {
+            let values = describe(ctx).clone()
+            describe_model(mut ctx, fields, values)
+        }
         ctx.provider = (model.provider_id ?? hook.provider ?? ctx.provider).clone()
         ctx.model = (model.model_id ?? hook.model ?? ctx.model).clone()
     }
