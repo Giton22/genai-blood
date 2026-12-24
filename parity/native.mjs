@@ -416,6 +416,7 @@ await (await import('./media.mjs')).testMedia(compareAsync);
 await (await import('./steering.mjs')).testSteering(compareAsync);
 (await import('./registry.mjs')).testRegistry(compare);
 (await import('./provider-resolve.mjs')).testProviders(compare);
+(await import('./provider-gaps.mjs')).testProviderGaps(compare,compareAsync);
 await (await import('./registry.mjs')).testWrappers(compareAsync);
 await (await import('./registry-middleware.mjs')).testRegistryMiddleware(compareAsync);
 await (await import('./around.mjs')).testAround(compareAsync);
