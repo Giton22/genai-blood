@@ -1,0 +1,52 @@
+namespace genai
+
+/// A host read can be interrupted while waiting for the next chunk.
+pub enum StreamRead {
+    Chunk { value: std.json.Value },
+    Done,
+    Aborted,
+}
+
+/// Bind one source per operation. Acquire registers any abort listener, release
+/// removes it and releases the reader. A pending pull must wake on abort.
+pub service StreamSource {
+    fn acquire() fails { ErrorCause } {}
+    fn aborted() -> bool { false }
+    fn pull(index: u64) -> StreamRead fails { ErrorCause }
+    fn cancel(_reason: ErrorCause) fails { ErrorCause } {}
+    fn release() {}
+}
+
+pub service StreamObserver {
+    fn on_error(_cause: ErrorCause) fails { ErrorCause } {}
+}
+
+pub layer IgnoreStreamErrors: StreamObserver {}
+
+priv fn cancel_source(reason: ErrorCause) needs { StreamSource } {
+    // The SDK ignores failures from cancelling the upstream reader.
+    StreamSource.cancel(reason) catch {
+        ErrorCause.Absent | ErrorCause.Value(_) | ErrorCause.Sdk(_) | ErrorCause.Exception { .. } | ErrorCause.Custom { .. } => return,
+    }
+}
+
+priv fn next_stream_chunk(index: u64) -> StreamRead needs { StreamSource } fails { ErrorCause } {
+    if StreamSource.aborted() { return .Aborted }
+    StreamSource.pull(index)?
+}
+
+/// Drain a live source. Acquisition and handler errors propagate. A source
+/// failure is delivered to the observer while the reader is still locked.
+pub fn consume_live_stream() needs { StreamSource, StreamObserver } fails { ErrorCause } {
+    StreamSource.acquire()?
+    defer StreamSource.release()
+    let index: u64 = 0
+    loop {
+        match (try next_stream_chunk(index)) {
+            .Ok(.Done) => return,
+            .Ok(.Aborted) => { cancel_source(.Absent); return },
+            .Ok(.Chunk(_)) => index += 1,
+            .Err(cause) => { StreamObserver.on_error(cause)?; return },
+        }
+    }
+}

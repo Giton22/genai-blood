@@ -1,0 +1,61 @@
+namespace parity
+
+priv fn stream_cause(cause: genai.ErrorCause) -> std.json.Value {
+    match cause {
+        .Absent => .Null,
+        .Value(value) => value.clone(),
+        .Sdk(issue) => issue.json(),
+        .Exception { name, message } => {
+            let w = std.json.object()
+            w.push("name", .Str(name.clone()))
+            w.push("message", .Str(message.clone()))
+            w.finish()
+        },
+        .Custom { fields, .. } => fields.clone(),
+    }
+}
+
+priv fn fixture_flag(input: std.json.Value, key: str) -> bool {
+    (input.get(key) ?? .Null).as_bool() ?? false
+}
+
+priv layer LiveSource(move input: std.json.Value): genai.StreamSource needs { std.sys.Stdio } {
+    fn acquire() fails { genai.ErrorCause } {
+        if fixture_flag(input, "locked") {
+            let code = std.json.object()
+            code.push("code", .Str("ERR_INVALID_STATE"))
+            fail .Sdk(genai.SDKError { name: "TypeError", message: "Invalid state: ReadableStream is locked", details: code.finish() })
+        }
+        completion_event("acquire", .Null)
+    }
+    fn aborted() -> bool { fixture_flag(input, "pre") }
+    fn pull(index: u64) -> genai.StreamRead fails { genai.ErrorCause } {
+        completion_event("pull", .Number(std.json.Number { text: "$index" }))
+        if (input.get("abortAt") ?? .Null).as_u64() == .Some(index) { return .Aborted }
+        let chunks = input.get("chunks") ?? .Null
+        if chunks.at_view(index) is .Some(chunk) { return .Chunk(chunk.to_owned()) }
+        if input.get_view("failure") is .Some(value) { fail .Value(value.to_owned()) }
+        return .Done
+    }
+    fn cancel(reason: genai.ErrorCause) fails { genai.ErrorCause } {
+        completion_event("cancel", stream_cause(reason))
+        if fixture_flag(input, "rejectCancel") { fail .Value(.Str("cancel failed")) }
+    }
+    fn release() { completion_event("release", .Null) }
+}
+
+priv layer LiveObserver(move input: std.json.Value): genai.StreamObserver needs { std.sys.Stdio } {
+    fn on_error(cause: genai.ErrorCause) fails { genai.ErrorCause } {
+        if !fixture_flag(input, "silent") { completion_event("error", stream_cause(cause)) }
+        if fixture_flag(input, "throw") { fail .Value(.Str("handler failed")) }
+    }
+}
+
+priv fn test_consume_stream(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { LiveSource(input.clone()), LiveObserver(input.clone()) } {
+        std.sys.Stdio.write_out("[\"consume\"")?
+        let outcome = try genai.consume_live_stream()
+        if outcome is .Err(cause) { completion_event("throw", stream_cause(cause)) }
+        print_line("]")?
+    }
+}

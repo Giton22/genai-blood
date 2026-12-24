@@ -408,3 +408,5 @@ await (await import('./tool-errors.mjs')).testToolErrors(compare,compareAsync);
 const providerErrors = await import('./provider-errors.mjs');
 providerErrors.testProviderErrors(compare);
 await providerErrors.testPromptChecks(compareAsync);
+const liveStreams = await import('./live-streams.mjs');
+await liveStreams.testConsumeStream(compareAsync);
