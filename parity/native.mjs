@@ -262,3 +262,19 @@ await compareAsync('mocks',mockCases,async input=>{
   return {version:model.specificationVersion,modelId:model.modelId,provider:model.provider,result,
     calls:model[method+'Calls']??calls,ids:Array.from({length:5},nextId),sequence:Array.from({length:5},next)};
 });
+
+compare('files',['','YWJj','AP8=','8J+Mjg==','77u/YWJj'],data=>{
+  const file = new ai.DefaultGeneratedFile({data,mediaType:'text/plain'});
+  return {encoded:ai.convertDataContentToBase64String(file.uint8Array),
+    base64:file.base64,text:file.text,bytes:Array.from(file.uint8Array)};
+});
+compare('data-url',['invalid','data:text/plain;base64,YQ','data:text/plain;base64,8J+Mjg==',
+  'data:text/plain;charset=UTF-8;base64,8J+Mjg==','data:text/plain;base64,###'],url=>{
+  try { return ai.getTextFromDataUrl(url); } catch { return null; }
+});
+for(const sdk of [ai,ui]){
+  compare('ids',[[null,'-'],['run','-'],['','_'],['run','z']],([prefix,separator])=>{
+    try{return sdk.createIdGenerator({prefix,alphabet:'z',size:5,separator})();}catch{return null;}
+  });
+  assert.match(sdk.generateId(),/^[a-zA-Z0-9]{16}$/);
+}
