@@ -1,0 +1,182 @@
+namespace genai
+
+/// A validator can normalize the parsed value while retaining the original
+/// in JsonEvent.raw_value. Return a cause to report a per-event type error.
+pub enum JsonEventSchema {
+    Any,
+    Project { shape: Shape },
+    Validate { check: fn(std.json.Value) -> Result<std.json.Value,ErrorCause> },
+}
+
+pub struct JsonEvent {
+    pub raw_value: Option<std.json.Value>,
+    pub result: Result<std.json.Value,SDKError>,
+}
+
+pub fn JsonEvent.json(event: JsonEvent) -> std.json.Value {
+    let item = std.json.object()
+    item.push("success", .Bool(event.result.is_ok()))
+    if event.raw_value is .Some(raw) { item.push("rawValue", raw) }
+    match event.result {
+        .Ok(value) => item.push("value", value),
+        .Err(error) => item.push("error", error.fields()),
+    }
+    item.finish()
+}
+
+pub fn parse_json_event(text: str, schema: JsonEventSchema = .Any) -> JsonEvent {
+    let raw = parse_json(text) catch {
+        error => return JsonEvent { raw_value: .None, result: .Err(error) },
+    }
+    let result: Result<std.json.Value,SDKError> = match schema {
+        .Any => .Ok(raw.clone()),
+        .Project(shape) => match (try shape.parse(raw)) {
+            .Ok(value) => .Ok(value.clone()),
+            .Err(_) => .Err(SDKError.type_validation(raw, .Exception { name: "Error", message: "Invalid event" })),
+        },
+        .Validate(check) => match move check(raw) {
+            .Ok(value) => .Ok(value.clone()),
+            .Err(cause) => .Err(SDKError.wrap_validation(raw, cause, .Null, true)),
+        },
+    }
+    JsonEvent { raw_value: .Some(move raw), result: move result }
+}
+
+/// Deliver events in order before handling a terminal size error. A parse
+/// or schema error belongs to an individual event and does not end the stream.
+pub struct JsonEventBatch {
+    pub events: Vec<JsonEvent> = [],
+    pub failure: Option<SDKError> = .None,
+}
+
+pub struct JsonEventStream {
+    priv schema: JsonEventSchema,
+    priv max_event_size: u64,
+    priv decoder: WireTextDecoder = WireTextDecoder {},
+    priv first: bool = true,
+    priv line: str = "",
+    priv line_units: u64 = 0,
+    priv pending_cr: bool = false,
+    priv deferred: str = "",
+    priv data: str = "",
+    priv data_units: u64 = 0,
+    priv has_data: bool = false,
+    priv closed: bool = false,
+    priv failure: Option<SDKError> = .None,
+}
+
+pub fn JsonEventStream.new(move schema: JsonEventSchema = .Any, max_event_size: u64 = 67108864) -> JsonEventStream {
+    JsonEventStream { schema: move schema, max_event_size }
+}
+
+priv fn JsonEventStream.end_line(mut stream: JsonEventStream, mut records: Vec<str>) {
+    if stream.line.is_empty() {
+        if stream.has_data { records.push(std.mem.take(mut stream.data)) }
+        stream.data_units = 0
+        stream.has_data = false
+    } else if event_data_start(stream.line) is .Some(start) {
+        if stream.has_data {
+            stream.data.push("\n")
+            stream.data_units += 1
+        }
+        stream.has_data = true
+        stream.data.push(stream.line[start..stream.line.len()])
+        stream.data_units += stream.line_units - start
+    }
+    stream.line = ""
+    stream.line_units = 0
+}
+
+priv fn JsonEventStream.append_line(mut stream: JsonEventStream, fragment: str) {
+    stream.line.push(fragment)
+    stream.line_units += json_units(fragment, fragment.len())
+}
+
+// A trailing CR is ambiguous until a later chunk supplies a terminator.
+// Keep subsequent partial fragments separate to avoid rescanning long lines.
+priv fn JsonEventStream.lines(mut stream: JsonEventStream, text: str, mut records: Vec<str>) {
+    let start: u64 = 0
+    if stream.first {
+        stream.first = false
+        // eventsource-parser also recognizes the three Latin-1 characters
+        // spelling the bytes of a BOM at the start of the first string.
+        if text.starts_with("ï»¿") { start = 6 }
+    }
+    if stream.pending_cr {
+        if !text.contains("\r") && !text.contains("\n") {
+            stream.deferred.push(text)
+            stream.line_units += json_units(text, text.len())
+            return
+        }
+        let count = json_units(stream.deferred, stream.deferred.len())
+        stream.line_units -= count + 1
+        stream.end_line(mut records)
+        stream.pending_cr = false
+        if count == 0 && text.byte(0) == '\n' { start = 1 }
+        stream.line = std.mem.take(mut stream.deferred)
+        stream.line_units = count
+    }
+    let pos = start
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c != '\n' && c != '\r' {
+            pos += 1
+            continue
+        }
+        stream.append_line(text[start..pos])
+        pos += 1
+        if c == '\r' && pos == text.len() {
+            stream.pending_cr = true
+            stream.line_units += 1
+            return
+        }
+        stream.end_line(mut records)
+        if c == '\r' && text.byte(pos) == '\n' { pos += 1 }
+        start = pos
+    }
+    if start < text.len() { stream.append_line(text[start..text.len()]) }
+}
+
+priv fn JsonEventStream.process(mut stream: JsonEventStream, text: str) -> JsonEventBatch {
+    if stream.closed || text.is_empty() { return JsonEventBatch { failure: stream.failure.clone() } }
+    let records: Vec<str> = []
+    stream.lines(text, mut records)
+    // The pinned parser measures outstanding UTF-16 units at the end of
+    // each decoded input chunk. Complete events no longer count against it.
+    if stream.line_units + stream.data_units > stream.max_event_size {
+        stream.failure = .Some(SDKError {
+            name: "ParseError",
+            message: "Buffered data exceeded max buffer size of ${stream.max_event_size} characters",
+            details: with_field(.Null, "type", .Str("max-buffer-size-exceeded")),
+        })
+        stream.cancel()
+    }
+    let batch = JsonEventBatch { failure: stream.failure.clone() }
+    for data in records {
+        if data != "[DONE]" { batch.events.push(parse_json_event(data, stream.schema)) }
+        // On fatal overflow only the event already being read survives.
+        if stream.closed { break }
+    }
+    batch
+}
+
+pub fn JsonEventStream.push(mut stream: JsonEventStream, bytes: [u8]) -> JsonEventBatch {
+    if stream.closed { return JsonEventBatch { failure: stream.failure.clone() } }
+    let text = wire_decode(mut stream.decoder, bytes)
+    stream.process(text)
+}
+
+pub fn JsonEventStream.finish(mut stream: JsonEventStream) -> JsonEventBatch {
+    let tail = wire_finish(mut stream.decoder)
+    let batch = stream.process(tail)
+    stream.cancel()
+    batch
+}
+
+pub fn JsonEventStream.cancel(mut stream: JsonEventStream) {
+    stream.closed = true
+    stream.line = ""
+    stream.deferred = ""
+    stream.data = ""
+    stream.decoder = WireTextDecoder {}
+}

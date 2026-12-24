@@ -227,6 +227,7 @@ await (await import('./text-middleware.mjs')).testJsonExtraction(compareAsync);
 await (await import('./text-middleware.mjs')).testReasoningExtraction(compareAsync);
 await (await import('./text-middleware.mjs')).testTransformStream(compareAsync);
 await (await import('./text-middleware.mjs')).testTextStream(compareAsync);
+await (await import('./json-events.mjs')).testJsonEvents(compareAsync);
 const buffered = {content:[{type:'reasoning',text:'r'},{type:'text',text:'result'},
   {type:'text',text:''},call],response:{id:'demo'},warnings:[],finishReason:{unified:'stop'},usage:{}};
 await compareAsync('simulate',[buffered,{...buffered,content:[{type:'text',text:'',citations:[{id:'one'}]}]}],

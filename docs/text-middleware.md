@@ -45,3 +45,20 @@ for chunk in move stream.finish() { std.sys.Stdio.write_out(chunk)? }
 ```
 
 A `reset-step` event makes the next text for each ID a possible replay of the preceding attempt. The converter keeps the SDK's length and two rolling checksums per ID, then buffers retry chunks until it can compare them. It suppresses matching replays and releases other chunks in their original boundaries. Call `finish()` at normal EOF, or `cancel()` if the source fails or the consumer disconnects. The caller owns the upstream reader.
+
+## JSON event streams
+
+Use [JsonEventStream](../json_events.blood) to decode a server-sent event response one network chunk at a time. Choose `.Any` for JSON values, `.Project(shape)` for a Blood shape, or `.Validate(callback)` to transform values and supply validation errors. The callback returns `Result<std.json.Value, genai.ErrorCause>`. It runs synchronously. An application can also validate asynchronously after decoding with `.Any`.
+
+```blood
+let stream = genai.JsonEventStream.new(.Any)
+let batch = stream.push(bytes)
+for event in batch.events {
+    std.sys.Stdio.write_out(event.json().encode())?
+}
+if batch.failure is .Some(issue) { fail issue.clone() }
+```
+
+Handle every batch in order, including the batch from `stream.finish()` on normal EOF. Call `stream.cancel()` on early exit. A parse error has no raw value. A schema error keeps the original value, including JSON null. Both allow the next event to succeed. The parser skips exact `[DONE]` records and ignores an unfinished event at EOF. The older `EventDecoder.feed` stops at `[DONE]`.
+
+The optional second constructor argument limits buffered data to 67,108,864 UTF-16 units by default. The SDK checks incomplete lines and pending data fields after each decoded chunk. A fully dispatched event in one chunk can exceed this number. Use a separate transport limit to bound total response bytes.
