@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {ToolLoopAgent, streamText, tool, jsonSchema} from 'ai';
 import {z} from 'zod';
 import {fixtureModel,ids} from './provider-http.mjs';
+import {completionGate} from './agent-resume.mjs';
 import {withRetryClock} from './retry.mjs';
 
 export async function run(input) {
@@ -18,16 +19,22 @@ export async function run(input) {
       assert.ok(row,'extra attempt in '+step);
       return new Response(row.body,row);
     });
-    const agent = new ToolLoopAgent({model,streamRetries:input.noReplay?undefined:1,onError(){},
+    const wait=completionGate(input.releaseAfter);
+    const agent = new ToolLoopAgent({model,toolCallConcurrency:wait?2:undefined,streamRetries:input.noReplay?undefined:1,onError(){},
       providerOptions:input.store!=null?{openai:{store:input.store}}:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}},
       tools:{lookup:tool({inputSchema:input.wide?jsonSchema({$schema:'http://json-schema.org/draft-07/schema#',
           type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:true}):z.object({city:z.string()}),
         providerOptions:input.eager==null?undefined:{anthropic:{eagerInputStreaming:input.eager}},
-        onInputStart:({toolCallId})=>{trace.push(['input-start',toolCallId])},
-        onInputDelta:({toolCallId,inputTextDelta})=>{trace.push(['input-delta',[toolCallId,inputTextDelta]])},
-        onInputAvailable:({toolCallId,input})=>{trace.push(['input-available',[toolCallId,input]])},
+        onInputStart:({toolCallId})=>{if(!wait)trace.push(['input-start',toolCallId])},
+        onInputDelta:({toolCallId,inputTextDelta})=>{if(!wait)trace.push(['input-delta',[toolCallId,inputTextDelta]])},
+        onInputAvailable:({toolCallId,input})=>{if(!wait)trace.push(['input-available',[toolCallId,input]])},
         execute:async ({city},{toolCallId})=>{
         assert.equal(city,'Rome');
+        if(wait) {
+          await wait(toolCallId);
+          if(toolCallId==='failed')throw 'work failed';
+          return toolCallId;
+        }
         trace.push(['execute',toolCallId]);
         return {weather:'sunny'};
       }})},
@@ -37,7 +44,7 @@ export async function run(input) {
       for(const step of result.steps) {
         recordStep(trace,step,input);
         for(const call of step.toolCalls) trace.push(['call',call]);
-        for(const output of step.toolResults) trace.push(['output',output]);
+        if(!wait)for(const output of step.toolResults) trace.push(['output',output]);
       }
       trace.push(['total',result.totalUsage]);
       return trace;
@@ -59,6 +66,9 @@ export async function run(input) {
 
 function recordStep(trace,step,input) {
   trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage]);
+  if(input.releaseAfter)for(const part of step.content){
+    if(part.type==='tool-result'||part.type==='tool-error')trace.push(['output',part]);
+  }
   if(input.inspectReasoning) trace.push(['reasoning',step.reasoning],['reasoningText',step.reasoningText??null]);
 }
 

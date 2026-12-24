@@ -71,11 +71,26 @@ priv fn test_replay_agent(input: std.json.Value) needs { std.sys.Stdio, std.task
     }
     options.tools = [move tool]
     let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
-    provide { AgentBufferedTape(input.clone()), AgentReplayTape(input.clone()), AgentReplayTools, AgentReplaySink(false, (input.get("sendReasoning") ?? .Null).as_bool() ?? true), genai.AgentUI, genai.ToolInputObserver, genai.DefaultMiddleware } {
+    if (input.get("releaseAfter") ?? .Null).as_u64() is .Some(remaining) {
+        assert std.tasks.Tasks.width() >= 2
+        provide { Gate(std.sync.Channel.new<bool>(0),std.sync.Channel.new<bool>(0)), OrderedApprovalTools,
+            OrderedApprovalPolicy(std.sync.Atomic.new<u64>(remaining)) } {
+            replay_steps(input, messages, move options, true)?
+        }
+    } else {
+        provide { AgentReplayTools, genai.DefaultMiddleware } { replay_steps(input, messages, move options, false)? }
+    }
+}
+
+priv fn replay_steps(input: std.json.Value, messages: Vec<genai.Message>, move options: genai.Options, ordered: bool)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Random, genai.Tools, genai.Middleware } fails { genai.Error, std.sys.IoError }
+{
+    provide { AgentBufferedTape(input.clone()), AgentReplayTape(input.clone()), AgentReplaySink(false, (input.get("sendReasoning") ?? .Null).as_bool() ?? true), genai.AgentUI, genai.ToolInputObserver } {
         std.sys.Stdio.write_out("[\"agent\"")?
         let model = fixture_model(input)
         let buffered = fixture_flag(input, "buffered")
         let config = genai.AgentOptions { options }
+        if ordered { config.tool_call_concurrency = .Some(2) }
         let run = if buffered { genai.run_agent(model, messages, config)? }
             else { genai.stream_agent_ui("r", model, messages, config)? }
         let steps = run.completed_steps() catch {
@@ -92,9 +107,14 @@ priv fn test_replay_agent(input: std.json.Value) needs { std.sys.Stdio, std.task
                 completion_event("reasoning", .List(step.sdk_reasoning().items))
                 completion_event("reasoningText", if step.reasoning is .Some(s) { .Str(s.clone()) } else { .Null })
             }
+            if ordered {
+                for output in step.tool_outputs { completion_event("output", output) }
+            }
             if buffered {
                 for call in step.calls { completion_event("call", call.part()?) }
-                for output in step.tool_outputs { completion_event("output", output) }
+                if !ordered {
+                    for output in step.tool_outputs { completion_event("output", output) }
+                }
             }
         }
         let total = run.sdk_total_usage(model.provider) catch {
