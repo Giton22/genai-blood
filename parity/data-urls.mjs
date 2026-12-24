@@ -46,4 +46,51 @@ export function testDataUrls(compare){
     }
   }
   compare('data-url-checked',cases,reference);
+
+  for(const name of multi.filter(n=>n!=='iso-2022-jp')){
+    const examples=[];
+    for(const alias of labels[name])examples.push(url(alias,bytes),url('" '+alias.toUpperCase()+' "',[0,255,194,163,227,129,130]));
+    for(let i=0;i<256;i++){
+      // Walk every byte pair with ASCII separators to end pending characters.
+      examples.push(url(name,bytes.flatMap(j=>[i,j,0,65])));
+      examples.push(url(name,[i]));
+      const random=Array.from({length:73},(_,j)=>(i*31+j*113+(j%3)*49)%256);
+      examples.push(url(name,random));
+    }
+    if(name==='gb18030'||name==='gbk'){
+      const pointers=[0,1,39418,39419,39420,188999,189000,1237575,1237576,1587599];
+      for(let i=0;i<1587600;i+=2017)pointers.push(i);
+      for(const i of pointers)examples.push(url(name,[129+Math.floor(i/12600),48+Math.floor(i/1260)%10,129+Math.floor(i/10)%126,48+i%10]));
+      for(const tail of [[],[129],[254],[65],[255],[129,65],[254,128],[128,49],[129,57,129,48]]){
+        examples.push(url(name,[129,48,...tail]));
+      }
+    }
+    if(name==='euc-jp')for(let i=161;i<=254;i++){
+      examples.push(url(name,bytes.flatMap(j=>[143,i,j,0,65])),url(name,[143,i]));
+    }
+    compare('data-url-checked',examples,reference);
+  }
+
+  const jp=[];
+  const esc=seq=>[27,...Buffer.from(seq)];
+  const shifts=['(B','(H','(I','(J','$B','$@','&@'];
+  const prefixes=['','$','%','&','(','.','$(','$)','$*','$+','%/'];
+  const add=seq=>jp.push(url('iso-2022-jp',seq));
+  for(const name of labels['iso-2022-jp'])jp.push(url(name,bytes));
+  for(const mode of [[],...shifts.map(esc)]){
+    for(const n of bytes)add([...mode,n,92,126,33,33]);
+    for(const next of [...shifts,...prefixes,'$A','%B','$(C','%/@','%G','(Z','O']){
+      add([...mode,...esc(next)]);
+      add([...mode,...esc(next),92,126,33,33]);
+      add([...mode,...esc(next),...esc('(J'),92,126]);
+    }
+  }
+  for(const prefix of prefixes){
+    for(const n of bytes)add([...esc(prefix),n,92,126]);
+  }
+  for(const a of bytes){
+    add(bytes.flatMap(b=>[...esc('$B'),a,b,...esc('(B'),33]));
+    add([...esc('$B'),...Array.from({length:73},(_,j)=>(a*31+j*113+(j%3)*49)%256)]);
+  }
+  compare('data-url-checked',jp,reference);
 }

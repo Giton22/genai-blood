@@ -526,6 +526,14 @@ assert file.base64() == "8J+Mjg=="
 
 The original base64 string is retained. An invalid string fails on the first byte or text read with an `InvalidCharacterError`. Text uses UTF-8 with initial BOM removal and replacement of malformed sequences. Each representation is cached separately. Use `set_byte` to edit the owned bytes. Previously cached text and base64 keep their values. The [native tests](../data_tests.blood) demonstrate these rules. `json()` serializes the cache as it stands, including an indexed object for bytes when available.
 
+## Data URLs
+
+Use `get_text_from_data_url(url)` for Blood errors or `get_text_from_data_url_checked(url)` for the SDK's invalid-argument details. The decoder reads the first comma-delimited payload as standard base64, even if the header omits `base64`. It rejects URL-safe base64. It accepts a colon in the first header field without checking the scheme, so validate the scheme and media type separately if required.
+
+With no charset, each byte becomes a character with the same numeric value. An explicit charset selects a decoder, including UTF-8, UTF-16, legacy single-byte encodings and East Asian multibyte encodings. For example, `get_text_from_data_url("data:text/plain;charset=shift_jis;base64,gqA=")?` returns `"あ"`. Invalid byte sequences produce replacement characters. Unknown labels fail.
+
+The tables are compiled into the Blood library. To regenerate them from the repository root, run `node parity/generate-encodings.mjs` and `node parity/generate-cjk.mjs` with Node 24 and ICU 78.3.
+
 ## Native model families
 
 See the [native guide](native.md) for the provider matrix, uploads, agent controls and host interfaces.
