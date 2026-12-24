@@ -1,0 +1,129 @@
+namespace genai
+
+priv fn anthropic_tool_test_sse(frame: str) -> str { "data: $frame\n\n" }
+
+test "Anthropic buffered server web tools map calls, results, sources and follow-up blocks" {
+    let body = r#"{"id":"msg","model":"claude-sonnet-4-5","type":"message","role":"assistant","usage":{"input_tokens":3,"output_tokens":1},"stop_reason":"end_turn","content":[
+      {"type":"text","text":"before"},
+      {"type":"server_tool_use","id":"ws_1","name":"web_search","input":{"query":"blood"},"caller":{"type":"direct"}},
+      {"type":"web_search_tool_result","tool_use_id":"ws_1","caller":{"type":"direct"},"content":[
+        {"type":"web_search_result","url":"https://example.test/a","title":"","encrypted_content":"enc","page_age":"2024-01-01"}
+      ]},
+      {"type":"server_tool_use","id":"wf_1","name":"web_fetch","input":{"url":"https://example.test/page"}},
+      {"type":"web_fetch_tool_result","tool_use_id":"wf_1","content":{"type":"web_fetch_result","url":"https://example.test/page","retrieved_at":null,"content":{"type":"document","title":"Page","citations":{"enabled":true},"source":{"type":"text","media_type":"text/plain","data":"Body text"}}}},
+      {"type":"server_tool_use","id":"ws_2","name":"web_search","input":{"query":"missing"}},
+      {"type":"web_search_tool_result","tool_use_id":"ws_2","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}},
+      {"type":"server_tool_use","id":"wf_2","name":"web_fetch","input":{"url":"https://example.test/missing"}},
+      {"type":"web_fetch_tool_result","tool_use_id":"wf_2","content":{"type":"web_fetch_tool_result_error","error_code":"url_not_accessible"}},
+      {"type":"text","text":"after","citations":[{"type":"page_location","cited_text":"p","document_index":0,"document_title":null,"start_page_number":1,"end_page_number":1}]}
+    ]}"#
+    let step = parse_adapter_result(.Anthropic, Response { status:200, body }, true, "", true)?
+    assert step.text == "beforeafter" && step.calls.len() == 4 && step.provider_results.len() == 4
+    assert step.calls[0].id == "ws_1" && step.calls[0].name == "web_search" && step.calls[0].provider_executed
+    assert step.calls[0].arguments == r#"{"query":"blood"}"#
+    assert json_text((step.calls[0].provider_metadata.get("anthropic") ?? .Null).get("caller") ?? .Null,
+        "type") == "direct"
+    assert step.calls[1].name == "web_fetch" && step.calls[2].name == "web_search" &&
+        step.calls[3].name == "web_fetch"
+    assert step.provider_results[0].after_calls == 1 && !step.provider_results[0].is_error
+    let rows = step.provider_results[0].value
+    assert rows.len() == 1 && json_text(rows.at(0) ?? .Null, "url") == "https://example.test/a" &&
+        json_text(rows.at(0) ?? .Null, "title") == "" &&
+        json_text(rows.at(0) ?? .Null, "pageAge") == "2024-01-01" &&
+        json_text(rows.at(0) ?? .Null, "encryptedContent") == "enc"
+    assert step.provider_results[1].after_calls == 2 && !step.provider_results[1].is_error
+    let fetched = step.provider_results[1].value
+    assert json_text(fetched, "type") == "web_fetch_result" &&
+        (fetched.get("retrievedAt") ?? .Null).is_null() &&
+        json_text(fetched.get("content") ?? .Null, "title") == "Page" &&
+        json_text((fetched.get("content") ?? .Null).get("source") ?? .Null, "mediaType") == "text/plain"
+    assert step.provider_results[2].is_error &&
+        json_text(step.provider_results[2].value, "errorCode") == "unavailable"
+    assert step.provider_results[3].is_error &&
+        json_text(step.provider_results[3].value, "errorCode") == "url_not_accessible"
+    assert step.sources.len() == 2
+    assert json_text(step.sources[0], "url") == "https://example.test/a" &&
+        json_text(step.sources[0], "title") == "" &&
+        (step.sources[0].get("providerMetadata") ?? .Null).get("anthropic")?.get("pageAge")?.as_str() == .Some("2024-01-01")
+    assert json_text(step.sources[1], "sourceType") == "document" &&
+        json_text(step.sources[1], "title") == "Page" && json_text(step.sources[1], "mediaType") == "text/plain"
+    assert step.response_text.len() == 2 && step.response_text[1].citations.len() == 1
+
+    let model = Model { provider:.Anthropic, id:"claude-sonnet-4-5", api_key:"test" }
+    let assistant = Message { role:.Assistant, text:step.text.clone(), response_text:step.response_text.clone(),
+        calls:step.calls.clone(), provider_results:step.provider_results.clone() }
+    let history: Vec<Message> = [Message { role:.User, text:"Ask" }, assistant, Message { role:.User, text:"Next" }]
+    let request = prepare(model, history, Options.sdk())?
+    let sent = std.json.Value.parse(request.body)?
+    let messages = sent.get("messages") ?? .Null
+    let content = (messages.at(1) ?? .Null).get("content") ?? .Null
+    assert content.len() == 10
+    assert json_text(content.at(0) ?? .Null, "type") == "text"
+    assert json_text(content.at(1) ?? .Null, "type") == "server_tool_use" &&
+        json_text(content.at(1) ?? .Null, "name") == "web_search" &&
+        json_text((content.at(2) ?? .Null).get("caller") ?? .Null, "type") == "direct"
+    let search_result = content.at(2) ?? .Null
+    assert json_text(search_result, "type") == "web_search_tool_result" &&
+        json_text((search_result.get("caller") ?? .Null), "type") == "direct"
+    let result_rows = search_result.get("content") ?? .Null
+    assert result_rows.len() == 1 && json_text(result_rows.at(0) ?? .Null, "title") == "" &&
+        json_text(result_rows.at(0) ?? .Null, "page_age") == "2024-01-01" &&
+        json_text(result_rows.at(0) ?? .Null, "encrypted_content") == "enc"
+    let fetch_result = content.at(4) ?? .Null
+    let fetched_doc = fetch_result.get("content") ?? .Null
+    assert json_text(fetch_result, "type") == "web_fetch_tool_result" &&
+        (fetched_doc.get("retrieved_at") ?? .Null).is_null() &&
+        json_text(fetched_doc.get("content") ?? .Null, "title") == "Page"
+    assert json_text(content.at(6) ?? .Null, "type") == "web_search_tool_result" &&
+        json_text((content.at(6) ?? .Null).get("content") ?? .Null, "error_code") == "unavailable"
+    assert json_text(content.at(8) ?? .Null, "type") == "web_fetch_tool_result" &&
+        json_text((content.at(8) ?? .Null).get("content") ?? .Null, "error_code") == "url_not_accessible"
+    assert json_text(content.at(9) ?? .Null, "type") == "text"
+}
+
+test "Anthropic streamed server web tools emit provider results and sources in order" {
+    let chunks: Vec<str> = [
+        anthropic_tool_test_sse(r#"{"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"ws_1","name":"web_search","input":{}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"blood\"}"}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":0}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"ws_1","content":[{"type":"web_search_result","url":"https://example.test/a","title":"A","encrypted_content":"enc","page_age":null}]}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":1}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"wf_1","name":"web_fetch","input":{"url":"https://example.test/page"}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":2}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":3,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"wf_1","content":{"type":"web_fetch_result","url":"https://example.test/page","retrieved_at":"2025-01-02T03:04:05Z","content":{"type":"document","title":"Page","source":{"type":"text","media_type":"text/plain","data":"Body"}}}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":3}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":4,"content_block":{"type":"server_tool_use","id":"ws_2","name":"web_search","input":{}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":4}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":5,"content_block":{"type":"web_search_tool_result","tool_use_id":"ws_2","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":5}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_start","index":6,"content_block":{"type":"text","text":""}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_delta","index":6,"delta":{"type":"text_delta","text":"after"}}"#),
+        anthropic_tool_test_sse(r#"{"type":"content_block_stop","index":6}"#),
+        anthropic_tool_test_sse(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#),
+        anthropic_tool_test_sse(r#"{"type":"message_stop"}"#),
+    ]
+    let model = Model { provider:.Anthropic, id:"claude-sonnet-4-5", api_key:"test" }
+    provide { Silent, MockStream(move chunks) } {
+        let step = stream_text(model, [Message { role:.User, text:"Ask" }], Options.sdk())?
+        assert step.text == "after" && step.calls.len() == 3 && step.provider_results.len() == 3
+        assert step.calls[0].id == "ws_1" && step.calls[0].arguments == r#"{"query":"blood"}"#
+        assert step.calls[1].id == "wf_1" && step.calls[1].arguments == r#"{"url":"https://example.test/page"}"#
+        assert step.calls[2].id == "ws_2" && step.calls[2].arguments == "{}"
+        assert step.provider_results[0].after_calls == 1 && !step.provider_results[0].is_error
+        assert step.provider_results[1].after_calls == 2 && !step.provider_results[1].is_error
+        assert step.provider_results[2].after_calls == 3 && step.provider_results[2].is_error
+        assert step.sources.len() == 1 && json_text(step.sources[0], "title") == "A"
+        let messages = step_response_messages(step, [], true)?
+        let content = messages[0].get("content") ?? .Null
+        assert content.len() == 8
+        assert json_text(content.at(0) ?? .Null, "type") == "custom" &&
+            json_text(content.at(1) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(2) ?? .Null, "type") == "tool-result" &&
+            json_text(content.at(3) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(4) ?? .Null, "type") == "tool-result" &&
+            json_text(content.at(5) ?? .Null, "type") == "tool-call" &&
+            json_text(content.at(6) ?? .Null, "type") == "tool-result" &&
+            json_text(content.at(7) ?? .Null, "type") == "text"
+    }
+}

@@ -32,65 +32,121 @@ priv fn anthropic_reasoning(key: str, value: std.json.Value) -> std.json.Value {
     with_field(.Null, "anthropic", with_field(.Null, key, value))
 }
 
-priv fn write_anthropic_reasoning(mut w: std.json.Writer, item: ResponseText) {
-    if item.reasoning_provider != .Some("anthropic") { return }
+priv fn anthropic_reasoning_block(item: ResponseText) -> Option<std.json.Value> {
+    if item.reasoning_provider != .Some("anthropic") { return .None }
     let fields = item.provider_metadata.get("anthropic") ?? .Null
     if (fields.get("signature") ?? .Null).as_str() is .Some(signature) {
-        w.begin_object()
-        w.field_str("type", "thinking")
-        w.field_str("thinking", item.text)
-        w.field_str("signature", signature)
-        w.end_object()
-    } else if (fields.get("redactedData") ?? .Null).as_str() is .Some(data) {
-        w.begin_object()
-        w.field_str("type", "redacted_thinking")
-        w.field_str("data", data)
-        w.end_object()
+        let out = std.json.object()
+        out.push("type", .Str("thinking"))
+        out.push("thinking", .Str(item.text.clone()))
+        out.push("signature", .Str(signature.clone()))
+        return .Some(out.finish())
     }
+    if (fields.get("redactedData") ?? .Null).as_str() is .Some(data) {
+        let out = std.json.object()
+        out.push("type", .Str("redacted_thinking"))
+        out.push("data", .Str(data.clone()))
+        return .Some(out.finish())
+    }
+    .None
 }
 
-// Claude moves tools after text within each segment. Signed or redacted
-// blocks delimit segments and must keep their original positions.
+priv fn write_anthropic_reasoning(mut w: std.json.Writer, item: ResponseText) {
+    if anthropic_reasoning_block(item) is .Some(block) { w.value(block) }
+}
+
+priv fn anthropic_text_block(item: ResponseText) -> std.json.Value {
+    let block = std.json.object()
+    block.push("type", .Str("text"))
+    block.push("text", .Str(item.text.clone()))
+    let citations = (item.provider_metadata.get("anthropic") ?? .Null).get("citations") ?? .Null
+    if !citations.is_null() { block.push("citations", citations) }
+    block.finish()
+}
+
+// Claude moves local tool_use blocks after other blocks within each thinking
+// segment. Server tool calls and results stay in model content order.
 priv fn write_anthropic_exchange(mut w: std.json.Writer, msg: Message) fails { Error } {
     w.begin_object()
     w.field_str("role", "assistant")
     w.key("content")
     w.begin_array()
-    let count: u64 = 0
-    for i in 0..msg.response_text.len()+1 {
-        let end = msg.calls.len()
-        if i < msg.response_text.len() {
-            let item = msg.response_text[i]
+    let blocks: Vec<std.json.Value> = []
+    let locals: Vec<bool> = []
+    let mcp: Set<str> = Set.new()
+    let cursor: u64 = 0
+    for i in 0..(msg.calls.len()+1) {
+        for result in msg.provider_results {
+            if result.after_calls != i { continue }
+            let part = anthropic_provider_result_part(result)
+            let block = anthropic_server_part(part, mut mcp)?
+            if !block.is_null() { blocks.push(block); locals.push(false) }
+        }
+        while cursor < msg.response_text.len() && msg.response_text[cursor].after_calls == i {
+            let item = msg.response_text[cursor]
+            cursor += 1
             if item.provider_item is .Some(entry) {
-                if !entry.block.is_null() { w.value(entry.block) }
+                if !entry.block.is_null() { blocks.push(entry.block.clone()); locals.push(false) }
                 continue
             }
-            if item.reasoning_provider.is_none() {
-                w.begin_object()
-                w.field_str("type", "text")
-                w.field_str("text", item.text)
-                write_anthropic_citations(mut w, item.provider_metadata)
-                w.end_object()
+            if item.reasoning_provider.is_some() {
+                if anthropic_reasoning_block(item) is .Some(block) {
+                    blocks.push(block)
+                    locals.push(false)
+                }
                 continue
             }
-            let data = item.provider_metadata.get("anthropic") ?? .Null
-            if item.reasoning_provider != .Some("anthropic") ||
-                (!string_fields(data, ["signature"]) && !string_fields(data, ["redactedData"])) { continue }
-            end = item.after_calls
+            blocks.push(anthropic_text_block(item))
+            locals.push(false)
         }
-        while count < end {
-            let call = msg.calls[count]
-            w.begin_object()
-            w.field_str("type", "tool_use")
-            write_anthropic_caller(mut w, call)
-            w.field_str("id", call.id)
-            w.field_str("name", call.name)
-            ui_json(mut w, "input", call.arguments)?
-            w.end_object()
-            count += 1
+        if i < msg.calls.len() {
+            let call = msg.calls[i]
+            if call.provider_executed {
+                let part = anthropic_provider_call_part(call)
+                let block = anthropic_server_call(part, mut mcp)
+                if !block.is_null() { blocks.push(block); locals.push(false) }
+            } else {
+                let block = std.json.object()
+                block.push("type", .Str("tool_use"))
+                let options = call.provider_metadata.get("anthropic") ?? .Null
+                if anthropic_caller_wire(options) is .Some(caller) { block.push("caller", caller) }
+                block.push("id", .Str(call.id.clone()))
+                block.push("name", .Str(call.name.clone()))
+                let input = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidInput("json") }
+                block.push("input", input)
+                blocks.push(block.finish())
+                locals.push(true)
+            }
         }
-        if i < msg.response_text.len() { write_anthropic_reasoning(mut w, msg.response_text[i]) }
     }
+    let output: Vec<std.json.Value> = []
+    let segment: Vec<std.json.Value> = []
+    let segment_local: Vec<bool> = []
+    for i in 0..blocks.len() {
+        let block = blocks[i].clone()
+        let kind = json_text(block, "type")
+        if kind == "thinking" || kind == "redacted_thinking" || kind == "fallback" {
+            for j in 0..segment.len() {
+                if !segment_local[j] { output.push(segment[j].clone()) }
+            }
+            for j in 0..segment.len() {
+                if segment_local[j] { output.push(segment[j].clone()) }
+            }
+            segment.clear()
+            segment_local.clear()
+            output.push(block)
+        } else {
+            segment.push(block)
+            segment_local.push(locals[i])
+        }
+    }
+    for j in 0..segment.len() {
+        if !segment_local[j] { output.push(segment[j].clone()) }
+    }
+    for j in 0..segment.len() {
+        if segment_local[j] { output.push(segment[j].clone()) }
+    }
+    for block in output { w.value(block) }
     w.end_array()
     w.end_object()
 }

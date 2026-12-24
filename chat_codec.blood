@@ -176,14 +176,15 @@ priv fn chat_metadata(mut result: Generation, root: std.json.Cursor, first_only:
     }
 }
 
-priv fn read_anthropic(root: std.json.Cursor, sdk: bool, documents: Vec<AnthropicDocument> = [])
+priv fn read_anthropic(root: std.json.Cursor, sdk: bool, move documents: Vec<AnthropicDocument> = [])
     -> Generation fails { std.json.Bad, Error } {
     let has_web_results = if sdk { anthropic_response_web_results(root)? } else { false }
     let blocks = root.field("content")?
     let result = Generation { text: "", finish_reason: root.opt_str("stop_reason")? }
     while blocks.next_elem()? is .Some(block) {
         if result.finish_reason == .Some("schema_enforcement_failed") { continue }
-        if block.field("type")?.as_str()? == "text" {
+        let block_type = block.str_or("type", "")?
+        if block_type == "text" {
             let text = block.field("text")?.as_str()?
             result.text.push(text)
             if sdk {
@@ -204,10 +205,24 @@ priv fn read_anthropic(root: std.json.Cursor, sdk: bool, documents: Vec<Anthropi
         } else if sdk && block.str_or("type", "")? == "thinking" {
             let metadata = anthropic_reasoning("signature", google_field(block, "signature")?)
             add_reasoning(mut result, "anthropic", block.field("thinking")?.as_str()?, metadata, result.calls.len())
-        } else if sdk && block.str_or("type", "")? == "redacted_thinking" {
+        } else if sdk && block_type == "redacted_thinking" {
             let metadata = anthropic_reasoning("redactedData", google_field(block, "data")?)
             add_reasoning(mut result, "anthropic", "", metadata, result.calls.len())
-        } else if block.str_or("type", "")? == "tool_use" && block.opt_field("input")?.is_some() {
+        } else if sdk && block_type == "server_tool_use" {
+            let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
+            if anthropic_server_call_value(value) is .Some(call) { result.calls.push(call) }
+        } else if sdk && block_type == "web_search_tool_result" {
+            let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
+            result.provider_results.push(anthropic_web_search_result(value.clone(), result.calls.len()))
+            let sources = anthropic_web_search_sources(value)
+            for source in move sources { result.sources.push(source) }
+        } else if sdk && block_type == "web_fetch_tool_result" {
+            let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
+            if anthropic_web_fetch_document(value.clone()) is .Some(document) { documents.push(document) }
+            if anthropic_web_fetch_result(value, result.calls.len()) is .Some(item) {
+                result.provider_results.push(item)
+            }
+        } else if block_type == "tool_use" && block.opt_field("input")?.is_some() {
             let args = std.text.from_utf8_lossy(block.field("input")?.raw()?)
             read_call(mut result, block.field("id")?.as_str()?, block.field("name")?.as_str()?, args)
             result.calls[result.calls.len() - 1].provider_metadata = anthropic_caller(block)?

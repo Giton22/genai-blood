@@ -463,6 +463,46 @@ priv fn anthropic_message_start(result: Generation) -> std.json.Value {
     with_field(part, "providerMetadata", with_field(.Null, "anthropic", details.finish()))
 }
 
+priv fn pending_call_by_id(stream: Stream, id: str) -> Option<ToolCall> {
+    for call in stream.result.calls {
+        if call.id == id { return .Some(call.clone()) }
+    }
+    for entry in stream.pending {
+        if entry.call.id == id { return .Some(entry.call.clone()) }
+    }
+    .None
+}
+
+priv fn Stream.anthropic_result_start(mut stream: Stream, block_type: str, block: std.json.Cursor)
+    -> bool fails { std.json.Bad, Error }
+{
+    let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
+    let after = stream.result.calls.len() + stream.pending.len()
+    if block_type == "web_search_tool_result" {
+        let result = anthropic_web_search_result(value.clone(), after)
+        let call = pending_call_by_id(stream, result.id.clone())
+        let part = anthropic_provider_stream_part(result.clone(), call)
+        emit_provider_part(mut stream, part)
+        stream.result.provider_results.push(result)
+        let sources = anthropic_web_search_sources(value)
+        if !sources.is_empty() { stream.has_web_search_sources = true }
+        for source in move sources { stream.result.sources.push(source) }
+        return true
+    }
+    if block_type == "web_fetch_tool_result" {
+        if anthropic_web_fetch_document(value.clone()) is .Some(document) {
+            stream.anthropic_documents.push(document)
+        }
+        let .Some(result) = anthropic_web_fetch_result(value, after) else { return true }
+        let call = pending_call_by_id(stream, result.id.clone())
+        let part = anthropic_provider_stream_part(result.clone(), call)
+        emit_provider_part(mut stream, part)
+        stream.result.provider_results.push(result)
+        return true
+    }
+    false
+}
+
 priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad, Error } {
     let kind = root.field("type")?.as_str()?
     if kind == "error" { fail .StreamFailed }
@@ -513,8 +553,8 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
     } else if kind == "content_block_start" {
         let block = root.field("content_block")?
         let block_type = block.str_or("type", "")?
-        if stream.sdk && block_type == "web_search_tool_result" {
-            if anthropic_has_web_results(block)? { stream.has_web_search_sources = true }
+        if stream.sdk && (block_type == "web_search_tool_result" || block_type == "web_fetch_tool_result") {
+            let _ = stream.anthropic_result_start(block_type, block)?
         }
         if stream.sdk && (block_type == "thinking" || block_type == "redacted_thinking") {
             let index = root.field("index")?.as_u64()?
@@ -523,6 +563,15 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 anthropic_reasoning("redactedData", google_field(block, "data")?)
             } else { std.json.Value.Null }
             queue_part(mut stream, .ReasonStart { id: "$index", metadata })
+        }
+        if stream.sdk && block_type == "server_tool_use" {
+            let index = root.field("index")?.as_u64()?
+            let value = std.json.Value.parse(std.text.from_utf8_lossy(block.raw()?))?
+            if anthropic_start_server_call(value) is .Some(call) {
+                let initial = call.arguments.clone()
+                stream.pending.push(PendingCall { index, call: call.clone(), first_delta: initial.is_empty() })
+                stream.response_provider_start(call)
+            }
         }
         if block_type == "tool_use" {
             let index = root.field("index")?.as_u64()?
@@ -581,8 +630,14 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         stream.boundary = .End
         if stream.sdk && !stream.pending.is_empty() {
             let index = root.field("index")?.as_u64()?
-            for entry in stream.pending {
-                if !entry.resumed && entry.index == index { stream.input_closed = true; break }
+            for entry in mut stream.pending {
+                if !entry.resumed && entry.index == index {
+                    if entry.call.provider_executed && entry.call.arguments.is_empty() {
+                        entry.call.arguments = "{}"
+                    }
+                    stream.input_closed = true
+                    break
+                }
             }
         }
     } else if kind == "content_block_delta" {
@@ -600,7 +655,27 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
             if stream.output_index.is_some() && stream.output_index == root.opt_u64("index")? {
                 return delta.field("partial_json")?.as_str()?
             }
-            fragment(mut stream, root.field("index")?.as_u64()?, "", "", delta.field("partial_json")?.as_str()?)
+            let index = root.field("index")?.as_u64()?
+            let raw = delta.field("partial_json")?.as_str()?
+            let provider = false
+            for entry in mut stream.pending {
+                if entry.resumed || entry.index != index || !entry.call.provider_executed { continue }
+                provider = true
+                if raw.is_empty() { break }
+                let text = raw.clone()
+                if entry.first_delta {
+                    let input_type = entry.provider_tool_input_type.clone()
+                    if input_type is .Some(kind) {
+                        let rest = if raw.len() > 0 { raw[1..raw.len()].clone() } else { "" }
+                        text = "{\"type\": \"${kind}\",${rest}"
+                    }
+                }
+                entry.first_delta = false
+                if !text.is_empty() { stream.saw_output = true }
+                fragment(mut stream, index, "", "", text)
+                break
+            }
+            if !provider { fragment(mut stream, index, "", "", raw) }
         }
         if delta.field("type")?.as_str()? == "text_delta" {
             if stream.output_tool.is_none() { return delta.field("text")?.as_str()? }
@@ -703,6 +778,7 @@ priv fn Stream.gemini_delta(mut stream: Stream, root: std.json.Cursor) -> str fa
 priv struct PendingCall {
     index: u64, call: ToolCall, resumed: bool = false, async_call: Option<bool> = .None,
     chat_order: f64 = 0.0, sequence: u64 = 0,
+    provider_tool_input_type: Option<str> = .None, first_delta: bool = true,
 }
 priv struct Fragment {
     index: u64, delta: str, metadata: std.json.Value = .Null, complete: bool = false,

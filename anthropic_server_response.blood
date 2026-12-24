@@ -1,0 +1,242 @@
+namespace genai
+
+// The Anthropic response schema keeps nullish fields, while JavaScript drops
+// undefined object properties when serializing stream and message values.
+
+priv fn anthropic_caller_from_value(root: std.json.Value) -> std.json.Value {
+    if !root.is_object() { return .Null }
+    let source = root.get("caller") ?? .Null
+    let kind = json_text(source, "type")
+    if kind.is_empty() { return .Null }
+    let caller = std.json.object()
+    caller.push("type", .Str(kind))
+    if source.get_view("tool_id").is_some() { caller.push("toolId", source.get("tool_id") ?? .Null) }
+    with_field(.Null, "anthropic", with_field(.Null, "caller", caller.finish()))
+}
+
+// Wire caller metadata for request blocks. Direct callers have no tool id.
+priv fn anthropic_caller_wire(options: std.json.Value) -> Option<std.json.Value> {
+    let caller = options.get("caller") ?? .Null
+    let kind = json_text(caller, "type")
+    if kind == "direct" {
+        let out = std.json.object()
+        out.push("type", .Str(kind))
+        return .Some(out.finish())
+    }
+    if kind == "code_execution_20250825" || kind == "code_execution_20260120" {
+        let id = caller.get("toolId") ?? caller.get("tool_id") ?? .Null
+        if id.as_str() is .Some(value) {
+            if !value.is_empty() {
+                let out = std.json.object()
+                out.push("type", .Str(kind))
+                out.push("tool_id", .Str(value.clone()))
+                return .Some(out.finish())
+            }
+        }
+    }
+    .None
+}
+
+priv fn anthropic_web_search_value(content: std.json.Value) -> std.json.Value {
+    if content.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..content.len() {
+            let row = content.at(i) ?? .Null
+            let entry = std.json.object()
+            if row.get_view("url").is_some() { entry.push("url", row.get("url") ?? .Null) }
+            if row.get_view("title").is_some() {
+                let title = row.get("title") ?? .Null
+                if !title.is_null() { entry.push("title", title) }
+            }
+            let page_age: std.json.Value = if row.get_view("page_age").is_some() { row.get("page_age") ?? std.json.Value.Null } else { std.json.Value.Null }
+            entry.push("pageAge", page_age)
+            if row.get_view("encrypted_content").is_some() {
+                entry.push("encryptedContent", row.get("encrypted_content") ?? .Null)
+            }
+            if row.get_view("type").is_some() { entry.push("type", row.get("type") ?? .Null) }
+            rows.push(entry.finish())
+        }
+        return .List(rows.items)
+    }
+    let out = std.json.object()
+    out.push("type", .Str("web_search_tool_result_error"))
+    if content.get_view("error_code").is_some() { out.push("errorCode", content.get("error_code") ?? .Null) }
+    out.finish()
+}
+
+priv fn anthropic_web_search_sources(block: std.json.Value) -> Vec<std.json.Value> {
+    let sources: Vec<std.json.Value> = []
+    let content = block.get("content") ?? .Null
+    if !content.is_array() { return sources }
+    for i in 0..content.len() {
+        let row = content.at(i) ?? .Null
+        let source = std.json.object()
+        source.push("type", .Str("source"))
+        source.push("sourceType", .Str("url"))
+        if row.get_view("url").is_some() { source.push("url", row.get("url") ?? .Null) }
+        if row.get_view("title").is_some() {
+            let title = row.get("title") ?? .Null
+            if !title.is_null() { source.push("title", title) }
+        }
+        let page_age: std.json.Value = if row.get_view("page_age").is_some() { row.get("page_age") ?? std.json.Value.Null } else { std.json.Value.Null }
+        source.push("providerMetadata", with_field(.Null, "anthropic", with_field(.Null, "pageAge", page_age)))
+        sources.push(source.finish())
+    }
+    sources
+}
+
+priv fn anthropic_web_fetch_value(content: std.json.Value) -> Option<std.json.Value> {
+    let kind = json_text(content, "type")
+    if kind == "web_fetch_result" {
+        let doc = content.get("content") ?? .Null
+        let doc_out = std.json.object()
+        if doc.get_view("type").is_some() { doc_out.push("type", doc.get("type") ?? .Null) }
+        if doc.get_view("title").is_some() { doc_out.push("title", doc.get("title") ?? .Null) }
+        if doc.get_view("citations").is_some() { doc_out.push("citations", doc.get("citations") ?? .Null) }
+        let raw_source = doc.get("source") ?? .Null
+        let source = std.json.object()
+        if raw_source.get_view("type").is_some() { source.push("type", raw_source.get("type") ?? .Null) }
+        if raw_source.get_view("media_type").is_some() { source.push("mediaType", raw_source.get("media_type") ?? .Null) }
+        if raw_source.get_view("data").is_some() { source.push("data", raw_source.get("data") ?? .Null) }
+        doc_out.push("source", source.finish())
+        let out = std.json.object()
+        out.push("type", .Str("web_fetch_result"))
+        if content.get_view("url").is_some() { out.push("url", content.get("url") ?? .Null) }
+        if content.get_view("retrieved_at").is_some() { out.push("retrievedAt", content.get("retrieved_at") ?? .Null) }
+        out.push("content", doc_out.finish())
+        return .Some(out.finish())
+    }
+    if kind == "web_fetch_tool_result_error" {
+        let out = std.json.object()
+        out.push("type", .Str("web_fetch_tool_result_error"))
+        if content.get_view("error_code").is_some() { out.push("errorCode", content.get("error_code") ?? .Null) }
+        return .Some(out.finish())
+    }
+    .None
+}
+
+priv fn anthropic_web_fetch_document(block: std.json.Value) -> Option<AnthropicDocument> {
+    let content = block.get("content") ?? .Null
+    if json_text(content, "type") != "web_fetch_result" { return .None }
+    let doc = content.get("content") ?? .Null
+    let title_value = doc.get("title") ?? .Null
+    let title = if title_value.as_str() is .Some(value) { value.clone() } else { json_text(content, "url") }
+    let source = doc.get("source") ?? .Null
+    .Some(AnthropicDocument { title, filename: .None, media_type: json_text(source, "media_type") })
+}
+
+priv fn anthropic_web_search_result(block: std.json.Value, after_calls: u64) -> ProviderResult {
+    let content = block.get("content") ?? .Null
+    ProviderResult {
+        after_calls,
+        id: json_text(block, "tool_use_id"),
+        name: "web_search",
+        is_error: !content.is_array(),
+        value: anthropic_web_search_value(content),
+        provider_metadata: anthropic_caller_from_value(block),
+    }
+}
+
+priv fn anthropic_web_fetch_result(block: std.json.Value, after_calls: u64) -> Option<ProviderResult> {
+    let content = block.get("content") ?? .Null
+    let .Some(value) = anthropic_web_fetch_value(content) else { return .None }
+    .Some(ProviderResult {
+        after_calls,
+        id: json_text(block, "tool_use_id"),
+        name: "web_fetch",
+        is_error: json_text(content, "type") != "web_fetch_result",
+        value,
+        provider_metadata: anthropic_caller_from_value(block),
+    })
+}
+
+// Buffered server_tool_use blocks. Only mapped provider tools produce calls.
+priv fn anthropic_server_call_value(block: std.json.Value) -> Option<ToolCall> {
+    let name = json_text(block, "name")
+    if name != "web_search" && name != "web_fetch" { return .None }
+    let input: std.json.Value = if block.get_view("input").is_some() { block.get("input") ?? std.json.Value.Null } else { std.json.Value.Null }
+    let arguments = if block.get_view("input").is_some() { input.encode() } else { "" }
+    .Some(ToolCall {
+        id: json_text(block, "id"),
+        name,
+        arguments,
+        provider_executed: true,
+        provider_metadata: anthropic_caller_from_value(block),
+    })
+}
+
+// Streamed server tool calls can carry input on content_block_start, use
+// input_json_delta, or use the "{}" fallback when the block closes empty.
+priv fn anthropic_start_server_call(block: std.json.Value) -> Option<ToolCall> {
+    let name = json_text(block, "name")
+    if name != "web_search" && name != "web_fetch" { return .None }
+    let raw: std.json.Value = if block.get_view("input").is_some() { block.get("input") ?? std.json.Value.Null } else { std.json.Value.Null }
+    let arguments = if raw.is_object() && raw.len() > 0 { raw.encode() } else { "" }
+    .Some(ToolCall {
+        id: json_text(block, "id"),
+        name,
+        arguments,
+        provider_executed: true,
+        provider_metadata: anthropic_caller_from_value(block),
+    })
+}
+
+priv fn anthropic_has_provider_call(calls: Vec<ToolCall>) -> bool {
+    for call in calls {
+        if call.provider_executed { return true }
+    }
+    false
+}
+
+priv fn anthropic_find_call(calls: Vec<ToolCall>, id: str) -> Option<ToolCall> {
+    for call in calls {
+        if call.id == id { return .Some(call.clone()) }
+    }
+    .None
+}
+
+priv fn anthropic_provider_stream_part(result: ProviderResult, call: Option<ToolCall>)
+    -> std.json.Value
+{
+    let part = std.json.object()
+    if result.is_error { part.push("type", .Str("tool-error")) }
+    else { part.push("type", .Str("tool-result")) }
+    part.push("toolCallId", .Str(result.id.clone()))
+    part.push("toolName", .Str(result.name.clone()))
+    if call is .Some(found) {
+        let input = tool_input(found) catch { _ => .Null }
+        part.push("input", input)
+    }
+    if result.is_error { part.push("error", result.value) }
+    else { part.push("output", result.value) }
+    part.push("providerExecuted", .Bool(true))
+    if !result.provider_metadata.is_null() { part.push("providerMetadata", result.provider_metadata) }
+    part.finish()
+}
+
+priv fn anthropic_provider_call_part(call: ToolCall) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type", .Str("tool-call"))
+    part.push("toolCallId", .Str(call.id.clone()))
+    part.push("toolName", .Str(call.name.clone()))
+    let input: std.json.Value = if call.arguments.trim().is_empty() { std.json.Value.Null } else {
+        std.json.Value.parse(call.arguments) catch { _ => std.json.Value.Null }
+    }
+    part.push("input", input)
+    if !call.provider_metadata.is_null() { part.push("providerOptions", call.provider_metadata) }
+    part.finish()
+}
+
+priv fn anthropic_provider_result_part(result: ProviderResult) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type", .Str("tool-result"))
+    part.push("toolCallId", .Str(result.id.clone()))
+    part.push("toolName", .Str(result.name.clone()))
+    let output = std.json.object()
+    if result.is_error { output.push("type", .Str("error-json")) }
+    else { output.push("type", .Str("json")) }
+    output.push("value", result.value)
+    part.push("output", output.finish())
+    if !result.provider_metadata.is_null() { part.push("providerOptions", result.provider_metadata) }
+    part.finish()
+}
