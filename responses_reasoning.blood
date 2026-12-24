@@ -23,7 +23,7 @@ priv fn read_response_reasoning(mut result: Generation, item: std.json.Cursor) f
 }
 
 priv struct ResponsesReasoning {
-    id: str = "",
+    id: Option<str> = .None,
     encrypted: std.json.Value = .Null,
     open: bool = false,
     stored: bool = false,
@@ -31,7 +31,7 @@ priv struct ResponsesReasoning {
 
 priv fn start_response_reasoning(mut stream: Stream, item: std.json.Cursor) fails { std.json.Bad } {
     let id = item.field("id")?.as_str()?
-    stream.summary.id = id.clone()
+    stream.summary.id = .Some(id.clone())
     stream.summary.open = true
     stream.summary.encrypted = google_field(item, "encrypted_content")?
     let metadata = response_reason_item(id, stream.summary.encrypted)
@@ -40,15 +40,14 @@ priv fn start_response_reasoning(mut stream: Stream, item: std.json.Cursor) fail
 
 priv fn finish_response_reasoning(mut stream: Stream, item: std.json.Cursor) fails { std.json.Bad } {
     if stream.summary.open {
-        let metadata = response_reason_item(stream.summary.id, google_field(item, "encrypted_content")?)
+        let metadata = response_reason_item(stream.summary.id ?? "", google_field(item, "encrypted_content")?)
         queue_part(mut stream, .ReasonEnd(move metadata))
     }
     stream.summary = ResponsesReasoning { stored: stream.summary.stored }
 }
 
 priv fn response_summary_event(mut stream: Stream, root: std.json.Cursor, kind: str) fails { std.json.Bad } {
-    let id = stream.summary.id.clone()
-    if id.is_empty() { return }
+    let .Some(id) = stream.summary.id.clone() else { return }
     let metadata = response_reason_metadata(id)
     if kind == "response.reasoning_summary_part.added" {
         let index = root.field("summary_index")?.as_u64()?
@@ -79,8 +78,7 @@ priv fn response_summaries(message: Message, stored: bool) -> Map<str, ResponseS
     for item in message.response_text {
         if item.reasoning_provider != .Some("openai") { continue }
         let fields = item.provider_metadata.get("openai") ?? .Null
-        let id = json_text(fields, "itemId")
-        if id.is_empty() { continue }
+        let .Some(id) = (fields.get("itemId") ?? .Null).as_str() else { continue }
         let group = groups.remove(id) ?? ResponseSummary {}
         if !stored {
             if !item.text.is_empty() { group.texts.push(item.text.clone()) }
@@ -96,12 +94,9 @@ priv fn response_summaries(message: Message, stored: bool) -> Map<str, ResponseS
 priv fn write_response_summary(mut w: std.json.Writer, item: ResponseText, stored: bool, mut groups: Map<str, ResponseSummary>, mut state: ToolEncoding) {
     if item.reasoning_provider != .Some("openai") { return note_skipped_reasoning(item, "Non-OpenAI reasoning parts are not supported.", mut state) }
     let fields = item.provider_metadata.get("openai") ?? .Null
-    let id = json_text(fields, "itemId")
+    let known = (fields.get("itemId") ?? .Null).as_str()
     let group = ResponseSummary {}
-    if id.is_empty() {
-        group.encrypted = (fields.get("reasoningEncryptedContent") ?? .Null).as_str()
-        if !item.text.is_empty() { group.texts.push(item.text.clone()) }
-    } else {
+    if known is .Some(id) {
         let .Some(parts) = groups.remove(id) else {
             if !stored && item.text.is_empty() { note_skipped_reasoning(item, "Cannot append empty reasoning part to existing reasoning sequence.", mut state) }
             return
@@ -114,15 +109,18 @@ priv fn write_response_summary(mut w: std.json.Writer, item: ResponseText, store
             w.end_object()
             return
         }
+    } else {
+        group.encrypted = (fields.get("reasoningEncryptedContent") ?? .Null).as_str()
+        if !item.text.is_empty() { group.texts.push(item.text.clone()) }
     }
     let .Some(data) = group.encrypted else {
-        if id.is_empty() { note_skipped_reasoning(item, "Non-OpenAI reasoning parts are not supported.", mut state) }
+        if known.is_none() { note_skipped_reasoning(item, "Non-OpenAI reasoning parts are not supported.", mut state) }
         else { state.skips_reasoning = true }
         return
     }
     w.begin_object()
     w.field_str("type", "reasoning")
-    if !id.is_empty() { w.field_str("id", id) }
+    if known is .Some(id) { w.field_str("id", id) }
     w.field_str("encrypted_content", data)
     w.key("summary")
     w.begin_array()

@@ -132,7 +132,8 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool, names: Hoste
         let kind = item.field("type")?.as_str()?
         if kind == "message" {
             let start = result.text.len()
-            let item_id = item.str_or("id", "")?
+            let known_id = item.opt_str("id")?
+            let item_id = known_id ?? ""
             let phase = item.opt_str("phase")?
             let parts = item.field("content")?
             while parts.next_elem()? is .Some(part) {
@@ -147,7 +148,7 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool, names: Hoste
                     let annotations: Vec<std.json.Value> = if part_type == "output_text" {
                         responses_part_annotations(part)?
                     } else { [] }
-                    let metadata: std.json.Value = if !item_id.is_empty() || !annotations.is_empty() {
+                    let metadata: std.json.Value = if known_id.is_some() || !annotations.is_empty() {
                         responses_text_metadata(item_id, phase, annotations)
                     } else { .Null }
                     let citations = responses_citations(annotations)
@@ -205,7 +206,7 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool, names: Hoste
             }
         } else if annotations_enabled && kind == "mcp_call" {
             let value = responses_cursor_value(item)?
-            let call_id = json_text(value, "id")
+            let call_id = responses_mcp_call_id(value, names)
             result.calls.push(responses_mcp_call(value, call_id))
             let after = result.calls.len()
             result.provider_results.push(responses_mcp_call_result(value, call_id, after))
@@ -405,7 +406,7 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, history: 
         if slot is .Item(i) {
             let item = message.response_text[i]
             if item.custom_kind.is_some() {
-                if !history.conversation || response_item_id(item).is_empty() { write_response_custom(mut w, item, stored) }
+                if !history.conversation || response_item_id(item).is_none() { write_response_custom(mut w, item, stored) }
                 continue
             }
             if item.provider_item is .Some(entry) {
@@ -416,16 +417,17 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, history: 
             }
             if item.reasoning_provider.is_some() {
                 can_reference = true
-                if (history.conversation || history.chained) && !response_item_id(item).is_empty() { continue }
+                if (history.conversation || history.chained) && response_item_id(item).is_some() { continue }
                 write_response_summary(mut w, item, stored, mut groups, mut state)
                 continue
             }
-            if history.conversation && !item.item_id.is_empty() { continue }
-            if stored && can_reference && !item.item_id.is_empty() {
-                if !used.insert(item.item_id.clone()) { continue }
+            let known = response_item_id(item)
+            if history.conversation && known.is_some() { continue }
+            if stored && can_reference && known is .Some(id) {
+                if !used.insert(id.clone()) { continue }
                 w.begin_object()
                 w.field_str("type", "item_reference")
-                w.field_str("id", item.item_id)
+                w.field_str("id", id)
             } else {
                 w.begin_object()
                 w.field_str("role", "assistant")
@@ -438,4 +440,9 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, history: 
     true
 }
 
-priv fn response_item_id(item: ResponseText) -> str { json_text(item.provider_metadata.get("openai") ?? .Null, "itemId") }
+// OpenAI's ID can be an empty string, which still names a stored item.
+priv fn response_item_id(item: ResponseText) -> Option<str> {
+    let saved = ((item.provider_metadata.get("openai") ?? .Null).get("itemId") ?? .Null).as_str()
+    if saved.is_none() && !item.item_id.is_empty() { return .Some(item.item_id.clone()) }
+    saved
+}

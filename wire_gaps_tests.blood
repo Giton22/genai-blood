@@ -1,0 +1,38 @@
+namespace genai
+
+priv fn gap_history(options: str) -> Vec<Message> {
+    let settings = std.json.Value.parse(options) ?? .Null
+    let call = ToolCall { id: "saved", name: "mcp.foo", arguments: "{}", provider_executed: true, provider_metadata: with_field(.Null, "openai", settings) }
+    [Message { role: .User, text: "hi" }, Message { role: .Assistant, text: "", calls: [move call] }, Message { role: .User, text: "again" }]
+}
+
+test "Responses MCP calls take the call ID of the saved approval request" {
+    let model = Model { provider: .Responses, id: "gpt-test", api_key: "test" }
+    let body = r#"{"id":"r","status":"completed","output":[{"type":"mcp_call","id":"mc_1","name":"foo","server_label":"s","arguments":"{}","approval_request_id":"req_1"}],"usage":{"input_tokens":1,"output_tokens":1}}"#
+    for (options, id) in [(r#"{"approvalRequestId":"req_1"}"#, "saved"), (r#"{"approvalRequestId":"req_2"}"#, "mc_1"), ("{}", "mc_1")] {
+        let request = build_request(model, gap_history(options), Options.sdk(), false)?
+        let reply = read_responses(std.json.Cursor.new(body), false, true, request.hosted_names)?
+        assert reply.calls[0].id == id && reply.provider_results[0].id == id
+        let streamed = std.json.Value.parse(body)?
+        let item = (streamed.get("output") ?? .Null).at(0) ?? .Null
+        assert responses_mcp_call_id(item, request.hosted_names) == id
+    }
+}
+
+test "Responses keeps item IDs that are empty strings" {
+    let model = Model { provider: .Responses, id: "gpt-test", api_key: "test" }
+    let saved = std.json.Value.parse(r#"{"openai":{"itemId":"","reasoningEncryptedContent":"enc"}}"#)?
+    let turn = Message { role: .Assistant, text: "ok", response_text: [
+        ResponseText { text: "think", after_calls: 0, reasoning_provider: .Some("openai"), provider_metadata: saved.clone() },
+        ResponseText { text: "ok", after_calls: 0, provider_metadata: saved }] }
+    let asked: Vec<Message> = [Message { role: .User, text: "hi" }, move turn, Message { role: .User, text: "again" }]
+    for stored in [true, false] {
+        let options = Options.sdk()
+        options.provider_options = .OpenAI(stored)
+        let input = std.json.Value.parse(build_request(model, asked, options, false)?.body)?.get("input") ?? .Null
+        let first = input.at(1) ?? .Null
+        assert json_text(first, "type") == (if stored { "item_reference" } else { "reasoning" })
+        assert (first.get("id") ?? .Null).as_str() == .Some("")
+        assert json_text(input.at(2) ?? .Null, if stored { "type" } else { "role" }) == (if stored { "item_reference" } else { "assistant" })
+    }
+}
