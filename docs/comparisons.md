@@ -66,7 +66,7 @@
 
 - **Partial JSON edge cases.** [Prefix comparisons](../parity/partial.mjs) cover 3,595 inputs per entry point including truncated escapes, numeric prefixes, non-ASCII text, malformed suffixes and rejection of unsafe object keys. Preserve negative zero in comparisons. Unpaired JS surrogates and unbounded nesting remain outside the Blood string and parser contract.
 
-- **Resuming UI messages.** [Resume cases](../parity/resume.mjs) compare assistant snapshots and typed error callbacks in both SDK entry points for 43 sequences each. Covers interleaved steps, text-encoded tool inputs, pending calls, reset, late results, explicit errors and missing chunk IDs. [UIReader](../ui_resume.blood) reports errors synchronously. The host chooses whether to continue after a provider error.
+- **Resuming UI messages.** [Resume cases](../parity/resume.mjs) compare assistant snapshots and typed error callbacks for 361 sequences per entry point. They cover merged steps, reset, missing IDs, text-encoded tool input, duplicate call IDs, late results, data updates and extension fields. [The tool reader](../ui_reader_tools.blood) keeps new inputs in their originating step and locates earlier invocations for late outputs. [UIReader](../ui_resume.blood) reports errors synchronously.
 
 - **Chunk schemas.** [Mutation tests](../parity/chunks.mjs) compare acceptance on 3,780 valid and malformed chunks per entry point across 30 types. Includes citations, nested metadata, running tool results, approval and encoding fields, and ignored extra properties. [The UI reader](../ui_reader.blood) also preserves text citations and distinct request and response reasons. Detailed validation paths and normalized output shapes remain partial.
 

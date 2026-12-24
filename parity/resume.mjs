@@ -44,6 +44,36 @@ export async function testResume(compareAsync) {
       [message,[{type:'start',messageId:'other'},append]],
       [undefined,[{...start,dynamic,inputEncoding},delta,{...input,dynamic},delta]]);
   }
+  const meta={providerMetadata:{vendor:{key:'value'}},toolMetadata:{a:42},providerExecuted:true,title:'job'};
+  const rejected={type:'tool-input-error',toolCallId,toolName:'fail',input:'bad',errorText:'oops',...meta};
+  const err={type:'tool-output-error',toolCallId,errorText:'oops',providerMetadata:meta.providerMetadata};
+  const denied={type:'tool-output-denied',toolCallId};
+  const approval={type:'tool-approval-request',toolCallId,approvalId:'approval'};
+  const response={type:'tool-approval-response',approvalId:'approval',approved:false};
+  for(const dynamic of [true,false]) for(const nextDynamic of [true,false]) {
+    const open={...start,...meta,dynamic,inputEncoding:'text'};
+    const ready={...input,dynamic,...meta};
+    const next={...input,dynamic:nextDynamic,toolName:'new',input:42};
+    for(const prefix of [[open,delta],[ready],[step,open,delta,step],[step,ready,done,step],[step,ready,step,next,step]]) {
+      for(const tail of [[result],[err],[denied],[approval,response,denied],[{...done,runningToolResults:[running]}],
+        [next,result],[next,err],[next,{...start,dynamic:nextDynamic},delta],[next,delta],[delta],
+        [{...rejected,dynamic:nextDynamic}],[next,{...rejected,dynamic}],[next,step,next,step,result],
+        [next,approval,step,ready,response],[next,reset,result]]) {
+        cases.push([undefined,[...prefix,...tail]]);
+      }
+    }
+  }
+  for(const item of [{type:'file',mediaType:'image/png',url:'file',filename:'f'},
+    {type:'reasoning-file',mediaType:'image/png',url:'file',filename:'f'},{type:'custom',kind:'x'},
+    {type:'source-url',sourceId:'s',url:'u'},{type:'source-document',sourceId:'s',title:'t',mediaType:'text/plain'},
+    {type:'steering-message',id:'s',parts:[{type:'text',text:'Hi',extra:42}]}]) {
+    cases.push([undefined,[{...item,...meta,extra:'ignored'}]]);
+  }
+  const a={type:'data-x',data:1,extra:true};
+  for(const first of [a,{...a,id:''},{...a,id:'foo'}]) for(const second of [a,{...a,id:''},{...a,id:'foo'}]) {
+    cases.push([undefined,[first,{...second,data:2,extra:false,transient:false}]]);
+  }
+  cases.push([{id:'m',role:'assistant',extension:{a:1},parts:[]},[text,step,input]]);
   for(const sdk of [ai,ui]) await compareAsync('resume-reader',cases,async ([message,events])=>{
     const errors=[];
     const stream=ReadableStream.from(structuredClone(events));

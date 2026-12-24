@@ -4,6 +4,7 @@ namespace genai
 /// the SDK would publish a new assistant snapshot.
 pub struct UIReader {
     priv id: str = "",
+    priv extra: std.json.Value = .Null,
     priv metadata: Option<std.json.Value> = .None,
     priv parts: Vec<std.json.Value> = [],
     priv active: Map<str, u64>,
@@ -21,7 +22,9 @@ pub fn UIReader.snapshot(reader: UIReader) -> std.json.Value {
     obj.push("role", .Str("assistant"))
     if reader.metadata is .Some(m) { obj.push("metadata", m) }
     obj.push("parts", .List(reader.parts.items.clone()))
-    obj.finish()
+    let snapshot = obj.finish()
+    if reader.extra.len() > 0 { return overlay(reader.extra, snapshot) }
+    snapshot
 }
 
 priv fn merge_properties(before: std.json.Value, changes: std.json.Value) -> std.json.Value {
@@ -85,94 +88,6 @@ priv fn UIReader.text_part(mut r: UIReader, chunk: std.json.Value, kind: str) fa
     r.parts[index] = move part
 }
 
-priv fn ui_tool_index(r: UIReader, chunk: std.json.Value, response: bool) -> Option<u64> {
-    for i in 0..r.parts.len() {
-        let part = r.parts[i]
-        if !is_tool_ui_part(part) { continue }
-        if response {
-            if part.get_view("approval") is .Some(approval) {
-                if json_text(approval, "id") == json_text(chunk, "approvalId") { return .Some(i) }
-            }
-        } else if json_text(part, "toolCallId") == json_text(chunk, "toolCallId") { return .Some(i) }
-    }
-    .None
-}
-
-priv fn UIReader.tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) fails { Error } {
-    let state = match kind {
-        "tool-input-start" | "tool-input-delta" => "input-streaming",
-        "tool-input-available" => "input-available",
-        "tool-approval-request" => "approval-requested",
-        "tool-approval-response" => "approval-responded",
-        "tool-output-available" => "output-available",
-        "tool-input-error" | "tool-output-error" => "output-error",
-        "tool-output-denied" => "output-denied",
-        _ => fail .ProtocolError,
-    }
-    let index = ui_tool_index(r,chunk, kind == "tool-approval-response") ?? r.parts.len()
-    let fresh = index == r.parts.len()
-    let part = std.json.object().finish()
-    if fresh {
-        if !kind.starts_with("tool-input-") || kind == "tool-input-delta" { fail .ProtocolError }
-        let name = json_text(chunk, "toolName")
-        if json_flag(chunk, "dynamic") {
-            part = with_field(part, "type", .Str("dynamic-tool"))
-            part = with_field(part, "toolName", .Str(name.clone()))
-        } else { part = with_field(part, "type", .Str("tool-$name")) }
-        copy_json_field(mut part, chunk, "toolCallId")
-    } else { part = r.parts[index].clone() }
-    let id = json_text(chunk,"toolCallId")
-    part = with_field(part, "state", .Str(state))
-    if kind == "tool-output-denied" {
-        r.parts[index] = move part
-        return
-    }
-    if kind == "tool-input-delta" {
-        let .Some(previous) = r.pending_tools.get_view(id) else { fail .ProtocolError }
-        let raw = json_text(previous, "rawInput")
-        raw.push(json_text(chunk, "inputTextDelta"))
-        part = without_fields(part, ["input","output","preliminary","errorText"])
-        copy_json_field(mut part, previous, "inputEncoding")
-        part = with_field(part, "rawInput", .Str(raw.clone()))
-        if json_text(previous,"inputEncoding") == "text" {
-            part = with_field(part, "input", .Str(raw))
-        } else {
-            let parsed = parse_partial_json(.Some(raw))
-            if parsed.value is .Some(value) { part = with_field(part, "input", value) }
-        }
-        r.pending_tools.insert(id.clone(), project_fields(part, ["rawInput","inputEncoding"]))
-    } else if kind.starts_with("tool-approval-") {
-        let approval = with_field(.Null, "id", .Str(json_text(chunk,"approvalId")))
-        if kind == "tool-approval-request" {
-            mapped_field(mut approval,chunk,"approvalDescriptor","descriptor")
-            mapped_field(mut approval,chunk,"reason","requestReason")
-            copy_json_field(mut approval,chunk,"inputSchemaInput")
-            copy_json_field(mut approval,chunk,"signature")
-            if json_flag(chunk,"isAutomatic") { copy_json_field(mut approval,chunk,"isAutomatic") }
-        } else {
-            approval = part.get("approval") ?? approval
-            copy_json_field(mut approval,chunk,"approved")
-            copy_json_field(mut approval,chunk,"reason")
-            copy_json_field(mut part,chunk,"providerExecuted")
-        }
-        part = with_field(part, "approval", approval)
-    } else {
-        part = without_fields(part, ["rawInput", "errorText", "preliminary", "output", "inputEncoding"])
-        if kind == "tool-input-start" {
-            copy_json_field(mut part, chunk, "inputEncoding")
-            r.pending_tools.insert(id.clone(), project_fields(part, ["inputEncoding"]))
-        }
-        for key in ["input", "output", "errorText", "providerExecuted", "title", "toolMetadata", "preliminary"] {
-            copy_json_field(mut part, chunk, key)
-        }
-    }
-    if chunk.get_view("providerMetadata") is .Some(meta) {
-        let key = if kind.starts_with("tool-output-") { "resultProviderMetadata" } else { "callProviderMetadata" }
-        part = with_field(part, key, meta)
-    }
-    if fresh { r.parts.push(move part) } else { r.parts[index] = move part }
-}
-
 pub fn UIReader.push(mut r: UIReader, chunk: std.json.Value) -> bool fails { Error } {
     if !validate_ui_chunk(chunk) { fail .ProtocolError }
     let kind = json_text(chunk, "type")
@@ -215,20 +130,28 @@ pub fn UIReader.push(mut r: UIReader, chunk: std.json.Value) -> bool fails { Err
             r.aborted = true
             return false
         },
-        "steering-message" | "file" | "reasoning-file" | "custom" | "source-url" | "source-document" => r.parts.push(chunk.clone()),
+        "steering-message" => r.parts.push(project_fields(chunk, ["type","id","parts"])),
+        "file" => r.parts.push(project_fields(chunk, ["type","mediaType","url","filename","providerMetadata"])),
+        "reasoning-file" => r.parts.push(project_fields(chunk, ["type","mediaType","url","providerMetadata"])),
+        "custom" => r.parts.push(project_fields(chunk, ["type","kind","providerMetadata"])),
+        "source-url" => r.parts.push(project_fields(chunk, ["type","sourceId","url","title","providerMetadata"])),
+        "source-document" => r.parts.push(project_fields(chunk, ["type","sourceId","mediaType","title","filename","providerMetadata"])),
         _ => {
             if is_data_ui_part(chunk) {
                 if json_flag(chunk, "transient") { return false }
                 if chunk.get_view("id").is_some() {
                     for i in 0..r.parts.len() {
-                        if json_text(r.parts[i], "type") == kind && json_text(r.parts[i], "id") == json_text(chunk, "id") {
-                            r.parts[i] = chunk.clone()
+                        if json_text(r.parts[i], "type") == kind && r.parts[i].get_view("id").is_some() &&
+                           json_text(r.parts[i], "id") == json_text(chunk, "id") {
+                            let part = without_fields(r.parts[i], ["data"])
+                            copy_json_field(mut part, chunk, "data")
+                            r.parts[i] = move part
                             return true
                         }
                     }
                 }
                 r.parts.push(chunk.clone())
-            } else { r.tool_part(chunk, kind)? }
+            } else { ui_reader_tool_part(mut r, chunk, kind)? }
         },
     }
     true
