@@ -14,15 +14,19 @@ const frames = text => text.split('\n\n').filter(Boolean).map(part=>{
 async function sdkRun(input) {
   const events = [];
   const record = (kind,event) => { events.push([kind,plain(event)]); };
+  const bodies = [];
   let requests = 0;
-  const model = fixtureModel(input.provider,ids[input.provider],async () => {
+  const model = fixtureModel(input.provider,ids[input.provider],async (_,init) => {
+    bodies.push(JSON.parse(init.body));
     const reply = input.replies[requests++];
     if (!reply) throw Error('unexpected request');
     return new Response(reply.body,{status:reply.status ?? 200,headers:reply.headers});
   });
   const inputSchema = z.object({city:z.string()}).strict();
   const execute = async (_,{toolCallId}) => { if (toolCallId.startsWith('bad')) throw 'work failed'; return {found:true}; };
-  const tools = Object.fromEntries((input.tools ?? []).map(name=>[name,(name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute})]));
+  const outputSchema = z.object({found:z.boolean()});
+  const tools = Object.fromEntries((input.tools ?? []).map(name=>[name,(name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
+    ...(name === 'plain' ? {outputSchema} : {})})]));
   const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},
     toolApproval:({toolCall})=>toolCall.toolName === 'ask' ? {type:'user-approval'} : undefined});
   const {metadata,custom,describe,responseMessageId,track,originalMessages,...settings} = input.settings;
@@ -72,9 +76,10 @@ async function sdkRun(input) {
     }
   } catch (error) {
     if (error instanceof TypeError || error instanceof RangeError) throw error;
-    result.frames = []; result.error = error.name;
+    result.frames = []; result.error = error.name; result.detail = error.message;
   } finally { globalThis.AI_SDK_LOG_WARNINGS = previous; }
-  return {...result,events,requests};
+  if (!input.bodies) delete result.detail;
+  return {...result,events,requests,...(input.bodies ? {bodies,detail:result.detail ?? ''} : {})};
 }
 
 // Generated source, approval and text IDs are random in the SDK: number them
@@ -100,7 +105,9 @@ function project(value) {
     const error = event.outcome?.error;
     return [kind,error?.name && error.message !== undefined ? {...event,outcome:{...event.outcome,error:{name:error.name,message:error.message}}} : event];
   });
-  return rename({...value,events,frames:list});
+  // A schema library words its own reason. The place and the value must match.
+  const extra = value.detail === undefined ? {} : {detail:value.detail.split('\nError message:')[0]};
+  return rename({...value,...extra,events,frames:list});
 }
 
 const sse = rows => ({headers:{'content-type':'text/event-stream'},body:rows.map(row=>'data: '+JSON.stringify(row)+'\n\n').join('')+'data: [DONE]\n\n'});
@@ -154,4 +161,60 @@ export function streamOptionCases() {
   return cases;
 }
 
-export const testUIStreamOptions = compareAsync => compareAsync('ui-gaps',streamOptionCases(),sdkRun,project);
+// Saved tool calls of registered, dynamic, renamed and missing tools in every
+// state. The reply, the validated history and the provider request must match.
+export function agentHistoryCases(tools) {
+  const cases = [], rome = {city:'Rome'}, id = 'a1';
+  const states = [
+    {state:'input-streaming'},{state:'input-streaming',rawInput:'{"ci'},{state:'input-available'},
+    {state:'approval-requested',approval:{id}},
+    {state:'approval-responded',approval:{id,approved:true}},{state:'approval-responded',approval:{id,approved:false,reason:'no'}},
+    {state:'output-available',output:{found:true}},{state:'output-available',output:'text'},
+    {state:'output-available',output:{found:true},preliminary:true},{state:'output-available',output:{found:true},approval:{id,approved:true}},
+    {state:'output-available',output:{found:true},providerExecuted:true},
+    {state:'output-error',errorText:'failed'},{state:'output-error',errorText:'failed',rawInput:'{"ci'},
+    {state:'output-denied',approval:{id,approved:false}},
+  ];
+  const rebuilt = [
+    {state:'output-available',output:{found:true},approval:{id,approved:true,inputSchemaInput:rome}},
+    {state:'output-available',output:{found:true},approval:{id,approved:true,inputSchemaInput:{city:'Oslo'}}},
+    {state:'output-error',errorText:'failed',approval:{id,approved:true,inputSchemaInput:{city:1}}},
+    {state:'output-denied',approval:{id,approved:false,inputSchemaInput:{city:1}}},
+  ];
+  const forms = [];
+  for (const name of ['work','live','plain','gone']) {
+    forms.push([name,{type:'tool-'+name}],...[{},{dynamic:true},{dynamic:false}].map(extra=>[name,{type:'dynamic-tool',toolName:name,...extra}]));
+  }
+  // Left out: Blood refuses an approved call of a missing tool with InvalidTool
+  // and validates an approved call without input as null instead of undefined.
+  const open = (state,name,input) => state.approval?.approved && state.state === 'approval-responded' && (!tools.includes(name) || !('input' in input));
+  forms.forEach(([name,form],at)=>{
+    const inputs = form.type === 'dynamic-tool' ? [{input:rome},{}] : [{input:rome},{input:{city:1}},{input:{}},{}];
+    for (const [index,state] of [...states,...(form.type === 'dynamic-tool' ? [] : rebuilt)].entries()) for (const input of inputs) {
+      if (form.type === 'dynamic-tool' && open(state,name,input)) continue;
+      const saved = {id:'m',role:'assistant',parts:[{type:'step-start'},{...form,toolCallId:'c1',...input,...state}]};
+      for (const messages of [[user,saved],[user,saved,{...user,id:'u2'}]]) {
+        cases.push({what:'agent-stream',entry:(at+index)%2 ? 'direct' : 'stream',messages,settings:{responseMessageId:'reply',track:true},
+          provider:'chat',tools,bodies:true,replies:[answer]});
+      }
+    }
+  });
+  // Left out: Blood refuses an empty tool name before the provider call.
+  const part = extra => [{id:'m',role:'assistant',parts:[extra]}], call = {type:'tool-work',toolCallId:'c1',state:'output-available',input:rome,output:1};
+  const lists = [[],[{id:'u',role:'user',parts:[]}],[{role:'user',parts:[]}],[{id:'u',role:'tool',parts:user.parts}],[{id:'u',role:'user'}],
+    [{...user,metadata:{a:1}}],[{...user,extra:1}],[{id:'s',role:'system',parts:user.parts},user],part({type:'unknown'}),part({type:'text'}),
+    part({type:'data-x',data:1}),part({...call,toolCallId:1}),part({...call,toolCallId:undefined}),part({...call,state:'other'}),
+    part({...call,output:undefined}),part({...call,state:'output-error'}),part({...call,extra:1,title:'T',toolMetadata:{a:1}}),
+    part({...call,callProviderMetadata:{openai:{itemId:'i'}}}),part({...call,type:'dynamic-tool'}),
+    part({...call,approval:{id,approved:false}}),part({...call,state:'output-denied',approval:{id,approved:true}}),
+    [user,...part(call),...part({...call,toolCallId:'c1'})],[user,{...earlier,id:''},{...user,id:'u2'}],[user,{...earlier,id:'u'}]];
+  for (const messages of lists) for (const entry of ['direct','stream']) {
+    cases.push({what:'agent-stream',entry,messages:plain(messages),settings:{responseMessageId:'reply',track:true},provider:'chat',tools,bodies:true,replies:[answer]});
+  }
+  return cases;
+}
+
+export async function testUIStreamOptions(compareAsync) {
+  await compareAsync('ui-gaps',streamOptionCases(),sdkRun,project);
+  for (const tools of [['work','live','plain'],[]]) await compareAsync('ui-gaps',agentHistoryCases(tools),sdkRun,project);
+}

@@ -38,22 +38,29 @@ priv struct RunLog { lines: Vec<str>, error: str }
 priv fn run_outcome(client: DirectChatTransport, request: ChatRequest) -> str
     needs { StreamTransport, Observer, Tools, Middleware, UISink, UIMessageStream, std.tasks.Tasks }
 {
-    let _ = client.stream(request) catch {
+    let run = client.stream(request) catch {
         SDKError { name, .. } => return name.clone(),
         err => return if err == .Cancelled { "cancelled" } else if err == .ConsumerFailed { "disconnected" } else { "other" },
     }
+    if run.start_error is .Some(issue) { return "start ${issue.name}" }
     ""
 }
 
 priv fn run_reply(move options: UIMessageStreamOptions, status: u64, body: str, limit: u64, broken: bool) -> RunLog
     needs { std.tasks.Tasks }
 {
+    let user = std.json.Value.parse(r#"{"id":"u","role":"user","parts":[{"type":"text","text":"Hi"}]}"#) ?? .Null
+    run_messages(move options, [user], status, body, limit, broken)
+}
+
+priv fn run_messages(move options: UIMessageStreamOptions, messages: Vec<std.json.Value>, status: u64, body: str, limit: u64, broken: bool) -> RunLog
+    needs { std.tasks.Tasks }
+{
     let config = Options.sdk()
     config.max_retries = 0
     let model = Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
     let client = DirectChatTransport { agent: Agent { model, options: AgentOptions { options: config } } }
-    let user = std.json.Value.parse(r#"{"id":"u","role":"user","parts":[{"type":"text","text":"Hi"}]}"#) ?? .Null
-    let request = ChatRequest { id: "chat", messages: [user] }
+    let request = ChatRequest { id: "chat", messages: messages.clone() }
     let log = std.sync.Channel.new<str>(64)
     let seen = std.sync.Atomic.new<u64>(0)
     let error = ""
@@ -130,4 +137,42 @@ test "a UI message stream reports a failed sink as a cancelled reader" {
     assert log.error == "disconnected"
     assert log.lines.len() == 1
     assert run_last(log).contains("\"isCancelled\":true")
+}
+
+priv fn run_history(raw: str, broken: bool = false) -> RunLog needs { std.tasks.Tasks } fails { std.json.Bad } {
+    let messages: Vec<std.json.Value> = []
+    let list = std.json.Value.parse(raw)?
+    for i in 0..list.len() { messages.push(list.at(i) ?? .Null) }
+    run_messages(UIMessageStreamOptions { track: true }, messages, 200, run_body(), 0, broken)
+}
+
+test "a UI message stream keeps a finished call of a missing tool and refuses an open one" {
+    provide { std.tasks.PoolTasks } {
+        let saved = run_history(r#"[{"id":"m","role":"assistant","parts":[{"type":"tool-gone","toolCallId":"c","state":"output-available","input":{},"output":1}]}]"#)?
+        assert saved.error == ""
+        assert run_last(saved) == "data: [DONE]"
+        assert saved.lines.any { line => line.starts_with("end ") && line.contains("\"type\":\"dynamic-tool\"") && line.contains("\"dynamic\":false") }
+        let open = run_history(r#"[{"id":"m","role":"assistant","parts":[{"type":"tool-gone","toolCallId":"c","state":"input-available","input":{}}]}]"#)?
+        assert open.error == "AI_TypeValidationError"
+        assert open.lines.is_empty()
+    }
+}
+
+test "a UI message stream reports a call without a result after its start chunk" {
+    let raw = r#"[{"id":"m","role":"assistant","parts":[{"type":"dynamic-tool","toolName":"work","toolCallId":"c","state":"input-available","input":{}}]}]"#
+    let log = provide { std.tasks.PoolTasks } { run_history(raw)? }
+    assert log.error == "start AI_MissingToolResultsError"
+    assert log.lines.len() == 4
+    assert log.lines[0] == "data: {\"type\":\"start\",\"messageId\":\"m\"}"
+    assert log.lines[1].contains("\"type\":\"error\"")
+    assert log.lines[2].contains("AI_MissingToolResultsError")
+    assert run_last(log) == "data: [DONE]"
+}
+
+test "a UI message stream sends its end event when the error chunk is lost" {
+    let raw = r#"[{"id":"m","role":"assistant","parts":[{"type":"dynamic-tool","toolName":"work","toolCallId":"c","state":"input-available","input":{}}]}]"#
+    let log = provide { std.tasks.PoolTasks } { run_history(raw, true)? }
+    assert log.error == "start AI_MissingToolResultsError"
+    assert log.lines.len() == 1
+    assert run_last(log).starts_with("end ")
 }

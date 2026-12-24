@@ -14,8 +14,9 @@ priv fn uim_write(frames: std.sync.Channel<str>, seen: std.sync.Atomic<u64>, byt
 
 priv fn uim_full(seen: std.sync.Atomic<u64>, limit: u64) -> bool { limit > 0 && seen.load(.Acquire) >= limit }
 
-priv layer UimTape(move replies: std.json.Value, serial: view std.sync.Atomic<u64>): genai.StreamTransport needs { genai.Observer } {
-    fn send(_request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+priv layer UimTape(move replies: std.json.Value, serial: view std.sync.Atomic<u64>, bodies: view std.sync.Channel<str>): genai.StreamTransport needs { genai.Observer } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let _ = bodies.send(request.body.clone())
         let reply = uim_reply(replies, serial)?
         stream.begin(reply)?
         if reply.status == 200 { stream.feed(reply.body)? }
@@ -73,9 +74,12 @@ priv fn uim_client(input: std.json.Value) -> genai.DirectChatTransport {
     for i in 0..names.len() {
         let name = (names.at(i) ?? .Null).as_str() ?? ""
         let tool = genai.Tool { name: name.clone(),
-            schema: r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"# }
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"# }
         tool.zod_type_errors = true
         tool.dynamic = name == "live"
+        if name == "plain" {
+            tool.output_schema = (try std.json.Value.parse(r#"{"type":"object","properties":{"found":{"type":"boolean"}},"required":["found"]}"#)).ok()
+        }
         options.tools.push(tool)
     }
     let config = genai.AgentOptions { options, recover_invalid_tools: true, approvals: .Some(genai.AgentApprovals {}) }
@@ -94,13 +98,15 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks } {
     let client = uim_client(input)
     let frames = std.sync.Channel.new<str>(4096)
     let events = std.sync.Channel.new<str>(4096)
+    let bodies = std.sync.Channel.new<str>(64)
     let seen = std.sync.Atomic.new<u64>(0)
     let serial = std.sync.Atomic.new<u64>(0)
     let error = ""
+    let detail = ""
     provide { UimSink(frames, seen, (input.get("cancelAfter") ?? .Null).as_u64() ?? 0), UimHooks(events, uig_text(settings, "metadata")),
-        genai.UIMessages(options), genai.UIMessageObserver, UimTape(input.get("replies") ?? .Null, serial), UimTools, genai.DefaultMiddleware } {
+        genai.UIMessages(options), genai.UIMessageObserver, UimTape(input.get("replies") ?? .Null, serial, bodies), UimTools, genai.DefaultMiddleware } {
         let _ = client.stream(request) catch {
-            genai.SDKError { name, .. } => { error = name.clone(); fail_marker() },
+            genai.SDKError { name, message, .. } => { error = name.clone(); detail = message.clone(); fail_marker() },
             // The caller cancelled its own reader. The SDK reports no error for that.
             genai.Error.Cancelled if input.get_view("cancelAfter").is_some() => fail_marker(),
             err => { error = uig_error_tag(err); fail_marker() },
@@ -109,6 +115,8 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks } {
     let requests = serial.load(.Acquire)
     let list = uim_drain(frames)
     let notes = uim_drain(events)
+    let sent = uim_drain(bodies)
+    std.sync.Channel.release(move bodies)
     std.sync.Channel.release(move frames)
     std.sync.Channel.release(move events)
     let out = std.json.object()
@@ -116,6 +124,10 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks } {
     out.push("events", .List(notes.items))
     out.push("requests", .Number(std.json.Number { text: "$requests" }))
     out.push("error", .Str(error))
+    if (input.get("bodies") ?? .Null).as_bool() == .Some(true) {
+        out.push("bodies", .List(sent.items))
+        out.push("detail", .Str(detail))
+    }
     out.finish().encode()
 }
 
