@@ -48,12 +48,24 @@ pub struct MockModel {
     pub model_id: str = "mock-model-id",
     pub max_per_call: u64 = 1,
     pub parallel: bool = false,
+    pub unlimited: bool = false,
+    pub max_input_bytes: Option<u64> = .None,
+    pub supports_files: Option<bool> = .None,
+    pub supports_masks: Option<bool> = .None,
+    pub supported_types: Vec<str> = [],
+    pub supported_urls: std.json.Value = .Null,
+    pub url_source: Option<fn() -> std.json.Value> = .None,
     priv replies: Map<str, MockReply>,
     priv recorded: Map<str, Vec<std.json.Value>>,
 }
 
 pub fn MockModel.new(family: MockFamily) -> MockModel {
-    MockModel { family, replies: Map.new(), recorded: Map.new() }
+    let supported_types: Vec<str> = match family {
+        .Decision | .Evaluation => ["choice","score","boolean"],
+        .Extraction => ["text","number","date","time","datetime","duration","list"],
+        _ => [],
+    }
+    MockModel { family, supported_types, replies: Map.new(), recorded: Map.new() }
 }
 
 priv fn mock_method(family: MockFamily, operation: str) -> str {
@@ -69,7 +81,7 @@ pub fn MockModel.supports(model: MockModel, operation: str) -> bool {
         .Embedding => name == "doEmbed",
         .Reranking => name == "doRerank",
         .Image | .Speech => name == "doGenerate",
-        .Video => name == "doGenerate" || (v4 && (name == "doStart" || name == "doStatus")),
+        .Video => name == "doGenerate" || (v4 && (name == "doStart" || name == "doStatus" || name == "handleWebhookOption")),
         .Transcription => name == "doGenerate" || (v4 && (name == "doStream" || name == "doGenerateFromUrl")),
         .Decision | .Evaluation => v4 && name == "doDecide",
         .Extraction => v4 && name == "doExtract",
@@ -93,11 +105,12 @@ pub fn MockModel.invoke(mut model: MockModel, operation: str, params: std.json.V
     -> Option<std.json.Value> fails { Error }
 {
     let key = mock_method(model.family, operation)
+    if !model.available(operation) ||
+       (model.family != .Language && model.family != .Embedding && model.replies.get_view(key).is_none()) {
+        fail .Unsupported(operation.clone())
+    }
+    let index = record_mock_call(mut model, key, params)
     let .Some(reply) = model.replies.get_view(key) else { fail .Unsupported(operation.clone()) }
-    let calls = model.recorded.remove(key) ?? []
-    let index = calls.len()
-    calls.push(params.clone())
-    model.recorded.insert(key.clone(), move calls)
     match reply {
         .Fixed(value) => .Some(value.clone()),
         .Sequence(values) => values.get_cloned(index),
@@ -184,3 +197,87 @@ pub layer MockBackend(move model: MockModel): Backend {
 pub fn MockId.new(prefix: str) -> MockId { MockId { prefix: prefix.clone() } }
 pub fn MockValues.new(move values: Vec<std.json.Value>) -> MockValues { MockValues { values } }
 pub fn MockProvider.new(version: MockVersion) -> MockProvider { MockProvider { version } }
+
+/// Unlike supports(), optional V4 methods are absent until explicitly installed.
+pub fn MockModel.available(model: MockModel, operation: str) -> bool {
+    if !model.supports(operation) { return false }
+    if (model.family == .Video || model.family == .Transcription) && operation != "doGenerate" {
+        return model.replies.get_view(operation).is_some()
+    }
+    true
+}
+
+pub fn MockModel.urls(model: MockModel) -> std.json.Value {
+    if model.url_source is .Some(load) { return load() }
+    if model.supported_urls.is_null() { return std.json.object().finish() }
+    model.supported_urls.clone()
+}
+
+pub fn MockModel.metadata(model: MockModel) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("provider", model.provider)
+    w.field_str("modelId", model.model_id)
+    w.field_str("specificationVersion", if model.version == .V4 { "v4" } else { "v3" })
+    match model.family {
+        .Language => w.field("supportedUrls", model.urls()),
+        .Image => {
+            w.field_u64("maxImagesPerCall", model.max_per_call)
+            if model.version == .V4 {
+                w.field_opt("supportsFileInputs", model.supports_files)
+                w.field_opt("supportsMaskInputs", model.supports_masks)
+            }
+        },
+        .Video => w.field_u64("maxVideosPerCall", model.max_per_call),
+        .Embedding => {
+            if !model.unlimited { w.field_u64("maxEmbeddingsPerCall", model.max_per_call) }
+            w.field("supportsParallelCalls", model.parallel)
+            if model.version == .V4 { w.field_opt("maxInputBytesPerCall", model.max_input_bytes) }
+        },
+        .Decision | .Evaluation => w.field("supportedQuestionTypes", model.supported_types),
+        .Extraction => w.field("supportedFieldTypes", model.supported_types),
+        _ => {},
+    }
+    w.end_object()
+    std.json.Value.parse(w.finish()) ?? .Null
+}
+
+pub fn MockProvider.lookup(provider: MockProvider, family: MockFamily, id: str) -> view MockModel from { provider } fails { SDKError } {
+    let method = match family {
+        .Language => "languageModel",
+        .Embedding => "embeddingModel",
+        .Image => "imageModel",
+        .Speech => "speechModel",
+        .Transcription => "transcriptionModel",
+        .Reranking => "rerankingModel",
+        .Video => "videoModel",
+        .Decision | .Evaluation => "decisionModel",
+        .Extraction => "extractionModel",
+        .SpeechTranslation => "speechTranslationModel",
+        .StreamingSpeech => "streamingSpeechModel",
+    }
+    provider.resolve(family, id) catch { _ => fail lookup_error(id, method, "No such $method: $id") }
+}
+
+/// Expose the SDK diagnostic for required methods with no supplied handler.
+/// Errors thrown by a configured Blood handler retain their original type.
+pub fn MockModel.invoke_checked(mut model: MockModel, operation: str, params: std.json.Value)
+    -> Option<std.json.Value> fails { Error, SDKError }
+{
+    let key = mock_method(model.family, operation)
+    if model.available(operation) && model.replies.get_view(key).is_none() {
+        if model.family == .Language || model.family == .Embedding {
+            let _ = record_mock_call(mut model, key, params)
+        }
+        fail SDKError { name: "Error", message: "Not implemented" }
+    }
+    model.invoke(operation, params)?
+}
+
+priv fn record_mock_call(mut model: MockModel, key: str, params: std.json.Value) -> u64 {
+    let calls = model.recorded.remove(key) ?? []
+    let index = calls.len()
+    calls.push(params.clone())
+    model.recorded.insert(key.clone(), move calls)
+    index
+}
