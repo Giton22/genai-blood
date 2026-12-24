@@ -385,3 +385,4 @@ await (await import('./chunks.mjs')).testChunks(compareAsync);
 await (await import('./ui-parse.mjs')).testMessages(compareAsync);
 await (await import('./convert-ui.mjs')).testConversion(compareAsync);
 await (await import('./active-catalog.mjs')).testActiveCatalog(compare);
+(await import('./ui-chunk.mjs')).testUIChunks(compare);
