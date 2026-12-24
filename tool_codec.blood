@@ -8,8 +8,12 @@ priv struct ToolEncoding {
     priv claude: Option<ClaudeCall> = .None,
     // Set when an OpenAI request follows the SDK's settings rules.
     priv openai: Option<OpenAICall> = .None,
+    // Set when a Google request follows the SDK's settings rules.
+    priv google: Option<GoogleCall> = .None,
     priv eager_input: bool = false,
     priv google_signatures: bool = false,
+    // Tool names of replayed calls that needed a signature.
+    priv unsigned_calls: Vec<str> = [],
     priv compatible: str = "compatible",
     // Key for signatures and other metadata of a compatible provider.
     priv metadata_name: str = "compatible",
@@ -128,6 +132,7 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
     let chat_api = provider is .OpenAI | .Compatible { .. }
     let claude = state.claude.is_some()
     if claude { finish_claude_prompt(mut state) }
+    else if state.google.is_some() { finish_google_prompt(mut state) }
     else if state.openai is .Some(call) {
         let after = call.after.clone()
         for warning in move after { state.warnings.push(move warning) }
@@ -151,6 +156,7 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
         w.end_object()
         w.end_object()
     }
+    if gemini { write_google_tool_config(mut w, options, state) }
     if options.tools.is_empty() && state.output_tool.is_none() { return }
     if responses { return write_response_tools(mut w, options, model.id, mut state)? }
     if state.claude is .Some(call) && call.continues {
@@ -159,29 +165,8 @@ priv fn write_contract(mut w: std.json.Writer, model: Model, options: Options, m
         unsent.begin_object()
         write_tool_list(mut unsent, model, options, mut state)?
     } else { write_tool_list(mut w, model, options, mut state)? }
-    if gemini {
-        w.key("toolConfig")
-        w.begin_object()
-        w.key("functionCallingConfig")
-        w.begin_object()
-        let mode = "AUTO"
-        for tool in options.tools { if tool.strict == .Some(true) { mode = "VALIDATED" } }
-        w.field_str("mode", if state.output_tool.is_some() { "ANY" }
-            else { match options.tool_choice { .Auto => mode.clone(), .None => "NONE", _ => "ANY" } })
-        if options.tool_choice is .Named(name) {
-            w.key("allowedFunctionNames")
-            w.begin_array()
-            w.str(name)
-            w.end_array()
-        } else if options.tool_choice is .None && state.output_tool is .Some(name) {
-            w.key("allowedFunctionNames")
-            w.begin_array()
-            w.str(name)
-            w.end_array()
-        }
-        w.end_object()
-        w.end_object()
-    } else if claude { write_claude_tool_choice(mut w, options, mut state) }
+    if gemini { return }
+    if claude { write_claude_tool_choice(mut w, options, mut state) }
     else if anthropic && state.output_tool.is_some() {
         w.key("tool_choice")
         w.begin_object()
@@ -254,7 +239,7 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message,
     let signed = false
     let cursor: u64 = 0
     for i in 0..msg.calls.len() {
-        if interleaved { write_google_items(mut w, msg.response_text, i, mut cursor) }
+        if interleaved { write_google_items(mut w, msg.response_text, i, mut cursor); note_unsigned_items(mut state, msg.response_text, i) }
         let call = msg.calls[i]
         if responses {
             let known = false
@@ -298,11 +283,15 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message,
                 signed = true
             } else if state.google_signatures && !signed {
                 w.field_str("thoughtSignature", "skip_thought_signature_validator")
+                state.unsigned_calls.push(call.name.clone())
             }
         }
         w.end_object()
     }
-    if interleaved { write_google_items(mut w, msg.response_text, msg.calls.len(), mut cursor) }
+    if interleaved {
+        write_google_items(mut w, msg.response_text, msg.calls.len(), mut cursor)
+        note_unsigned_items(mut state, msg.response_text, msg.calls.len())
+    }
     for result in msg.results { write_tool_result(mut w, provider, result, mut state)? }
     if !responses && (!chat_api || calling) {
         w.end_array()

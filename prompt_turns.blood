@@ -5,7 +5,7 @@ priv fn prompt_call(part: std.json.Value) -> ToolCall {
     let google = metadata.get("google") ?? .Null
     ToolCall { provider_executed: json_flag(part,"providerExecuted"), id: json_text(part,"toolCallId"), name: json_text(part,"toolName"),
         arguments: (part.get("input") ?? .Null).encode(),
-        thought_signature: (google.get("thoughtSignature") ?? .Null).as_str(), provider_metadata: metadata }
+        thought_signature: google_signature(google), provider_metadata: metadata }
 }
 
 priv fn assistant_part(mut message: Message, part: std.json.Value, last: bool, provider: Provider) fails { Error } {
@@ -35,7 +35,7 @@ priv fn assistant_part(mut message: Message, part: std.json.Value, last: bool, p
     }
     message.response_text.push(ResponseText { text: move text, after_calls: message.calls.len(),
         item_id: json_text(openai,"itemId"), phase: (openai.get("phase") ?? .Null).as_str(),
-        thought_signature: (google.get("thoughtSignature") ?? .Null).as_str(),
+        thought_signature: google_signature(google),
         provider_metadata: metadata, reasoning_provider: reasoning })
 }
 
@@ -43,14 +43,22 @@ priv fn prompt_turn(model: Model, item: std.json.Value, last: bool, config: Opti
     let provider = model.provider
     let role = json_text(item,"role")
     let content = item.get("content") ?? .Null
-    let message = Message { role: if role == "assistant" { .Assistant } else { .User } }
+    // Claude never sees empty text, so it cannot be the part that is trimmed.
+    let claude = provider is .Anthropic && role == "assistant"
+    let end = content.len()
+    while claude && end > 0 && blank_text(content.at(end-1) ?? .Null) { end -= 1 }
+    let message = Message { role: if role == "assistant" { .Assistant } else { .User }, no_content: content.len() == 0 }
     for i in 0..content.len() {
         let part = content.at(i) ?? .Null
         if role == "assistant" {
             let kind = json_text(part,"type")
             if kind == "tool-result" || (kind == "tool-call" && json_flag(part,"providerExecuted")) {
                 provider_prompt_part(mut message,model,config,part,mut mcp)?
-            } else { assistant_part(mut message,part,last && i+1 == content.len(),provider)? }
+            } else if claude && blank_text(part) { continue }
+            else {
+                assistant_part(mut message,part,last && i+1 == end,provider)?
+                if claude && kind == "text" { keep_trimmed_text(mut message,attachment_provider(model,config)) }
+            }
         } else if role == "tool" {
             if json_text(part,"type") == "tool-approval-response" {
                 message.provider_approvals.push(PromptApproval { id:json_text(part,"approvalId"),
@@ -112,4 +120,21 @@ priv fn native_prompt(model: Model, items: Vec<std.json.Value>, mut config: Opti
     }
     config.prompt_assets = .None
     messages
+}
+
+// The SDK turns any signature value into text.
+priv fn google_signature(options: std.json.Value) -> Option<str> {
+    let value = options.get("thoughtSignature") ?? .Null
+    if value.is_null() { return .None }
+    .Some(js_string_value(value))
+}
+
+priv fn blank_text(part: std.json.Value) -> bool { json_text(part,"type") == "text" && json_text(part,"text").is_empty() }
+
+// Text that is empty only after trimming is still sent to Claude.
+priv fn keep_trimmed_text(mut message: Message, provider: str) {
+    let index = message.response_text.len()-1
+    let item = message.response_text[index].clone()
+    if !item.text.is_empty() || json_text(item.provider_metadata.get("anthropic") ?? .Null,"type") == "compaction" { return }
+    message.response_text[index].provider_item = .Some(ProviderPromptItem { provider: provider.clone(), block: anthropic_text_block(item) })
 }

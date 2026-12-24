@@ -1,0 +1,65 @@
+namespace genai
+
+priv fn google_request(id: str, settings: str, options: Options = Options.sdk()) -> Request fails { Error, std.json.Bad } {
+    let config = options.clone()
+    config.provider_settings = std.json.Value.parse(settings)?
+    prepare(Model { provider: .Gemini, id: id.clone(), api_key: "test" }, [Message { role: .User, text: "Hi" }], config)?
+}
+
+test "Google model rules cover listed, prefixed and new models" {
+    assert google_model("gemini-3.5-flash").levels == ["minimal", "low", "medium", "high"] && !google_model("gemini-3.5-flash").penalties
+    assert google_model("models/gemini-3.8-flash-002").levels == ["low", "medium", "high"]
+    assert google_model("gemini-4-neon-002").levels == ["low", "medium", "high", "xhigh"]
+    assert google_model("gemini-2.5-pro").min_budget == 128 && google_model("gemini-2.5-pro").levels.is_empty()
+    assert google_model("gemini-pro").levels.is_empty() && !google_model("gemini-robotics-er-1.5-preview").signatures
+    assert google_model("gemma-3-27b-it").system_as_user && !google_model("models/gemma-3-27b-it").system_as_user
+    assert !google_model("x.gemini-3-pro").json_tool && google_model("x/gemini-3-pro").json_tool
+}
+
+test "Google maps reasoning to a level or a token budget" {
+    let options = Options.sdk()
+    options.reasoning = .Some("none")
+    let level = google_request("gemini-3.8-flash", "{}", options)?
+    assert level.body.contains(r#""thinkingConfig":{"thinkingLevel":"low"}"#) && level.sdk_warnings.len() == 1
+    assert google_request("gemini-2.5-flash", "{}", options)?.body.contains(r#""thinkingBudget":0"#)
+    let pro = google_request("gemini-2.5-pro", "{}", options)?
+    assert pro.body.contains(r#""thinkingBudget":128"#) && pro.sdk_warnings.len() == 1
+    let given = google_request("gemini-2.5-pro", r#"{"google":{"thinkingConfig":{"thinkingBudget":7}}}"#, options)?
+    assert given.body.contains(r#""thinkingConfig":{"thinkingBudget":7}"#) && given.sdk_warnings.is_empty()
+}
+
+test "Google options reach their request fields" {
+    let request = google_request("gemini-3.5-flash", r#"{"google":{"threshold":"BLOCK_NONE","serviceTier":"flex","labels":{"a":"b"},
+        "retrievalConfig":{"latLng":{"latitude":1,"longitude":2}},"imageConfig":{"aspectRatio":"1:1","personGeneration":"ALLOW_ALL"},"other":1}}"#)?
+    let body = std.json.Value.parse(request.body)?
+    assert (body.get("safetySettings") ?? .Null).len() == 4 && json_text(body, "serviceTier") == "flex"
+    assert request.body.contains(r#""toolConfig":{"retrievalConfig":{"latLng""#)
+    assert request.body.contains(r#""imageConfig":{"aspectRatio":"1:1"}"#) && !request.body.contains("other")
+    assert request.sdk_warnings.len() == 1
+    for bad in [r#"{"google":{"serviceTier":"fast"}}"#, r#"{"google":{"labels":null}}"#, r#"{"google":[]}"#] {
+        let sent: Option<Request> = try google_request("gemini-3.5-flash", bad)
+        assert sent.is_none()
+    }
+}
+
+test "Gemma gets its instructions in the first user turn" {
+    let options = Options.sdk()
+    options.system = "Be brief"
+    let request = google_request("gemma-3-27b-it", "{}", options)?
+    assert request.body.contains(r#""parts":[{"text":"Be brief\n\n"},{"text":"Hi"}]"#) && !request.body.contains("systemInstruction")
+}
+
+test "Google accepts model paths and refuses unsafe ones" {
+    assert google_request("tunedModels/abc", "{}")?.url == "https://generativelanguage.googleapis.com/v1beta/tunedModels/abc:generateContent"
+    for bad in ["../x", "a//b", "/a", "a/", "a/./b", "a?b"] {
+        let sent: Option<Request> = try google_request(bad, "{}")
+        assert sent.is_none()
+    }
+}
+
+test "SDK prompts can hold messages without text" {
+    let blank = Message { role: .User, no_content: true }
+    let model = Model { provider: .Gemini, id: "gemini-3.5-flash", api_key: "test" }
+    assert prepare(model, [blank.clone()], Options.sdk())?.body.contains(r#""contents":[{"role":"user","parts":[]}]"#)
+    assert (try prepare(model, [blank], Options {})) is .Err(.InvalidInput("text"))
+}

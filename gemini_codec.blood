@@ -9,18 +9,26 @@ priv fn write_parts(mut w: std.json.Writer, text: str) {
     w.end_array()
 }
 
-priv fn google_call_signatures(model: str) -> bool {
-    let id = std.text.ascii_lower_str(model)
-    if !id.starts_with("gemini-") || id == "gemini-pro" || id == "gemini-pro-vision" { return false }
-    for old in ["gemini-1", "gemini-2", "gemini-robotics-er-1.5"] {
-        if id == old || id.starts_with("$old-") || id.starts_with("$old.") { return false }
-    }
-    true
+// Text for the first user turn of a model without system instructions.
+priv fn google_system_turn(rules: GoogleModel, options: Options) -> Option<str> {
+    if !rules.system_as_user { return .None }
+    let blocks: Vec<str> = []
+    if !options.system.is_empty() { blocks.push(options.system.clone()) }
+    for block in options.system_blocks { blocks.push(block.clone()) }
+    if blocks.is_empty() { return .None }
+    .Some("${std.text.join(blocks, "\n\n")}\n\n")
 }
 
-priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, options: Options, response_tool: bool) fails { Error } {
-    w.field_opt("continuationToken", options.continuation_token)
-    if !options.system.is_empty() || !options.system_blocks.is_empty() {
+priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, options: Options, mut state: ToolEncoding) fails { Error } {
+    let rules = google_model(id)
+    let config: std.json.Value = .Null
+    let sends_schema = true
+    if state.google is .Some(call) {
+        write_fields(mut w, call.body)
+        config = call.config.clone()
+        sends_schema = (call.settings.get("structuredOutputs") ?? .Null).as_bool() ?? true
+    } else { w.field_opt("continuationToken", options.continuation_token) }
+    if !rules.system_as_user && (!options.system.is_empty() || !options.system_blocks.is_empty()) {
         w.key("systemInstruction")
         w.begin_object()
         w.key("parts")
@@ -32,7 +40,8 @@ priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, op
     }
     w.key("contents")
     w.begin_array()
-    let state = ToolEncoding { google_signatures: google_call_signatures(id) }
+    state.google_signatures = rules.signatures
+    let opening = google_system_turn(rules, options)
     for message in messages {
         if !message.calls.is_empty() || !message.results.is_empty() || !message.provider_approvals.is_empty() {
             write_exchange(mut w, .Gemini, message, mut state)?
@@ -40,25 +49,28 @@ priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, op
         }
         w.begin_object()
         w.field_str("role", if message.role == .User { "user" } else { "model" })
-        write_content(mut w, .Gemini, message)
+        write_content(mut w, .Gemini, message, if message.role == .User { std.mem.take(mut opening) } else { .None })
+        note_unsigned_items(mut state, message.response_text, 0)
+        opening = .None
         w.end_object()
     }
     w.end_array()
     w.key("generationConfig")
     w.begin_object()
     if options.output is .Some(spec) {
-        if spec.mode != .Text && !response_tool {
+        if spec.mode != .Text && state.output_tool.is_none() {
             w.field_str("responseMimeType", "application/json")
-            if spec.response_format().get_view("schema") is .Some(schema) {
+            if sends_schema && spec.response_format().get_view("schema") is .Some(schema) {
                 w.field("responseJsonSchema", provider_output_schema(schema, false)?)
             }
         } else if options.provider_options is .Gemini(mime) { w.field_str("responseMimeType", mime) }
     } else if !options.output_schema.is_empty() {
         w.field_str("responseMimeType", "application/json")
-        ui_json(mut w, "responseJsonSchema", options.output_schema)?
+        if sends_schema { ui_json(mut w, "responseJsonSchema", options.output_schema)? }
     } else if options.provider_options is .Gemini(mime) { w.field_str("responseMimeType", mime) }
     if options.max_tokens > 0 { w.field_u64("maxOutputTokens", options.max_tokens) }
-    write_google_sampling(mut w, id, options)
+    write_google_sampling(mut w, rules, options)
+    write_fields(mut w, config)
     w.end_object()
 }
 
@@ -181,5 +193,13 @@ priv fn write_google_items(mut w: std.json.Writer, items: Vec<ResponseText>, cou
         if items[cursor].thought_signature is .Some(signature) { w.field_str("thoughtSignature", signature) }
         w.end_object()
         cursor += 1
+    }
+}
+
+// Counts replayed server calls that needed a signature, as local calls are.
+priv fn note_unsigned_items(mut state: ToolEncoding, items: Vec<ResponseText>, count: u64) {
+    for item in items {
+        if item.after_calls != count { continue }
+        if item.provider_item is .Some(entry) && entry.unsigned is .Some(name) { state.unsigned_calls.push(name.clone()) }
     }
 }

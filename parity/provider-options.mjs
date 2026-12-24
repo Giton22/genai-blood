@@ -57,3 +57,16 @@ export async function testProviderOptions(compare){
   }
   await compareRequests(compare,rows);
 }
+
+/** Messages without text are sent as they are. */
+export async function testEmptyMessages(compare){
+  const rows=[],text=text=>({type:'text',text}),image={type:'image',image:'aGk=',mediaType:'image/png'};
+  const contents=['',' ',[],[text('')],[text(' ')],[text(''),text('a')],[text(' '),text('a'),text('')]];
+  for(const provider of Object.keys(ids)){
+    for(const content of [...contents,[image],[text(''),image],[text(' '),image,text(' ')]])for(const rest of [[],[{role:'assistant',content:'Hello'},{role:'user',content:'Hi'}]])
+      rows.push({provider,messages:[{role:'user',content},...rest]});
+    for(const content of contents)for(const rest of [[],[{role:'user',content:'Hi'}]])rows.push({provider,messages:[{role:'user',content:'Hi'},{role:'assistant',content},...rest]});
+    for(const instructions of ['',' ',[{role:'system',content:''},{role:'system',content:'Two'}]])rows.push({provider,instructions});
+  }
+  await compareRequests(compare,rows);
+}

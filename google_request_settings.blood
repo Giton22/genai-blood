@@ -1,5 +1,144 @@
 namespace genai
 
-priv fn google_request_settings(mut _request: Request, _model: Model, options: Options, _streaming: bool) fails { Error } {
-    no_provider_settings(options, "google")?
+priv fn google_option_shape() -> str { r#"{"obj":{
+  "responseModalities?":{"list":{"in":["TEXT","IMAGE","AUDIO"]}},
+  "thinkingConfig?":{"obj":{"thinkingBudget?":"num","includeThoughts?":"bool","thinkingLevel?":{"in":["minimal","low","medium","high","xhigh"]}}},
+  "cachedContent?":"str","cacheControl?":{"obj":{"mode":{"in":["OFF"]}}},"structuredOutputs?":"bool",
+  "safetySettings?":{"list":{"obj":{
+    "category":{"in":["HARM_CATEGORY_UNSPECIFIED","HARM_CATEGORY_HATE_SPEECH","HARM_CATEGORY_DANGEROUS_CONTENT","HARM_CATEGORY_HARASSMENT",
+      "HARM_CATEGORY_SEXUALLY_EXPLICIT","HARM_CATEGORY_CIVIC_INTEGRITY","HARM_CATEGORY_IMAGE_HATE","HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT",
+      "HARM_CATEGORY_IMAGE_HARASSMENT","HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT","HARM_CATEGORY_JAILBREAK"]},
+    "threshold":{"in":["HARM_BLOCK_THRESHOLD_UNSPECIFIED","BLOCK_LOW_AND_ABOVE","BLOCK_MEDIUM_AND_ABOVE","BLOCK_ONLY_HIGH","BLOCK_NONE","OFF"]}}}},
+  "threshold?":{"in":["HARM_BLOCK_THRESHOLD_UNSPECIFIED","BLOCK_LOW_AND_ABOVE","BLOCK_MEDIUM_AND_ABOVE","BLOCK_ONLY_HIGH","BLOCK_NONE","OFF"]},
+  "audioTimestamp?":"bool","labels?":{"map":"str"},
+  "mediaResolution?":{"in":["MEDIA_RESOLUTION_UNSPECIFIED","MEDIA_RESOLUTION_LOW","MEDIA_RESOLUTION_MEDIUM","MEDIA_RESOLUTION_HIGH"]},
+  "imageConfig?":{"obj":{
+    "aspectRatio?":{"in":["1:1","2:3","3:2","3:4","4:3","4:5","5:4","9:16","16:9","21:9","1:8","8:1","1:4","4:1"]},
+    "imageSize?":{"in":["1K","2K","4K","8K","512"]},"background?":{"in":["AUTO","TRANSPARENT","OPAQUE"]},"task?":{"in":["UPSCALE","SVG_LAYERING"]},
+    "personGeneration?":{"in":["PERSON_GENERATION_UNSPECIFIED","ALLOW_ALL","ALLOW_ADULT","ALLOW_NONE"]},
+    "prominentPeople?":{"in":["PROMINENT_PEOPLE_UNSPECIFIED","ALLOW_PROMINENT_PEOPLE","BLOCK_PROMINENT_PEOPLE"]},
+    "imageOutputOptions?":{"obj":{"mimeType?":{"in":["image/jpeg","image/png"]},"compressionQuality?":"num"}}}},
+  "retrievalConfig?":{"obj":{"latLng?":{"obj":{"latitude":"num","longitude":"num"}}}},
+  "streamFunctionCallArguments?":"bool","serviceTier?":{"in":["standard","flex","priority"]},"continuationToken?":"str",
+  "sharedRequestType?":{"in":["priority","flex","standard"]},"requestType?":{"in":["shared"]}
+}}"# }
+
+// One Google request after the SDK's option, model and reasoning rules.
+priv struct GoogleCall {
+    settings: std.json.Value,
+    /// Body fields other than the contents, tools and generation settings.
+    body: std.json.Value,
+    /// Generation settings that only provider options or reasoning can set.
+    config: std.json.Value,
+    /// Warnings in SDK order: before the messages, then between messages and tools.
+    before: Vec<std.json.Value> = [],
+    after: Vec<std.json.Value> = [],
+}
+
+priv fn uses_google_settings(model: Model, options: Options) -> bool {
+    model.provider is .Gemini && (options.sdk_defaults || options.reasoning.is_some() || !options.provider_settings.is_null())
+}
+
+priv fn google_warning(message: str) -> std.json.Value { compatible_block("other", "message", .Str(message.clone())) }
+
+priv fn google_call(id: str, options: Options) -> GoogleCall fails { Error } {
+    let rules = google_model(id)
+    let settings = checked_settings(options, "google", google_option_shape())?
+    let before: Vec<std.json.Value> = []
+    if (settings.get("streamFunctionCallArguments") ?? .Null).as_bool() == .Some(true) {
+        before.push(google_warning("'streamFunctionCallArguments' is only supported on the Vertex AI API and will be ignored with the current Google provider (google.generative-ai). See https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling#streaming-fc"))
+    }
+    if settings.get_view("sharedRequestType").is_some() || settings.get_view("requestType").is_some() {
+        before.push(google_warning("'sharedRequestType' and 'requestType' are Vertex AI options and are ignored with the current Google provider (google.generative-ai)."))
+    }
+    let config = project_fields(settings, ["responseModalities", "mediaResolution"])
+    if (settings.get("audioTimestamp") ?? .Null).as_bool() == .Some(true) { config = with_field(config, "audioTimestamp", .Bool(true)) }
+    if settings.get_view("imageConfig") is .Some(image) {
+        let vertex: Vec<str> = ["personGeneration", "prominentPeople", "imageOutputOptions"]
+        let dropped: Vec<str> = []
+        for key in vertex { if image.get_view(key).is_some() { dropped.push("'imageConfig.$key'") } }
+        if !dropped.is_empty() {
+            let verb = if dropped.len() == 1 { "is a Vertex AI option and is" } else { "are Vertex AI options and are" }
+            before.push(google_warning("${std.text.join(dropped, ", ")} $verb ignored with the current Google provider (google.generative-ai)."))
+        }
+        config = with_field(config, "imageConfig", without_fields(image, vertex))
+    }
+    if !rules.penalties {
+        for (given, feature) in [(options.frequency_penalty.is_some(), "frequencyPenalty"), (options.presence_penalty.is_some(), "presencePenalty")] {
+            if given { before.push(sdk_warning("unsupported", feature, "")) }
+        }
+    }
+    let after: Vec<std.json.Value> = []
+    let given = settings.get("thinkingConfig") ?? .Null
+    let thinking = if given.get_view("thinkingBudget").is_some() || given.get_view("thinkingLevel").is_some() { std.json.Value.Null }
+        else { google_thinking(rules, options, mut after) }
+    if !given.is_null() || !thinking.is_null() { config = with_field(config, "thinkingConfig", spread_body(thinking, given)) }
+
+    let body = project_fields(settings, ["safetySettings", "cachedContent", "cacheControl", "labels", "serviceTier", "continuationToken"])
+    if settings.get_view("threshold") is .Some(threshold) && body.get_view("safetySettings").is_none() {
+        let safety: Vec<std.json.Value> = []
+        for name in ["HATE_SPEECH", "DANGEROUS_CONTENT", "HARASSMENT", "SEXUALLY_EXPLICIT"] {
+            safety.push(with_field(with_field(.Null, "category", .Str("HARM_CATEGORY_$name")), "threshold", threshold))
+        }
+        body = with_field(body, "safetySettings", .List(safety.items))
+    }
+    if options.continuation_token is .Some(token) && body.get_view("continuationToken").is_none() {
+        body = with_field(body, "continuationToken", .Str(token.clone()))
+    }
+    GoogleCall { settings, body, config, before, after }
+}
+
+// Thinking settings for Options.reasoning, or null for the model's default.
+priv fn google_thinking(rules: GoogleModel, options: Options, mut warnings: Vec<std.json.Value>) -> std.json.Value {
+    let .Some(level) = custom_reasoning(options) else { return .Null }
+    if !rules.levels.is_empty() {
+        let choice = reasoning_effort(level, rules.levels)
+        if choice.warning is .Some(warning) { warnings.push(warning.clone()) }
+        return with_field(.Null, "thinkingLevel", .Str(choice.effort))
+    }
+    let budget = if level != "none" { reasoning_budget(level, 65536, rules.max_budget, rules.min_budget) } else { rules.min_budget }
+    if level == "none" && budget > 0 {
+        warnings.push(sdk_warning("compatibility", "reasoning",
+            "reasoning \"none\" is not supported by this model. mapped to the minimum reasoning budget of $budget tokens."))
+    }
+    with_field(.Null, "thinkingBudget", json_number(budget.to_f64()))
+}
+
+// Warnings about the messages, then those the SDK adds before the tools.
+priv fn finish_google_prompt(mut state: ToolEncoding) {
+    let .Some(call) = state.google else { return }
+    let after = call.after.clone()
+    if !state.unsigned_calls.is_empty() {
+        let names: Vec<str> = []
+        for name in state.unsigned_calls { let shown = "`$name`"; if !names.contains(shown) { names.push(shown) } }
+        state.warnings.push(google_warning("Replayed ${state.unsigned_calls.len()} `functionCall` part(s) for a Gemini 3 model without a `thoughtSignature` (tools: ${std.text.join(names, ", ")}). Injected the documented `skip_thought_signature_validator` sentinel to keep the request from failing with HTTP 400. The likely cause is application code that drops `providerOptions.google.thoughtSignature` when persisting or serializing assistant tool-call messages. See https://ai.google.dev/gemini-api/docs/thought-signatures."))
+    }
+    for warning in move after { state.warnings.push(move warning) }
+}
+
+priv fn write_google_tool_config(mut w: std.json.Writer, options: Options, state: ToolEncoding) {
+    let retrieval = if state.google is .Some(call) { call.settings.get("retrievalConfig") ?? .Null } else { std.json.Value.Null }
+    let calls = !options.tools.is_empty() || state.output_tool.is_some()
+    if !calls && retrieval.is_null() { return }
+    w.key("toolConfig")
+    w.begin_object()
+    if calls {
+        w.key("functionCallingConfig")
+        w.begin_object()
+        let mode = if options.tools.any({ tool => tool.strict == .Some(true) }) { "VALIDATED" } else { "AUTO" }
+        w.field_str("mode", if state.output_tool.is_some() { "ANY" }
+            else { match options.tool_choice { .Auto => mode.clone(), .None => "NONE", _ => "ANY" } })
+        let name: Option<str> = match options.tool_choice {
+            .Named(name) => .Some(name.clone()),
+            .None => state.output_tool.clone(),
+            _ => .None,
+        }
+        if name is .Some(allowed) {
+            let names: Vec<str> = [allowed.clone()]
+            w.field("allowedFunctionNames", names)
+        }
+        w.end_object()
+    }
+    if !retrieval.is_null() { w.field("retrievalConfig", retrieval) }
+    w.end_object()
 }

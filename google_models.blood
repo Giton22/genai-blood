@@ -1,0 +1,112 @@
+namespace genai
+
+// Request rules for one Google model ID.
+priv struct GoogleModel {
+    /// Thinking is set by a level from this list. An empty list uses a token budget.
+    levels: Vec<str> = [],
+    min_budget: u64 = 0,
+    max_budget: u64 = 24576,
+    penalties: bool = true,
+    /// The model has no system instruction, so the first user turn starts with it.
+    system_as_user: bool = false,
+    /// A tool can carry the JSON answer when the response schema cannot be used.
+    json_tool: bool = false,
+    schema_with_tools: bool = false,
+    /// Replayed calls need a signature and results can hold files.
+    signatures: bool = false,
+}
+
+priv fn google_model(id: str) -> GoogleModel {
+    let rules = google_family(id)
+    let effort: Vec<str> = ["low", "medium", "high"]
+    match id {
+        "gemini-nano-banana-3" | "gemini-nano-banana-2.1" => return GoogleModel { levels: ["minimal", "medium", "high"], penalties: false },
+        "gemini-3.1-flash-image-preview" => {
+            rules.levels = ["minimal", "high"]
+            rules.schema_with_tools = false
+            rules.penalties = false
+        },
+        "gemini-3-pro-image-preview" => {
+            rules.schema_with_tools = false
+            rules.penalties = false
+        },
+        "gemini-helium" => {
+            rules.levels.push("xhigh")
+            rules.penalties = false
+        },
+        "gemini-4-argon" | "gemini-4-carbon" => {
+            rules.levels = move effort
+            rules.penalties = false
+        },
+        "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash" | "gemini-3.5-flash" |
+        "gemini-3.5-flash-lite" | "gemini-3.1-pro-preview" | "gemini-3.1-flash-lite-preview" | "gemini-3-flash-preview" => rules.penalties = false,
+        _ => (),
+    }
+    rules
+}
+
+// Rules for IDs without an entry of their own. Unknown Gemini names follow the newest generation.
+priv fn google_family(id: str) -> GoogleModel {
+    let lower = std.text.ascii_lower_str(id)
+    let names: Vec<str> = []
+    let json_tool = false
+    for i in 0..lower.len() {
+        if !lower[i..lower.len()].starts_with("gemini-") { continue }
+        let mark: u8 = if i == 0 { 47 } else { lower.byte(i-1) }
+        if mark != 47 && mark != 46 { continue }
+        if mark == 47 { json_tool = true }
+        names.push(lower[i..lower.len()].clone())
+    }
+    let older = names.any({ name => name == "gemini-pro" || name == "gemini-pro-vision" || google_version(name, "gemini-1") ||
+        google_version(name, "gemini-2") || google_version(name, "gemini-robotics-er-1.5") })
+    let modern = !names.is_empty() && !older
+    let large = lower.contains("2.5-pro")
+    let levels: Vec<str> = []
+    // The SDK compares this name in its given case.
+    if modern && !id.contains("gemini-3-pro-image") {
+        let extra = names.any({ name => name == "gemini-4-hydrogen" || name == "gemini-4-neon" ||
+            name.starts_with("gemini-4-hydrogen-") || name.starts_with("gemini-4-neon-") })
+        if !extra && !google_needs_thinking(names) { levels.push("minimal") }
+        for level in ["low", "medium", "high"] { levels.push(level.clone()) }
+        if extra { levels.push("xhigh") }
+    }
+    GoogleModel {
+        levels, json_tool, signatures: modern, schema_with_tools: modern,
+        min_budget: if large { 128 } else { 0 },
+        max_budget: if large || lower.contains("gemini-3-pro-image") { 32768 } else { 24576 },
+        penalties: !names.any({ name => google_version(name, "gemini-2.5") }),
+        system_as_user: lower.starts_with("gemma-"),
+    }
+}
+
+// Whether a name is the version itself or continues it after a dot or hyphen.
+priv fn google_version(name: str, version: str) -> bool {
+    if !name.starts_with(version) { return false }
+    if name.len() == version.len() { return true }
+    let next = name.byte(version.len())
+    next == 45 || next == 46
+}
+
+// Pro models from version 3 and Flash models from 3.7 have no minimal level.
+priv fn google_needs_thinking(names: Vec<str>) -> bool {
+    for name in names {
+        if name.contains("/") { continue }
+        if name == "gemini-flash-latest" { return true }
+        let rest = name["gemini-".len()..name.len()].clone()
+        let parts = rest.split("-")
+        if parts.len() < 2 { return false }
+        let version = parts[0].split(".")
+        let .Some(major) = google_digits(version[0]) else { return false }
+        if parts[1] == "pro" { return major >= 3 && (version.len() == 1 || (version.len() == 2 && google_digits(version[1]).is_some())) }
+        if parts[1] != "flash" || version.len() != 2 || (parts.len() > 2 && parts[2] == "lite") { return false }
+        let .Some(minor) = google_digits(version[1]) else { return false }
+        return major > 3 || (major == 3 && minor >= 7)
+    }
+    false
+}
+
+priv fn google_digits(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for c in text.chars() { if c < '0' || c > '9' { return .None } }
+    .Some(model_number(text) ?? 18446744073709551615)
+}

@@ -31,14 +31,16 @@ priv fn endpoint(model: Model) -> str fails { Error } {
         .Anthropic => "https://api.anthropic.com/v1/messages",
         .Compatible(base) => compatible_url(base)?,
         .Gemini => {
-            // The ID becomes a URL segment here, unlike the other protocols.
+            // The ID becomes part of the URL here, unlike the other protocols.
             for c in model.id.chars() {
                 if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/') {
                     fail .InvalidInput("id")
                 }
             }
-            "https://generativelanguage.googleapis.com/v1beta/models/${model.id}:generateContent"
+            for part in model.id.split("/") { if part.is_empty() || part == "." || part == ".." { fail .InvalidInput("id") } }
+            let path = if model.id.contains("/") { model.id.clone() } else { "models/${model.id}" }
+            "https://generativelanguage.googleapis.com/v1beta/$path:generateContent"
         },
     }
 }
@@ -82,8 +84,8 @@ priv fn build_request(model: Model, messages: Vec<Message>, options: Options, st
             if file.provider != attachment_provider(model,options) { fail .InvalidInput("file provider") }
         }
     }
-    validate_exchanges(messages, model.provider is .Anthropic)?
-    if !uses_claude_settings(model, options) && !uses_openai_settings(model, options) { validate_sampling(options, model.provider is .Anthropic)? }
+    validate_exchanges(messages, model.provider is .Anthropic, [], [], options.sdk_defaults)?
+    if !uses_claude_settings(model, options) && !uses_openai_settings(model, options) && !uses_google_settings(model, options) { validate_sampling(options, model.provider is .Anthropic)? }
     let resolve = !options.descriptions.callbacks.is_empty() || !options.descriptions.contexts.is_null() ||
         (options.sdk_defaults && has_numbered_tools(options.tools))
     if !resolve && options.active_tools.is_none() && options.tool_order.is_none() { return encode_request(model, messages, options, streaming)? }
@@ -101,6 +103,8 @@ priv fn build_request(model: Model, messages: Vec<Message>, options: Options, st
 
 priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, streaming: bool) -> Request fails { Error } {
     let t = options.timeouts
+    check_reasoning(options)?
+    if !options.provider_settings.is_null() && !options.provider_settings.is_object() { fail .InvalidInput("providerOptions") }
     check_contract(options)?
     check_async_tools(model, messages, options)?
     if model.provider is .Custom(adapter) {
@@ -161,12 +165,17 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
         state.warnings = call.before.clone()
         state.openai = .Some(move call)
     }
+    if uses_google_settings(model, options) {
+        let call = google_call(model.id, options)?
+        state.warnings = call.before.clone()
+        state.google = .Some(move call)
+    }
     let w = std.json.Writer.new()
     w.begin_object()
     if model.provider is .Responses {
         write_responses(mut w, model, messages, options, mut state)?
     } else if model.provider is .Gemini {
-        write_gemini(mut w, model.id, messages, options, state.output_tool.is_some())?
+        write_gemini(mut w, model.id, messages, options, mut state)?
     } else {
         write_chat(mut w, model, messages, options, mut state)?
     }
@@ -200,6 +209,5 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
             !options.output_schema.is_empty() || (options.output is .Some(spec) && spec.mode != .Text))
         request.reports_pings = (call.settings.get("includePings") ?? .Null).as_bool() == .Some(true)
     }
-    apply_provider_settings(mut request, model, options, streaming)?
     request
 }
