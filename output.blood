@@ -1,0 +1,188 @@
+namespace genai
+
+@derive(Copy, Eq)
+priv enum OutputMode { Text, Json, Object, Choice, Array }
+
+/// A response format and its complete and partial decoders. Use a Shape
+/// for local validation or a raw schema for SDK jsonSchema pass-through.
+pub struct Output {
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    priv mode: OutputMode,
+    priv schema: std.json.Value = .Null,
+    priv validator: Option<Shape> = .None,
+    priv choices: Vec<str> = [],
+    priv minimum: std.json.Value = .Null,
+    priv maximum: std.json.Value = .Null,
+}
+
+pub fn Output.text() -> Output { Output { mode: .Text } }
+pub fn Output.json() -> Output { Output { mode: .Json } }
+pub fn Output.choice(options: Vec<str>) -> Output { Output { mode: .Choice, choices: options.clone() } }
+pub fn Output.object(shape: Shape) -> Output {
+    Output { mode: .Object, schema: shape.json_schema(), validator: .Some(shape.clone()) }
+}
+pub fn Output.object_schema(schema: std.json.Value) -> Output { Output { mode: .Object, schema: schema.clone() } }
+pub fn Output.array(element: Shape) -> Output {
+    Output { mode: .Array, schema: element.json_schema(), validator: .Some(element.clone()) }
+}
+pub fn Output.array_schema(element: std.json.Value) -> Output { Output { mode: .Array, schema: element.clone() } }
+
+pub fn Output.mode_name(spec: Output) -> str {
+    match spec.mode {
+        .Text => "text", .Json => "json", .Object => "object", .Choice => "choice", .Array => "array",
+    }
+}
+
+priv fn check_item_bound(name: str, value: std.json.Value) fails { SDKError } {
+    if value.is_null() { return }
+    let n = value.as_f64() ?? 0.0
+    if value.as_f64().is_none() || n.floor() != n {
+        fail SDKError.invalid_argument(name, value, "$name must be an integer")
+    }
+    if n < 0.0 { fail SDKError.invalid_argument(name, value, "$name must be greater than or equal to 0") }
+}
+
+pub fn Output.checked_bounds(mut spec: Output, min_items: std.json.Value, max_items: std.json.Value) fails { SDKError } {
+    if spec.mode != .Array { fail SDKError.invalid_argument("output", .Str(spec.mode_name()), "expected array output") }
+    check_item_bound("minItems", min_items)?
+    check_item_bound("maxItems", max_items)?
+    if min_items.as_f64() is .Some(low) {
+        if max_items.as_f64() is .Some(high) {
+            if low > high { fail SDKError.invalid_argument("minItems", min_items, "minItems must be less than or equal to maxItems") }
+        }
+    }
+    spec.minimum = min_items.clone()
+    spec.maximum = max_items.clone()
+}
+
+priv fn item_bound(n: Option<u64>) -> std.json.Value {
+    if n is .Some(value) { return .Number(std.json.Number { text: "$value" }) }
+    .Null
+}
+
+pub fn Output.bounds(mut spec: Output, min_items: Option<u64>, max_items: Option<u64>) fails { SDKError } {
+    spec.checked_bounds(item_bound(min_items), item_bound(max_items))?
+}
+
+priv fn envelope_schema(spec: Output) -> std.json.Value {
+    let root = std.json.object()
+    root.push(r#"$schema"#, .Str("http://json-schema.org/draft-07/schema#"))
+    let key = if spec.mode == .Choice { "result" } else { "elements" }
+    let field = std.json.object()
+    if spec.mode == .Choice {
+        field.push("type", .Str("string"))
+        field.push("enum", .List(spec.choices.map { item => std.json.Value.Str(item.clone()) }.items))
+    } else {
+        for name in ["definitions",r#"$defs"#] {
+            if spec.schema.get_view(name) is .Some(value) {
+                if !value.is_null() { root.push(name, value) }
+            }
+        }
+        field.push("type", .Str("array"))
+        field.push("items", without_fields(spec.schema, [r#"$schema"#,"definitions",r#"$defs"#]))
+        if !spec.minimum.is_null() { field.push("minItems", spec.minimum) }
+        if !spec.maximum.is_null() { field.push("maxItems", spec.maximum) }
+    }
+    root.push("type", .Str("object"))
+    root.push("properties", with_field(.Null, key, field.finish()))
+    let required: Vec<std.json.Value> = [.Str(key.clone())]
+    root.push("required", .List(required.items))
+    root.push("additionalProperties", .Bool(false))
+    root.finish()
+}
+
+pub fn Output.response_format(spec: Output) -> std.json.Value {
+    if spec.mode == .Text { return with_field(.Null, "type", .Str("text")) }
+    let format = std.json.object()
+    format.push("type", .Str("json"))
+    if spec.mode == .Object { format.push("schema", spec.schema) }
+    if spec.mode == .Array || spec.mode == .Choice { format.push("schema", envelope_schema(spec)) }
+    if spec.name is .Some(name) { format.push("name", .Str(name.clone())) }
+    if spec.description is .Some(description) { format.push("description", .Str(description.clone())) }
+    format.finish()
+}
+
+priv fn output_issue(value: std.json.Value, message: str) -> SDKError {
+    SDKError.type_validation(value, .Value(.Str(message.clone())))
+}
+
+priv fn validate_item(spec: Output, value: std.json.Value) -> std.json.Value fails { SDKError } {
+    if spec.validator is .Some(shape) {
+        return shape.parse(value) catch {
+            _ => fail SDKError.type_validation(value, .Exception { name: "Error", message: "Invalid shape" }),
+        }
+    }
+    value.clone()
+}
+
+priv fn array_overflow(value: std.json.Value, bound: std.json.Value) -> SDKError {
+    output_issue(value, "elements array must contain at most ${bound.encode()} items")
+}
+
+priv fn decode_output(spec: Output, value: std.json.Value) -> std.json.Value fails { SDKError } {
+    if spec.mode == .Choice {
+        if value.get_view("result") is .Some(result) {
+            if result.as_str() is .Some(choice) {
+                if spec.choices.contains(choice) { return .Str(choice.clone()) }
+            }
+        }
+        fail output_issue(value, "response must be an object that contains a choice value.")
+    }
+    if spec.mode != .Array { return validate_item(spec, value)? }
+    let elements = value.get("elements") ?? .Null
+    if !elements.is_array() { fail output_issue(value, "response must be an object with an elements array") }
+    if spec.minimum.as_f64() is .Some(low) {
+        if elements.len().to_f64() < low {
+            fail output_issue(elements, "elements array must contain at least ${spec.minimum.encode()} items")
+        }
+    }
+    if spec.maximum.as_f64() is .Some(high) {
+        if elements.len().to_f64() > high { fail array_overflow(elements, spec.maximum) }
+    }
+    let items: Vec<std.json.Value> = []
+    for i in 0..elements.len() { items.push(validate_item(spec, elements.at(i) ?? .Null)?) }
+    .List(items.items)
+}
+
+pub fn Output.parse_complete(spec: Output, text: str, context: std.json.Value = .Null) -> std.json.Value fails { SDKError } {
+    if spec.mode == .Text { return .Str(text.clone()) }
+    let details = with_field(project_fields(context, ["usage","response","finishReason"]), "text", .Str(text.clone()))
+    let value = parse_json(text) catch {
+        issue => fail SDKError.no_object_generated(details, .Some("No object generated: could not parse the response."), .Sdk(issue)),
+    }
+    decode_output(spec, value) catch {
+        issue => fail SDKError.no_object_generated(details, .Some("No object generated: response did not match schema."), .Sdk(issue)),
+    }
+}
+
+/// A repaired choice prefix must have exactly one possible completion.
+/// Array prefixes hide the last item until the surrounding JSON is complete.
+pub fn Output.parse_partial(spec: Output, text: str) -> Option<std.json.Value> {
+    if spec.mode == .Text { return .Some(.Str(text.clone())) }
+    let parsed = parse_partial_json(.Some(text.clone()))
+    let .Some(value) = parsed.value else { return .None }
+    let repaired = parsed.state == "repaired-parse"
+    if spec.mode == .Choice {
+        let .Some(prefix) = (value.get("result") ?? .Null).as_str() else { return .None }
+        let candidate: Option<std.json.Value> = .None
+        for choice in spec.choices {
+            if !repaired && choice == prefix { return .Some(.Str(choice.clone())) }
+            if repaired && choice.starts_with(prefix) {
+                if candidate.is_some() { return .None }
+                candidate = .Some(.Str(choice.clone()))
+            }
+        }
+        return candidate
+    }
+    if spec.mode != .Array { return .Some(value.clone()) }
+    let .Some(elements) = value.get_view("elements") else { return .None }
+    if !elements.is_array() { return .None }
+    let length = elements.len()
+    if repaired && length > 0 { length -= 1 }
+    let items: Vec<std.json.Value> = []
+    for i in 0..length {
+        if (try validate_item(spec, elements.at(i) ?? .Null)) is .Ok(item) { items.push(item.clone()) }
+    }
+    .Some(.List(items.items))
+}
