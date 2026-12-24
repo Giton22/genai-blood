@@ -1,0 +1,59 @@
+namespace parity
+
+priv layer ResumeTape: genai.Transport {
+    fn post(req: genai.Request) -> genai.Response {
+        let quoted = std.json.encode(req.body)
+        let body = "{\"choices\":[{\"message\":{\"content\":$quoted},\"finish_reason\":\"stop\"}]}"
+        genai.Response { status: 200, body }
+    }
+}
+
+priv layer ResumePolicy(move veto: bool): genai.Tools {
+    fn decision(call: genai.ToolCall, _history: Vec<genai.Message>) -> genai.ApprovalDecision {
+        if veto && call.id == "b" { return genai.ApprovalDecision { status: .Denied, reason: .Some("changed") } }
+        genai.ApprovalDecision { status: .UserApproval }
+    }
+    fn execute(call: genai.ToolCall) -> str {
+        assert !(veto && call.id == "b")
+        std.json.encode(call.id)
+    }
+}
+
+priv fn saved_run(input: std.json.Value) -> genai.AgentRun {
+    let calls: Vec<genai.ToolCall> = []
+    let pending: Vec<genai.ToolApproval> = []
+    let omit = (input.get("omit") ?? .Null).as_str() ?? ""
+    for id in ["a","b","c"] {
+        if omit != id { calls.push(genai.ToolCall { id: id.clone(), name: "work", arguments: "{}" }) }
+        pending.push(genai.ToolApproval { id: "request-$id", call_id: id.clone() })
+    }
+    let history: Vec<genai.Message> = [genai.Message { role: .User, text: "hello" }, genai.Message { role: .Assistant, calls }]
+    genai.AgentRun { pending, history }
+}
+
+priv fn resume_config() -> genai.AgentOptions {
+    let tool = genai.Tool { name: "work", approval: true, schema: r#"{"type":"object"}"# }
+    genai.AgentOptions { approvals: .Some(genai.AgentApprovals {}), options: genai.Options { tools: [tool] } }
+}
+
+priv fn resume_inputs(input: std.json.Value) -> Vec<genai.ApprovalAnswer> {
+    let answers: Vec<genai.ApprovalAnswer> = []
+    let list = input.get("answers") ?? .Null
+    for i in 0..list.len() {
+        let item = list.at(i) ?? .Null
+        answers.push(genai.ApprovalAnswer { id: (item.get("approvalId") ?? .Null).as_str() ?? "",
+            approved: (item.get("approved") ?? .Null).as_bool() ?? false, reason: (item.get("reason") ?? .Null).as_str() })
+    }
+    answers
+}
+
+priv fn test_resume_agent(input: std.json.Value) -> str needs { std.tasks.Tasks } fails { genai.Error, genai.SDKError } {
+    let prior = saved_run(input)
+    let model = genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
+    let veto = (input.get("veto") ?? .Null).as_bool() ?? false
+    provide { ResumeTape, ResumePolicy(veto), genai.DefaultMiddleware } {
+        let result = genai.resume_agent(model, mut prior, resume_inputs(input), resume_config())?
+        assert prior.pending.is_empty()
+        result.steps[0].text.clone()
+    }
+}

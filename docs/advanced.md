@@ -83,7 +83,7 @@ Run `blood run tool_demo.main` from the repository root for a complete [calculat
 
 Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. As in the pinned SDK, `.None` sends the declarations with a choice that forbids calls. To keep declarations private, omit them from `tools` or set `active_tools: .Some([])`. Set `Tool.strict` to `.Some(true)` to request provider schema enforcement. Local validation still applies.
 
-Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text` or `execution-denied`. The [provider encoder](../tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
+Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text` or `execution-denied`. The [provider encoder](../tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. An executed tool that returns a JSON string is sent to the model as text. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
 
 ```blood
 let lookup = genai.Tool {
@@ -126,6 +126,21 @@ fn decision(call: genai.ToolCall, _history: Vec<genai.Message>) -> genai.Approva
 - `.Approved` executes the tool. `.Denied` sends the denial to the model without running the tool. An optional reason is visible to the model and UI.
 - `.UserApproval` returns `run.stop == .Tool` with `run.pending` populated. Other approved calls in the batch can already have executed. Keep the run on the server and avoid replaying completed actions.
 - `run.steps[i].approvals` records decisions. `stream_agent_ui` emits corresponding requests, responses and denied outputs. An optional `AgentApprovals.secret` signs approved and pending requests. Treat signatures as evidence of which input was requested. The host still needs to authenticate the user's decision.
+
+### Resuming a pending run
+
+Save the returned `AgentRun` in trusted storage. Authenticate each answer and pass the approval ID from `run.pending`, along with the approved boolean and an optional reason. To resume a single pending request after confirming the user's decision, use the same tools, model and approval configuration.
+
+```blood
+let answers: Vec<genai.ApprovalAnswer> = [
+    genai.ApprovalAnswer { id: run.pending[0].id.clone(), approved: user_confirmed },
+]
+let next = genai.resume_agent(model, mut run, answers, config)?
+```
+
+[Resumption](../agent_resume.blood) accepts one batch covering all pending requests. The first answer for each call wins. Approved inputs are checked against the current tools, signature when configured, and policy. A policy denial overrides an approval. Invalid inputs fail before execution. Earlier completed results stay in the model history. The returned run counts only the new steps and usage. For streaming use `resume_stream_agent` or `resume_agent_ui` with the original message ID as the first argument.
+
+The caller handles both `genai.SDKError` and `genai.Error`. Validation errors leave the pending decisions available for correction. The run consumes decisions before tool dispatch so failure cannot silently repeat an action. Persist consumption across processes and enforce idempotency at the tool for side effects. Keep approval secrets server-side and never accept a replacement run from a client.
 
 ### Agent controls
 

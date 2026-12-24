@@ -96,6 +96,7 @@ priv service AgentDriver {
     fn operation() -> str { "generateText" }
     fn generate(model: Model, history: Vec<Message>, options: Options) -> Generation fails { Error }
     fn inputs(_calls: Vec<ToolCall>, _events: Vec<ApprovalEvent>) fails { Error } {}
+    fn resolved(_results: Vec<ToolResult>) fails { Error } {}
     fn outputs(_results: Vec<ToolResult>) fails { Error } {}
     fn cancelled() -> bool { false }
 }
@@ -129,6 +130,38 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
     }
 }
 
+priv struct AgentTools {
+    priv eligible: Vec<Tool>,
+    priv authorized: Vec<Tool>,
+    priv bindings: Vec<BoundCaller>,
+}
+
+priv fn agent_tools(mut options: Options, mut history: Vec<Message>, mut loaded: Set<str>, config: AgentOptions)
+    -> AgentTools fails { Error }
+{
+    if config.search is .Some(search) {
+        for tool in options.tools {
+            if tool.name == search.name { fail .InvalidInput("duplicate search tool") }
+        }
+        options.tools.push(search.definition()?)
+    }
+    if config.callers is .Some(plan) { plan.validate(options.tools)? }
+    let eligible = filter_active_tools(options.tools, options.active_tools)
+    restore_tools(mut loaded, history, config.search)
+    options.tools = eligible.filter { tool => !tool.defer_loading || loaded.contains(tool.name) }
+    let bindings: Vec<BoundCaller> = []
+    let authorized = options.tools.clone()
+    if config.callers is .Some(plan) {
+        let prepared = plan.prepare(options.tools)?
+        prepared.append_messages(mut history)
+        options.tools = prepared.model.clone()
+        authorized = prepared.execution.filter { tool => has_tool(prepared.model, tool.name) }
+        bindings = prepared.bindings.clone()
+    }
+    options.active_tools = .None
+    AgentTools { eligible, authorized, bindings }
+}
+
 priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering) -> AgentRun
     needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
@@ -143,26 +176,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         steering_append(steering, mut run.history)
         Middleware.prepare(i, mut run.history, mut options)?
         check_cancel()?
-        if config.search is .Some(search) {
-            for tool in options.tools {
-                if tool.name == search.name { fail .InvalidInput("duplicate search tool") }
-            }
-            options.tools.push(search.definition()?)
-        }
-        if config.callers is .Some(plan) { plan.validate(options.tools)? }
-        let eligible = filter_active_tools(options.tools, options.active_tools)
-        restore_tools(mut loaded, run.history, config.search)
-        options.tools = eligible.filter { tool => !tool.defer_loading || loaded.contains(tool.name) }
-        let bindings: Vec<BoundCaller> = []
-        let authorized = options.tools.clone()
-        if config.callers is .Some(plan) {
-            let prepared = plan.prepare(options.tools)?
-            prepared.append_messages(mut run.history)
-            options.tools = prepared.model.clone()
-            authorized = prepared.execution.filter { tool => has_tool(prepared.model, tool.name) }
-            bindings = prepared.bindings.clone()
-        }
-        options.active_tools = .None
+        let tools = agent_tools(mut options, mut run.history, mut loaded, config)?
         steering_resolve(mut steering, i, run.history)
         let step = traced_model(model, run.history, options, i)?
         let info = StepInfo {
@@ -175,7 +189,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         run.output_tokens = totals.output_tokens
         Middleware.observe(info)
         check_cancel()?
-        let batch = agent_batch(mut session, authorized, step.calls, run.history, config.approvals)?
+        let batch = agent_batch(mut session, tools.authorized, step.calls, run.history, config.approvals)?
         let calls = batch.calls
         step.approvals = batch.approvals.clone()
         run.pending = batch.pending.clone()
@@ -184,7 +198,7 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         run.steps.push(move step)
         AgentDriver.inputs(calls, batch.approvals)?
         if !calls.is_empty() {
-            let executed = execute_batch(batch.execute, config.parallel, eligible, config.search, bindings)?
+            let executed = execute_batch(batch.execute, config.parallel, tools.eligible, config.search, tools.bindings)?
             let results = ordered_results(calls, executed, batch.denied)
             AgentDriver.outputs(results)?
             if !results.is_empty() { run.history.push(Message { role: .User, results }) }

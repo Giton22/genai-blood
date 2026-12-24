@@ -1,0 +1,79 @@
+namespace genai
+
+priv layer PauseSecond: Tools {
+    fn decision(call: ToolCall, _history: Vec<Message>) -> ApprovalDecision {
+        if call.id == "a" { return ApprovalDecision { status: .Approved } }
+        ApprovalDecision {}
+    }
+    fn execute(call: ToolCall) -> str {
+        assert call.id == "a"
+        r#"{"weather":"sunny"}"#
+    }
+}
+
+priv layer ResumeSecond: Tools {
+    fn execute(call: ToolCall) -> str {
+        assert call.id == "b"
+        r#""clear""#
+    }
+}
+
+priv layer ExecutionFailure: Tools {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+}
+
+priv fn paused(model: Model, cfg: AgentOptions) -> AgentRun needs { Middleware, Transport, std.tasks.Tasks } fails { Error } {
+    provide { PauseSecond } { run_agent(model, history(), cfg)? }
+}
+
+priv fn resume_failure(model: Model, mut run: AgentRun, answers: Vec<ApprovalAnswer>, cfg: AgentOptions)
+    -> Error needs { Tools, Middleware, Transport, std.tasks.Tasks }
+{
+    let _ = resume_agent(model, mut run, answers, cfg) catch {
+        SDKError { name, .. } => {
+            assert name == "AI_InvalidToolApprovalSignatureError"
+            return .Denied("signature")
+        },
+        err => return err,
+    }
+    assert false
+    .ProtocolError
+}
+
+test "resume checks signatures and current tools before dispatch and only runs pending calls" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let policy = AgentApprovals { prefix: "turn-", secret: .Some([42,43]) }
+    let cfg = AgentOptions { options: Options { tools: [lookup_tool()] }, approvals: .Some(policy.clone()) }
+    let answers: Vec<ApprovalAnswer> = [ApprovalAnswer { id: "turn-b", approved: true }]
+    provide { TwoSteps, ResumeSecond, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = paused(model, cfg)?
+        assert run.stop == .Tool && run.pending.len() == 1
+        assert run.history[run.history.len()-1].results[0].id == "a"
+        let altered = run.clone()
+        altered.history[altered.history.len()-2].calls[1].arguments = r#"{"city":"Oslo"}"#
+        assert resume_failure(model, mut altered, answers, cfg) == .Denied("signature")
+        cfg.options.active_tools = .Some([])
+        assert resume_failure(model, mut run, answers, cfg) == .InvalidTool("lookup")
+        cfg.options.active_tools = .None
+        cfg.approvals = .Some(AgentApprovals {})
+        assert resume_failure(model, mut run, answers, cfg) == .InvalidInput("approval secret")
+        cfg.approvals = .Some(policy.clone())
+        let resumed = resume_agent(model, mut run, answers, cfg)?
+        assert run.pending.is_empty()
+        assert resumed.steps.len() == 1 && resumed.steps[0].text == "Nice day"
+        assert resumed.history[resumed.history.len()-2].results[0].id == "b"
+        assert resumed.history[resumed.history.len()-2].results[0].kind == .Text
+        assert resume_failure(model, mut run, answers, cfg) == .InvalidInput("pending approvals")
+    }
+}
+
+test "resumption reserves decisions before tool side effects even when a tool fails" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let cfg = AgentOptions { options: Options { tools: [lookup_tool()] }, approvals: .Some(AgentApprovals {}) }
+    let answer = ApprovalAnswer { id: "approval-b", approved: true }
+    provide { TwoSteps, ExecutionFailure, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = paused(model, cfg)?
+        assert resume_failure(model, mut run, [answer], cfg) == .InvalidOutput
+        assert run.pending.is_empty()
+    }
+}

@@ -1,0 +1,140 @@
+namespace genai
+
+/// A host-authenticated response to one pending approval on a saved run.
+pub struct ApprovalAnswer {
+    pub id: str,
+    pub approved: bool,
+    pub reason: Option<str> = .None,
+}
+
+priv fn unknown_approval(id: str) -> SDKError {
+    SDKError { name: "AI_InvalidToolApprovalError",
+        details: with_field(.Null, "approvalId", .Str(id.clone())),
+        message: "Tool approval response references unknown approvalId: \"$id\". No matching tool-approval-request found in message history." }
+}
+
+priv fn missing_answers(ids: Vec<str>) -> SDKError {
+    let details = std.json.object()
+    details.push("toolCallIds", .List(ids.map { id => std.json.Value.Str(id.clone()) }.items))
+    let names = std.text.join(ids, ", ")
+    let text = if ids.len() > 1 { "Tool results are missing for tool calls $names." } else { "Tool result is missing for tool call $names." }
+    SDKError { name: "AI_MissingToolResultsError", details: details.finish(), message: text }
+}
+
+priv struct AnsweredCall {
+    priv request: ToolApproval,
+    priv answer: ApprovalAnswer,
+    priv call: ToolCall,
+}
+
+// Only the first answer to a call applies. Approved calls execute in model
+// order. Explicit denials keep response order, before later policy denials.
+priv fn collect_answers(pending: Vec<ToolApproval>, calls: Vec<ToolCall>, answers: Vec<ApprovalAnswer>)
+    -> Vec<AnsweredCall> fails { SDKError, Error }
+{
+    let found: Set<str> = Set.new()
+    let resolved: Vec<AnsweredCall> = []
+    for answer in answers {
+        let request: Option<ToolApproval> = .None
+        for approval in pending {
+            if approval.id == answer.id { request = .Some(approval.clone()); break }
+        }
+        let .Some(match_request) = request else { fail unknown_approval(answer.id) }
+        if !found.insert(match_request.call_id.clone()) { continue }
+        let current: Option<ToolCall> = .None
+        for call in calls {
+            if match_request.call_id != call.id { continue }
+            if current.is_some() { fail .InvalidInput("duplicate call") }
+            current = .Some(call.clone())
+        }
+        let .Some(call) = current else { fail approval_error(match_request, "missing call") }
+        resolved.push(AnsweredCall { request: match_request.clone(), answer: answer.clone(), call: call.clone() })
+    }
+    let missing: Vec<str> = []
+    for approval in pending {
+        if !found.contains(approval.call_id) { missing.push(approval.call_id.clone()) }
+    }
+    if !missing.is_empty() { fail missing_answers(missing) }
+    resolved
+}
+
+priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAnswer>, config: AgentOptions)
+    needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error, SDKError }
+{
+    check_cancel()?
+    if config.max_steps == 0 { fail .InvalidInput("max_steps") }
+    let .Some(policy) = config.approvals else { fail .InvalidInput("approvals") }
+    if previous.pending.is_empty() || previous.history.is_empty() { fail .InvalidInput("pending approvals") }
+    let index = previous.history.len() - 1
+    let has_results = !previous.history[index].results.is_empty()
+    if has_results {
+        if index == 0 { fail .InvalidInput("approval history") }
+        index -= 1
+    }
+    let calls = previous.history[index].calls.clone()
+    let resolved = collect_answers(previous.pending, calls, answers)?
+    let loaded: Set<str> = Set.new()
+    let history = previous.history.clone()
+    let options = config.options.clone()
+    let tools = agent_tools(mut options, mut history, mut loaded, config)?
+    let denied: Vec<ToolResult> = []
+    for item in resolved {
+        if has_results {
+            for result in previous.history[index + 1].results {
+                if result.id == item.call.id { fail .InvalidInput("already resolved") }
+            }
+        }
+        if !item.answer.approved { denied.push(denied_result(item.call, item.answer.reason)) }
+    }
+    let execute: Vec<ToolCall> = []
+    for call in calls {
+        for item in resolved {
+            if item.call.id != call.id || !item.answer.approved { continue }
+            if policy.secret is .Some(key) {
+                let _ = item.request.verify(key.view_of(), calls)?
+            } else if item.request.signature.is_some() { fail .InvalidInput("approval secret") }
+            let valid = false
+            for tool in tools.authorized {
+                if tool.name == call.name {
+                    valid = (try validate_json(tool.schema, call.arguments)).is_ok()
+                    break
+                }
+            }
+            // Do not repair or replace the input the user approved.
+            if !valid { fail .InvalidTool(call.name.clone()) }
+            let decision = Tools.decision(call, previous.history)
+            if decision.status == .Denied {
+                let reason = if decision.reason.is_some() { decision.reason.clone() } else { item.answer.reason.clone() }
+                denied.push(denied_result(call, reason))
+            } else { execute.push(call.clone()) }
+        }
+    }
+    check_cancel()?
+    // Reserve all decisions before dispatch, including on execution failure.
+    previous.pending.clear()
+    AgentDriver.resolved(denied)?
+    let results = execute_batch(execute, config.parallel, tools.eligible, config.search, tools.bindings)?
+    AgentDriver.resolved(results)?
+    for result in denied { results.push(result.clone()) }
+    previous.history.push(Message { role: .User, results })
+}
+
+/// Resume from trusted server state. Usage and steps in the return value
+/// describe the new generation, as in a fresh ToolLoopAgent invocation.
+pub fn resume_agent(model: Model, mut previous: AgentRun, answers: Vec<ApprovalAnswer>, config: AgentOptions)
+    -> AgentRun needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+{
+    provide { BufferedDriver } {
+        resolve_agent_approvals(mut previous, answers, config)?
+        agent_loop(model, previous.history, config)?
+    }
+}
+
+pub fn resume_stream_agent(model: Model, mut previous: AgentRun, answers: Vec<ApprovalAnswer>, config: AgentOptions)
+    -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+{
+    provide { StreamDriver } {
+        resolve_agent_approvals(mut previous, answers, config)?
+        agent_loop(model, previous.history, config)?
+    }
+}
