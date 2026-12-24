@@ -1,0 +1,129 @@
+namespace genai
+
+/// Values and exceptions have different string and JSON forms in SDK errors.
+pub enum ErrorCause {
+    Absent,
+    Value { value: std.json.Value },
+    Exception { name: str, message: str },
+    Custom { name: str, message: str, fields: std.json.Value },
+    Sdk { error: SDKError },
+}
+
+priv fn exception_text(name: str, message: str) -> str {
+    if name.is_empty() { return message.clone() }
+    if message.is_empty() { return name.clone() }
+    "$name: $message"
+}
+
+pub fn SDKError.text(error: SDKError) -> str { exception_text(error.name, error.message) }
+
+/// Nested errors serialize enumerable details, without a stack or message.
+pub fn SDKError.fields(error: SDKError) -> std.json.Value {
+    with_field(error.details, "name", .Str(error.name.clone()))
+}
+
+pub fn ErrorCause.text(cause: ErrorCause) -> str {
+    if cause is .Exception { name, message } { return exception_text(name, message) }
+    if cause is .Custom { name, message, .. } { return exception_text(name, message) }
+    if cause is .Sdk(issue) { return issue.text() }
+    if cause is .Value(value) {
+        if value.is_null() { return "unknown error" }
+        if value.as_str() is .Some(text) { return text.clone() }
+        return value.encode()
+    }
+    "unknown error"
+}
+
+priv fn caused_by(mut details: std.json.Value, cause: ErrorCause) {
+    let value = match cause {
+        .Absent => return,
+        .Value(data) => data.clone(),
+        .Exception { .. } => std.json.object().finish(),
+        .Sdk(error) => error.fields(),
+        .Custom { fields, .. } => fields.clone(),
+    }
+    details = with_field(details, "cause", value)
+}
+
+pub fn SDKError.no_such_tool(name: str, available: Option<Vec<str>>, message: Option<str> = .None) -> SDKError {
+    let details = std.json.object()
+    details.push("toolName", .Str(name.clone()))
+    let suffix = "No tools are available."
+    if available is .Some(names) {
+        details.push("availableTools", .List(names.map { id => std.json.Value.Str(id.clone()) }.items))
+        let list = std.text.join(names, ", ")
+        suffix = "Available tools: $list."
+    }
+    SDKError { kind: .Some(.NoSuchTool), name: "AI_NoSuchToolError", details: details.finish(),
+        message: message.clone() ?? "Model tried to call unavailable tool '$name'. $suffix" }
+}
+
+pub fn SDKError.json_parse(text: str, cause: ErrorCause) -> SDKError {
+    let details = with_field(.Null, "text", .Str(text.clone()))
+    caused_by(mut details, cause)
+    SDKError { kind: .Some(.JsonParse), name: "AI_JSONParseError", details,
+        message: "JSON parsing failed: Text: $text.\nError message: ${cause.text()}" }
+}
+
+pub fn SDKError.invalid_tool_input(name: str, input: str, cause: ErrorCause, message: Option<str> = .None) -> SDKError {
+    let details = with_field(.Null, "toolName", .Str(name.clone()))
+    details = with_field(details, "toolInput", .Str(input.clone()))
+    caused_by(mut details, cause)
+    SDKError { kind: .Some(.InvalidToolInput), name: "AI_InvalidToolInputError", details,
+        message: message.clone() ?? "Invalid input for tool $name: ${cause.text()}" }
+}
+
+pub fn SDKError.tool_call_repair(original: SDKError, cause: ErrorCause, message: Option<str> = .None) -> SDKError {
+    let details = with_field(.Null, "originalError", original.fields())
+    caused_by(mut details, cause)
+    SDKError { kind: .Some(.ToolCallRepair), name: "AI_ToolCallRepairError", details,
+        message: message.clone() ?? "Error repairing tool call: ${cause.text()}" }
+}
+
+pub fn ToolChoice.json(choice: ToolChoice) -> std.json.Value {
+    let kind = match choice { .Auto => "auto", .None => "none", .Required => "required", .Named { .. } => "tool" }
+    let out = with_field(.Null, "type", .Str(kind))
+    if choice is .Named(name) { out = with_field(out, "toolName", .Str(name.clone())) }
+    out
+}
+
+priv fn choice_matches(choice: ToolChoice, names: Vec<str>, interrupted: bool) -> bool {
+    match choice {
+        .Auto => true,
+        .None => names.is_empty(),
+        .Required => interrupted || !names.is_empty(),
+        .Named(name) => interrupted || names.contains(name),
+    }
+}
+
+/// Check the provider's raw V4 content before executing any local tools.
+pub fn ToolChoice.check(choice: ToolChoice, content: Vec<std.json.Value>, finish: str, provider: str, model_id: str,
+    message: Option<str> = .None) fails { SDKError }
+{
+    let names: Vec<str> = []
+    for part in content {
+        if json_text(part, "type") == "tool-call" { names.push(json_text(part, "toolName")) }
+    }
+    if choice_matches(choice, names, finish == "interrupted") { return }
+    fail SDKError.tool_choice_violation(choice, content, finish, provider, model_id, message)
+}
+
+/// Construct the SDK violation for a none, required, or named choice.
+pub fn SDKError.tool_choice_violation(choice: ToolChoice, content: Vec<std.json.Value>, finish: str, provider: str,
+    model_id: str, message: Option<str> = .None) -> SDKError
+{
+    let text = match choice {
+        .Auto => "Tool choice was not enforced.",
+        .None => "Model response contained a tool call even though tool choice was none.",
+        .Required => "Model response did not contain a tool call even though tool choice was required.",
+        .Named(name) => "Model response did not contain a call to the required tool '$name'.",
+    }
+    let details = std.json.object()
+    details.push("toolChoice", choice.json())
+    details.push("finishReason", .Str(finish.clone()))
+    details.push("provider", .Str(provider.clone()))
+    details.push("modelId", .Str(model_id.clone()))
+    details.push("content", .List(content.items.clone()))
+    SDKError { kind: .Some(.ToolChoiceViolation), name: "AI_ToolChoiceViolationError",
+        details: details.finish(), message: message.clone() ?? text }
+}

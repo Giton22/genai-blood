@@ -83,6 +83,8 @@ Run `blood run tool_demo.main` from the repository root for a complete [calculat
 
 Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. As in the pinned SDK, `.None` sends the declarations with a choice that forbids calls. To keep declarations private, omit them from `tools` or set `active_tools: .Some([])`. Set `Tool.strict` to `.Some(true)` to request provider schema enforcement. Local validation still applies.
 
+By default `.Named("lookup")` rejects a batch containing another tool. With `Options.sdk_tool_choice: true`, a named choice requires at least one matching call, and the same batch can run additional active tools. Use `active_tools: .Some(["lookup"])` to allow only that tool. For raw V4 model content, [ToolChoice.check](../tool_errors.blood) reports a typed SDK error with the provider, model ID, finish reason and original content. Interrupted responses may omit required calls.
+
 Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text` or `execution-denied`. The [provider encoder](../tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. An executed tool that returns a JSON string is sent to the model as text. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
 
 ```blood
