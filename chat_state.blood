@@ -218,7 +218,42 @@ pub fn DirectChatTransport.model_messages(client: DirectChatTransport, request: 
         schema.tools = .Some(move definitions)
     }
     let validated = schema.parse(.List(request.messages.items.clone()))?
-    convert_to_model_messages(validated,client.conversion)?
+    convert_to_model_messages(resolve_registered_dynamic_tools(client,validated),client.conversion)?
+}
+
+priv fn agent_has_registered_tool(client: DirectChatTransport, name: str) -> bool {
+    for tool in client.agent.options.options.tools {
+        if tool.name == name { return true }
+    }
+    false
+}
+
+// Static history whose tool disappeared is marked as an unavailable dynamic
+// tool. If that tool is registered again, conversion uses its current
+// definition instead of omitting the saved output.
+priv fn resolve_registered_dynamic_tools(client: DirectChatTransport, messages: std.json.Value) -> std.json.Value {
+    if !messages.is_array() { return messages.clone() }
+    let output: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        let message = messages.at(i) ?? .Null
+        if json_text(message, "role") != "assistant" { output.push(message.clone()); continue }
+        let parts = message.get("parts") ?? .Null
+        if !parts.is_array() { output.push(message.clone()); continue }
+        let updated: Vec<std.json.Value> = []
+        let changed = false
+        for j in 0..parts.len() {
+            let part = parts.at(j) ?? .Null
+            if json_text(part, "type") == "dynamic-tool" &&
+               (part.get("dynamic") ?? .Null).as_bool() == .Some(false) &&
+               agent_has_registered_tool(client, json_text(part, "toolName")) {
+                updated.push(without_fields(part, ["dynamic"]))
+                changed = true
+            } else { updated.push(part.clone()) }
+        }
+        if changed { output.push(with_field(message, "parts", .List(updated.items))) }
+        else { output.push(message.clone()) }
+    }
+    .List(output.items)
 }
 
 priv fn direct_history(client: DirectChatTransport, request: ChatRequest, mut review: PromptReview) -> PreparedPrompt fails { Error, SDKError } {
