@@ -3,7 +3,9 @@ import { MockLanguageModelV4 } from 'ai/test';
 
 const types = ['AISDKError', 'LoadAPIKeyError', 'LoadSettingError', 'NoSuchModelError', 'NoSuchProviderError',
   'UnsupportedModelVersionError', 'TooManyEmbeddingValuesForCallError', 'InvalidArgumentError',
-  'InvalidDataContentError', 'InvalidPromptError', 'InvalidMessageRoleError', 'InvalidStreamPartError', 'InvalidResponseDataError', 'DownloadError'];
+  'InvalidDataContentError', 'InvalidPromptError', 'InvalidMessageRoleError', 'InvalidStreamPartError', 'InvalidResponseDataError', 'DownloadError',
+  'Experimental_DecisionRefusalError','Experimental_ExtractionRefusalError','Experimental_DecisionUnsupportedQuestionTypeError',
+  'Experimental_EvaluationUnsupportedQuestionTypeError','Experimental_ExtractionUnsupportedFieldTypeError'];
 
 function construct(input) {
   const cause = input.exception ? new Error(input.exception.message) :
@@ -68,6 +70,21 @@ export function testProviderErrors(compare) {
     }
   }
   compare('provider-error', failures, construct);
+  const answers=[];
+  for(const provider of ['', 'demo', '🌺 "']) for(const message of [undefined, '', 'overridden']) {
+    const common={provider,modelId:'m\n"1',message};
+    for(const ids of [[],['one'],['b','a','b'],['"','\t\n🌺','\\','\u0001']]) {
+      answers.push({...common,class:'Experimental_DecisionRefusalError',questionIds:ids},
+        {...common,class:'Experimental_ExtractionRefusalError',fieldIds:ids});
+    }
+    for(const [id,type] of [['',''],['abc','score'],['x"\n','😀']]) {
+      for(const category of ['Decision','Evaluation']) {
+        answers.push({...common,class:'Experimental_'+category+'UnsupportedQuestionTypeError',questionId:id,questionType:type});
+      }
+      answers.push({...common,class:'Experimental_ExtractionUnsupportedFieldTypeError',fieldId:id,fieldType:type});
+    }
+  }
+  compare('provider-error',answers,construct);
 }
 
 export async function testPromptChecks(compareAsync) {
