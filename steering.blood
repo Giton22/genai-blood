@@ -1,0 +1,104 @@
+namespace genai
+
+/// Text steering messages are scoped to one agent run. Reusing an ID keeps
+/// the first message and its delivery outcome.
+pub struct SteeringMessage {
+    pub id: str,
+    pub text: str,
+    pub queued: bool = false,
+}
+
+pub struct SteeringOutcome {
+    pub message: SteeringMessage,
+    pub step: Option<u64> = .None,
+    pub reason: str = "",
+}
+
+pub fn SteeringOutcome.json(outcome: SteeringOutcome) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", outcome.message.id)
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "user")
+    w.field_str("content", outcome.message.text)
+    w.end_object()
+    if outcome.step is .Some(n) {
+        w.field_str("type", "delivered")
+        w.field("stepNumber", n)
+    } else {
+        w.field_str("type", "not-delivered")
+        w.field_str("reason", outcome.reason)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub struct Steering {
+    priv seen: Set<str>,
+    priv waiting: Vec<SteeringMessage> = [],
+    priv queued: Vec<SteeringMessage> = [],
+    priv next: u64 = 0,
+    priv outcomes: Vec<SteeringOutcome> = [],
+}
+
+pub fn Steering.new() -> Steering { Steering { seen: Set.new() } }
+
+pub fn Steering.add(mut state: Steering, message: SteeringMessage) {
+    if !state.seen.insert(message.id.clone()) { return }
+    if message.queued { state.queued.push(message.clone()) }
+    else { state.waiting.push(message.clone()) }
+}
+
+pub fn Steering.steer(mut state: Steering, id: str, text: str) {
+    state.add(SteeringMessage { id: id.clone(), text: text.clone() })
+}
+
+pub fn Steering.queue(mut state: Steering, id: str, text: str) {
+    state.add(SteeringMessage { id: id.clone(), text: text.clone(), queued: true })
+}
+
+priv fn steering_advance(mut state: Steering, finish: Finish) -> bool {
+    if finish == .Error { return false }
+    if !state.waiting.is_empty() { return true }
+    if finish == .Length || finish == .ContentFilter || state.next >= state.queued.len() { return false }
+    state.waiting.push(state.queued[state.next].clone())
+    state.next += 1
+    true
+}
+
+priv fn steering_append(state: Steering, mut messages: Vec<Message>) {
+    for item in state.waiting { messages.push(Message { role: .User, text: item.text.clone() }) }
+}
+
+priv fn sent_text(messages: Vec<Message>, text: str) -> bool {
+    for message in messages {
+        if message.role != .User { continue }
+        if message.text == text && message.parts.is_empty() { return true }
+        if message.parts.len() == 1 && message.text.is_empty() {
+            if message.parts[0] is .Text(content) { if content == text { return true } }
+        }
+    }
+    false
+}
+
+priv fn steering_resolve(mut state: Steering, step: u64, sent: Vec<Message>) needs { Middleware } {
+    for item in state.waiting {
+        let outcome = SteeringOutcome { message: item.clone() }
+        if sent_text(sent, item.text) { outcome.step = .Some(step) }
+        else { outcome.reason = "removed-by-prepare-step" }
+        Middleware.delivery(outcome)
+        state.outcomes.push(move outcome)
+    }
+    state.waiting.clear()
+}
+
+priv fn steering_end(mut state: Steering, reason: str) -> Vec<SteeringOutcome> needs { Middleware } {
+    for i in state.next..state.queued.len() { state.waiting.push(state.queued[i].clone()) }
+    for item in state.waiting {
+        let outcome = SteeringOutcome { message: item.clone(), reason: reason.clone() }
+        Middleware.delivery(outcome)
+        state.outcomes.push(move outcome)
+    }
+    state.outcomes.clone()
+}

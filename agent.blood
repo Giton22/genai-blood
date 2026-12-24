@@ -1,6 +1,7 @@
 namespace genai
 
 pub struct AgentOptions {
+    pub steering: Vec<SteeringMessage> = [],
     pub search: Option<ToolSearch> = .None,
     pub max_steps: u64 = 20,
     pub stop_when: Vec<StopCondition> = [],
@@ -10,6 +11,7 @@ pub struct AgentOptions {
 }
 
 pub struct AgentRun {
+    pub deliveries: Vec<SteeringOutcome> = [],
     pub history: Vec<Message>,
     pub usage: TokenUsage = TokenUsage {},
     pub steps: Vec<Generation> = [],
@@ -33,6 +35,8 @@ pub struct StepInfo {
 /// Prepare each step and observe usage without logging prompts or credentials.
 pub service Middleware {
     fn prepare(_step: u64, mut _history: Vec<Message>, mut _options: Options) fails { Error } {}
+    fn steer(_info: StepInfo, mut _steering: Steering) {}
+    fn delivery(_outcome: SteeringOutcome) {}
     fn observe(_info: StepInfo) {}
     fn cancelled() -> bool { false }
     fn stop(_info: StepInfo) -> bool { false }
@@ -99,12 +103,32 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
     needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     if config.max_steps == 0 { fail .InvalidInput("max_steps") }
+    let steering = Steering.new()
+    for message in config.steering { steering.add(message) }
+    match (try agent_steps(model, history, config, mut steering)) {
+        .Err(err) => {
+            let _ = steering_end(mut steering, if err == .Cancelled { "aborted" } else { "error" })
+            fail err
+        },
+        .Ok(result) => {
+            let run = move result
+            let last = run.steps[run.steps.len() - 1].finish
+            run.deliveries = steering_end(mut steering, if run.stop != .Complete { "stop-condition" } else if last == .Error { "error" } else { "finished" })
+            run
+        },
+    }
+}
+
+priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering) -> AgentRun
+    needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
     let session = ToolSession.new()
     let loaded: Set<str> = Set.new()
     let run = AgentRun { history: history.clone() }
     for i in 0..config.max_steps {
         check_cancel()?
         let options = config.options.clone()
+        steering_append(steering, mut run.history)
         Middleware.prepare(i, mut run.history, mut options)?
         check_cancel()?
         if config.search is .Some(search) {
@@ -117,6 +141,7 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
         restore_tools(mut loaded, run.history, config.search)
         options.tools = eligible.filter { tool => !tool.defer_loading || loaded.contains(tool.name) }
         options.active_tools = .None
+        steering_resolve(mut steering, i, run.history)
         let step = AgentDriver.generate(model, run.history, options)?
         let info = StepInfo {
             step: i, finish: step.finish, input_tokens: step.input_tokens,
@@ -133,10 +158,13 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
         run.history.push(Message { role: .Assistant, text: step.text.clone(), calls: calls.clone() })
         run.steps.push(move step)
         AgentDriver.inputs(calls)?
-        if calls.is_empty() { return run }
-        let results = execute_batch(calls, config.parallel, eligible, config.search)?
-        AgentDriver.outputs(results)?
-        run.history.push(Message { role: .User, results })
+        if !calls.is_empty() {
+            let results = execute_batch(calls, config.parallel, eligible, config.search)?
+            AgentDriver.outputs(results)?
+            run.history.push(Message { role: .User, results })
+        }
+        Middleware.steer(info, mut steering)
+        if calls.is_empty() && !steering_advance(mut steering, info.finish) { return run }
         if Middleware.stop(info) {
             run.stop = .Tool
             return run
