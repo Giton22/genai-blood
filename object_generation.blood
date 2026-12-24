@@ -104,8 +104,23 @@ priv fn object_provider(model: Model, options: Options) -> str {
     }
 }
 
-priv fn object_start(model: Model, prompt: str, spec: Output, config: Options, streamed: bool)
-    -> std.json.Value needs { ObjectHooks, std.sys.Random } fails { Error }
+priv struct ObjectStep {
+    event: std.json.Value,
+    messages: Vec<Message>,
+}
+
+priv fn object_instructions(input: std.json.Value, config: Options) -> std.json.Value fails { Error } {
+    if input.get_view("instructions") is .Some(value) { return value.to_owned() }
+    if input.get_view("system") is .Some(value) { return value.to_owned() }
+    if config.system_blocks.is_empty() { return if config.system.is_empty() { .Null } else { .Str(config.system.clone()) } }
+    let blocks: Vec<std.json.Value> = []
+    if !config.system.is_empty() { blocks.push(system_turn(.Str(config.system.clone()))?) }
+    for text in config.system_blocks { blocks.push(system_turn(.Str(text.clone()))?) }
+    .List(blocks.items)
+}
+
+priv fn object_start(model: Model, input: std.json.Value, spec: Output, mut config: Options, streamed: bool, trusted: bool)
+    -> ObjectStep needs { ObjectHooks, std.sys.Random } fails { Error, SDKError }
 {
     let base = std.json.object()
     base.push("callId",.Str(object_id()?))
@@ -115,8 +130,10 @@ priv fn object_start(model: Model, prompt: str, spec: Output, config: Options, s
     let identity = base.finish()
     let event = std.json.object()
     event.push("operationId",.Str(if streamed { "ai.streamObject" } else { "ai.generateObject" }))
-    event.push("prompt",.Str(prompt.clone()))
-    if !config.system.is_empty() { event.push("system",.Str(config.system.clone())) }
+    if input.get_view("prompt") is .Some(value) { event.push("prompt",value) }
+    if input.get_view("messages") is .Some(value) { event.push("messages",value) }
+    let system = object_instructions(input,config)?
+    if !system.is_null() { event.push("system",system) }
     event.push("maxRetries",item_bound(.Some(config.max_retries)))
     if config.max_tokens > 0 { event.push("maxOutputTokens",item_bound(.Some(config.max_tokens))) }
     if config.temperature is .Some(t) { event.push("temperature",std.json.Value.parse(std.json.encode(t)) ?? .Null) }
@@ -131,14 +148,12 @@ priv fn object_start(model: Model, prompt: str, spec: Output, config: Options, s
     if spec.response_format().get_view("schema") is .Some(schema) { event.push("schema",schema) }
     object_notice("onStart",overlay(identity,event.finish()))
     let step = with_field(identity,"stepNumber",item_bound(.Some(0)))
-    let messages: Vec<std.json.Value> = []
-    if !config.system.is_empty() {
-        messages.push(with_field(with_field(.Null,"role",.Str("system")),"content",.Str(config.system.clone())))
-    }
-    let parts: Vec<std.json.Value> = [with_field(with_field(.Null,"type",.Str("text")),"text",.Str(prompt.clone()))]
-    messages.push(with_field(with_field(.Null,"role",.Str("user")),"content",.List(parts.items)))
-    object_notice("onStepStart",with_field(step,"promptMessages",.List(messages.items)))
-    without_fields(step,["headers"])
+    let prompt = standardize_prompt(input,trusted)?
+    if !system.is_null() { prompt.instructions = .Some(move system) }
+    let converted = prompt.language_model_messages()?
+    object_notice("onStepStart",with_field(step,"promptMessages",.List(converted.clone().items)))
+    let messages = native_prompt(model.provider,converted,mut config)?
+    ObjectStep { event: without_fields(step,["headers"]), messages }
 }
 
 priv fn object_request(req: Request, provider: Provider) -> std.json.Value {
@@ -247,10 +262,20 @@ priv fn object_finish(step: std.json.Value, result: ObjectResult) needs { Object
 pub fn generate_object(model: Model, prompt: str, spec: Output, options: Options = Options.sdk())
     -> ObjectResult needs { Transport, ObjectHooks, std.sys.Random } fails { Error, SDKError }
 {
+    generate_object_prompt(model,with_field(.Null,"prompt",.Str(prompt.clone())),spec,options)?
+}
+
+/// Accept SDK prompt, messages and instructions fields. System messages
+/// require a separate host opt-in, never a flag read from the prompt.
+pub fn generate_object_prompt(model: Model, input: std.json.Value, spec: Output,
+    options: Options = Options.sdk(), allow_system_in_messages: bool = false)
+    -> ObjectResult needs { Transport, ObjectHooks, std.sys.Random } fails { Error, SDKError }
+{
     let config = options.clone()
     object_config(spec,mut config)?
-    let step = object_start(model,prompt,spec,config,false)?
-    let messages: Vec<Message> = [Message { role: .User, text: prompt.clone() }]
+    let start = object_start(model,input,spec,mut config,false,allow_system_in_messages)?
+    let step = move start.event
+    let messages = move start.messages
     let req = prepare(model,messages,config)?
     req.capture_body = true
     let metadata = object_request(req,model.provider)

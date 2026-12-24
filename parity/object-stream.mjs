@@ -1,6 +1,6 @@
 import {streamObject} from 'ai';
 import {claude,google,responses} from './replay-agent.mjs';
-import {settings,specs} from './objects.mjs';
+import {promptCases,settings,specs} from './objects.mjs';
 import {outputModel} from './output-wire.mjs';
 
 const sse=rows=>rows.map(row=>'data: '+JSON.stringify(row)+'\n\n').join('');
@@ -75,7 +75,9 @@ export async function testObjectStreams(compare){
       cases.push({...spec,key,id,frames});
     }
     await compare('stream-object',cases,capture,project);
+    await compare('stream-object',promptCases(cases[0]),capture,project);
   }
+  await compare('stream-object',promptCases({...specs[0],key:'chat',id:'gpt-4.1-mini',frames:chat(['true'])}),capture,project);
   const failures=[];
   for(const spec of specs)for(const text of ['','{','x','{"result":"dog"}']){
     for(const tail of ['data: [DONE]\n\n',sse([{error:{message:'bad',code:400}}]),sse([{error:{message:'busy',code:429}}])]){

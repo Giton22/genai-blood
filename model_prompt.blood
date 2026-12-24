@@ -1,0 +1,137 @@
+namespace genai
+
+// Convert inline user files to the SDK's tagged data shape without fetching
+// URLs. The data URL's media type and recognized image bytes take precedence.
+priv fn prompt_file(part: std.json.Value) -> std.json.Value fails { Error } {
+    let image = json_text(part,"type") == "image"
+    let raw = part.get(if image { "image" } else { "data" }) ?? .Null
+    let media = json_text(part,"mediaType")
+    if image && media.is_empty() { media = "image" }
+    let encoded = raw.as_str() ?? json_text(raw,"data")
+    if encoded.starts_with("data:") {
+        let segments = encoded.split(",")
+        if segments.len() != 2 || !segments[0].ends_with(";base64") { fail .InvalidInput("data URL") }
+        let mime = segments[0].split(";")[0]
+        if mime.len() > 5 { media = mime[5..mime.len()].clone() }
+        encoded = segments[1].clone()
+    }
+    if encoded.is_empty() || encoded.starts_with("https:") || encoded.starts_with("http:") {
+        fail .Unsupported("non-inline prompt file")
+    }
+    media = sniff_media(encoded,"image")? ?? media
+    let data = with_field(with_field(.Null,"type",.Str("data")),"data",.Str(encoded))
+    let file = project_fields(part,["filename","providerOptions"])
+    file = with_field(file,"type",.Str("file"))
+    file = with_field(file,"mediaType",.Str(media))
+    with_field(file,"data",data)
+}
+
+priv fn system_turn(instruction: std.json.Value) -> std.json.Value fails { Error } {
+    let item = if instruction.is_str() { with_field(.Null,"content",instruction) }
+        else { project_fields(instruction,["content","providerOptions"]) }
+    if !string_fields(item,["content"]) { fail .InvalidInput("instructions") }
+    with_field(item,"role",.Str("system"))
+}
+
+priv fn prompt_parts(role: str, content: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    let parts: Vec<std.json.Value> = []
+    if content.is_str() && role != "tool" {
+        return [with_field(with_field(.Null,"type",.Str("text")),"text",content)]
+    }
+    let .List(items) = content else { fail .InvalidInput("content") }
+    for i in 0..items.len() {
+        let part = items.get(i)
+        let kind = json_text(part,"type")
+        if kind == "text" && json_text(part,"text").is_empty() &&
+            (role == "user" || (part.get("providerOptions") ?? .Null).is_null()) { continue }
+        if role == "assistant" && kind == "tool-approval-request" { continue }
+        if role == "tool" && kind == "tool-approval-response" && !json_flag(part,"providerExecuted") { continue }
+        if role == "user" && (kind == "file" || kind == "image") { parts.push(prompt_file(part)?) }
+        else { parts.push(schema_part(role,part)?) }
+    }
+    parts
+}
+
+priv struct PromptTools {
+    parts: Vec<std.json.Value> = [],
+    metadata: std.json.Value = .Null,
+}
+
+priv fn PromptTools.append(mut tools: PromptTools, message: std.json.Value, move parts: Vec<std.json.Value>) {
+    let next = message.get("providerOptions") ?? .Null
+    if tools.parts.is_empty() {
+        if !next.is_null() { tools.metadata = merge_properties(tools.metadata,next) }
+    } else {
+        if !tools.metadata.is_null() {
+            let last = tools.parts.len()-1
+            let part = tools.parts[last]
+            let options = part.get("providerOptions") ?? .Null
+            let merged = if options.is_null() { tools.metadata.clone() } else { merge_properties(tools.metadata,options) }
+            tools.parts[last] = with_field(part,"providerOptions",merged)
+        }
+        tools.metadata = move next
+    }
+    for part in move parts { tools.parts.push(move part) }
+}
+
+priv fn PromptTools.flush(mut tools: PromptTools, mut target: Vec<std.json.Value>) {
+    if !tools.parts.is_empty() {
+        let message = with_field(.Null,"role",.Str("tool"))
+        if !tools.metadata.is_null() { message = with_field(message,"providerOptions",tools.metadata) }
+        let parts = std.mem.take(mut tools.parts)
+        target.push(with_field(message,"content",.List(parts.items)))
+    }
+    tools.metadata = .Null
+}
+
+// A tool result can appear in a later tool message, up to the next user
+// or system boundary. Preserve call order in the SDK error.
+priv fn require_prompt_results(mut ordered: Vec<str>, pending: Map<str,u64>) fails { SDKError } {
+    if !pending.is_empty() {
+        let missing: Vec<str> = []
+        for i in 0..ordered.len() {
+            if pending.lookup(ordered[i]) == .Some(i) { missing.push(ordered[i].clone()) }
+        }
+        fail SDKError.missing_tool_results(missing)
+    }
+    ordered.clear()
+}
+
+/// Local model prompt conversion. System trust is checked by standardize_prompt.
+pub fn StandardizedPrompt.language_model_messages(prompt: StandardizedPrompt) -> Vec<std.json.Value> fails { Error, SDKError } {
+    let target: Vec<std.json.Value> = []
+    if prompt.instructions is .Some(instructions) {
+        if instructions is .List(items) {
+            for i in 0..items.len() { target.push(system_turn(items.get(i))?) }
+        } else if !instructions.is_null() { target.push(system_turn(instructions)?) }
+    }
+    let pending: Map<str,u64> = Map.new()
+    let ordered: Vec<str> = []
+    let tools = PromptTools {}
+    for message in prompt.messages {
+        let role = json_text(message,"role")
+        if role != "tool" { tools.flush(mut target) }
+        if role == "user" || role == "system" { require_prompt_results(mut ordered,pending)? }
+        if role == "system" { target.push(system_turn(message)?); continue }
+        if role != "assistant" && role != "tool" && role != "user" { fail SDKError.invalid_message_role(role) }
+        let parts = prompt_parts(role,message.get("content") ?? .Null)?
+        for part in parts {
+            let kind = json_text(part,"type")
+            if role == "assistant" && kind == "tool-call" && !json_flag(part,"providerExecuted") {
+                let id = json_text(part,"toolCallId")
+                if !pending.contains(id) {
+                    pending.insert(id.clone(),ordered.len())
+                    ordered.push(move id)
+                }
+            } else if role == "tool" && kind == "tool-result" {
+                let _ = pending.remove(json_text(part,"toolCallId"))
+            }
+        }
+        if role == "tool" { tools.append(message,move parts); continue }
+        let base = project_fields(message,["role","providerOptions"])
+        target.push(with_field(base,"content",.List(parts.items)))
+    }
+    tools.flush(mut target)
+    require_prompt_results(mut ordered,pending)?
+    target
+}

@@ -11,6 +11,49 @@ export const specs=[
   {kind:'array',name:'words',description:'Word list'},
 ];
 
+const text=value=>({type:'text',text:value});
+const user=content=>({role:'user',content});
+const assistant=content=>({role:'assistant',content});
+const system=content=>({role:'system',content});
+const call=id=>({type:'tool-call',toolCallId:id,toolName:'weather',input:{city:id}});
+const results=(id,output={type:'json',value:{weather:'sun'}})=>({role:'tool',
+  content:[{type:'tool-result',toolCallId:id,toolName:'weather',output}]});
+
+export function promptCases(base){
+  const first=user('Hello');
+  const history=[first,assistant('How may I help?'),user('Weather?')];
+  const image={type:'file',data:'AAEC',mediaType:'image/png',filename:'a.png'};
+  const sources=[
+    {messages:history},{prompt:history},{prompt:'Weather?',instructions:'Extract'},
+    {system:system('Summarize'),messages:history},
+    {instructions:[system('One'),system('Two')],system:'ignored',prompt:history},
+    {messages:[user([text(''),text('Hello')]),assistant([text(''),text('Ok')]),user([text('more')])]},
+    {messages:[user([text('Hello'),text('雪')]),assistant([text('Hello'),text('!')]),user('next')]},
+    {messages:[first,user('two'),assistant('hi'),assistant('hello'),first]},
+    {messages:[first,assistant('  yes  ')]},
+    {messages:[user([text('Describe'),image])]},
+    {messages:[user([{...image,data:{type:'data',data:'AAEC'}}])]},
+    {prompt:[user([{...image,data:'data:image/png;base64,AAEC',mediaType:'image/jpeg'}])]},
+    {messages:[user([{type:'image',image:'iVBORw0KGgo=',mediaType:'image/jpeg'}])]},
+    {messages:[first,assistant([call('A')]),results('A')]},
+    {messages:[first,assistant([text('Checking'),call('A'),text('Weather')]),results('A'),first]},
+    {messages:[first,assistant([call('A'),call('B')]),results('B'),results('A'),user('Compare')]},
+    {messages:[first,assistant([call('A'),{type:'tool-approval-request',approvalId:'ok',toolCallId:'A'}]),
+      {role:'tool',content:[{type:'tool-approval-response',approvalId:'ok',approved:true}]},results('A')]},
+    ...[{type:'text',value:'ok'},{type:'error-text',value:'error'},{type:'error-json',value:{error:1}},
+      {type:'execution-denied',reason:'declined'}].map(output=>({messages:[first,assistant([call('A')]),results('A',output)]})),
+    {messages:[first,assistant([call('A')]),results('A'),assistant([call('B'),call('A')])]},
+    {messages:[first,assistant([call('A'),call('B'),call('C'),call('D')]),results('A')]},
+    {messages:[]},{prompt:[]},{messages:[system('untrusted'),first]},{prompt:[system('untrusted'),first]},
+    {messages:[{role:'x',content:'no'}]},
+    {prompt:[first,assistant([call('A')])]},
+    {messages:[first,assistant([call('B'),call('C'),call('A')]),results('C'),first]},
+  ];
+  return [...sources.map(source=>({...base,source})),
+    {...base,source:{messages:[system('trusted'),first]},trusted:true},
+    {...base,source:{instructions:'First',messages:[system('trusted'),first]},trusted:true}];
+}
+
 export function settings(input,trace){
   const {kind,schema,options,name,description,sampling,throwHooks,repair}=input;
   const event=name=>e=>{
@@ -21,7 +64,7 @@ export function settings(input,trace){
   const validator=schema?jsonSchema(schema):jsonSchema(z.toJSONSchema(z.string(),{target:'draft-7'}),{
     validate:value=>typeof value==='string'?{success:true,value}:{success:false,error:new Error('Invalid shape')},
   });
-  return {prompt:'hello',maxRetries:0,output,enum:options,schemaName:name,schemaDescription:description,
+  return {...(input.source??{prompt:'hello'}),allowSystemInMessages:input.trusted,maxRetries:0,output,enum:options,schemaName:name,schemaDescription:description,
     ...(output==='object'||output==='array'?{schema:validator}:{}),
     ...(sampling?{system:'Be concise.',temperature:0.5,topP:0.8,maxOutputTokens:128,presencePenalty:0.25,
       frequencyPenalty:0.75,seed:7}:{}),
@@ -51,6 +94,9 @@ export async function testObjects(compare){
   const texts=[null,'','{','not-json','null','"hello"','{"a":1}','{"result":"cat"}','{"result":"z"}',
     '{"elements":[]}','{"elements":[1,2]}','{"elements":["a","b"]}'];
   const common={key:'chat',id:'gpt-4.1-mini'};
+  await compare('generate-object',promptCases({...common,...specs[0],reply:{
+    choices:[{index:0,message:{role:'assistant',content:'true'},finish_reason:'stop'}],
+  }}),generate);
   for(const repair of [null,'{','{"result":"dog"}','{"elements":["fixed"]}','"fixed"']){
     const cases=[];
     for(const [i,spec] of specs.entries())for(const [j,content] of texts.entries()){
@@ -75,6 +121,7 @@ export async function testObjects(compare){
     }
   }
   await compare('generate-object',responses,generate);
+  await compare('generate-object',promptCases(responses[0]),generate);
   for(const [key,id] of [['anthropic','claude-sonnet-4-5'],['compatible','demo'],['google','gemini-2.5-flash']]){
     const providerCases=[];
     for(const spec of specs)for(const text of ['{"result":"dog"}','{"elements":["abc"]}','"fixed"','null','{']){
@@ -88,5 +135,6 @@ export async function testObjects(compare){
       providerCases.push({...spec,reply,id,key});
     }
     await compare('generate-object',providerCases,generate);
+    await compare('generate-object',promptCases(providerCases[0]),generate);
   }
 }

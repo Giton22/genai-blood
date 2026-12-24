@@ -1,0 +1,91 @@
+namespace genai
+
+priv fn prompt_call(part: std.json.Value) -> ToolCall {
+    let metadata = part.get("providerOptions") ?? .Null
+    let google = metadata.get("google") ?? .Null
+    ToolCall { id: json_text(part,"toolCallId"), name: json_text(part,"toolName"),
+        arguments: (part.get("input") ?? .Null).encode(),
+        thought_signature: (google.get("thoughtSignature") ?? .Null).as_str(), provider_metadata: metadata }
+}
+
+priv fn assistant_part(mut message: Message, part: std.json.Value, last: bool, provider: Provider) fails { Error } {
+    let kind = json_text(part,"type")
+    if kind == "tool-call" {
+        if json_flag(part,"providerExecuted") { fail .Unsupported("provider-executed prompt tool") }
+        message.calls.push(prompt_call(part))
+        return
+    }
+    if kind != "text" && kind != "reasoning" { fail .Unsupported("assistant prompt part") }
+    let metadata = part.get("providerOptions") ?? .Null
+    let google = metadata.get("google") ?? .Null
+    let openai = metadata.get("openai") ?? .Null
+    let text = json_text(part,"text")
+    let reasoning: Option<str> = .None
+    if kind == "reasoning" {
+        reasoning = .Some(if provider is .Anthropic { "anthropic" } else if provider is .Gemini { "google" } else { "openai" })
+    } else {
+        if last && provider is .Anthropic { text = text.trim().clone() }
+        message.text.push(text)
+    }
+    message.response_text.push(ResponseText { text: move text, after_calls: message.calls.len(),
+        item_id: json_text(openai,"itemId"), phase: (openai.get("phase") ?? .Null).as_str(),
+        thought_signature: (google.get("thoughtSignature") ?? .Null).as_str(),
+        provider_metadata: metadata, reasoning_provider: reasoning })
+}
+
+priv fn prompt_turn(provider: Provider, item: std.json.Value, last: bool) -> Message fails { Error } {
+    let role = json_text(item,"role")
+    let content = item.get("content") ?? .Null
+    let message = Message { role: if role == "assistant" { .Assistant } else { .User } }
+    for i in 0..content.len() {
+        let part = content.at(i) ?? .Null
+        if role == "assistant" {
+            assistant_part(mut message,part,last && i+1 == content.len(),provider)?
+        } else if role == "tool" {
+            if json_text(part,"type") != "tool-result" { fail .Unsupported("provider approval in prompt") }
+            message.results.push(ToolResult.from_output(prompt_call(part),part.get("output") ?? .Null)?)
+        } else if json_text(part,"type") == "text" {
+            let text = json_text(part,"text")
+            if content.len() == 1 { message.text = move text }
+            else { message.parts.push(.Text(move text)) }
+        } else {
+            let data = part.get("data") ?? .Null
+            message.parts.push(.Image { media_type: json_text(part,"mediaType"), data: decode_base64(json_text(data,"data"))? })
+        }
+    }
+    message
+}
+
+// V4 messages retain the original turn boundaries for hooks. Only the
+// provider request groups adjacent assistant turns for Anthropic.
+priv fn native_prompt(provider: Provider, items: Vec<std.json.Value>, mut config: Options) -> Vec<Message> fails { Error } {
+    let messages: Vec<Message> = []
+    config.system = ""
+    config.system_blocks.clear()
+    for i in 0..items.len() {
+        let item = items[i]
+        if json_text(item,"role") == "system" {
+            if !messages.is_empty() { fail .Unsupported("non-leading system message") }
+            let block = json_text(item,"content")
+            if config.system.is_empty() && config.system_blocks.is_empty() && !block.is_empty() { config.system = move block }
+            else { config.system_blocks.push(move block) }
+            continue
+        }
+        let turn = prompt_turn(provider,item,i+1 == items.len())?
+        if provider is .Anthropic && turn.role == .Assistant && !messages.is_empty() {
+            let index = messages.len()-1
+            if messages[index].role == .Assistant {
+                messages[index].text.push(turn.text)
+                let offset = messages[index].calls.len()
+                for part in move turn.response_text {
+                    part.after_calls += offset
+                    messages[index].response_text.push(move part)
+                }
+                for call in move turn.calls { messages[index].calls.push(move call) }
+                continue
+            }
+        }
+        messages.push(move turn)
+    }
+    messages
+}

@@ -224,6 +224,15 @@ provide { std.sys.Host, genai.Curl, genai.DefaultObjectHooks } {
 
 Both functions take a string prompt and an optional fourth argument of type `Options`. Pass the output specification only once. `answer.json_response()?` returns an HTTP response containing the validated value. `answer.json()?` includes the request, response and usage. These fields can contain sensitive prompts and provider data.
 
+For a conversation, use `generate_object_prompt(model,input,spec)?` or `stream_object_prompt(model,input,spec)?`. The JSON input can contain `messages` or a `prompt` string or message array. Supply trusted instructions as `instructions` or `system`. Instructions take precedence and may be a string, a system message or a list of system messages.
+
+```blood
+let input = std.json.Value.parse(r#"{"instructions":"Choose cat or dog","messages":[{"role":"user","content":"I have a pet."},{"role":"assistant","content":"What sound does it make?"},{"role":"user","content":"It barks."}]}"#)?
+let answer = genai.generate_object_prompt(model,input,genai.Output.choice(["cat","dog"]))?
+```
+
+Build the outer input in trusted application code. For client-supplied history, copy only the messages. System messages inside history require an explicit fifth argument of `true` after the options and must precede the conversation. A flag inside the JSON cannot grant that permission. The native adapters accept inline images and completed local tool exchanges. They do not download remote prompt files. An incomplete tool exchange raises `AI_MissingToolResultsError` before the provider request.
+
 For streaming, provide your `Observer` layer and `genai.StreamCurl` in place of `genai.Curl`, then call `genai.stream_object(model,prompt,spec)?`. A changed snapshot produces `Event.Partial` before `Event.Delta`. For arrays, the text represents the projected list and `on_element` receives each new validated item. Fail an observer callback with `Error.Cancelled` to stop delivery. Implement `object_clock_ms()` with a monotonic millisecond clock to include `msToFirstChunk` in the step event.
 
 Snapshots are provisional. A provider can fail after producing text, and final validation can fail after `Event.Finish`. Always check the returned `answer.object()?`. Buffered generation raises validation failures directly.
