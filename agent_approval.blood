@@ -46,7 +46,7 @@ priv struct AgentBatch {
     priv calls: Vec<ToolCall> = [],
     priv execute: Vec<ToolCall> = [],
     priv approvals: Vec<ApprovalEvent> = [],
-    priv denied: Vec<ToolResult> = [],
+    priv synthetic: Vec<ToolResult> = [],
     priv pending: Vec<ToolApproval> = [],
 }
 
@@ -56,9 +56,9 @@ priv fn denied_result(call: ToolCall, reason: Option<str>) -> ToolResult {
 }
 
 priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>,
-    options: Option<AgentApprovals>) -> AgentBatch needs { Tools } fails { Error }
+    options: Option<AgentApprovals>, recover: bool = false, restriction: ToolChoice = .Auto) -> AgentBatch needs { Tools } fails { Error }
 {
-    let .Some(policy) = options else {
+    if !recover && options.is_none() {
         let authorized = session.authorize(tools, calls)?
         return AgentBatch { calls: authorized.clone(), execute: move authorized }
     }
@@ -68,8 +68,22 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
         if call.id.is_empty() || session.consumed.contains(call.id) || !ids.insert(call.id.clone()) {
             fail .InvalidInput("tool call id")
         }
-        let checked = checked_call(tools, call, false)?
+        let checked = if recover { recover_agent_call(tools, call, history) } else { checked_call(tools, call, false)? }
         batch.calls.push(checked.clone())
+        if checked.input_error is .Some(err) {
+            batch.synthetic.push(invalid_result(checked, err))
+            continue
+        }
+        if restriction is .Named(name) {
+            if checked.name != name { fail .InvalidTool(checked.name.clone()) }
+        }
+        let .Some(policy) = options else {
+            for tool in tools {
+                if tool.name == checked.name && tool.approval && !Tools.approve(checked) { fail .Denied(checked.id.clone()) }
+            }
+            batch.execute.push(move checked)
+            continue
+        }
         let decision = Tools.decision(checked, history)
         if decision.status == .Default {
             decision.status = .NotApplicable
@@ -89,7 +103,7 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
             }
         }
         if decision.status == .UserApproval { batch.pending.push(request.clone()) }
-        else if decision.status == .Denied { batch.denied.push(denied_result(checked, decision.reason)) }
+        else if decision.status == .Denied { batch.synthetic.push(denied_result(checked, decision.reason)) }
         else { batch.execute.push(move checked) }
         batch.approvals.push(ApprovalEvent { request, decision })
     }
@@ -97,7 +111,7 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
     batch
 }
 
-priv fn ordered_results(calls: Vec<ToolCall>, executed: Vec<ToolResult>, denied: Vec<ToolResult>) -> Vec<ToolResult> {
+priv fn ordered_results(calls: Vec<ToolCall>, executed: Vec<ToolResult>, synthetic: Vec<ToolResult>) -> Vec<ToolResult> {
     let results: Vec<ToolResult> = []
     let i: u64 = 0
     let j: u64 = 0
@@ -105,8 +119,8 @@ priv fn ordered_results(calls: Vec<ToolCall>, executed: Vec<ToolResult>, denied:
         if i < executed.len() && executed[i].id == call.id {
             results.push(executed[i].clone())
             i += 1
-        } else if j < denied.len() && denied[j].id == call.id {
-            results.push(denied[j].clone())
+        } else if j < synthetic.len() && synthetic[j].id == call.id {
+            results.push(synthetic[j].clone())
             j += 1
         }
     }

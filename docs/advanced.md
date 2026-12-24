@@ -137,6 +137,23 @@ fn to_model_output(_call: genai.ToolCall, _output: std.json.Value) -> Option<std
 
 `to_model_output` runs only on success. Return a supported SDK tool output object or `.None` for the default conversion. The UI and step outputs retain the original value. This hook cannot hide private data from the UI.
 
+### Invalid tool calls
+
+By default an invalid call stops the run if the existing `repair` hook cannot correct it. Set `AgentOptions.recover_invalid_tools: true` to let the model try again within the step limit. The agent reports an unresolved input error in `call.input_error`, reserves the call ID and sends the model an error result. That call never reaches approval or execution. Other valid calls in the batch can still run.
+
+To correct an obsolete tool name, implement this optional method on your `genai.Tools` layer.
+
+```blood
+fn repair_call(call: genai.ToolCall, _issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
+    if call.name == "old_lookup" {
+        return .Replace { name: "lookup", arguments: call.arguments.clone() }
+    }
+    .Default
+}
+```
+
+The agent checks the replacement against the current tool catalog, schema and approval policy. It keeps the original call ID. `.Default` falls back to `repair` for known tools. Return `.Failed(cause)` if the repair itself fails. Use `validation_error` to supply a schema-specific error cause. Input errors can include the original arguments. UI redaction masks error text only, so keep secrets out of model arguments.
+
 ### Agent approval policy
 
 Set `AgentOptions.approvals` to `.Some(genai.AgentApprovals { prefix: "turn-42-" })` for SDK-style approval events. In this mode implement `decision` on your `genai.Tools` layer. The policy runs on validated calls after repair and takes the place of the boolean `approve` hook inside the agent. Give each persisted turn a unique prefix. The default prefix is intended for a single run.

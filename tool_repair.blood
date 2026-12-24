@@ -1,0 +1,83 @@
+namespace genai
+
+/// A repair may change the selected tool and input, never the ID. A proposed
+/// replacement must pass the same active catalog and schema checks.
+pub enum ToolRepair {
+    Default,
+    Replace { name: str, arguments: str },
+    Failed { cause: ErrorCause },
+}
+
+priv fn validated_agent_call(tools: Vec<Tool>, call: ToolCall) -> ToolCall needs { Tools } fails { SDKError } {
+    for tool in tools {
+        if tool.name != call.name { continue }
+        let args = if call.arguments.trim().is_empty() { "{}" } else { call.arguments.clone() }
+        let input = parse_json(args) catch { err => fail SDKError.invalid_tool_input(call.name, call.arguments, .Sdk(err)) }
+        if (try validate_json(tool.schema, args)).is_err() {
+            let cause = Tools.validation_error(call, input)
+            let issue = SDKError.type_validation(input, cause)
+            fail SDKError.invalid_tool_input(call.name, call.arguments, .Sdk(issue))
+        }
+        let checked = decorated_call(call, tool)
+        checked.arguments = input.encode()
+        return checked
+    }
+    let names = tools.map { tool => tool.name.clone() }
+    fail SDKError.no_such_tool(call.name, .Some(names))
+}
+
+priv fn invalid_agent_call(tools: Vec<Tool>, call: ToolCall, error: SDKError) -> ToolCall {
+    let invalid = call.clone()
+    invalid.dynamic = true
+    for tool in tools {
+        if tool.name == call.name { invalid = decorated_call(call, tool); break }
+    }
+    invalid.input_error = .Some(error.clone())
+    invalid
+}
+
+priv fn recover_agent_call(tools: Vec<Tool>, call: ToolCall, history: Vec<Message>) -> ToolCall needs { Tools } {
+    let original = match (try validated_agent_call(tools, call)) {
+        .Ok(valid) => return valid.clone(),
+        .Err(err) => err.clone(),
+    }
+    let candidate = call.clone()
+    let repair = Tools.repair_call(call, original, history)
+    match repair {
+        .Default => {
+            if !has_tool(tools, call.name) { return invalid_agent_call(tools, call, original) }
+            let .Some(args) = Tools.repair(call) else { return invalid_agent_call(tools, call, original) }
+            candidate.arguments = args.clone()
+        },
+        .Replace { name, arguments } => {
+            candidate.name = name.clone()
+            candidate.arguments = arguments.clone()
+        },
+        .Failed(cause) => return invalid_agent_call(tools, call, SDKError.tool_call_repair(original, cause)),
+    }
+    validated_agent_call(tools, candidate) catch { issue => invalid_agent_call(tools, call, issue) }
+}
+
+priv fn tool_input(call: ToolCall) -> std.json.Value fails { Error } {
+    if call.input_error.is_some() {
+        return (try parse_json(call.arguments)).ok() ?? .Str(call.arguments.clone())
+    }
+    std.json.Value.parse(call.arguments) catch { _ => fail .InvalidTool(call.name.clone()) }
+}
+
+// Invalid raw strings remain visible to the application, but a model
+// prompt must contain a JSON object in place of malformed argument text.
+priv fn history_call(call: ToolCall) -> ToolCall {
+    let saved = call.clone()
+    if call.input_error.is_some() {
+        let input = (try parse_json(call.arguments)).ok() ?? std.json.object().finish()
+        saved.arguments = if input.is_object() || input.is_array() || input.is_null() { input.encode() } else { "{}" }
+    }
+    saved
+}
+
+priv fn invalid_result(call: ToolCall, error: SDKError) -> ToolResult {
+    let text = error.text()
+    ToolResult { id: call.id.clone(), name: call.name.clone(), json: std.json.encode(text), kind: .ErrorText,
+        dynamic: true, input_failed: true, execution_error: .Some(.Str(text)) }
+}

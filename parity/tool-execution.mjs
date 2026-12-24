@@ -8,8 +8,11 @@ function agent(model,fixture) {
   const { dynamic,metadata,title,value,error,mapped } = fixture;
   const factory = dynamic ? dynamicTool : tool;
   const work = factory({
-    metadata,title,inputSchema:jsonSchema({type:'object'}),
+    metadata,title,inputSchema:fixture.repair ? jsonSchema({type:'object',properties:{x:{type:'integer',const:42}},required:['x']},{
+      validate:input=>input?.x===42 ? {success:true,value:input} : {success:false,error:new Error('expected 42')},
+    }) : jsonSchema({type:'object'}),
     execute:async (_input,{toolCallId})=>{
+      if (fixture.repair) return 42;
       if (toolCallId!=='success') throw error;
       return value;
     },
@@ -19,7 +22,17 @@ function agent(model,fixture) {
       return mapped;
     } : undefined,
   });
-  return new ToolLoopAgent({model,tools:{work},maxOutputTokens:1024,maxRetries:0});
+  const repairToolCall = async ({toolCall})=>{
+    switch (fixture.repair) {
+      case 'replace': return {...toolCall,toolName:'work',input:'{"x":42}'};
+      case 'unknown': return {...toolCall,toolName:'missing'};
+      case 'bad': return {...toolCall,toolName:'work',input:'{}'};
+      case 'failed': throw new Error('no repair');
+      default: return null;
+    }
+  };
+  return new ToolLoopAgent({model,tools:{work},maxOutputTokens:1024,maxRetries:0,
+    repairToolCall:fixture.repair ? repairToolCall : undefined});
 }
 
 const call = id=>({type:'function',id,function:{name:'work',arguments:'{"x":42}'}});
@@ -54,15 +67,34 @@ export async function testExecution(compareAsync,cwd,runner) {
     }
   }
   await compareAsync('execution',cases,capture);
-  for (const style of styles) for (const redact of [false,true]) for (const id of ['success','fail']) {
-    const fixture = {...style,redact,...outputs[3],error:errors.at(-1)};
-    const first = {choices:[{delta:{tool_calls:[{index:0,...call(id)}]},finish_reason:'tool_calls'}]};
+  const invalidCases = [];
+  for (const style of styles) for (const repair of ['none','unknown','bad','replace','failed']) {
+    for (const [name,args] of [['work','{}'],['work','{"x":'],['work','{oops'],['work',' '],['work','42'],
+      ['work','{"x":41}'],['work','{"__proto__":{}}'],['missing','{"x":1}'],['other','false'],['other','[]'],
+      ['other','null'],['other','[1,2]'],['work',''],
+      ['constructor','{}'],['work','{ "x" : 42 }']]) {
+      const first=reply(['success','invalid']);
+      first.choices[0].message.tool_calls[1].function = {name,arguments:args};
+      invalidCases.push({...style,repair,first});
+    }
+  }
+  await compareAsync('execution',invalidCases,capture);
+  const streamed = ['success','fail'].map(id=>({id,toolName:'work',input:'{"x":42}'}));
+  for (const repair of ['none','unknown','bad','replace','failed']) {
+    for (const [toolName,input] of [['work','{}'],['other','{"x":1}'],['work','{oops']]) {
+      streamed.push({id:'invalid',toolName,input,repair});
+    }
+  }
+  for (const style of styles) for (const redact of [false,true]) for (const {id,toolName,input,repair} of streamed) {
+    const fixture = repair ? {...style,redact,repair} : {...style,redact,...outputs[3],error:errors.at(-1)};
+    const delta = {index:0,...call(id),function:{name:toolName,arguments:input}};
+    const first = {choices:[{delta:{tool_calls:[delta]},finish_reason:'tool_calls'}]};
     const frames = execFileSync(runner,['execution-ui',JSON.stringify({...fixture,first})],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);
     assert.equal(frames.pop(),'data: [DONE]');
     const actual = frames.map(frame=>JSON.parse(frame.slice(6)));
     let step = 0;
     const model = new MockLanguageModelV4({doStream:async()=>{
-      const parts = step++===0 ? [{type:'tool-call',toolName:'work',toolCallId:id,input:'{"x":42}'}] :
+      const parts = step++===0 ? [{type:'tool-call',toolName,toolCallId:id,input}] :
         [{type:'text-start',id:'t0'},{type:'text-delta',id:'t0',delta:'Done'},{type:'text-end',id:'t0'}];
       parts.push({type:'finish',finishReason:step===1 ? {unified:'tool-calls',raw:'tool_calls'}:{unified:'stop',raw:'stop'},
         usage:{inputTokens:{},outputTokens:{}}});
@@ -73,5 +105,5 @@ export async function testExecution(compareAsync,cwd,runner) {
     for await (const chunk of result.toUIMessageStream({generateMessageId:()=> 'msg',redactToolErrors:redact})) expected.push(chunk);
     assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),JSON.stringify(fixture));
   }
-  console.log('Tool execution UI 16 matched');
+  console.log('Tool execution UI',styles.length*2*streamed.length,'matched');
 }

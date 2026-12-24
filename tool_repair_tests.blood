@@ -1,0 +1,60 @@
+namespace genai
+
+priv layer RepairHost: Tools {
+    fn repair_call(call: ToolCall, _issue: SDKError, _history: Vec<Message>) -> ToolRepair {
+        if call.id == "fix" { return .Replace { name: "lookup", arguments: r#"{"city":"Rome"}"# } }
+        if call.id == "fail" { return .Failed(.Exception { name: "Error", message: "no repair" }) }
+        .Default
+    }
+    fn decision(call: ToolCall, _history: Vec<Message>) -> ApprovalDecision {
+        assert call.id == "fix" && call.name == "lookup"
+        assert call.arguments == r#"{"city":"Rome"}"# && call.input_error.is_none()
+        ApprovalDecision {}
+    }
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
+}
+
+test "invalid inputs are opt-in, reserve their ids and never prompt for approval or load a tool" {
+    let calls: Vec<ToolCall> = [
+        ToolCall { id: "bad", name: "lookup", arguments: "oops" },
+        ToolCall { id: "unknown", name: "hidden", arguments: "{}" },
+        ToolCall { id: "fail", name: "lookup", arguments: "{}" },
+    ]
+    let policy = AgentApprovals {}
+    let session = ToolSession.new()
+    provide { RepairHost } {
+        assert (try agent_batch(mut session, [lookup_tool()], calls, history(), .None)).err() == .Some(Error.InvalidTool("lookup"))
+        let batch = agent_batch(mut session, [lookup_tool()], calls, history(), .Some(policy), true)?
+        assert batch.approvals.is_empty() && batch.execute.is_empty() && batch.pending.is_empty()
+        assert batch.synthetic.len() == 3 && batch.synthetic[2].json.contains("AI_ToolCallRepairError")
+        assert history_call(batch.calls[0]).arguments == "{}" && batch.calls[0].arguments == "oops"
+        for call in batch.calls {
+            assert call.input_error.is_some()
+            assert (try agent_batch(mut session, [lookup_tool()], [call.clone()], history(), .None, true)).err() == .Some(Error.InvalidInput("tool call id"))
+        }
+        let loaded: Set<str> = Set.new()
+        let messages: Vec<Message> = [Message { role: .Assistant, calls: batch.calls.clone() }, Message { role: .User, results: batch.synthetic.clone() }]
+        restore_tools(mut loaded, messages, .None)
+        assert !loaded.contains("hidden")
+    }
+}
+
+test "repaired calls must satisfy the current catalog, named choice and approval policy" {
+    let session = ToolSession.new()
+    let calls: Vec<ToolCall> = [ToolCall { id: "fix", name: "other", arguments: "oops", title: .Some("untrusted") }]
+    let policy = AgentApprovals { secret: .Some([1,2,3]) }
+    provide { RepairHost } {
+        assert (try agent_batch(mut session, [lookup_tool()], calls, history(), .None, true)).err() == .Some(Error.Denied("fix"))
+        assert (try agent_batch(mut session, [lookup_tool()], calls, history(), .Some(policy.clone()), true, .Named("other"))).err() == .Some(Error.InvalidTool("lookup"))
+        let batch = agent_batch(mut session, [lookup_tool()], calls, history(), .Some(policy.clone()), true)?
+        assert batch.pending.len() == 1 && batch.execute.is_empty() && batch.synthetic.is_empty()
+        assert batch.calls[0].title.is_none() && batch.calls[0].name == "lookup"
+        let key: Vec<u8> = [1,2,3]
+        assert batch.pending[0].verify(key.view_of(), batch.calls)?.id == "fix"
+        assert (try batch.pending[0].verify(key.view_of(), calls)).is_err()
+        let other = ToolSession.new()
+        let inactive = agent_batch(mut other, [], calls, history(), .Some(policy.clone()), true)?
+        assert inactive.execute.is_empty() && inactive.approvals.is_empty()
+        assert inactive.synthetic[0].json.contains("AI_NoSuchToolError")
+    }
+}

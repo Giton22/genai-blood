@@ -1,6 +1,8 @@
 namespace genai
 
 pub struct AgentOptions {
+    /// Let the model receive invalid calls as tool errors and try again.
+    pub recover_invalid_tools: bool = false,
     pub redact_tool_errors: bool = false,
     pub approvals: Option<AgentApprovals> = .None,
     pub callers: Option<ToolRoutes> = .None,
@@ -96,7 +98,7 @@ pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> A
 priv service AgentDriver {
     fn operation() -> str { "generateText" }
     fn generate(model: Model, history: Vec<Message>, options: Options) -> Generation fails { Error }
-    fn inputs(_calls: Vec<ToolCall>, _events: Vec<ApprovalEvent>) fails { Error } {}
+    fn inputs(_calls: Vec<ToolCall>, _events: Vec<ApprovalEvent>, _redact: bool) fails { Error } {}
     fn resolved(_results: Vec<ToolResult>, _redact: bool) fails { Error } {}
     fn outputs(_results: Vec<ToolResult>, _redact: bool) fails { Error } {}
     fn cancelled() -> bool { false }
@@ -190,16 +192,17 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         run.output_tokens = totals.output_tokens
         Middleware.observe(info)
         check_cancel()?
-        let batch = agent_batch(mut session, tools.authorized, step.calls, run.history, config.approvals)?
+        let batch = agent_batch(mut session, tools.authorized, step.calls, run.history, config.approvals,
+            config.recover_invalid_tools, if options.sdk_tool_choice { .Auto } else { options.tool_choice.clone() })?
         let calls = batch.calls
         step.approvals = batch.approvals.clone()
         run.pending = batch.pending.clone()
         step.calls = calls.clone()
-        run.history.push(Message { role: .Assistant, text: step.text.clone(), calls: calls.clone() })
-        AgentDriver.inputs(calls, batch.approvals)?
+        run.history.push(Message { role: .Assistant, text: step.text.clone(), calls: calls.map { item => history_call(item) } })
+        AgentDriver.inputs(calls, batch.approvals, config.redact_tool_errors)?
         if !calls.is_empty() {
             let executed = execute_batch(batch.execute, config.parallel, tools.eligible, config.search, tools.bindings)?
-            let results = ordered_results(calls, executed, batch.denied)
+            let results = ordered_results(calls, executed, batch.synthetic)
             step.tool_outputs = tool_output_parts(calls, results)?
             AgentDriver.outputs(results, config.redact_tool_errors)?
             if !results.is_empty() { run.history.push(Message { role: .User, results }) }
