@@ -347,7 +347,104 @@ priv fn uig_ws_session(input: std.json.Value) -> std.json.Value {
 }
 
 priv fn uig_ws_validate(input: std.json.Value) -> std.json.Value {
-    .Bool(genai.validate_websocket_chat_request(input.get("value") ?? .Null))
+    let value = input.get("value") ?? .Null
+    let out = std.json.object()
+    match (try genai.parse_websocket_chat_request(value)) {
+        .Ok(data) => {
+            out.push("valid", .Bool(genai.validate_websocket_chat_request(value)))
+            out.push("data", data)
+        },
+        .Err(issue) => {
+            out.push("valid", .Bool(genai.validate_websocket_chat_request(value)))
+            out.push("error", issue.json())
+        },
+    }
+    out.finish()
+}
+
+priv fn uig_row(name: str) -> Vec<std.json.Value> { [.Str(name.clone())] }
+
+priv fn uig_text(value: std.json.Value, key: str) -> str { (value.get(key) ?? .Null).as_str() ?? "" }
+
+priv fn uig_socket_events(mut names: Vec<str>, mut logs: Vec<std.json.Value>, step: genai.SocketStep, cancelled: str) {
+    for event in step.events {
+        if event.request_id == cancelled { continue }
+        let row: Vec<std.json.Value> = match event.update {
+            .Started => uig_row("started"),
+            .Ended => uig_row("ended"),
+            .Inactive => uig_row("inactive"),
+            .Chunk(chunk) => [.Str("chunk"), chunk.clone()],
+            .Failed(error) => [.Str("failed"), .Str(error.name.clone()), .Str(error.message.clone())],
+        }
+        let log: Vec<std.json.Value> = []
+        let at = names.find_index({ name => name == event.request_id }) ?? names.len()
+        if at < names.len() { for i in 0..logs[at].len() { log.push(logs[at].at(i) ?? .Null) } }
+        log.push(.List(row.items))
+        if at < names.len() { logs[at] = .List(log.items) }
+    }
+}
+
+priv fn uig_socket(input: std.json.Value) -> str fails { genai.Error } {
+    let config = input.get("client") ?? .Null
+    let client = genai.WebSocketChatClient.new((config.get("url") ?? .Null).as_str() ?? "ws://chat.test/a")
+    client.params = config.get("params") ?? .Null
+    client.headers = config.get("headers") ?? .Null
+    client.body = config.get("body") ?? .Null
+    let steps = input.get("steps") ?? .Null
+    let names: Vec<str> = []
+    let logs: Vec<std.json.Value> = []
+    let actions: Vec<std.json.Value> = []
+    for i in 0..steps.len() {
+        let step = steps.at(i) ?? .Null
+        let op = uig_text(step, "op")
+        let id = "r-${uig_text(step, "id")}"
+        let output = match op {
+            "send" | "reconnect" => {
+                let empty: Vec<std.json.Value> = []
+                names.push(id.clone())
+                logs.push(.List(empty.items))
+                let chat = step.get("chat") ?? .Null
+                let message_id = chat.get_view("messageId")
+                let request = genai.ChatRequest {
+                    id: uig_text(step, "id"), headers: chat.get("headers") ?? .Null, body: chat.get("body") ?? .Null,
+                    metadata: (try chat.get("metadata")).ok(), trigger: (chat.get("trigger") ?? .Null).as_str() ?? "submit-message",
+                    message_id: (chat.get("messageId") ?? .Null).as_str(),
+                    message_id_null: message_id.is_some() && (chat.get("messageId") ?? .Null).is_null(),
+                }
+                let messages = chat.get("messages") ?? .Null
+                for j in 0..messages.len() { request.messages.push(messages.at(j) ?? .Null) }
+                let prepared = step.get("prepared") ?? .Null
+                let changes = genai.SocketOverrides { messages: prepared.get("messages") ?? .Null,
+                    headers: prepared.get("headers") ?? .Null, body: prepared.get("body") ?? .Null }
+                if op == "send" { client.send(request, id, changes)? } else { client.reconnect(request, id, changes)? }
+            },
+            "open" => client.opened(),
+            "message" => client.receive((step.get("text") ?? .Null).as_str() ?? (step.get("frame") ?? .Null).encode()),
+            "error" => client.errored(),
+            "close" => {
+                let event = step.get("event") ?? .Null
+                client.closed((event.get("code") ?? .Null).as_u64(), uig_text(event, "reason"))
+            },
+            "shutdown" => client.close(),
+            "abort" | "cancel" => client.abort(id),
+            _ => fail .InvalidInput("op"),
+        }
+        uig_socket_events(mut names, mut logs, output, if op == "cancel" { id } else { "" })
+        for action in output.actions {
+            let row: Vec<std.json.Value> = match action {
+                .Connect(url) => [.Str("connect"), .Str(url.clone())],
+                .Send(text) => [.Str("send"), .Str(text.clone())],
+                .Close { code, reason } => [.Str("close"), std.json.Value.from_u64(code), .Str(reason.clone())],
+            }
+            actions.push(.List(row.items))
+        }
+    }
+    let events = std.json.object()
+    for i in 0..names.len() { events.push(names[i], logs[i]) }
+    let out = std.json.object()
+    out.push("actions", .List(actions.items))
+    out.push("events", events.finish())
+    out.finish().encode()
 }
 
 priv fn uig_seen(error: std.json.Value) -> str {
@@ -446,6 +543,7 @@ pub fn test_ui_gaps(input: std.json.Value) -> str {
     if what == "read" { return uig_read(input) catch { err => uig_failed(err) } }
     if what == "chat-fetch" { return uig_chat_fetch(input) }
     if what == "chat-session" { return uig_chat_session(input) }
+    if what == "socket" { return uig_socket(input) catch { err => uig_failed(err) } }
     if what == "ws-session" { return uig_ws_session(input).encode() }
     if what == "ws-validate" { return uig_ws_validate(input).encode() }
     "{\"ok\":false,\"error\":\"InvalidInput:what\"}"

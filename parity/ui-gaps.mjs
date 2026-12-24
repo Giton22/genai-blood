@@ -211,6 +211,126 @@ async function sdkChatSession(input) {
   return rows;
 }
 
+// WebSocketChatTransport over a scripted socket. Each request uses its own
+// chat ID, which replaces the random request ID in frames and messages.
+async function sdkSocket(input) {
+  const actions = [], events = {}, ids = {}, controllers = {}, readers = {};
+  let socket;
+  class ScriptedSocket {
+    readyState = 0;
+    constructor(url){ socket = this; actions.push(['connect',String(url)]); }
+    send(text){
+      const frame = JSON.parse(text);
+      if (frame.type !== 'abort') ids['r-'+frame.id] = frame.requestId;
+      const name = Object.keys(ids).find(key=>ids[key]===frame.requestId);
+      actions.push(['send',text.replace(frame.requestId,name)]);
+    }
+    close(code,reason){ this.readyState = 3; actions.push(['close',code,reason]); }
+  }
+  const overrides = new Map(), prepare = ({id}) => overrides.get(id);
+  const transport = new ai.WebSocketChatTransport({url:'ws://chat.test/a',...input.client,webSocket:ScriptedSocket,
+    prepareSendMessagesRequest:prepare,prepareReconnectToStreamRequest:prepare});
+  const run = async (key,promise) => {
+    const log = events['r-'+key] = [];
+    const fail = error => { if (!log.cancelled) log.push(['failed',error.name,error.message]); };
+    let stream;
+    try { stream = await promise; } catch (error) { return fail(error); }
+    if (stream === null) { log.push(['inactive']); return; }
+    log.push(['started']);
+    const reader = readers[key] = stream.getReader();
+    try {
+      while (true) {
+        const {done,value} = await reader.read();
+        if (log.cancelled) return;
+        if (done) { log.push(['ended']); return; }
+        log.push(['chunk',value]);
+      }
+    } catch (error) { fail(error); }
+  };
+  for (const step of input.steps) {
+    if (step.op === 'send' || step.op === 'reconnect') {
+      const chat = structuredClone(step.chat ?? {});
+      if ('prepared' in step) overrides.set(step.id,structuredClone(step.prepared));
+      controllers[step.id] = new AbortController();
+      const options = {chatId:step.id,abortSignal:controllers[step.id].signal,...chat};
+      void run(step.id,step.op === 'send'
+        ? transport.sendMessages({trigger:'submit-message',messages:[],...options}) : transport.reconnectToStream(options));
+    } else if (step.op === 'open') { socket.readyState = 1; socket.onopen({}); }
+    else if (step.op === 'message') {
+      const text = step.text ?? JSON.stringify(step.frame);
+      socket.onmessage({data:text.replace(/r-\w+/g,name=>ids[name] ?? name)});
+    } else if (step.op === 'error') socket.onerror({});
+    else if (step.op === 'close') { socket.readyState = 3; socket.onclose(step.event); }
+    else if (step.op === 'shutdown') transport.close();
+    else if (step.op === 'abort') controllers[step.id].abort('stopped');
+    else if (step.op === 'cancel') { events['r-'+step.id].cancelled = true; await readers[step.id].cancel(); }
+    else throw Error('unknown step ' + step.op);
+    await settle();
+  }
+  return {actions,events};
+}
+
+function socketCases() {
+  const cases = [], add = (steps,client) => cases.push({what:'socket',steps,...(client ? {client} : {})});
+  const send = (id,extra) => ({op:'send',id,...extra}), resume = (id,extra) => ({op:'reconnect',id,...extra}), open = {op:'open'};
+  const frame = (type,id='a',extra={}) => ({op:'message',frame:{type,requestId:'r-'+id,...extra}});
+  const chunk = (sequence,id='a',value={type:'text-start',id:'t'}) => frame('chunk',id,{sequence,chunk:value});
+  const text = value => ({op:'message',text:value}), shutdown = {op:'shutdown'};
+  // Endpoint URLs and connection parameters.
+  const params = [undefined,{},{a:'1'},{a:'x y&=+é',b:''},{q:'new',z:'~*!()'}];
+  for (const url of ['ws://chat.test','wss://chat.test/a?q=1&q=2&p=a%20b+c&&e','http://chat.test:80/a','https://chat.test:443/a?x','http://chat.test:443/',
+    'https://chat.test:80/','WS://CHAT.test/../b c','ws://chat.test/a#','ws://chat.test/?a=%zz&%61=2&b=%E9'])
+    for (const value of params) add([send('a'),open,shutdown],{url,...(value ? {params:value} : {})});
+  for (const url of ['','/api','ws://chat.test/a#x','chat.test','ftp://chat.test/a','mailto:a@b','ws://','ws://a b/','http://chat.test:99999/','file:///a','javascript:1'])
+    for (const first of [send('a'),resume('a')]) add([first,send('b')],{url});
+  // Request frames.
+  const messages = [{id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}];
+  const clients = [{},{headers:{'X-A':'1',b:'2'},body:{a:1,2:'two',1:'one'}},{headers:null,body:null},{headers:[['X-A','1'],['x-a','2'],['C',null]],body:[7]}];
+  const chats = [{},{messages,trigger:'regenerate-message',messageId:'m'},{messageId:null,metadata:null},{messageId:'',metadata:{a:[1]}},
+    {headers:{'x-a':'3',B:null},body:{a:2,messageId:'x',type:'y'}},{headers:null,body:null,metadata:0}];
+  const prepared = [undefined,null,{},{messages:[],headers:{Z:'9'},body:{p:1}},{messages:null,headers:null,body:null},{headers:[],body:{}}];
+  for (const client of clients) for (const chat of chats) for (const change of prepared) {
+    const extra = {chat,...(change === undefined ? {} : {prepared:change})};
+    add([send('a',extra),open,resume('b',extra)],client);
+  }
+  // Every way a connection ends, at each stage of a send and a resume.
+  const ends = [{op:'error'},shutdown,{op:'abort',id:'a'},...[{},{code:1000},{code:1006,reason:''},{code:4001,reason:'expired'},{reason:'only'},{code:'1000',reason:'x'}]
+    .map(event=>({op:'close',event}))];
+  for (const first of [send('a'),resume('a')]) for (const end of ends) {
+    const stages = [[],[open],[open,frame('start')],[open,chunk(0)],[open,frame('start'),chunk(0),chunk(1)],[open,frame('end')],[open,frame('no-active')],
+      [open,frame('error','a',{errorText:'no'})]];
+    for (const stage of stages) {
+      const after = end.op === 'close' ? [send('b'),open,chunk(0,'b')] : [send('b')];
+      add([first,...stage,end,...after]);
+      add([first,...stage,send('c'),end,end]);
+    }
+  }
+  for (const first of [send('a'),resume('a')]) {
+    add([first,open,chunk(0),{op:'cancel',id:'a'},chunk(1),frame('end'),send('b'),frame('start','b')]);
+    // Server frames, including late, repeated and malformed ones.
+    for (const late of [frame('start'),chunk(1),chunk(5),frame('end'),frame('no-active'),frame('error'),frame('future'),frame('error','a',{errorText:5}),
+      frame('chunk','a',{}),frame('chunk','a',{sequence:'1'})]) {
+      add([first,open,late,send('b'),frame('start','b')]);
+      add([first,open,frame('start'),chunk(0),late,send('b')]);
+      add([first,open,chunk(0),frame('end'),late,send('b')]);
+      add([first,open,{op:'message',frame:{...late.frame,requestId:'other'}},chunk(0)]);
+    }
+    for (const sequence of ['0','-0','0.0','0e3','1','-1','0.5','1e400','9007199254740992','null','"0"','true','[]'])
+      add([first,open,text(`{"type":"chunk","requestId":"r-a","sequence":${sequence},"chunk":{"type":"start"}}`),chunk(1)]);
+    for (const value of ['','{','null','[]','5','"x"','{}','{"type":"start"}','{"requestId":"r-a"}','{"type":1,"requestId":"r-a"}','{"type":"start","requestId":null}',
+      '{"type":"start","requestId":"r-a","__proto__":1}','{"type":"start","requestId":"r-a","constructor":{"prototype":1}}',' {"type":"start","requestId":"r-a","extra":[1]} '])
+      add([first,open,text(value),chunk(0)]);
+    for (const value of [undefined,null,5,{},{type:'future'},{type:'text-start'},{type:'start',messageId:5},{type:'data-x',data:1,extra:2},{type:'error',errorText:'e'},
+      {type:'text-end',id:'t',citations:[{source:{type:'source',sourceType:'url',id:'s',url:'u',extra:1},extra:2}]},{type:'file',url:'u',mediaType:'m',providerMetadata:null}])
+      add([first,open,chunk(0,'a',value),chunk(1)]);
+  }
+  // Requests that share the connection.
+  add([send('a'),resume('b'),send('c'),{op:'abort',id:'b'},open,chunk(0,'c'),chunk(0),{op:'abort',id:'c'},chunk(1),chunk(1,'c'),frame('end')]);
+  add([send('a'),resume('b'),open,chunk(0,'b'),frame('error','b'),chunk(0),{op:'close',event:{code:1012,reason:'restart'}},resume('c'),send('d'),open,frame('no-active','c'),chunk(0,'d')]);
+  add([send('a'),open,shutdown,shutdown,send('b'),open,chunk(1,'b'),send('c')]);
+  return cases;
+}
+
 class FakeWebSocket {
   static last;
   constructor(url,protocols){
@@ -234,7 +354,10 @@ async function sdkWsSession(input) {
   const consumer = (async()=>{
     try {
       for await (const message of ai.readUIMessageStream({stream,terminateOnError:true})) snapshots.push(message);
-    } catch { failed = true; }
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof RangeError) throw error;
+      failed = true;
+    }
   })();
   for (const frame of input.frames) {
     socket.onmessage?.({data:JSON.stringify(replaceId(frame))});
@@ -621,6 +744,8 @@ export async function testUIGaps(compare, compareAsync) {
   ];
   await compareAsync('ui-gaps',wsSessionCases,sdkWsSession,projectWsSession);
 
+  await compareAsync('ui-gaps',socketCases(),sdkSocket);
+
   const wsValid = [];
   const baseFrame = {type:'send',requestId:'r',id:'chat',trigger:'submit-message',headers:{},body:{},messages:[
     {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}]};
@@ -641,6 +766,12 @@ export async function testUIGaps(compare, compareAsync) {
     {type:'resume',requestId:'r',id:'chat',headers:{},body:{},lastSequence:9007199254740992},
     {type:'resume',requestId:'r',id:'chat',headers:{x:2},body:{},lastSequence:7},
     {type:'think',requestId:'r'},{type:null,requestId:'r'}]) wsValid.push(value);
-  await compareAsync('ui-gaps',wsValid.map(value=>({what:'ws-validate',value})),
-    async input=>(await ai.safeValidateWebSocketChatTransportRequest({value:input.value})).success);
+  for (const type of ['send','resume','abort']) for (const change of [{extra:1},{headers:JSON.parse('{"__proto__":"x","a":"b"}'),body:JSON.parse('{"__proto__":1,"a":{"__proto__":2}}')},
+    {messages:null},{messages:undefined},{messages:'x'},{id:undefined},{headers:undefined},{body:undefined},{trigger:'x'},{metadata:JSON.parse('{"__proto__":1,"a":1}')},
+    {lastSequence:3},{messages:[{...baseFrame.messages[0],extra:1,parts:[{type:'text',text:'Hi',extra:1},{type:'data-x',data:1,extra:2}]}]}])
+    wsValid.push({...baseFrame,type,...change});
+  await compareAsync('ui-gaps',wsValid.map(value=>({what:'ws-validate',value})),async input=>{
+    const result = await ai.safeValidateWebSocketChatTransportRequest({value:input.value});
+    return result.success ? {valid:true,data:result.data} : {valid:false,error:plain({name:result.error.name,message:result.error.message})};
+  });
 }

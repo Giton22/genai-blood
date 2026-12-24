@@ -1,0 +1,371 @@
+namespace genai
+
+/// What the host must do with its socket, in order.
+pub enum SocketAction {
+    Connect { url: str },
+    /// Wait until the socket's send buffer drains, then send this text.
+    Send { text: str },
+    Close { code: u64, reason: str },
+}
+
+/// The progress of one chat request.
+pub enum SocketUpdate {
+    /// The request was sent, or the server has a stream to resume.
+    Started,
+    Chunk { chunk: std.json.Value },
+    Ended,
+    /// There is no stream to resume.
+    Inactive,
+    Failed { error: SDKError },
+}
+
+pub struct SocketEvent { pub request_id: str, pub update: SocketUpdate }
+
+pub struct SocketStep {
+    pub events: Vec<SocketEvent> = [],
+    pub actions: Vec<SocketAction> = [],
+}
+
+/// Replacements for one request frame. Absent and null keep the default.
+pub struct SocketOverrides {
+    pub messages: std.json.Value = .Null,
+    pub headers: std.json.Value = .Null,
+    pub body: std.json.Value = .Null,
+}
+
+@derive(Copy, Eq)
+priv enum SocketPhase { Closed, Connecting, Open }
+
+priv struct SocketRequest {
+    id: str,
+    frame: str,
+    resume: bool,
+    started: bool = false,
+    next: u64 = 0,
+}
+
+/// Several chat streams over one connection. The host owns the socket: run
+/// the returned actions and report opens, messages, errors and closes. Give
+/// each connection its own host callbacks and drop those of an old one. A
+/// request after a close connects again.
+pub struct WebSocketChatClient {
+    pub url: str,
+    /// Query parameters for a new connection.
+    pub params: std.json.Value = .Null,
+    pub headers: std.json.Value = .Null,
+    pub body: std.json.Value = .Null,
+    priv phase: SocketPhase = .Closed,
+    priv requests: Vec<SocketRequest> = [],
+}
+
+pub fn WebSocketChatClient.new(url: str) -> WebSocketChatClient { WebSocketChatClient { url: url.clone() } }
+
+priv fn socket_error(name: str, message: str) -> SDKError { SDKError { name: name.clone(), message: message.clone() } }
+
+priv fn socket_event(mut step: SocketStep, id: str, move update: SocketUpdate) {
+    step.events.push(SocketEvent { request_id: id.clone(), update: move update })
+}
+
+/// The WebSocket form of the endpoint, with the connection parameters.
+pub fn WebSocketChatClient.socket_url(client: WebSocketChatClient) -> str fails { SDKError } {
+    let url = ui_normalize_url(client.url) catch {
+        _ => fail socket_error("Error", "Invalid WebSocket chat URL. Use an absolute URL outside the browser."),
+    }
+    // A second pass drops the default port of the new scheme.
+    if url.starts_with("http:") || url.starts_with("https:") { url = ui_normalize_url("ws${url[4..url.len()]}") ?? url }
+    if !url.starts_with("ws://") && !url.starts_with("wss://") {
+        fail socket_error("Error", "Invalid WebSocket chat URL. Expected ws:// or wss://.")
+    }
+    if (url.find("#") ?? url.len()) + 1 < url.len() {
+        fail socket_error("Error", "Invalid WebSocket chat URL. Fragments are not allowed.")
+    }
+    socket_query(url, client.params)
+}
+
+// URLSearchParams.set for every parameter. The query is only rewritten when
+// there is one to set.
+priv fn socket_query(url: str, params: std.json.Value) -> str {
+    let .Object { keys, values } = params else { return url.clone() }
+    if keys.len() == 0 { return url.clone() }
+    let hash = url.find("#") ?? url.len()
+    let start = std.num.min(url.find("?") ?? hash, hash)
+    let names: Vec<str> = []
+    let texts: Vec<str> = []
+    if start < hash {
+        let query = url[start + 1..hash].clone()
+        for pair in query.split("&") {
+            if pair.is_empty() { continue }
+            let cut = pair.find("=") ?? pair.len()
+            let name = ""
+            let text = ""
+            std.enc.push_percent_decode_form_lossy(mut name, pair[0..cut])
+            if cut < pair.len() { std.enc.push_percent_decode_form_lossy(mut text, pair[cut + 1..pair.len()]) }
+            names.push(name)
+            texts.push(text)
+        }
+    }
+    for i in 0..keys.len() {
+        let set = false
+        let kept_names: Vec<str> = []
+        let kept_texts: Vec<str> = []
+        for j in 0..names.len() {
+            let same = names[j] == keys[i]
+            if same && set { continue }
+            kept_names.push(names[j].clone())
+            kept_texts.push(if same { ui_js_string(values[i]) } else { texts[j].clone() })
+            if same { set = true }
+        }
+        if !set {
+            kept_names.push(keys[i].clone())
+            kept_texts.push(ui_js_string(values[i]))
+        }
+        names = move kept_names
+        texts = move kept_texts
+    }
+    let query = "?"
+    for j in 0..names.len() {
+        if j > 0 { query.push("&") }
+        std.enc.push_percent(mut query, names[j], .Form)
+        query.push("=")
+        std.enc.push_percent(mut query, texts[j], .Form)
+    }
+    "${url[0..start]}$query${url[hash..url.len()]}"
+}
+
+priv fn socket_frame(client: WebSocketChatClient, chat: ChatRequest, request_id: str, resume: bool, changes: SocketOverrides) -> str fails { Error } {
+    let headers: Map<str,std.json.Value> = Map.new()
+    if changes.headers.is_null() {
+        normalized_chat_headers(mut headers, client.headers)?
+        normalized_chat_headers(mut headers, chat.headers)?
+    } else { normalized_chat_headers(mut headers, changes.headers)? }
+    let frame = std.json.object()
+    frame.push("type", .Str(if resume { "resume" } else { "send" }))
+    frame.push("requestId", .Str(request_id.clone()))
+    frame.push("id", .Str(chat.id.clone()))
+    if !resume {
+        frame.push("trigger", .Str(chat.trigger.clone()))
+        if chat.message_id is .Some(id) { frame.push("messageId", .Str(id.clone())) }
+        else if chat.message_id_null { frame.push("messageId", .Null) }
+        frame.push("messages", if changes.messages.is_null() { std.json.Value.List(chat.messages.items.clone()) } else { changes.messages.clone() })
+    }
+    frame.push("headers", spread_body(header_record(headers), .Null))
+    frame.push("body", if changes.body.is_null() { spread_body(client.body, chat.body) } else { changes.body.clone() })
+    if chat.metadata is .Some(metadata) { frame.push("metadata", metadata) }
+    frame.finish().encode()
+}
+
+priv fn start_socket_request(mut client: WebSocketChatClient, chat: ChatRequest, request_id: str, resume: bool, changes: SocketOverrides) -> SocketStep fails { Error } {
+    if request_id.is_empty() { fail .InvalidInput("requestId") }
+    for request in client.requests { if request.id == request_id { fail .InvalidInput("requestId") } }
+    let frame = socket_frame(client, chat, request_id, resume, changes)?
+    let step = SocketStep {}
+    client.requests.push(SocketRequest { id: request_id.clone(), frame, resume })
+    match client.phase {
+        .Open => transmit_socket_requests(mut client, mut step),
+        .Connecting => {},
+        .Closed => match (try client.socket_url()) {
+            .Ok(url) => {
+                client.phase = .Connecting
+                step.actions.push(.Connect(url.clone()))
+            },
+            .Err(error) => fail_socket_requests(mut client, mut step, error),
+        },
+    }
+    step
+}
+
+/// Send a chat request. The ID must be new for this client.
+pub fn WebSocketChatClient.send(mut client: WebSocketChatClient, chat: ChatRequest, request_id: str,
+    changes: SocketOverrides = SocketOverrides {}) -> SocketStep fails { Error }
+{
+    start_socket_request(mut client, chat, request_id, false, changes)?
+}
+
+/// Ask for a complete replay of the chat's active stream.
+pub fn WebSocketChatClient.reconnect(mut client: WebSocketChatClient, chat: ChatRequest, request_id: str,
+    changes: SocketOverrides = SocketOverrides {}) -> SocketStep fails { Error }
+{
+    start_socket_request(mut client, chat, request_id, true, changes)?
+}
+
+// Requests made while connecting keep their order. A sent frame is dropped.
+priv fn transmit_socket_requests(mut client: WebSocketChatClient, mut step: SocketStep) {
+    for request in mut client.requests {
+        if request.frame.is_empty() { continue }
+        step.actions.push(.Send(std.mem.take(mut request.frame)))
+        if !request.resume {
+            request.started = true
+            socket_event(mut step, request.id, .Started)
+        }
+    }
+}
+
+pub fn WebSocketChatClient.opened(mut client: WebSocketChatClient) -> SocketStep {
+    let step = SocketStep {}
+    if client.phase != .Connecting { return step }
+    client.phase = .Open
+    transmit_socket_requests(mut client, mut step)
+    step
+}
+
+priv fn fail_socket_requests(mut client: WebSocketChatClient, mut step: SocketStep, error: SDKError) {
+    client.phase = .Closed
+    for request in client.requests { socket_event(mut step, request.id, .Failed(error.clone())) }
+    client.requests.clear()
+}
+
+/// The socket reported an error. Every request fails.
+pub fn WebSocketChatClient.errored(mut client: WebSocketChatClient) -> SocketStep {
+    terminate_socket(mut client, socket_error("TypeError", "WebSocket chat network connection failed."))
+}
+
+priv fn terminate_socket(mut client: WebSocketChatClient, error: SDKError) -> SocketStep {
+    let step = SocketStep {}
+    if client.phase == .Closed { return step }
+    fail_socket_requests(mut client, mut step, error)
+    step.actions.push(.Close { code: 1011, reason: "WebSocket chat transport error" })
+    step
+}
+
+/// The socket closed. Report it after every message received before it.
+pub fn WebSocketChatClient.closed(mut client: WebSocketChatClient, code: Option<u64> = .None, reason: str = "") -> SocketStep {
+    let step = SocketStep {}
+    if client.phase == .Closed { return step }
+    let detail = if code is .Some(value) { if reason.is_empty() { " (code $value)" } else { " (code $value: $reason)" } } else { "" }
+    fail_socket_requests(mut client, mut step, socket_error("TypeError", "WebSocket chat network connection closed$detail."))
+    step
+}
+
+/// Close the connection from this side. Active requests fail.
+pub fn WebSocketChatClient.close(mut client: WebSocketChatClient) -> SocketStep {
+    let step = SocketStep {}
+    if client.phase == .Closed { return step }
+    fail_socket_requests(mut client, mut step, socket_error("Error", "WebSocket chat transport was closed."))
+    step.actions.push(.Close { code: 1000, reason: "Client closed transport" })
+    step
+}
+
+priv fn drop_socket_request(mut client: WebSocketChatClient, index: u64) {
+    let kept: Vec<SocketRequest> = []
+    let prior = move client.requests
+    client.requests = []
+    let at: u64 = 0
+    for request in move prior {
+        if at != index { kept.push(move request) }
+        at += 1
+    }
+    client.requests = move kept
+}
+
+priv fn socket_request_index(client: WebSocketChatClient, id: str) -> Option<u64> {
+    for i in 0..client.requests.len() { if client.requests[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Stop one request and tell the server. A started stream ends normally, and
+/// a request without a stream fails with an AbortError.
+pub fn WebSocketChatClient.abort(mut client: WebSocketChatClient, request_id: str) -> SocketStep {
+    let step = SocketStep {}
+    let .Some(index) = socket_request_index(client, request_id) else { return step }
+    if client.requests[index].started { socket_event(mut step, request_id, .Ended) }
+    else { socket_event(mut step, request_id, .Failed(socket_error("AbortError", "The WebSocket chat request was aborted."))) }
+    drop_socket_request(mut client, index)
+    if client.phase == .Open {
+        let frame = std.json.object()
+        frame.push("type", .Str("abort"))
+        frame.push("requestId", .Str(request_id.clone()))
+        step.actions.push(.Send(frame.finish().encode()))
+    }
+    step
+}
+
+/// Pass the text of one message. A frame that breaks the protocol closes the
+/// connection. Frames for unknown or finished requests are ignored.
+pub fn WebSocketChatClient.receive(mut client: WebSocketChatClient, text: str) -> SocketStep {
+    let step = SocketStep {}
+    if client.phase != .Open { return step }
+    let frame = parse_json(text) ?? .Null
+    if !string_fields(frame, ["type", "requestId"]) {
+        return terminate_socket(mut client, socket_error("Error", "Invalid WebSocket chat response frame."))
+    }
+    let id = json_text(frame, "requestId")
+    let .Some(index) = socket_request_index(client, id) else { return step }
+    let kind = json_text(frame, "type")
+    let started = client.requests[index].started
+    match kind {
+        "start" => {},
+        "chunk" => {
+            let .Some(sequence) = safe_sequence(frame.get("sequence") ?? .Null) else {
+                return terminate_socket(mut client, socket_error("Error", "Invalid WebSocket chat chunk sequence."))
+            }
+            let next = client.requests[index].next
+            if sequence < next { return step }
+            if sequence != next { return terminate_socket(mut client, socket_error("Error", "Out-of-order WebSocket chat chunk sequence.")) }
+            let .Some(chunk) = (try parse_ui_chunk(frame.get("chunk") ?? .Null)).ok() else {
+                return terminate_socket(mut client, socket_error("Error", "Invalid UI message chunk in WebSocket response."))
+            }
+            if !started { socket_event(mut step, id, .Started) }
+            socket_event(mut step, id, .Chunk(chunk))
+            client.requests[index].started = true
+            client.requests[index].next = next + 1
+            return step
+        },
+        "end" | "no-active" => {
+            if started { socket_event(mut step, id, .Ended) }
+            else if kind == "no-active" { socket_event(mut step, id, .Inactive) }
+            else {
+                socket_event(mut step, id, .Started)
+                socket_event(mut step, id, .Ended)
+            }
+            drop_socket_request(mut client, index)
+            return step
+        },
+        "error" => {
+            if !optional_string(frame, "errorText") {
+                return terminate_socket(mut client, socket_error("Error", "Invalid WebSocket chat error response."))
+            }
+            let message = (frame.get("errorText") ?? .Null).as_str() ?? "WebSocket chat server returned an error."
+            socket_event(mut step, id, .Failed(socket_error("Error", message)))
+            drop_socket_request(mut client, index)
+            return step
+        },
+        _ => return terminate_socket(mut client, socket_error("Error", "Unknown WebSocket chat response type: $kind.")),
+    }
+    if !started { socket_event(mut step, id, .Started) }
+    client.requests[index].started = true
+    step
+}
+
+// A nonnegative safe integer, in any JSON number spelling.
+priv fn safe_sequence(value: std.json.Value) -> Option<u64> {
+    let .Some(number) = json_number_f64(value) else { return .None }
+    if number != number || number < 0.0 || number > 9007199254740991.0 { return .None }
+    let whole = number.to_u64()
+    if whole.to_f64() != number { return .None }
+    .Some(whole)
+}
+
+/// Validate an untrusted client frame and drop its unknown fields. Check that
+/// the caller owns the chat before using it.
+pub fn parse_websocket_chat_request(value: std.json.Value) -> std.json.Value fails { SDKError } {
+    if !websocket_envelope_valid(value) { fail socket_error("Error", "Invalid WebSocket chat request frame.") }
+    let request = clean_socket_request(value)
+    if json_text(value, "type") != "send" { return request }
+    let messages = (UIMessageSchema {}).parse(value.get("messages") ?? .Null) catch {
+        _ => fail socket_error("Error", "Invalid UI messages in WebSocket chat request."),
+    }
+    with_field(request, "messages", messages)
+}
+
+priv fn clean_socket_request(value: std.json.Value) -> std.json.Value {
+    let fields: Vec<str> = match json_text(value, "type") {
+        "abort" => ["type", "requestId"],
+        "resume" => ["type", "requestId", "id", "lastSequence", "headers", "body", "metadata"],
+        _ => ["type", "requestId", "id", "trigger", "messageId", "messages", "headers", "body", "metadata"],
+    }
+    let out = project_fields(value, fields)
+    for key in ["headers", "body"] {
+        if out.get_view(key) is .Some(record) { out = with_field(out, key, ui_normalize_string_record(record.to_owned())) }
+    }
+    out
+}

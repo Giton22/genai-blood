@@ -1,0 +1,74 @@
+namespace genai
+
+priv fn socket_log(step: SocketStep) -> str {
+    let log = ""
+    for event in step.events {
+        log.push(match event.update {
+            .Started => "${event.request_id}:started ",
+            .Chunk { .. } => "${event.request_id}:chunk ",
+            .Ended => "${event.request_id}:ended ",
+            .Inactive => "${event.request_id}:inactive ",
+            .Failed(error) => "${event.request_id}:${error.message} ",
+        })
+    }
+    for action in step.actions {
+        log.push(match action {
+            .Connect(url) => "connect $url ",
+            .Send(text) => "send $text ",
+            .Close { code, reason } => "close $code $reason ",
+        })
+    }
+    log.trim().clone()
+}
+
+test "WebSocket client connects once, shares the socket and reconnects after a close" {
+    let client = WebSocketChatClient.new("https://chat.test/live?q=1")
+    client.params = std.json.Value.parse(r#"{"q":"a b"}"#)?
+    let chat = ChatRequest { id: "c" }
+    assert socket_log(client.send(chat, "a")?) == "connect wss://chat.test/live?q=a+b"
+    assert socket_log(client.reconnect(chat, "b")?) == ""
+    assert (try client.send(chat, "a")).err() == .Some(Error.InvalidInput("requestId"))
+    let opened = socket_log(client.opened())
+    assert opened.starts_with("a:started send {\"type\":\"send\",\"requestId\":\"a\",\"id\":\"c\"")
+    assert opened.ends_with("send {\"type\":\"resume\",\"requestId\":\"b\",\"id\":\"c\",\"headers\":{},\"body\":{}}")
+    assert socket_log(client.receive(r#"{"type":"no-active","requestId":"b"}"#)) == "b:inactive"
+    assert socket_log(client.closed(.Some(1006))) == "a:WebSocket chat network connection closed (code 1006)."
+    assert socket_log(client.closed()) == ""
+    assert socket_log(client.send(chat, "d")?).starts_with("connect ")
+    assert socket_log(client.close()) == "d:WebSocket chat transport was closed. close 1000 Client closed transport"
+}
+
+test "WebSocket client aborts one request and closes on a broken frame" {
+    let client = WebSocketChatClient.new("ws://chat.test/")
+    let chat = ChatRequest { id: "c" }
+    let _ = client.send(chat, "a")?
+    let _ = client.send(chat, "b")?
+    let _ = client.opened()
+    assert socket_log(client.abort("a")) == "a:ended send {\"type\":\"abort\",\"requestId\":\"a\"}"
+    assert socket_log(client.receive(r#"{"type":"future","requestId":"a"}"#)) == ""
+    let first = r#"{"type":"chunk","requestId":"b","sequence":0,"chunk":{"type":"start"}}"#
+    assert socket_log(client.receive(first)) == "b:chunk"
+    assert socket_log(client.receive(first)) == ""
+    let gap = client.receive(r#"{"type":"chunk","requestId":"b","sequence":2,"chunk":{"type":"start"}}"#)
+    assert socket_log(gap) == "b:Out-of-order WebSocket chat chunk sequence. close 1011 WebSocket chat transport error"
+    assert socket_log(client.receive(first)) == ""
+}
+
+test "WebSocket client refuses endpoints that are not sockets" {
+    for url in ["/api", "ftp://chat.test/", "ws://chat.test/#a", "file:///a"] {
+        let client = WebSocketChatClient.new(url)
+        let step = client.send(ChatRequest { id: "c" }, "a")?
+        assert step.actions.is_empty()
+        assert socket_log(step).starts_with("a:Invalid WebSocket chat URL.")
+    }
+}
+
+test "a parsed WebSocket request drops unknown fields and reports the reason for a refusal" {
+    let raw = std.json.Value.parse(r#"{"type":"resume","requestId":"r","id":"c","headers":{"__proto__":"x","a":"b"},"body":{},"lastSequence":2,"extra":1}"#)?
+    let parsed = parse_websocket_chat_request(raw)?
+    assert parsed.encode() == r#"{"type":"resume","requestId":"r","id":"c","lastSequence":2,"headers":{"a":"b"},"body":{}}"#
+    let bad = std.json.Value.parse(r#"{"type":"send","requestId":"r","id":"c","trigger":"submit-message","headers":{},"body":{},"messages":[{}]}"#)?
+    let issue = (try parse_websocket_chat_request(bad)).err()
+    assert issue.is_some()
+    if issue is .Some(error) { assert error.message == "Invalid UI messages in WebSocket chat request." }
+}

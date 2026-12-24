@@ -11,7 +11,7 @@ pub fn UIStream.websocket_frames(s: UIStream, request: std.json.Value) -> Vec<st
     if kind == "abort" { return frames }
     let start: u64 = 0
     if kind == "resume" && request.get_view("lastSequence") is .Some(last) {
-        start = (last.as_u64() ?? 0) + 1
+        start = (safe_sequence(last) ?? 0) + 1
     }
     let decoder = EventDecoder.new()
     let count = if s.closed { s.position() - 1 } else { s.position() }
@@ -28,7 +28,9 @@ pub fn UIStream.websocket_frames(s: UIStream, request: std.json.Value) -> Vec<st
     frames
 }
 
-/// Each active request has an independent cursor. Route multiplexed frames by requestId.
+/// The message of one request. Frames for other requests are ignored, so a
+/// shared connection can pass every frame to each session. For the socket
+/// itself use WebSocketChatClient.
 pub struct WebSocketChat {
     priv request_id: str,
     priv next: u64 = 0,
@@ -53,10 +55,8 @@ pub fn WebSocketChat.resume_request(session: WebSocketChat, chat_id: str) -> std
 }
 
 pub fn WebSocketChat.receive(mut session: WebSocketChat, frame: std.json.Value) -> Option<std.json.Value> fails { Error } {
-    if !string_fields(frame, ["requestId"]) || json_text(frame, "requestId") != session.request_id {
-        fail .ProtocolError
-    }
-    if session.done { return .None }
+    if !string_fields(frame, ["type", "requestId"]) { fail .ProtocolError }
+    if session.done || json_text(frame, "requestId") != session.request_id { return .None }
     match json_text(frame, "type") {
         "start" => session.active = true,
         "end" | "no-active" => {
@@ -69,10 +69,10 @@ pub fn WebSocketChat.receive(mut session: WebSocketChat, frame: std.json.Value) 
             fail .StreamFailed
         },
         "chunk" => {
-            let .Some(seq) = (frame.get("sequence") ?? .Null).as_u64() else { fail .ProtocolError }
+            let .Some(seq) = safe_sequence(frame.get("sequence") ?? .Null) else { fail .ProtocolError }
             if seq < session.next { return .None }
             if seq != session.next { fail .ProtocolError }
-            let .Some(chunk) = frame.get_view("chunk") else { fail .ProtocolError }
+            let chunk = parse_ui_chunk(frame.get("chunk") ?? .Null) catch { _ => fail .ProtocolError }
             let publish = session.reader.push(chunk)?
             session.active = true
             session.next += 1
