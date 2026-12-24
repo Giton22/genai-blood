@@ -130,6 +130,24 @@ By default the copy keeps the examples only in the description. Pass a prefix an
 
 For Anthropic tools, use `Tool.provider_options` under the `anthropic` key to set `allowedCallers`, `deferLoading`, `eagerInputStreaming` and `cacheControl`. Native `Tool.defer_loading` separately controls the agent's own search catalog. Anthropic cache breakpoints on results and declarations share a limit of four per request.
 
+### OpenAI Responses tool options
+
+With `.Responses`, put settings under the `openai` key of `Tool.provider_options`. The encoder supports `namespace` with a name and description, `deferLoading`, `allowedCallers`, `async`, `outputSchema` and `omitFromRequestTools`. The last setting hides the declaration from the request while keeping the tool registered for validation. Use the active tool list to control execution. These settings affect the wire format. They do not start background jobs or enable a remote code execution service.
+
+For example, a weather tool can declare its output to the model.
+
+```json
+{
+  "openai": {
+    "namespace": {"name": "weather", "description": "Local forecasts"},
+    "outputSchema": {"type": "string"},
+    "allowedCallers": ["direct"]
+  }
+}
+```
+
+With a tool output schema, the provider parses text results as JSON. Blood quotes text and denials accordingly. Your tool remains responsible for validating its output. Check `Request.sdk_warnings` or `Generation.sdk_warnings` for unsupported async declarations and OpenAI output schema changes. The existing `Generation.warnings` field retains native string warnings.
+
 ### Tool results and errors
 
 A tool can supply `title`, `metadata` and `dynamic: true` for runtime-defined tools. The agent attaches these fields from the host definition after validation. Use `call.part()?` to read the SDK tool call and `run.steps[i].tool_outputs` for the step's execution results and errors. Denials are recorded separately as approval events.

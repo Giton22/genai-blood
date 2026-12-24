@@ -1,0 +1,86 @@
+namespace genai
+
+// Skip escaped metacharacters and character classes when looking for
+// unsupported lookahead and lookbehind assertions.
+priv fn has_lookaround(pattern: str) -> bool {
+    let escaped = false
+    let in_class = false
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if escaped { escaped = false; continue }
+        if c == 92 { escaped = true; continue }
+        if c == 91 { in_class = true; continue }
+        if c == 93 { in_class = false; continue }
+        if in_class || c != 40 || i+2 >= pattern.len() || pattern.byte(i+1) != 63 { continue }
+        let j = if pattern.byte(i+2) == 60 { i+3 } else { i+2 }
+        if j < pattern.len() && (pattern.byte(j) == 61 || pattern.byte(j) == 33) { return true }
+    }
+    false
+}
+
+priv fn simplify_reference(schema: std.json.Value, root: bool) -> std.json.Value {
+    let intersection = schema.get("allOf") ?? .Null
+    if !intersection.is_array() || intersection.len() != 1 { return schema.clone() }
+    let item = intersection.at(0) ?? .Null
+    if item.len() != 1 { return schema.clone() }
+    let .Some(reference) = (item.get(r#"$ref"#) ?? .Null).as_str() else { return schema.clone() }
+    let rest = without_fields(schema, ["allOf"])
+    if !root { return with_field(rest, r#"$ref"#, .Str(reference.clone())) }
+    for key in ["definitions",r#"$defs"#] {
+        let prefix = "#/$key/"
+        if reference.starts_with(prefix) && reference.len() > prefix.len() {
+            let name = reference[prefix.len()..reference.len()].clone().replace("~1","/").replace("~0","~")
+            let definitions = schema.get(key) ?? .Null
+            if definitions.get_view(name) is .Some(target) {
+                if target.is_object() { return overlay(target, rest) }
+            }
+        }
+    }
+    schema.clone()
+}
+
+@derive(Copy)
+priv struct SchemaChanges {
+    priv property_names: bool = false,
+    priv lookaround: bool = false,
+}
+
+priv fn response_schema(schema: std.json.Value, mut changes: SchemaChanges, depth: u64 = 0) -> std.json.Value fails { Error } {
+    if depth > 64 { fail .InvalidInput("tool output schema depth") }
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let item = values.get(i)
+        if key == "propertyNames" {
+            if !item.is_null() { changes.property_names = true }
+            let kind = item.get("type") ?? .Null
+            if item.is_bool() || (!kind.is_null() && kind.as_str() != .Some("string")) {
+                fail .Unsupported("JSON Schema propertyNames that does not use a string schema")
+            }
+            continue
+        }
+        if key == "pattern" && has_lookaround(item.as_str() ?? "") { changes.lookaround = true; continue }
+        match key {
+            "properties" | "patternProperties" | "definitions" | r#"$defs"# | "dependencies" => {
+                let .Object { keys: names, values: children } = item else { out.push(key,item); continue }
+                let record = std.json.object()
+                for j in 0..names.len() {
+                    record.push(names.get(j), response_schema(children.get(j), mut changes, depth+1)?)
+                }
+                out.push(key, record.finish())
+            },
+            "items" | "allOf" | "anyOf" | "oneOf" => {
+                if item is .List(children) {
+                    let branches: Vec<std.json.Value> = []
+                    for j in 0..children.len() { branches.push(response_schema(children.get(j), mut changes, depth+1)?) }
+                    out.push(key,.List(branches.items))
+                } else { out.push(key,response_schema(item, mut changes, depth+1)?) }
+            },
+            "additionalProperties" | "additionalItems" | "contains" | "not" | "if" | "then" | "else" =>
+                out.push(key,response_schema(item, mut changes, depth+1)?),
+            _ => out.push(key,item),
+        }
+    }
+    simplify_reference(out.finish(), depth == 0)
+}

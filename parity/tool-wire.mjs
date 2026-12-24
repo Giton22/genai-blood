@@ -27,8 +27,13 @@ export async function testExamples(compareAsync,params) {
 
 async function capture([key,choice,description,text,output,id,strict,signature,extra={},format,repeats=1,multipart=false]) {
   let request;
+  const checkWarnings = key === "responses" && !!extra.providerOptions?.openai;
   const config = { apiKey:'synthetic',fetch:async (_url,init)=>{
     request = {body:JSON.parse(init.body),beta:init.headers['anthropic-beta']??null};
+    if (checkWarnings) return Response.json({id:'r',created_at:0,model:id,status:'completed',
+      output:choice==='named'?[{id:'new',type:'function_call',name:'lookup',call_id:'id2',arguments:JSON.stringify(args)}]:
+        [{id:'m',type:'message',role:'assistant',content:[{type:'output_text',text:'Hi',annotations:[]}]}],
+      usage:{input_tokens:1,output_tokens:1,total_tokens:2}});
     return Response.json({}, {status:400});
   }};
   const openai = createOpenAI(config);
@@ -44,10 +49,11 @@ async function capture([key,choice,description,text,output,id,strict,signature,e
   try {
     const selected = providers[key](id);
     const model = format ? wrapLanguageModel({model:selected,middleware:middleware(format)}) : selected;
-    await generateText({ model, messages, experimental_download:async requests=>requests.map(()=>null), maxRetries:0, maxOutputTokens:1024,
+    const result = await generateText({ model, messages, experimental_download:async requests=>requests.map(()=>null), maxRetries:0, maxOutputTokens:1024,
       tools:Object.fromEntries(Array.from({length:repeats},(_,i)=>[i?'lookup'+i:'lookup',
         tool({description,strict,inputSchema:jsonSchema(schema),...extra})])),
       toolChoice: choice === 'named' ? { type:'tool', toolName:'lookup' } : choice });
+    if (checkWarnings) request.warnings = result.warnings;
   } catch (error) {
     if (!request && multipart && ['AI_UnsupportedFunctionalityError','AI_NoSuchProviderReferenceError'].includes(error.name)) {
       return {...error,message:error.message};
@@ -147,6 +153,34 @@ export async function testToolWire(compareAsync) {
   for (const value of multipartCases) for (const choice of ['auto','named']) {
     content.push(['compatible',choice,'Weather','Check',{type:'content',value},ids.compatible,
       undefined,undefined,{},null,1,true]);
+  }
+  const namespace = {name:'reports',description:'Read the reports'};
+  const outputSchemas = [
+    {type:'string'},
+    {type:'object',propertyNames:{type:'string',minLength:2},properties:{
+      name:{type:'string',pattern:'(?=name)'}, other:{type:'string',pattern:'[a-z]+'}}},
+    {type:'array',items:{anyOf:[{type:'string',pattern:'(?<!bad)a'},{type:'number'}]}},
+    {$defs:{'a/b~c':{type:'object',properties:{title:{type:'string'}}}},allOf:[{$ref:'#/$defs/a~1b~0c'}]},
+    {type:'object',definitions:{a:{type:'string'}},properties:{a:{allOf:[{$ref:'#/definitions/a'}],description:'a'}}},
+    {type:'string',pattern:'\\(\\?=escaped'}, {type:'string',pattern:'[(?=)]'},
+    {type:'object',additionalProperties:{type:'string',pattern:'(?!x)'},dependencies:{
+      foo:['bar'],bar:{propertyNames:{},type:'object'}},if:{type:'string',pattern:'(?<=a)b'},then:{type:'number'}},
+  ];
+  const responseOptions = [
+    {async:true},{async:false},{deferLoading:true},{allowedCallers:['direct','programmatic']},
+    {namespace},{namespace,async:true,deferLoading:false,allowedCallers:['direct'],outputSchema:{type:'string'}},
+    {omitFromRequestTools:true},{omitFromRequestTools:true,outputSchema:{type:'string'}},
+    ...outputSchemas.map(outputSchema=>({outputSchema})),
+  ];
+  for (const id of ['gpt-4.1-mini','gpt-5.4','gpt-6-astra','gpt-7-demo']) for (const openai of responseOptions) {
+    for (const output of [{type:'text',value:'hi\n🌺'},{type:'json',value:'hi'},{type:'error-text',value:'bad'},
+      {type:'error-json',value:{code:409}},{type:'execution-denied'},{type:'execution-denied',reason:'no'},
+      {type:'content',value:[image,label]}]) {
+      content.push(['responses','auto','Weather','',output,id,undefined,undefined,{providerOptions:{openai}},null,openai.namespace?3:1]);
+    }
+    if (!openai.omitFromRequestTools) {
+      content.push(['responses','named','Weather','',null,id,true,undefined,{providerOptions:{openai}},null,2]);
+    }
   }
   const logging = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;

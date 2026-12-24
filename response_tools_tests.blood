@@ -1,0 +1,43 @@
+namespace genai
+
+priv layer WarningFrames: StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        assert request.sdk_warnings.len() == 3
+        stream.feed("data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n")?
+        stream.feed("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")?
+    }
+}
+
+test "Responses preserves SDK warnings through chat and streaming without changing local tool settings" {
+    let model = Model { provider: .Responses, id: "gpt-4.1-mini", api_key: "test" }
+    let tool = lookup_tool()
+    tool.provider_options = std.json.Value.parse(r#"{"openai":{"async":true,"outputSchema":{"type":"object","propertyNames":{},"properties":{"x":{"pattern":"(?=abc)"},"other":{"pattern":"(?<!x)"}}}}}"#)?
+    let opts = Options { tools: [tool] }
+    let req = prepare(model, history(), opts)?
+    assert !req.body.contains("propertyNames") && !req.body.contains("pattern") && !req.body.contains("async")
+    assert req.sdk_warnings.len() == 3
+    assert json_text(req.sdk_warnings[0], "type") == "unsupported"
+    let reply = Response { status: 200, body: r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}"# }
+    provide { MockTransport(move reply), WarningFrames, Silent } {
+        let buffered = chat(model, history(), opts)?
+        let streamed = stream_text(model, history(), opts)?
+        assert buffered.text == "OK" && streamed.text == buffered.text
+        assert std.json.encode(buffered.sdk_warnings) == std.json.encode(req.sdk_warnings)
+        assert std.json.encode(streamed.sdk_warnings) == std.json.encode(req.sdk_warnings)
+    }
+    assert opts.tools[0].provider_options.encode().contains("pattern")
+}
+
+test "Responses rejects conflicting namespaces, forced omissions and unsupported schema assertions" {
+    let model = Model { provider: .Responses, id: "gpt-6-astra", api_key: "test" }
+    let first = lookup_tool()
+    first.provider_options = std.json.Value.parse(r#"{"openai":{"namespace":{"name":"weather","description":"day"}}}"#)?
+    let second = lookup_tool()
+    second.name = "week"
+    second.provider_options = std.json.Value.parse(r#"{"openai":{"namespace":{"name":"weather","description":"week"}}}"#)?
+    assert (try prepare(model, history(), Options { tools: [first.clone(),second] })).is_err()
+    first.provider_options = std.json.Value.parse(r#"{"openai":{"omitFromRequestTools":true}}"#)?
+    assert (try prepare(model, history(), Options { tools: [first.clone()], tool_choice: .Named("lookup") })).is_err()
+    first.provider_options = std.json.Value.parse(r#"{"openai":{"outputSchema":{"type":"object","propertyNames":{"type":"integer"}}}}"#)?
+    assert (try prepare(model, history(), Options { tools: [first] })).is_err()
+}
