@@ -1,0 +1,206 @@
+namespace parity
+
+priv fn gap_flag(input: std.json.Value, key: str) -> bool {
+    (input.get(key) ?? .Null).as_bool() ?? false
+}
+
+priv fn gap_text(input: std.json.Value, key: str) -> str {
+    (input.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn gap_event(name: str, data: std.json.Value) needs { std.sys.Stdio } {
+    let entry: Vec<std.json.Value> = [.Str(name.clone()), data.clone()]
+    let write = try std.sys.Stdio.write_out(",${std.json.encode(entry)}")
+    assert write.is_ok()
+}
+
+priv fn gap_headers_map(raw: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..raw.len() {
+        let line = (raw.at(i) ?? .Null).as_str() ?? ""
+        let .Some(at) = (try line.find(":")).ok() else { continue }
+        let key = line[0..at].trim().lower()
+        let value = line[at + 1..line.len()].trim()
+        out.push(key, .Str(value))
+    }
+    out.finish()
+}
+
+priv layer GapTape(move input: std.json.Value): genai.StreamTransport needs { genai.Observer, std.sys.Stdio } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let sent = std.json.object()
+        sent.push("url", .Str(request.url.clone()))
+        sent.push("body", std.json.Value.parse(request.body) catch { std.json.Bad { .. } => .Str(request.body.clone()) })
+        let header_list: Vec<std.json.Value> = []
+        for line in request.headers { header_list.push(.Str(line.clone())) }
+        sent.push("headers", gap_headers_map(.List(header_list.items)))
+        gap_event("request", sent.finish())
+        let frames = gap_text(input, "frames")
+        let status = (input.get("status") ?? .Null).as_u64() ?? 200
+        if status < 200 || status >= 300 {
+            let headers = std.json.Value.parse(r#"{"content-type":"application/json"}"#) ?? .Null
+            return stream.begin(genai.Response { status, headers, body: frames.clone() })?
+        }
+        let headers = std.json.Value.parse(r#"{"content-type":"text/event-stream"}"#) ?? .Null
+        stream.begin(genai.Response { status: 200, headers, body: "" })?
+        stream.feed(frames)?
+    }
+}
+
+priv layer GapObserver(move input: std.json.Value, move part_count: std.sync.Atomic<u64>): genai.Observer
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn model_parts() -> bool { true }
+    fn cancelled() -> bool {
+        if gap_text(input, "cancel") == "pre" { return true }
+        if input.get_view("cancelAfterParts") is .Some(raw) {
+            let .Some(limit) = raw.as_u64() else { return false }
+            return part_count.load(.Acquire) >= limit
+        }
+        false
+    }
+    fn on_model_part(part: std.json.Value) fails { genai.Error } {
+        let _ = part_count.fetch_add(1, .AcqRel)
+        gap_event("part", part)
+    }
+    fn on_model_finish(generation: genai.Generation, started_step: bool) fails { genai.Error } {
+        let out = std.json.object()
+        out.push("started", .Bool(started_step))
+        out.push("text", .Str(generation.text.clone()))
+        out.push("finish", .Str(generation.finish_reason_label()))
+        if generation.finish == .Error { out.push("finishError", .Bool(true)) }
+        if generation.finish_reason is .Some(raw) { out.push("rawFinishReason", .Str(raw.clone())) }
+        if generation.response_id is .Some(id) { out.push("responseId", .Str(id.clone())) }
+        if generation.model_id is .Some(id) { out.push("responseModelId", .Str(id.clone())) }
+        if generation.response_timestamp is .Some(stamp) { out.push("responseTimestamp", .Str(stamp.clone())) }
+        out.push("warnings", .List(generation.sdk_warnings.clone().items))
+        if generation.stream_error is .Some(issue) {
+            let error = genai.SDKError { name: issue.name.clone(), message: issue.message.clone(),
+                details: issue.details.clone(), kind: issue.kind }
+            out.push("streamError", error.json())
+        }
+        let calls: Vec<std.json.Value> = []
+        for call in generation.calls {
+            let item = std.json.object()
+            item.push("id", .Str(call.id.clone()))
+            item.push("name", .Str(call.name.clone()))
+            item.push("arguments", .Str(call.arguments.clone()))
+            calls.push(item.finish())
+        }
+        out.push("calls", .List(calls.items))
+        if generation.input_tokens is .Some(n) { out.push("inputTokens", .Number(std.json.Number { text: "$n" })) }
+        if generation.output_tokens is .Some(n) { out.push("outputTokens", .Number(std.json.Number { text: "$n" })) }
+        if !generation.provider_metadata.is_null() { out.push("providerMetadata", generation.provider_metadata) }
+        gap_event("finish", out.finish())
+    }
+    fn on_stream_error(issue: genai.SDKError) fails { genai.Error } {
+        let error = genai.SDKError { name: issue.name.clone(), message: issue.message.clone(),
+            details: issue.details.clone(), kind: issue.kind }
+        gap_event("stream-error", error.json())
+    }
+    fn on_event(_event: genai.Event) {}
+}
+
+priv fn gap_object_options(input: std.json.Value) -> genai.Options {
+    let options = genai.Options.sdk()
+    options.max_retries = 0
+    options.compatible_name = "demo"
+    if gap_flag(input, "sampling") {
+        options.temperature = .Some(0.5)
+        options.top_p = .Some(0.8)
+        options.max_tokens = 128
+        options.presence_penalty = .Some(0.25)
+        options.frequency_penalty = .Some(0.75)
+        options.seed = .Some(7)
+        options.system = "Be concise."
+    }
+    options
+}
+
+priv fn gap_stream_call(model: genai.Model, source: std.json.Value, options: genai.Options, trusted: bool)
+    needs { genai.StreamTransport, genai.Observer, std.sys.Stdio }
+    fails { genai.Error, genai.SDKError }
+{
+    let generation = genai.stream_text_prompt(model, source, options, trusted)?
+    let finish = std.json.object()
+    finish.push("text", .Str(generation.text.clone()))
+    finish.push("finish", .Str(generation.finish_reason_label()))
+    if generation.stream_error is .Some(issue) {
+        let error = genai.SDKError { name: issue.name.clone(), message: issue.message.clone(),
+            details: issue.details.clone(), kind: issue.kind }
+        finish.push("streamError", error.json())
+    }
+    let calls: Vec<std.json.Value> = []
+    for call in generation.calls {
+        let item = std.json.object()
+        item.push("id", .Str(call.id.clone()))
+        item.push("name", .Str(call.name.clone()))
+        item.push("arguments", .Str(call.arguments.clone()))
+        calls.push(item.finish())
+    }
+    finish.push("calls", .List(calls.items))
+    gap_event("result", finish.finish())
+}
+
+priv fn gap_model_call(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { genai.Error, std.sys.IoError }
+{
+    let model = output_model(input)
+    model.api_key = "synthetic"
+    let options = gap_object_options(input)
+    let source = input.get("source") ?? .Null
+    let trusted = gap_flag(input, "trusted")
+    let tool_names = input.get("toolNames") ?? .Null
+    for i in 0..tool_names.len() {
+        let name = (tool_names.at(i) ?? .Null).as_str() ?? ""
+        let schema = match name {
+            "weather" => r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#,
+            _ => r#"{"type":"object"}"#,
+        }
+        options.tools.push(genai.Tool { name, schema })
+    }
+    match gap_text(input, "toolChoice") {
+        "none" => options.tool_choice = .None,
+        "required" => options.tool_choice = .Required,
+        "named" => options.tool_choice = .Named(gap_text(input, "toolName")),
+        _ => {},
+    }
+    if input.get_view("output") is .Some(value) {
+        if !value.is_null() {
+            options.output = .Some(output_fixture(input) catch { _ => fail .InvalidInput("output") })
+        }
+    }
+    std.sys.Stdio.write_out("[\"model-call\"")?
+    provide { GapObserver(input.clone(), std.sync.Atomic.new<u64>(0)), GapTape(input.clone()) } {
+        gap_stream_call(model, source, options, trusted) catch {
+            genai.Error.Cancelled => gap_event("failed", .Str("AbortError")),
+            genai.SDKError { name, message, details, kind } => {
+                let issue = genai.SDKError { name, message, details, kind }
+                gap_event("failed", issue.json())
+            },
+            genai.Error.Http { status } => gap_event("failed", .Str("Http:$status")),
+            genai.Error.InvalidInput { field } => gap_event("failed", .Str("InvalidInput:$field")),
+            genai.Error.InvalidResponse => gap_event("failed", .Str("InvalidResponse")),
+            genai.Error.InvalidOutput => gap_event("failed", .Str("InvalidOutput")),
+            genai.Error.InvalidTool { name } => gap_event("failed", .Str("InvalidTool:$name")),
+            genai.Error.Timeout => gap_event("failed", .Str("Timeout")),
+            genai.Error.StreamFailed => gap_event("failed", .Str("StreamFailed")),
+            genai.Error.MissingToolResults => gap_event("failed", .Str("MissingToolResults")),
+            genai.Error.ConsumerFailed => gap_event("failed", .Str("ConsumerFailed")),
+            genai.Error.ProtocolError => gap_event("failed", .Str("ProtocolError")),
+            genai.Error.NoImage => gap_event("failed", .Str("NoImage")),
+            genai.Error.Denied { id } => gap_event("failed", .Str("Denied:$id")),
+            genai.Error.Unsupported { feature } => gap_event("failed", .Str("Unsupported:$feature")),
+            genai.Error.NoText { reason } => gap_event("failed", .Str("NoText")),
+            genai.Error.TransportFailed { .. } => gap_event("failed", .Str("TransportFailed")),
+        }
+    }
+    print_line("]")?
+}
+
+pub fn test_model_gaps(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { genai.Error, std.sys.IoError }
+{
+    let kind = gap_text(input, "kind")
+    if kind == "model-call" { gap_model_call(input)?; return }
+    fail .InvalidInput("kind")
+}

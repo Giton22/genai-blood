@@ -590,3 +590,4 @@ await (await import('./agent-ui-gaps.mjs')).testAgentUIGaps(compare, compareAsyn
 await (await import('./ui-gaps.mjs')).testUIGaps(compare, compareAsync);
 await (await import('./structured-gaps.mjs')).testStructuredGaps(compare, compareAsync);
 await (await import('./gateway-gaps.mjs')).testGatewayGaps(compare, compareAsync);
+await (await import('./model-gaps.mjs')).testModelGaps(compare, compareAsync);
