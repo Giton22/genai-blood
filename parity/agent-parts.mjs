@@ -59,7 +59,7 @@ async function run(input,delays,source){
   const effects=input.effect?resumeSettings(input).tools.work:null;
   const agent=new ToolLoopAgent({model,output:input.output?outputFixture(input.output):undefined,include:input.include,toolCallConcurrency:wait?2:1,onError(){},
     maxRetries:input.retry?1:0,streamRetries:input.retry?1:undefined,
-    providerOptions:input.store==null?undefined:{openai:{store:input.store}},
+    providerOptions:input.providerOptions??(input.store==null?undefined:{openai:{store:input.store}}),
     stopWhen:stepCountIs(input.limit??20),
     prepareStep:input.edit?({messages,stepNumber})=>{
       if(!stepNumber)return;
@@ -71,7 +71,7 @@ async function run(input,delays,source){
     tools:{lookup:(input.dynamic?dynamicTool:tool)({
       ...(input.dynamic?{title:'City',metadata:{origin:'host'}}:{}),
       inputSchema:input.invalid?jsonSchema(input.schema,{validate:()=>({success:false,error:new Error('number expected')})}):z.object({city:z.string()}),
-      toModelOutput:effects?.toModelOutput,
+      toModelOutput:effects?.toModelOutput,strict:input.strict,
       execute:effects?.execute??(async (_,{toolCallId})=>{
         if(wait)await wait(toolCallId);
         if(toolCallId==='failed')throw 'work failed';

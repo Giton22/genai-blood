@@ -122,6 +122,8 @@ options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"serviceTier":
 
 Blood applies the SDK's rules for the chosen Claude model. It checks option values before sending, picks the thinking mode, effort and token limit, and adds the beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
 
+Set `includePings` to `true` to receive `ping` parts from streams through `Observer.on_model_part`. UI streams leave them out, as the SDK does.
+
 ### Anthropic streaming tools
 
 With `Options.sdk()`, streamed Anthropic tools request eager input by default. Set `options.anthropic_tool_streaming = .Some(false)` to disable it. The individual tool's `provider_options.anthropic.eagerInputStreaming` overrides that setting. The original `Options {}` defaults remain unchanged.

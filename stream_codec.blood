@@ -515,19 +515,49 @@ priv fn has_open_input(stream: Stream, index: u64) -> bool {
 
 priv fn closed_calls(stream: Stream) -> u64 {
     let count = stream.result.calls.len()
-    for entry in stream.pending { if entry.closed { count += 1 } }
+    for entry in stream.pending { if entry.closed && !entry.held { count += 1 } }
     count
 }
 
-// Claude's calls are ordered by the end of their blocks. Open ones stay last.
+// Claude's calls are ordered by the end of their blocks. Held calls follow, and open ones stay last.
 priv fn settle_inputs(mut stream: Stream) {
     let open: Vec<PendingCall> = []
+    let held: Vec<PendingCall> = []
     let settled: Vec<PendingCall> = []
     for entry in move std.mem.take(mut stream.pending) {
-        if entry.closed { settled.push(move entry) } else { open.push(move entry) }
+        if !entry.closed { open.push(move entry) } else if entry.held { held.push(move entry) } else { settled.push(move entry) }
     }
+    for entry in move held { settled.push(move entry) }
     for entry in move open { settled.push(move entry) }
     stream.pending = move settled
+}
+
+// Ends a client tool input. The call itself can wait for the stop reason.
+priv fn end_client_input(mut stream: Stream, index: u64) {
+    if stream.holds_calls {
+        for entry in mut stream.pending {
+            if !entry.closed || entry.held || entry.index != index || entry.call.provider_executed { continue }
+            entry.held = true
+            entry.call.input_streamed = false
+            let id = entry.call.id.clone()
+            settle_inputs(mut stream)
+            if stream.parts { queue_part(mut stream, .Raw(v4_boundary("tool-input-end", id))) }
+            return
+        }
+    }
+    settle_inputs(mut stream)
+    queue_part(mut stream, .InputEnd)
+}
+
+// Other stop reasons mean that a held call must not be used.
+priv fn release_calls(mut stream: Stream) {
+    if !(stream.result.finish_reason == .Some("max_tokens") ||
+        (stream.result.finish_reason == .Some("tool_use") && !stream.output_from_tool)) { return }
+    let count: u64 = 0
+    for entry in mut stream.pending {
+        if entry.held { entry.held = false; count += 1 }
+    }
+    for _ in 0..count { queue_part(mut stream, .InputEnd) }
 }
 
 // At the output limit Claude can leave out the end of a client tool input.
@@ -544,9 +574,8 @@ priv fn close_client_inputs(mut stream: Stream) {
             if entry.call.arguments.is_empty() { entry.call.arguments = "{}" }
             entry.closed = true
         }
-        settle_inputs(mut stream)
         stream.saw_output = true
-        queue_part(mut stream, .InputEnd)
+        end_client_input(mut stream, index)
     }
 }
 
@@ -629,9 +658,8 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                         let call = ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() }
                         call.provider_metadata = anthropic_caller(part)?
                         stream.pending.push(PendingCall { index, call, resumed: true, closed: true })
-                        settle_inputs(mut stream)
                         queue_part(mut stream, .Arguments(Fragment { index, delta: args, id, name, complete: true }))
-                        queue_part(mut stream, .InputEnd)
+                        end_client_input(mut stream, index)
                     }
                     index += 1
                 }
@@ -764,6 +792,7 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         if text { stream.boundary = .End }
         if stream.sdk && !stream.pending.is_empty() {
             let index = root.field("index")?.as_u64()?
+            let held = false
             for entry in mut stream.pending {
                 if !entry.closed && entry.index == index {
                     entry.closed = true
@@ -779,11 +808,11 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                             }
                         }
                     }
-                    stream.input_closed = true
+                    if stream.holds_calls && !entry.call.provider_executed { held = true } else { stream.input_closed = true }
                     break
                 }
             }
-            settle_inputs(mut stream)
+            if held { end_client_input(mut stream, index) } else { settle_inputs(mut stream) }
         }
     } else if kind == "content_block_delta" {
         let delta = root.field("delta")?
@@ -846,6 +875,9 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
                 stream.result.sources.push(source)
             }
         }
+    } else if kind == "ping" {
+        stream.pinged = true
+        stream.ping = stream.reports_pings
     } else if kind == "message_delta" {
         stream.result.finish_reason = root.field("delta")?.opt_str("stop_reason")?
         if stream.sdk && stream.result.finish_reason == .Some("max_tokens") { close_client_inputs(mut stream) }
@@ -876,8 +908,10 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         if stream.sdk { generation_metadata(mut stream.result,.Anthropic,"") }
         if !stream.output_from_tool && stream.result.finish_reason != .Some("pause_turn") && stream.result.finish_reason != .Some("tool_use") {
             release_held_text(mut stream)
+            release_calls(mut stream)
             return std.mem.take(mut stream.held_text)
         }
+        release_calls(mut stream)
     }
     ""
 }
@@ -938,6 +972,8 @@ priv struct PendingCall {
     index: u64, call: ToolCall, resumed: bool = false, async_call: Option<bool> = .None,
     // Claude's input block has ended. The SDK has no call before that.
     closed: bool = false,
+    // The call waits for the stop reason.
+    held: bool = false,
     chat_order: f64 = 0.0, sequence: u64 = 0,
     provider_tool_input_type: Option<str> = .None, first_delta: bool = true,
 }

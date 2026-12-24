@@ -641,7 +641,7 @@ async function check(compare,provider,rows,defaultSecond){
   const full=[],ui=[];
   const base={provider,id:ids[provider],inspectSources:true,inspectContent:true,inspectCitations:true};
   const okBody=body([{type:'text',text:'ok'}]);
-  for(const {reply,streams,secondContent,extra} of rows){
+  for(const {reply,streams,secondContent,extra,early} of rows){
     const secondBuffered=secondContent?body(secondContent):okBody;
     const secondStream=secondContent?events(frames(secondContent)):defaultSecond;
     const betas=true;
@@ -650,6 +650,8 @@ async function check(compare,provider,rows,defaultSecond){
         second:{attempts:[secondBuffered],betas}});
     }
     for(const stream of streams)for(const retry of [false,true]){
+      // An early error is always retried, so it needs a second attempt.
+      if(early&&!retry)continue;
       // Streams have no container upload block, so the SDK rejects the event.
       const failed=/"type":"(error|container_upload)"/.test(stream.body);
       const attempts=retry&&failed?[stream,secondStream]:[stream];
@@ -706,4 +708,65 @@ export async function testOutputLimit(compare){
   const schema={type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:false};
   await check(compare,'anthropic',rows.map(({streams})=>({streams:streams.slice(0,1),extra:{output:{kind:'object',schema}}})),
     events(frames([{type:'text',text:'{"city":"Rome"}'}])));
+}
+
+/** Models that enforce schemas report streamed calls only once the stop reason is known. */
+export async function testStrictStreams(compare){
+  const rows=[];
+  const client=id=>[{type:'content_block_start',content_block:{type:'tool_use',id,name:'lookup',input:{}}},
+    {type:'content_block_delta',delta:{type:'input_json_delta',partial_json:'{"city":"Rome"}'}},{type:'content_block_stop'}];
+  const text=[{type:'content_block_start',content_block:{type:'text',text:''}},
+    {type:'content_block_delta',delta:{type:'text_delta',text:'Looking'}},{type:'content_block_stop'}];
+  const think=[{type:'content_block_start',content_block:{type:'thinking',thinking:''}},
+    {type:'content_block_delta',delta:{type:'thinking_delta',thinking:'plan'}},
+    {type:'content_block_delta',delta:{type:'signature_delta',signature:'s'}},{type:'content_block_stop'}];
+  const server=[{type:'content_block_start',content_block:{type:'server_tool_use',id:'ws',name:'web_search',input:{}}},
+    {type:'content_block_delta',delta:{type:'input_json_delta',partial_json:'{"query":"x"}'}},{type:'content_block_stop'},
+    {type:'content_block_start',content_block:{type:'web_search_tool_result',tool_use_id:'ws',content:[{type:'web_search_result',
+      url:'https://example.com/',title:'A',encrypted_content:'e',page_age:null}]}},{type:'content_block_stop'}];
+  const blocks=[[client('a')],[client('a'),text],[text,client('a')],[client('a'),client('b')],[client('a'),server,client('b')],
+    [server,client('a'),think],[think,client('a'),text,client('b')],[client('a').slice(0,2)],[client('a'),client('b').slice(0,2)],[server,text]];
+  const [head,...tail]=frames([]);
+  for(const list of blocks){
+    let index=-1;
+    const body=list.flat().map(event=>({...event,index:event.type==='content_block_start'?++index:index}));
+    for(const reason of ['tool_use','max_tokens','end_turn','schema_enforcement_failed','model_context_window_exceeded']){
+      const [delta,end]=[{...tail[0],delta:{stop_reason:reason,stop_sequence:null}},tail[1]];
+      const whole=[head,...body,delta,end];
+      rows.push(events(whole),events(whole.slice(0,-1)),events(whole.slice(0,-2)),events([...whole.slice(0,-1),err()]),
+        events([...whole.slice(0,-2),err()]));
+    }
+  }
+  const resumed={...head,message:{...head.message,content:[{type:'tool_use',id:'r',name:'lookup',input:{city:'Rome'}}]}};
+  for(const reason of ['tool_use','end_turn'])rows.push(events([resumed,...text.map(event=>({...event,index:1})),
+    {...tail[0],delta:{stop_reason:reason,stop_sequence:null}},tail[1]]));
+  const second=events(frames([{type:'text',text:'ok'}])),id='claude-opus-5-6';
+  await check(compare,'anthropic',rows.map(stream=>({streams:[stream],extra:{id,strict:true}})),second);
+  await check(compare,'anthropic',rows.filter((_,i)=>i%5===0).flatMap(stream=>[{streams:[stream],extra:{id}},
+    {streams:[stream],extra:{id:'claude-sonnet-4-5',strict:true}}]),second);
+  const schema={type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:false};
+  const answer=events(frames([{type:'text',text:'{"city":"Rome"}'}]));
+  await check(compare,'anthropic',rows.filter((_,i)=>i%5===0).flatMap(stream=>[undefined,'jsonTool'].map(structuredOutputMode=>({streams:[stream],
+    extra:{id,output:{kind:'object',schema},providerOptions:{anthropic:{structuredOutputMode}}}}))),answer);
+}
+
+/** Pings are reported as they arrive, only on request. */
+export async function testPings(compare){
+  const ping={type:'ping'},rows=[];
+  const tool={type:'content_block_start',index:0,content_block:{type:'tool_use',id:'a',name:'lookup',input:{}}};
+  for(const base of [frames([{type:'text',text:'Hello'}]),
+    [frames([])[0],tool,{type:'content_block_delta',index:0,delta:{type:'input_json_delta',partial_json:'{"city":"Rome"}'}},
+      {type:'content_block_stop',index:0},{type:'content_block_start',index:1,content_block:{type:'text',text:''}},
+      {type:'content_block_delta',index:1,delta:{type:'text_delta',text:'Look'}},{type:'content_block_stop',index:1},
+      ...frames([],{stop:'tool_use'}).slice(1)]]){
+    // Blood stops reading at message_stop.
+    for(let i=0;i<base.length;i++){
+      const list=[...base.slice(0,i),ping,...base.slice(i)];
+      rows.push({streams:[events(list),events([...base.slice(0,i),ping])]},{streams:[events([...base.slice(0,i),ping,err()])],early:i===0});
+    }
+    rows.push({streams:[events(base.flatMap(event=>[ping,event]))]});
+  }
+  const second=events(frames([{type:'text',text:'ok'}]));
+  for(const includePings of [true,false,undefined])
+    await check(compare,'anthropic',rows.map(row=>({...row,extra:{providerOptions:{anthropic:{includePings}}}})),second);
 }

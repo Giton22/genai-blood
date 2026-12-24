@@ -140,6 +140,10 @@ pub struct Stream {
     priv error_frame: std.json.Value = .Null,
     priv message_started: bool = false,
     priv continued: bool = false,
+    priv holds_calls: bool = false,
+    priv reports_pings: bool = false,
+    priv ping: bool = false,
+    priv pinged: bool = false,
     priv report_errors: bool = false,
     priv retain_text: bool = true,
     priv saw_text: bool = false,
@@ -285,6 +289,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.buffer_transform = !options.transforms.is_empty() && stream.pipeline.stages.is_empty()
         stream.structured = !options.output_schema.is_empty()
         stream.output_tool = request.output_tool.clone()
+        stream.holds_calls = stream.sdk && request.holds_tool_calls
+        stream.reports_pings = parts && request.reports_pings
         stream.output_progress.spec = options.output.clone()
         stream.output_progress.object_api = object_api
         if object_api { stream.output_progress.started_at = Observer.object_clock_ms() }
@@ -358,7 +364,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if stream.parts && format == .Anthropic && !stream.done &&
                 ((!stream.message_started && !stream.emitted) || !stream.saw_output) {
                 if !stream.raw_prefix.is_empty() { stream.begin_step()? }
-                let message = if !stream.message_started && !stream.emitted {
+                let message = if !stream.message_started && !stream.emitted && !stream.pinged {
                     "No output generated. Check the stream for errors."
                 } else { "No output generated. The model stream ended without a finish chunk." }
                 let issue = SDKError.no_output_generated(.Some(message))
@@ -406,7 +412,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
         }
         for pending in stream.pending {
-            if stream.sdk && format == .Anthropic && !pending.closed { continue }
+            if stream.sdk && format == .Anthropic && (!pending.closed || pending.held) { continue }
             if incomplete && format != .Chat && stream.result.calls.len() >= stream.closed_inputs { break }
             if pending.call.name.is_empty() || pending.call.id.is_empty() {
                 if incomplete { continue }
@@ -567,6 +573,14 @@ priv fn Stream.invalid_event(mut stream: Stream, move issue: SDKError) needs { O
     stream.emitted = true
 }
 
+// A provider can reject an attempt before returning a stream. Its raw frames
+// and pings are discarded along with that attempt.
+priv fn Stream.transport_part(mut stream: Stream, move part: std.json.Value, waits: bool) needs { Observer } fails { Error } {
+    if stream.check_early_error && !stream.emitted && !stream.message_started { return stream.raw_prefix.push(move part) }
+    stream.begin_step()?
+    if waits { stream.deferred.push(.Raw(move part)) } else { stream.emit_part(move part)? }
+}
+
 priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fails { Error } {
     if Observer.cancelled() { fail .Cancelled }
     if stream.output_progress.started_at is .Some(before) && stream.result.ms_to_first_chunk.is_none() {
@@ -584,16 +598,8 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     if stream.raw_chunks {
         let part = with_field(.Null,"type",.Str("raw"))
         if parsed is .Ok(value) { part = with_field(part,"rawValue",value) }
-        // A provider can reject an attempt before returning a stream.
-        // Discard its metadata and error frames along with that attempt.
-        if stream.check_early_error && !stream.emitted && !stream.message_started {
-            stream.raw_prefix.push(move part)
-        } else {
-            stream.begin_step()?
-            if stream.replayable && (!stream.pending.is_empty() || pending_google_input(stream.google)) {
-                stream.deferred.push(.Raw(move part))
-            } else { stream.emit_part(move part)? }
-        }
+        let waits = stream.replayable && (!stream.pending.is_empty() || pending_google_input(stream.google))
+        stream.transport_part(move part,waits)?
     }
     let normalized: Option<str> = .None
     let error_field = stream.event_provider.is_none()
@@ -648,6 +654,9 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             return stream.invalid_event(move issue)?
         },
         _ => ?,
+    }
+    if std.mem.take(mut stream.ping) {
+        return stream.transport_part(with_field(.Null,"type",.Str("ping")),false)?
     }
     if stream.sdk {
         for i in first_source..stream.result.sources.len() {

@@ -514,6 +514,8 @@ await (await import('./anthropic-sources.mjs')).testAnthropicSources(compareAsyn
 await (await import('./anthropic-tools.mjs')).testAnthropicTools(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnswerTool(compareAsync);
 await (await import('./anthropic-tools.mjs')).testOutputLimit(compareAsync);
+await (await import('./anthropic-tools.mjs')).testStrictStreams(compareAsync);
+await (await import('./anthropic-tools.mjs')).testPings(compareAsync);
 await (await import('./search-parts.mjs')).testSearch(compareAsync);
 await (await import('./search-parts.mjs')).testItems(compareAsync);
 await (await import('./replay-agent.mjs')).testProviderAgents(compareAsync);

@@ -22,8 +22,8 @@ export async function run(input) {
     });
     const wait=completionGate(input.releaseAfter);
     const agent = new ToolLoopAgent({model,output:input.output?outputFixture(input.output):undefined,toolCallConcurrency:wait?2:undefined,streamRetries:input.noReplay?undefined:1,onError(){},
-      providerOptions:input.store!=null?{openai:{store:input.store}}:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}},
-      tools:{lookup:tool({inputSchema:input.wide?jsonSchema({$schema:'http://json-schema.org/draft-07/schema#',
+      providerOptions:input.providerOptions??(input.store!=null?{openai:{store:input.store}}:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}}),
+      tools:{lookup:tool({strict:input.strict,inputSchema:input.wide?jsonSchema({$schema:'http://json-schema.org/draft-07/schema#',
           type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:true}):z.object({city:z.string()}),
         providerOptions:input.eager==null?undefined:{anthropic:{eagerInputStreaming:input.eager}},
         onInputStart:({toolCallId})=>{if(!wait)trace.push(['input-start',toolCallId])},
