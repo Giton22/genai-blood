@@ -22,7 +22,18 @@ const last=hop('!','STOP',undefined,{
   promptTokenCount:19,candidatesTokenCount:1,totalTokenCount:22,toolUsePromptTokenCount:2,
   promptTokensDetails:[detail('TEXT',19)],toolUsePromptTokensDetails:[detail('IMAGE',2)],
 });
+const attribution = (reply,metadata) => ({...reply,candidates:[{...reply.candidates[0],...metadata}]});
+const grounding = {groundingChunks:[{web:{uri:'https://example.test/a',title:'A'}}],
+  webSearchQueries:['test'],groundingSupports:[{segment:{startIndex:0,endIndex:1,text:'A'},groundingChunkIndices:[0]}]};
+const annotated = {...attribution(first,{groundingMetadata:grounding,
+  safetyRatings:[{category:'HARM_CATEGORY_HARASSMENT',probability:'NEGLIGIBLE',blocked:false}],
+  urlContextMetadata:{urlMetadata:[{retrievedUrl:'https://example.test/a',urlRetrievalStatus:'URL_RETRIEVAL_STATUS_SUCCESS'}]}}),
+  promptFeedback:{safetyRatings:[]},usageMetadata:{...first.usageMetadata,serviceTier:'priority'}};
+const cited=attribution(last,{finishMessage:'complete',groundingMetadata:{webSearchQueries:['later']}});
 const cases=[
+  [{first:annotated,middle,last:cited}],
+  [{first:annotated,middle:hop('B','STOP')}],
+  [{first:cited}],
   [{first,middle,last}],
   [{first:hop('','CONTINUATION','last'),last}],
   [{first,middle:hop('B','MAX_TOKENS','manual')}],
@@ -39,6 +50,8 @@ export async function compareGemini(cwd,runner) {
   let count=0;
   const streamingCases=[
     [{first,middle:{http:503}}],
+    [{first:annotated,middle:{http:503}}],
+    [{first:[attribution(hop('earlier'),{groundingMetadata:grounding}),first],middle,last:cited}],
     [{first,middle,last:{http:403}}],
     [{first,middle:[]}],
     [{first,middle:[hop('partial',undefined,undefined,middle.usageMetadata)]}],
@@ -77,11 +90,12 @@ export async function compareGemini(cwd,runner) {
       const usage=await result.totalUsage,google=(await result.providerMetadata).google;
       const expected=mode==='native'?{text,finishReason,usage}:{text,finishReason,
         input:usage.inputTokens,output:usage.outputTokens,initial:google.initialPromptTokenCount,
-        resume:google.continuationToken,raw:usage.raw,error:events.find(([event])=>event==='error')?.[1]};
+        resume:google.continuationToken,metadata:{google},raw:usage.raw,error:events.find(([event])=>event==='error')?.[1]};
       const lines=execFileSync(runner,['gemini-chain',mode,JSON.stringify(tape),JSON.stringify(settings)],
         {cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n/).map(line=>JSON.parse(line));
       const actual=lines.pop();
       if(actual.raw) actual.raw=JSON.parse(actual.raw);
+      if(actual.metadata) actual.metadata=JSON.parse(actual.metadata);
       assert.deepEqual(lines.filter(Array.isArray),events,mode+' events');
       assert.deepEqual(lines.filter(x=>!Array.isArray(x)).map(({url,body})=>({url,body:JSON.parse(body)})),requests,mode+' requests');
       assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),mode+' reply');

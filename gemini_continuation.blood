@@ -52,6 +52,8 @@ priv struct GeminiChain {
     seen: Set<str>,
     usage: std.json.Value = .Null,
     first_prompt: Option<u64> = .None,
+    grounding: Vec<std.json.Value> = [],
+    fields: std.json.Value = .Null,
 }
 
 priv fn GeminiChain.new() -> GeminiChain { GeminiChain { seen: Set.new() } }
@@ -61,7 +63,13 @@ priv fn GeminiChain.new() -> GeminiChain { GeminiChain { seen: Set.new() } }
 priv fn GeminiChain.advance(mut chain: GeminiChain, mut request: Request, mut result: Generation, streaming: bool) -> bool fails { Error } {
     let resume = result.finish_reason == .Some("CONTINUATION") && result.continuation_token.is_some()
     let checkpoint = streaming && result.finish_reason == .Some("CONTINUATION")
-    if !resume && !checkpoint && chain.seen.len() == 0 { return false }
+    let fields = google_fields(result)
+    if !resume && !checkpoint && chain.seen.len() == 0 {
+        if streaming { complete_google_metadata(mut result, fields, [])? }
+        return false
+    }
+    chain.grounding.push(fields.get("groundingMetadata") ?? .Null)
+    chain.fields = if streaming { merge_google_fields(chain.fields, fields) } else { fields.clone() }
     let usage = std.json.Value.parse(result.raw_usage ?? "null") catch { std.json.Bad { .. } => fail .InvalidResponse }
     if chain.seen.len() == 0 || (checkpoint && chain.usage.is_null()) { chain.first_prompt = (usage.get("promptTokenCount") ?? .Null).as_u64() }
     chain.usage = sum_google_usage(chain.usage, usage)?
@@ -90,6 +98,7 @@ priv fn GeminiChain.finish(chain: GeminiChain, mut result: Generation) fails { E
             _ => ?,
         }
     }
+    complete_google_metadata(mut result, chain.fields, chain.grounding)?
 }
 
 priv fn gemini_generate(original: Request, allow_empty: bool) -> Generation needs { Transport } fails { Error } {
@@ -120,7 +129,7 @@ priv fn send_stream_attempt(original: Request, mut stream: Stream, gemini: bool)
     needs { StreamTransport, Observer } fails { Error }
 {
     StreamTransport.send(original, mut stream)?
-    if !gemini || !stream.done { return }
+    if !gemini || (!stream.done && !stream.report_errors) { return }
     let request = original.clone()
     let chain = GeminiChain.new()
     while chain.advance(mut request, mut stream.result, true)? {
@@ -134,6 +143,7 @@ priv fn send_stream_attempt(original: Request, mut stream: Stream, gemini: bool)
         let previous = stream.result.continuation_token.clone()
         stream.result.continuation_token = .None
         stream.result.raw_usage = .None
+        stream.result.provider_metadata = .Null
         let outcome = try StreamTransport.send(request, mut stream)
         if outcome is .Err(err) {
             if !stream.report_errors || stream.received != 0 || !(err is .Http(_) | .TransportFailed(_) | .Timeout) {

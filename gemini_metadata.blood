@@ -1,0 +1,47 @@
+namespace genai
+
+// Keep provider-specific fields separately from visible output. During a
+// stream, each field persists until a later chunk supplies a non-null value.
+priv fn google_field(source: std.json.Cursor, key: str) -> std.json.Value fails { std.json.Bad } {
+    let .Some(child) = source.opt_field(key)? else { return .Null }
+    std.json.Value.parse(std.text.from_utf8_lossy(child.raw()?))?
+}
+
+priv fn google_candidate_metadata(candidate: std.json.Cursor) -> std.json.Value fails { std.json.Bad } {
+    let fields = std.json.object()
+    for name in ["finishMessage", "groundingMetadata", "urlContextMetadata", "safetyRatings"] {
+        let value = google_field(candidate, name)?
+        if !value.is_null() { fields.push(name, value) }
+    }
+    fields.finish()
+}
+
+priv fn google_fields(result: Generation) -> std.json.Value {
+    result.provider_metadata.get("google") ?? .Null
+}
+
+priv fn merge_google_fields(earlier: std.json.Value, later: std.json.Value) -> std.json.Value {
+    let merged = earlier.clone()
+    for name in ["promptFeedback", "groundingMetadata", "urlContextMetadata", "safetyRatings", "finishMessage"] {
+        mapped_field(mut merged, later, name, name)
+    }
+    merged
+}
+
+priv fn complete_google_metadata(mut result: Generation, fields: std.json.Value, grounding: Vec<std.json.Value>)
+    fails { Error }
+{
+    let meta = std.json.object()
+    for name in ["promptFeedback", "groundingMetadata", "urlContextMetadata", "safetyRatings", "finishMessage"] {
+        meta.push(name, fields.get(name) ?? .Null)
+    }
+    let raw = std.json.Value.parse(result.raw_usage ?? "null") catch { std.json.Bad { .. } => fail .InvalidResponse }
+    meta.push("usageMetadata", raw)
+    meta.push("serviceTier", raw.get("serviceTier") ?? .Null)
+    if result.continuation_token is .Some(token) { meta.push("continuationToken", .Str(token.clone())) }
+    if result.initial_prompt_tokens is .Some(count) {
+        meta.push("initialPromptTokenCount", .Number(std.json.Number { text: "$count" }))
+    }
+    if grounding.len() > 1 { meta.push("groundingMetadataPerRequest", .List(grounding.clone().items)) }
+    result.provider_metadata = with_field(.Null, "google", meta.finish())
+}
