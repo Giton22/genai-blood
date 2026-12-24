@@ -54,11 +54,17 @@ priv fn write_answer_state(mut w: std.json.Writer, input: std.json.Value, extrac
     copy_setting(mut w, input, key, key)?
     if extraction { copy_setting(mut w, input, "referenceDate", "referenceDate")? }
     if input.get_view("maxOutputTokens") is .Some(limit) {
-        let n = limit.as_f64() ?? 0.0
-        if n < 1.0 || n != n.floor() { fail .InvalidInput("maxOutputTokens") }
-        w.field("maxOutputTokens", limit)
+        if limit.is_null() {
+            w.field("maxOutputTokens", std.json.Value.Null)
+        } else {
+            let n = limit.as_f64() ?? 0.0
+            if n < 1.0 || n != n.floor() { fail .InvalidInput("maxOutputTokens") }
+            w.field("maxOutputTokens", limit)
+        }
     }
-    copy_setting(mut w, input, "reasoning", "reasoning")?
+    if input.get_view("reasoning") is .Some(reasoning) {
+        w.field("reasoning", reasoning.to_owned())
+    }
 }
 
 priv fn gateway_source_fields(mut item: std.json.Value, raw: std.json.Value) fails { Error } {
@@ -117,6 +123,130 @@ priv fn gateway_answers(reply: std.json.Value, extraction: bool) -> std.json.Val
         }
     }
     out.finish()
+}
+
+priv fn answer_source_valid(source: std.json.Value) -> bool {
+    if !source.is_object() { return false }
+    let kind = json_text(source, "type")
+    if !is_json_number(source.get("part") ?? .Null) { return false }
+    if kind == "file" { return true }
+    if kind != "text" { return false }
+    is_json_number(source.get("start") ?? .Null) && is_json_number(source.get("end") ?? .Null)
+}
+
+priv fn answer_probabilities_valid(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    let .Object { values, .. } = value else { return false }
+    for i in 0..values.len() { if !is_json_number(values[i]) { return false } }
+    true
+}
+
+priv fn validate_answer_reply(reply: std.json.Value, extraction: bool) fails { Error } {
+    if !reply.is_object() { fail .InvalidResponse }
+    let answers = reply.get("answers") ?? .Null
+    let .Object { keys, values } = answers else { fail .InvalidResponse }
+    for i in 0..keys.len() {
+        let raw = values[i]
+        if !raw.is_object() { fail .InvalidResponse }
+        let kind = json_text(raw, "type")
+        if extraction {
+            match kind {
+                "text" | "date" | "time" | "datetime" => {
+                    let .Some(value) = raw.get_view("value") else { fail .InvalidResponse }
+                    if !value.is_null() && !value.is_str() { fail .InvalidResponse }
+                    if raw.get_view("guess") is .Some(guess) && !guess.is_null() && !guess.is_str() { fail .InvalidResponse }
+                },
+                "number" | "duration" => {
+                    let .Some(value) = raw.get_view("value") else { fail .InvalidResponse }
+                    if !value.is_null() && !is_json_number(value) { fail .InvalidResponse }
+                    if raw.get_view("guess") is .Some(guess) && !guess.is_null() && !is_json_number(guess) { fail .InvalidResponse }
+                },
+                "list" => {
+                    let .Some(value) = raw.get_view("value") else { fail .InvalidResponse }
+                    if !value.is_null() {
+                        let .List(items) = value else { fail .InvalidResponse }
+                        let strings = true
+                        let numbers = true
+                        for j in 0..items.len() {
+                            let item = items.get(j)
+                            if !item.is_str() { strings = false }
+                            if !is_json_number(item) { numbers = false }
+                        }
+                        if !strings && !numbers { fail .InvalidResponse }
+                    }
+                    if raw.get_view("items") is .Some(entries) && !entries.is_null() {
+                        let .List(rows) = entries else { fail .InvalidResponse }
+                        for j in 0..rows.len() {
+                            let row = rows.get(j)
+                            if !row.is_object() { fail .InvalidResponse }
+                            if row.get_view("confidence") is .Some(c) && !c.is_null() && !is_json_number(c) { fail .InvalidResponse }
+                            if row.get_view("source") is .Some(source) && !source.is_null() && !answer_source_valid(source) { fail .InvalidResponse }
+                        }
+                    }
+                },
+                "refusal" => {},
+                _ => fail .InvalidResponse,
+            }
+            if kind != "refusal" {
+                if raw.get_view("pNull") is .Some(v) && !v.is_null() && !is_json_number(v) { fail .InvalidResponse }
+                if raw.get_view("confidence") is .Some(v) && !v.is_null() && !is_json_number(v) { fail .InvalidResponse }
+                if kind != "list" && raw.get_view("source") is .Some(source) && !source.is_null() && !answer_source_valid(source) {
+                    fail .InvalidResponse
+                }
+            }
+        } else {
+            match kind {
+                "boolean" => if !is_json_number(raw.get("probability") ?? .Null) { fail .InvalidResponse },
+                "choice" => {
+                    if !string_fields(raw, ["choice"]) { fail .InvalidResponse }
+                    if raw.get_view("probabilities") is .Some(p) && !answer_probabilities_valid(p) { fail .InvalidResponse }
+                },
+                "score" => {
+                    if !is_json_number(raw.get("score") ?? .Null) { fail .InvalidResponse }
+                    if raw.get_view("probabilities") is .Some(p) && !answer_probabilities_valid(p) { fail .InvalidResponse }
+                },
+                "refusal" => {},
+                _ => fail .InvalidResponse,
+            }
+        }
+    }
+    if reply.get_view("model") is .Some(model) {
+        if !model.is_str() && !(extraction && model.is_null()) { fail .InvalidResponse }
+    }
+    if reply.get_view("usage") is .Some(usage) {
+        if usage.is_null() {
+            if !extraction { fail .InvalidResponse }
+        } else if !usage.is_object() {
+            fail .InvalidResponse
+        } else {
+            for field in ["inputTokens", "outputTokens"] {
+                if usage.get_view(field) is .Some(v) {
+                    if v.is_null() {
+                        if !extraction { fail .InvalidResponse }
+                    } else if !is_json_number(v) { fail .InvalidResponse }
+                }
+            }
+        }
+    }
+    if reply.get_view("warnings") is .Some(warnings) {
+        if warnings.is_null() {
+            if !extraction { fail .InvalidResponse }
+        } else if !warnings.is_array() {
+            fail .InvalidResponse
+        } else {
+            let .List(rows) = warnings else { fail .InvalidResponse }
+            for i in 0..rows.len() { gateway_answer_warning(rows.get(i), extraction)? }
+        }
+    }
+    gateway_provider_metadata(reply, extraction, false)?
+    if !extraction {
+        if reply.get_view("rounding") is .Some(rounding) {
+            if !rounding.is_object() { fail .InvalidResponse }
+            for field in ["probabilityDecimals", "scoreDecimals"] {
+                if rounding.get_view(field) is .Some(v) && !is_json_number(v) { fail .InvalidResponse }
+            }
+        }
+    }
 }
 
 priv fn gateway_answer_warning(warning: std.json.Value, extraction: bool) -> std.json.Value fails { Error } {

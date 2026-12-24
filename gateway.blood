@@ -143,6 +143,9 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
     let validation: Option<AnswerSchema> = .None
     if family == "decision" || family == "extraction" {
         let extraction = family == "extraction"
+        if extraction && input.get_view("referenceDate") is .Some(reference) && !reference.is_str() {
+            fail .InvalidInput("answer schema")
+        }
         let supported: Vec<str> = if extraction { ["text","number","date","time","datetime","duration","list"] }
             else { ["choice","score","boolean"] }
         let fields = input.get(if extraction { "fields" } else { "questions" }) ?? .Null
@@ -278,6 +281,7 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
         },
         _ => {
             let .Some(schema) = validation else { fail .InvalidResponse }
+            validate_answer_reply(reply, schema.extraction)?
             let raw = gateway_answers(reply, schema.extraction)?
             let answers = schema.parse_rounded(raw, reply.get("rounding") ?? .Null) catch { _ => fail .InvalidOutput }
             answer_result(with_field(reply, "answers", answers), schema.extraction)?
@@ -378,18 +382,32 @@ priv fn gateway_video_status(reply: std.json.Value) -> std.json.Value fails { Er
 
 priv fn answer_result(reply: std.json.Value, extraction: bool) -> str fails { Error } {
     let .Some(answers) = reply.get_view("answers") else { fail .InvalidResponse }
-    let usage = reply.get("usage") ?? .Null
-    let input = (usage.get("inputTokens") ?? .Null).as_u64()
-    let output = (usage.get("outputTokens") ?? .Null).as_u64()
+    let usage_out = std.json.object()
+    let input: Option<f64> = .None
+    let output: Option<f64> = .None
+    if reply.get_view("usage") is .Some(usage) && usage is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            let value = values[i]
+            if !value.is_null() {
+                if name == "inputTokens" {
+                    usage_out.push("inputTokens", value)
+                    input = value.as_f64()
+                }
+                if name == "outputTokens" {
+                    usage_out.push("outputTokens", value)
+                    output = value.as_f64()
+                }
+            }
+        }
+    }
+    if input is .Some(a) && output is .Some(b) {
+        usage_out.push("totalTokens", json_number(a + b))
+    }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("answers", answers)
-    w.key("usage")
-    w.begin_object()
-    w.field_opt("inputTokens", input)
-    w.field_opt("outputTokens", output)
-    if input.is_some() && output.is_some() { w.field_u64("totalTokens", token_sum(input ?? 0, output ?? 0)?) }
-    w.end_object()
+    w.field("usage", usage_out.finish())
     let warnings = reply.get("warnings") ?? .Null
     w.key("warnings")
     w.begin_array()
@@ -398,7 +416,7 @@ priv fn answer_result(reply: std.json.Value, extraction: bool) -> str fails { Er
     } else if !warnings.is_null() { fail .InvalidResponse }
     w.end_array()
     copy_setting(mut w, reply, "providerMetadata", "providerMetadata")?
-    if !extraction && reply.get_view("rounding") is .Some(rounding) {
+    if !extraction && reply.get_view("rounding") is .Some(rounding) && !rounding.is_null() {
         w.field("rounding", project_fields(rounding, ["probabilityDecimals","scoreDecimals"]))
     }
     w.end_object()

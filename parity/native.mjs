@@ -573,3 +573,4 @@ await (await import('./scope-gaps.mjs')).testScopeGaps(compare, compareAsync);
 await (await import('./experimental-gaps.mjs')).testExperimentalGaps(compare, compareAsync);
 await (await import('./agent-ui-gaps.mjs')).testAgentUIGaps(compare, compareAsync);
 await (await import('./structured-gaps.mjs')).testStructuredGaps(compare, compareAsync);
+await (await import('./gateway-gaps.mjs')).testGatewayGaps(compare, compareAsync);

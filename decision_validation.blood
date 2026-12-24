@@ -1,26 +1,100 @@
 namespace genai
 
+priv fn json_js_length(value: std.json.Value) -> u64 {
+    match value {
+        .List(items) => items.len(),
+        .Str(text) => json_units(text, text.len()),
+        .Object { keys, .. } => keys.len(),
+        _ => 0,
+    }
+}
+
+priv fn score_upper_bound(criteria: std.json.Value) -> Option<f64> {
+    match criteria {
+        .List(items) => if items.len() == 0 { .None } else { .Some((items.len() - 1).to_f64()) },
+        .Str(text) => {
+            let units = json_units(text, text.len())
+            if units == 0 { .None } else { .Some((units - 1).to_f64()) }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "length" {
+                    if values[i].as_f64() is .Some(n) { return .Some(n - 1.0) }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+// JavaScript Object.hasOwn coerces array indices and string positions.
+priv fn js_has_own(value: std.json.Value, key: str) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { if keys[i] == key { return true } }
+            false
+        },
+        .List(items) => {
+            if key.is_empty() || key.len() > 10 { return false }
+            for c in key.chars() { if c < '0' || c > '9' { return false } }
+            if key.len() > 1 && key.byte(0) == 48 { return false }
+            let index = std.num.parse_u64(key) ?? items.len() + 1
+            index < items.len()
+        },
+        .Str(text) => {
+            if key.is_empty() || key.len() > 10 { return false }
+            for c in key.chars() { if c < '0' || c > '9' { return false } }
+            if key.len() > 1 && key.byte(0) == 48 { return false }
+            let index = std.num.parse_u64(key) ?? json_units(text, text.len()) + 1
+            index < json_units(text, text.len())
+        },
+        _ => false,
+    }
+}
+
 priv fn check_question(id: str, field: std.json.Value) fails { SDKError } {
     let criteria = field.get("criteria") ?? .Null
     let parameter = "questions.$id"
     match json_text(field, "type") {
         "choice" => {
-            if !criteria.is_object() || criteria.len() == 0 {
+            if json_js_length(criteria) == 0 {
                 fail SDKError.invalid_argument(parameter, field, "choice criteria must be a nonempty option map")
             }
         },
         "score" => {
-            if !criteria.is_array() || criteria.len() == 0 {
+            let empty = criteria is .List(items) && items.len() == 0
+            if criteria is .Str(text) && text.is_empty() { empty = true }
+            if criteria is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if keys[i] == "length" {
+                        let length = values[i]
+                        if !length.is_bool() && !length.is_str() && length.as_f64() == .Some(0.0) { empty = true }
+                    }
+                }
+            }
+            if empty {
                 fail SDKError.invalid_argument(parameter, field, "score criteria must contain at least one ordered level")
             }
         },
         "boolean" => {
             let defined = !(field.get("instructions") ?? .Null).is_null()
-            let other = !criteria.is_null() && !criteria.is_object()
+            let other = false
             if criteria is .Object { keys, values } {
                 for i in 0..keys.len() {
                     if !values[i].is_null() { defined = true }
                     if keys[i] != "true" && keys[i] != "false" { other = true }
+                }
+            } else if criteria is .List(items) {
+                if items.len() > 0 { other = true }
+                for i in 0..items.len() {
+                    if !items.get(i).is_null() { defined = true }
+                }
+            } else if criteria is .Str(text) {
+                if text.is_empty() { }
+                else {
+                    other = true
+                    defined = true
                 }
             }
             if !defined {
@@ -80,14 +154,18 @@ priv fn decision_answer(id: str, field: std.json.Value, answer: std.json.Value, 
             return
         },
         "choice" => {
-            if selected.is_none() || criteria.get_view(selected.clone() ?? "").is_none() {
+            if selected.is_none() || !js_has_own(criteria, selected.clone() ?? "") {
                 fail SDKError.invalid_response_data(answers, .Some("$label selected an unknown option."))
             }
         },
         "score" => {
-            let limit = criteria.len() - 1
-            if score < 0.0 || score > limit.to_f64() {
-                fail SDKError.invalid_response_data(answers, .Some("$label score must be in [0, $limit]."))
+            if score_upper_bound(criteria) is .Some(limit) {
+                if score < 0.0 || score > limit {
+                    let shown = ui_js_number_string(limit)
+                    fail SDKError.invalid_response_data(answers, .Some("$label score must be in [0, $shown]."))
+                }
+            } else if score < 0.0 {
+                fail SDKError.invalid_response_data(answers, .Some("$label score must be in [0, -1]."))
             }
         },
         _ => return,

@@ -29,3 +29,51 @@ test "Gateway validates extracted source offsets against the supplied state" {
         assert (try preview(endpoint, .Extraction, invalid)).err() == .Some(Error.InvalidOutput)
     }
 }
+
+priv layer NullOptionTape: Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains("\"maxOutputTokens\":null")
+        assert request.body.contains("\"reasoning\":null")
+        Response { status: 200, body: r#"{"answers":{"q":{"type":"boolean","probability":1}},"warnings":[],"usage":{"inputTokens":1.5,"outputTokens":-1}}"# }
+    }
+}
+
+test "Gateway decisions send explicit null options and preserve numeric usage" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let payload = r#"{"state":"Ada","questions":{"q":{"type":"boolean","instructions":"Valid?"}},"maxOutputTokens":null,"reasoning":null}"#
+    provide { Native("gateway","test"), NullOptionTape } {
+        let result = preview(endpoint, .Decision, payload)?
+        assert result.get("usage")?.get("inputTokens")?.as_f64() == .Some(1.5)
+        assert result.get("usage")?.get("outputTokens")?.as_f64() == .Some(-1.0)
+        assert result.get("usage")?.get("totalTokens")?.as_f64() == .Some(0.5)
+    }
+}
+
+test "Gateway extraction rejects null reference dates before dispatch" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    provide { Native("gateway","test"), MockTransport(Response { status: 500, body: "" }) } {
+        let payload = r#"{"state":"Ada","fields":{"x":{"type":"text"}},"referenceDate":null}"#
+        assert (try preview(endpoint, .Extraction, payload)).err() == .Some(Error.InvalidInput("answer schema"))
+    }
+}
+
+test "Gateway answer response schemas reject nullable decision fields and missing extraction values" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let decision = r#"{"state":"Ada","questions":{"q":{"type":"boolean","instructions":"Valid?"}}}"#
+    for reply in [
+        r#"{"answers":{"q":{"type":"boolean","probability":1}},"warnings":null}"#,
+        r#"{"answers":{"q":{"type":"boolean","probability":1}},"usage":null}"#,
+        r#"{"answers":{"q":{"type":"boolean","probability":1}},"providerMetadata":null}"#,
+        r#"{"answers":{"q":{"type":"boolean","probability":1}},"providerMetadata":{"gateway":5}}"#,
+        r#"{"answers":{"q":{"type":"boolean","probability":1}},"rounding":null}"#,
+    ] {
+        provide { Native("gateway","test"), MockTransport(Response { status: 200, body: reply.clone() }) } {
+            assert (try preview(endpoint, .Decision, decision)).err() == .Some(Error.InvalidResponse)
+        }
+    }
+    let extraction = r#"{"state":"Ada","fields":{"x":{"type":"text"}}}"#
+    let missing = r#"{"answers":{"x":{"type":"text"}}}"#
+    provide { Native("gateway","test"), MockTransport(Response { status: 200, body: missing }) } {
+        assert (try preview(endpoint, .Extraction, extraction)).err() == .Some(Error.InvalidResponse)
+    }
+}
