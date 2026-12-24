@@ -97,17 +97,40 @@ pub fn ToolSearch.find(search: ToolSearch, query: str, active: Vec<Tool>) -> Too
     result
 }
 
+priv fn successful_history_result(result: ToolResult) -> bool {
+    if result.input_failed { return false }
+    if result.model_output is .Some(output) {
+        let kind = json_text(output, "type")
+        return kind == "text" || kind == "json" || kind == "content"
+    }
+    result.kind is .Json | .Text | .Content
+}
+
+priv fn load_search_result(mut loaded: Set<str>, result: ToolResult, search: Option<ToolSearch>) {
+    let .Some(s) = search else { return }
+    if result.name != s.name || result.input_failed { return }
+    let value = std.json.Value.Null
+    if result.model_output is .Some(output) {
+        if json_text(output, "type") != "json" { return }
+        value = output.get("value") ?? .Null
+    } else {
+        if result.kind != .Json { return }
+        value = std.json.Value.parse(result.json) catch { std.json.Bad { .. } => return }
+    }
+    let .List(items) = value.get("tools") ?? .Null else { return }
+    for i in 0..items.len() {
+        if (items.get(i).get("name") ?? .Null).as_str() is .Some(name) { let _ = loaded.insert(name.clone()) }
+    }
+}
+
 priv fn restore_tools(mut loaded: Set<str>, history: Vec<Message>, search: Option<ToolSearch>) {
     let calls: Map<str, str> = Map.new()
     for message in history {
         for call in message.calls { let _ = calls.insert(call.id.clone(), call.name.clone()) }
         for result in message.results {
-            if result.input_failed { continue }
+            if !successful_history_result(result) { continue }
             if (try calls.get(result.id)).ok() == .Some(result.name.clone()) { let _ = loaded.insert(result.name.clone()) }
-            let .Some(s) = search else { continue }
-            if result.name != s.name { continue }
-            let .Ok(matches) = try std.json.decode<ToolMatches>(result.json) else { continue }
-            for item in matches.tools { let _ = loaded.insert(item.name.clone()) }
+            load_search_result(mut loaded, result, search)
         }
     }
 }
@@ -132,4 +155,52 @@ priv fn discover(call: ToolCall, active: Vec<Tool>, search: ToolSearch) -> ToolR
     let args = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => fail .InvalidTool(call.name.clone()) }
     let matches = search.find(json_text(args, "query"), active)?
     ToolResult { id: call.id.clone(), name: call.name.clone(), json: matches.json() }
+}
+
+priv fn discovery_callers(plan: ToolRoutes, name: str) -> Vec<str> {
+    for route in plan.routes {
+        if route.name == name { return route.callers.clone() }
+    }
+    [DIRECT_TOOL_CALL]
+}
+
+priv fn check_discovery_route(plan: ToolRoutes, name: str) fails { SDKError } {
+    for caller in discovery_callers(plan, name) {
+        if caller == DIRECT_TOOL_CALL { continue }
+        let allowed = false
+        for binding in plan.definitions {
+            if binding is .Local { name: local, announce, .. } {
+                if local == caller && announce.is_some() { allowed = true }
+            }
+        }
+        if !allowed {
+            fail SDKError.invalid_argument("tools", .Str(name.clone()),
+                "tool \"$name\" must be callable directly or through code mode with toolDiscovery: 'conversation'. The search tool itself must not defer loading.")
+        }
+    }
+}
+
+/// Check discovery restrictions against the complete catalog before applying
+/// the active tool allowlist. The search tool is supplied separately.
+pub fn ToolRoutes.check_search(plan: ToolRoutes, tools: Vec<Tool>, search: Option<ToolSearch>) fails { SDKError } {
+    for tool in tools {
+        if tool.defer_loading { check_discovery_route(plan, tool.name)? }
+    }
+    if search is .Some(s) { check_discovery_route(plan, s.name)? }
+}
+
+priv fn search_candidates(plan: ToolRoutes, active: Vec<Tool>, search: ToolSearch) -> Vec<Tool> {
+    let callers = discovery_callers(plan, search.name)
+    let candidates: Vec<Tool> = []
+    for tool in active {
+        if !tool.defer_loading { continue }
+        let targets = discovery_callers(plan, tool.name)
+        for caller in callers {
+            if (caller == DIRECT_TOOL_CALL || has_tool(active, caller)) && targets.contains(caller) {
+                candidates.push(tool.clone())
+                break
+            }
+        }
+    }
+    candidates
 }

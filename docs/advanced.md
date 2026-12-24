@@ -385,6 +385,14 @@ let next = genai.resume_agent(model, mut run, answers, config)?
 
 The caller handles both `genai.SDKError` and `genai.Error`. Validation errors leave the pending decisions available for correction. The run consumes decisions before tool dispatch so failure cannot silently repeat an action. Persist consumption across processes and enforce idempotency at the tool for side effects. Keep approval secrets server-side and never accept a replacement run from a client.
 
+### Deferred tools
+
+Set `Tool.defer_loading` and supply `AgentOptions.search = .Some(genai.ToolSearch {})`. The built-in search considers active deferred tools that share a caller with the search tool. For local callers, supply an announcement callback. Use `ToolRoutes.check_search` to validate discovery routes and get an SDK error before starting the agent.
+
+Search results become available on the following step. During the run they survive history pruning. A new run can restore names from JSON search results and successful direct calls in trusted history. Error outputs and denials do not load a tool. Continue to restrict each step with `Options.active_tools` and use approvals for sensitive actions.
+
+Set `Options.tool_order` to `.Some(["lookup", "discover"])` to put those declarations first. Other declarations follow in UTF-16 name order. An empty list sorts all declarations. Leaving it unset keeps registration order. This option does not change ranking or grant execution permissions.
+
 ### Agent controls
 
 Replace `DefaultMiddleware` to prepare each step, observe usage and finish reasons, request cancellation between operations or stop after a tool batch. The host chooses how to export telemetry. Cancellation cannot undo side effects or interrupt an already running synchronous tool.

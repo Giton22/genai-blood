@@ -32,3 +32,49 @@ test "deferred tools are revealed only on the next step within the allowlist" {
         assert (try ToolSearch { max_results: 0 }.definition()).is_err()
     }
 }
+
+test "deferred tools respect mapped output types when restoring history" {
+    let call = ToolCall { id: "c", name: "discover", arguments: "{}" }
+    let result = ToolResult { id: "c", name: "discover", json: r#"{"tools":[{"name":"hidden"}]}"# }
+    let search = ToolSearch { name: "discover" }
+    let loaded: Set<str> = Set.new()
+    result.model_output = .Some(std.json.Value.parse(r#"{"type":"error-json","value":{"tools":[{"name":"hidden"}]}}"#)?)
+    let messages: Vec<Message> = [Message { role: .Assistant, calls: [call] }, Message { role: .User, results: [result] }]
+    restore_tools(mut loaded, messages, .Some(search.clone()))
+    assert !loaded.contains("hidden") && !loaded.contains("discover")
+    messages[1].results[0].model_output = .Some(std.json.Value.parse(r#"{"type":"json","value":{"tools":[null,{"name":"other"}]}}"#)?)
+    restore_tools(mut loaded, messages, .Some(search))
+    assert loaded.contains("other") && !loaded.contains("hidden")
+}
+
+priv layer PruneDiscovery: Middleware {
+    fn prepare(step: u64, mut messages: Vec<Message>, mut _options: Options) {
+        if step == 1 { messages = [Message { role: .User, text: "again" }] }
+    }
+}
+
+priv layer PrunedDiscoveryTape: Transport {
+    fn post(req: Request) -> Response {
+        if req.body.contains("again") {
+            assert req.body.contains("lookup")
+            return Response { status: 200, body: r#"{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}"# }
+        }
+        assert !req.body.contains("lookup")
+        Response { status: 200, body: r#"{"choices":[{"message":{"tool_calls":[{"id":"d","function":{"name":"discover","arguments":"{\"query\":\"lookup\"}"}}]},"finish_reason":"tool_calls"}]}"# }
+    }
+}
+
+test "discovery lasts for one run even if a step prunes the search result" {
+    let hidden = lookup_tool()
+    hidden.defer_loading = true
+    let config = AgentOptions { options: Options { tools: [hidden] }, search: .Some(ToolSearch { name: "discover" }) }
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { PrunedDiscoveryTape, Lookup, PruneDiscovery, std.tasks.PoolTasks } {
+        for _ in 0..2 {
+            let run = run_agent(model, history(), config)?
+            assert run.steps.len() == 2
+        }
+        config.callers = .Some(ToolRoutes { definitions: [], routes: [ToolRoute { name: "lookup", callers: ["unregistered"] }] })
+        assert (try run_agent(model, history(), config)).err() == .Some(Error.InvalidInput("tool discovery route"))
+    }
+}
