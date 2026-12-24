@@ -1,5 +1,6 @@
 import * as ai from 'ai';
 import { EXPERIMENTAL_EMBEDDING_MODEL_MAX_INPUT_BYTES_PER_CALL as modelBytes } from '@ai-sdk/provider-utils';
+import { diagnostic, withRetryClock } from './retry.mjs';
 
 const registryMethods = ['languageModel', 'embeddingModel', 'imageModel', 'transcriptionModel', 'speechModel',
   'rerankingModel', 'videoModel', 'decisionModel', 'extractionModel', 'files', 'skills'];
@@ -207,6 +208,7 @@ export async function testProviderGaps(compare, compareAsync) {
     else globalThis.AI_SDK_LOG_WARNINGS = previousWarn;
   }
   await testWrapperGaps(compareAsync);
+  await testImageGaps(compareAsync);
 }
 
 const wrapFields = {
@@ -347,6 +349,132 @@ async function testWrapperGaps(compareAsync) {
   try {
     globalThis.AI_SDK_LOG_WARNINGS = false;
     await compareAsync('registry-wrap', cases, runWrapperGap);
+  } finally {
+    if (old === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
+    else globalThis.AI_SDK_LOG_WARNINGS = old;
+  }
+}
+
+const imageFile = ({ base64, mediaType, providerMetadata }) => ({ base64, mediaType, providerMetadata });
+const imageData = value => Array.isArray(value) ? Uint8Array.from(value) : value;
+const imageInline = value => value?.type === 'file'
+  ? { ...value, data: Buffer.from(value.data).toString('base64') } : value;
+
+async function imageReference(input) {
+  return withRetryClock(0, async timers => {
+    const trace = ['image'];
+    let calls = 0;
+    const model = {
+      modelId: 'image-1', provider: 'mock', specificationVersion: 'v4',
+      maxImagesPerCall: input.dynamic ? async function ({ modelId }) {
+        trace.push(['limit', modelId]); return input.limit;
+      } : input.limit,
+      async doGenerate(call) {
+        const request = { ...call, files: call.files?.map(imageInline), mask: imageInline(call.mask) };
+        const group = input.trace ? 0 : calls;
+        const attempt = input.trace ? calls : 0;
+        calls++;
+        if (input.trace) {
+          for (const ms of timers.splice(0)) trace.push(['wait', ms]);
+          trace.push(['call', request]);
+        }
+        const result = input.groups[group][attempt];
+        if (result.error) throw new ai.APICallError({ message: 'busy', ...result.error });
+        return { ...result, images: result.images.map(imageData), response: { request, group, attempt } };
+      },
+    };
+    const prompt = typeof input.prompt === 'string' ? input.prompt :
+      { ...input.prompt, images: input.prompt.images.map(imageData), mask: imageData(input.prompt.mask) };
+    try {
+      const result = await ai.generateImage({ ...input, prompt, model });
+      trace.push(['first', result.image.base64]);
+      trace.push(['result', { ...result, images: result.images.map(imageFile),
+        calls: result.calls.map(call => ({ ...call, images: call.images.map(imageFile) })) }]);
+    } catch (error) {
+      trace.push(['error', { name: error.name, ...diagnostic(error) }]);
+    }
+    return trace;
+  });
+}
+
+async function testImageGaps(compareAsync) {
+  const simple = { images: ['AAE='], warnings: [] };
+  const cases = [];
+  const base = { prompt: 'test', groups: [[simple]] };
+  // Options passed to the model, including explicit nulls and unusual seeds.
+  const optionExtras = [
+    { size: null }, { size: '' }, { size: '1024x1024' }, { size: 123 }, { size: true },
+    { aspectRatio: null }, { aspectRatio: '' }, { aspectRatio: '16:9' }, { aspectRatio: 1 },
+    { seed: null }, { seed: 0 }, { seed: -5 }, { seed: 1.5 }, { seed: 9007199254740992 },
+    { seed: 1e20 }, { seed: '5' }, { seed: true },
+    { maxImagesPerCall: null }, { maxImagesPerCall: 1.5 },
+    { maxImagesPerCall: -1 }, { maxImagesPerCall: 0 }, { n: null },
+    { size: null, aspectRatio: null, seed: null },
+    { headers: null }, { headers: {} },
+    { providerOptions: null }, { providerOptions: {} },
+    { n: 2, maxRetries: 0, groups: [[simple], [simple]] },
+  ];
+  for (const extra of optionExtras) cases.push({ ...base, ...extra });
+  // Prompt mask truthiness and data URL forms.
+  const png = [137, 80, 78, 71, 13, 10, 26, 10];
+  for (const mask of [null, '', false, 0, true, [], {}, 'data:image/png;base64,AP8=']) {
+    cases.push({ ...base, prompt: { text: 'test', images: [[137, 80, 78, 71]], mask } });
+  }
+  for (const image of ['data:,AAE=', 'data:image/png;charset=utf-8;base64,AAE=',
+    'data:image/png;base64,AAE=,extra', 'data:image/png', 'data:;base64,',
+    'data:IMAGE/PNG;base64,AAE=', 'data:image/png;base64,AAEC', 'http', 'https://x.invalid/a']) {
+    cases.push({ ...base, prompt: { text: 'test', images: [image] } });
+  }
+  // Result media type detection boundaries, ID3 prefix offsets and explicit values.
+  const base64 = bytes => Buffer.from(bytes).toString('base64');
+  const signatures = [png, [255, 216], [71, 73, 70, 56, 55, 97], [66, 77, 1, 2, 3, 4, 0, 0, 0, 0],
+    [0, 0, 0, 28, 102, 116, 121, 112, 97, 118, 105, 102], [0, 0, 0, 24, 102, 116, 121, 112, 104, 101, 105, 99]];
+  for (const offset of [131073, 131084]) {
+    const payload = new Array(Math.max(0, offset - 10)).fill(0);
+    for (const tail of [[255, 216, 0]]) {
+      const header = [73, 68, 51, 3, 0, 0, ((offset - 10) >> 21) & 127, ((offset - 10) >> 14) & 127,
+        ((offset - 10) >> 7) & 127, (offset - 10) & 127];
+      const bytes = [...header, ...payload, ...tail];
+      cases.push({ ...base, groups: [[{ images: [bytes], warnings: [] }]] });
+      cases.push({ ...base, groups: [[{ images: [base64(bytes)], warnings: [] }]] });
+    }
+  }
+  for (const image of ['AAE=', 'no!', base64(png), 'AAE', '/9g=', ' iVBORw0KGgo=']) {
+    cases.push({ ...base, groups: [[{ images: [image], mediaTypes: [''], warnings: [] }]] });
+  }
+  for (const mediaTypes of [undefined, [], ['image/custom'], ['application/octet-stream'],
+    ['', null, 'image/gif'], [5]]) {
+    cases.push({ ...base, groups: [[{ images: ['AAE=', base64([255, 216])], mediaTypes, warnings: [] }]] });
+  }
+  // Provider metadata merging: gateway arrays/costs and non-gateway shapes.
+  const costStrings = ['0', '00', '1', '1.00', '1.20', '0.005', '.5', '5.', '-1', '1.2.3', ' 1', '1e2',
+    '999999999999999999999999999999.9999', '0.000000000000000000000001', '0001.20'];
+  for (const first of costStrings) for (const second of costStrings) {
+    const group = images => ({ images, warnings: [], providerMetadata: {
+      gateway: { cost: first, images: [], extra: 'keep' },
+    } });
+    cases.push({ ...base, groups: [[group(['AAE=']), { ...group(['/9g=']),
+      providerMetadata: { gateway: { cost: second, images: [{ id: 1 }], extra: 'new', other: 2 } } }]] });
+  }
+  for (const metadata of [
+    { custom: { images: [{ id: 1 }, { id: 2 }], extra: true } },
+    { custom: { images: [{ id: 1 }], extra: true }, gateway: { images: [{ x: 1 }], cost: '1.0' } },
+    Object.fromEntries([['__proto__', { images: [{ id: 'proto' }] }],
+      ['constructor', { images: [{ id: 'ctor' }] }], ['toString', { images: [{ id: 'str' }] }]]),
+    { '': { images: [null, { id: 'empty' }, [], 5] } },
+  ]) {
+    cases.push({ ...base, groups: [[{ ...simple, providerMetadata: metadata }], [{ ...simple, providerMetadata: metadata }]] });
+  }
+  // Usage accumulation variants.
+  for (const usage of [{ inputTokens: 1.5 }, { inputTokens: -2, outputTokens: 5 },
+    { totalTokens: 9007199254740992 }, { inputTokens: null, outputTokens: 3 },
+    { inputTokens: 1, outputTokens: 2, totalTokens: 999 }]) {
+    cases.push({ ...base, groups: [[{ ...simple, usage }], [{ ...simple, usage }]] });
+  }
+  const old = globalThis.AI_SDK_LOG_WARNINGS;
+  try {
+    globalThis.AI_SDK_LOG_WARNINGS = false;
+    await compareAsync('image', cases, imageReference);
   } finally {
     if (old === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = old;

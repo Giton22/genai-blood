@@ -53,3 +53,138 @@ test "image gateway additions preserve precision and reject non-decimal costs" {
     assert sum_cost("-1","1").is_none()
     assert sum_cost("1.","0.5").is_none()
 }
+
+test "image media type detection bounds ID3 scans at 131084 bytes" {
+    let bytes: Vec<u8> = [73,68,51,3,0,0,0,7,127,119]
+    for _ in 0..131063 { bytes.push(0) }
+    bytes.push(255)
+    bytes.push(216)
+    let data = DataContent.Bytes(bytes.clone())
+    assert data.image_media_type()? == "image/jpeg"
+    let encoded = DataContent.Base64(std.enc.base64_str(bytes.view_of(), .Standard))
+    assert encoded.image_media_type()? == "image/jpeg"
+    bytes[7] = 8
+    bytes[8] = 0
+    bytes[9] = 2
+    assert DataContent.Bytes(bytes.clone()).image_media_type()? == "image/png"
+}
+
+test "image options retain explicit nulls and raw seed values" {
+    let input = std.json.Value.parse(r#"{"prompt":"test","size":null,"aspectRatio":null,"seed":null}"#) ?? .Null
+    let options = ImageOptions.parse(input)?
+    assert options.n == 1.0 && options.seed.is_none()
+    let endpoint = Endpoint { provider: "test", model: "image" }
+    provide { std.tasks.PoolTasks, GapImageModel("nulls") } {
+        let result = generate_image_checked(endpoint, options)?
+        assert result.images.len() == 1
+    }
+    let raw = ImageOptions.parse(std.json.Value.parse(r#"{"prompt":"test","seed":1.5}"#) ?? .Null)?
+    provide { std.tasks.PoolTasks, GapImageModel("raw") } {
+        let result = generate_image_checked(endpoint, raw)?
+        assert result.images.len() == 1
+    }
+}
+
+test "image prompt masks use SDK truthiness and null sizes reach the model" {
+    let nulls = ImageOptions.parse(std.json.Value.parse(r#"{"prompt":{"text":"x","images":[],"mask":false},"size":null,"aspectRatio":null,"seed":null}"#) ?? .Null)?
+    assert nulls.size.is_none() && nulls.seed.is_none()
+    let zero = ImageOptions.parse(std.json.Value.parse(r#"{"prompt":{"text":"x","images":[],"mask":0}}"#) ?? .Null)?
+    let empty = ImageOptions.parse(std.json.Value.parse(r#"{"prompt":{"text":"x","images":[],"mask":""}}"#) ?? .Null)?
+    let endpoint = Endpoint { provider: "test", model: "image" }
+    provide { std.tasks.PoolTasks, GapImageModel("nulls") } {
+        let _ = generate_image_checked(endpoint, nulls)?
+    }
+    let zeroEndpoint = Endpoint { provider: "test", model: "image" }
+    let emptyEndpoint = Endpoint { provider: "test", model: "image" }
+    provide { std.tasks.PoolTasks, GapImageModel("mask") } {
+        let _ = generate_image_checked(zeroEndpoint, zero)?
+        let _ = generate_image_checked(emptyEndpoint, empty)?
+    }
+}
+
+test "image usage totals add fractional and negative values" {
+    let input = std.json.Value.parse(r#"{"prompt":"test","n":2}"#) ?? .Null
+    let options = ImageOptions.parse(input)?
+    let endpoint = Endpoint { provider: "test", model: "image" }
+    provide { std.tasks.PoolTasks, GapImageModel("usage") } {
+        let result = generate_image_checked(endpoint, options)?
+        assert (result.usage.get("inputTokens") ?? .Null).as_f64() == .Some(3.0)
+        assert (result.usage.get("outputTokens") ?? .Null).as_f64() == .Some(-4.0)
+    }
+}
+
+test "image result decoding reports invalid characters" {
+    let input = std.json.Value.parse(r#"{"prompt":"test"}"#) ?? .Null
+    let options = ImageOptions.parse(input)?
+    let endpoint = Endpoint { provider: "test", model: "image" }
+    provide { std.tasks.PoolTasks, GapImageModel("invalid") } {
+        let _ = generate_image_checked(endpoint, options) catch {
+            SDKError { name, message, .. } => {
+                assert name == "InvalidCharacterError" && message == "Invalid character"
+                return
+            },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "image null n produces no calls" {
+    let options = ImageOptions.parse(std.json.Value.parse(r#"{"prompt":"test","n":null}"#) ?? .Null)?
+    assert options.n == 0.0
+    let endpoint = Endpoint { provider: "test", model: "image" }
+    provide { std.tasks.PoolTasks, GapImageModel("mask") } {
+        let _ = generate_image_checked(endpoint, options) catch {
+            SDKError { name, .. } => {
+                assert name == "AI_NoImageGeneratedError"
+                return
+            },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "image data URLs without a media type colon still work" {
+    let options = ImageOptions.parse(std.json.Value.parse(r#"{"prompt":{"text":"x","images":["data:,AAE="]}}"#) ?? .Null)?
+    let endpoint = Endpoint { provider: "test", model: "image" }
+    provide { std.tasks.PoolTasks, GapImageModel("dataurl") } {
+        let result = generate_image_checked(endpoint, options)?
+        assert result.images.len() == 1
+    }
+}
+
+priv layer GapImageModel(move mode: str): ImageModel {
+    fn max_images_per_call(_endpoint: Endpoint) -> Option<u64> { .Some(1) }
+    fn pause(_ms: u64) {}
+    fn do_generate(_endpoint: Endpoint, call: ImageCall) -> std.json.Value {
+        if mode == "nulls" {
+            assert call.params.get_view("size").is_some() && (call.params.get("size") ?? .Bool(false)).is_null()
+            assert call.params.get_view("aspectRatio").is_some() && (call.params.get("aspectRatio") ?? .Bool(false)).is_null()
+            assert call.params.get_view("seed").is_some() && (call.params.get("seed") ?? .Bool(false)).is_null()
+            assert call.params.get_view("mask").is_none()
+        }
+        if mode == "raw" {
+            assert (call.params.get("seed") ?? .Null).as_f64() == .Some(1.5)
+            assert call.params.get_view("size").is_none()
+        }
+        if mode == "mask" {
+            assert call.params.get_view("mask").is_none()
+        }
+        if mode == "dataurl" {
+            let files = call.params.get("files") ?? .Null
+            let first = files.at(0) ?? .Null
+            assert json_text(first, "mediaType") == "image/png"
+            assert json_text(first, "data") == "AAE="
+        }
+        let result = std.json.Value.parse(r#"{"images":["AAE="],"warnings":[]}"#) ?? .Null
+        if mode == "usage" {
+            return with_field(result, "usage", std.json.Value.parse(r#"{"inputTokens":1.5,"outputTokens":-2}"#) ?? .Null)
+        }
+        if mode == "invalid" {
+            let items: Vec<std.json.Value> = [.Str("no!")]
+            return with_field(result, "images", .List(items.items))
+        }
+        result
+    }
+}

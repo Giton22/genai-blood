@@ -18,8 +18,10 @@ priv fn image_prefix(data: DataContent, limit: u64) -> Vec<u8> fails { SDKError 
     let encoded = data.base64()
     let end = std.num.min(encoded.len(), ((limit + 2) / 3) * 4)
     if !encoded.is_char_boundary(end) { fail SDKError.invalid_data_content(.Str(encoded.clone())) }
-    let prefix = DataContent.Base64(encoded[0..end].clone())
-    prefix.bytes_checked()?
+    let decoded = sdk_atob(encoded[0..end], true) catch {
+        issue => fail SDKError { name: issue.name.clone(), message: issue.message.clone() }
+    }
+    decoded.slice(0, std.num.min(limit, decoded.len()))
 }
 
 priv fn signature(bytes: [u8], offset: u64, expected: Vec<u8>) -> bool {
@@ -32,13 +34,13 @@ pub fn DataContent.image_media_type(data: DataContent, explicit: str = "") -> st
     if !explicit.is_empty() && explicit != "application/octet-stream" { return explicit.clone() }
     let prefix = image_prefix(data, 18)?
     let offset: u64 = 0
-    if prefix.len() > 10 && signature(prefix.view_of(), 0, [73,68,51]) {
+    let has_id3 = prefix.len() > 10 && signature(prefix.view_of(), 0, [73,68,51])
+    if has_id3 {
         for i in 6..10 { offset = offset * 128 + (prefix[i].to_u64() % 128) }
         offset += 10
-        if offset > 131072 { return "image/png" }
-        prefix = image_prefix(data, offset + 12)?
     }
-    let bytes = prefix.view_of()
+    let bytes = if has_id3 { image_prefix(data, 131084)? } else { prefix }
+    let bytes = bytes.view_of()
     if signature(bytes, offset, [71,73,70,56,55,97]) || signature(bytes, offset, [71,73,70,56,57,97]) { return "image/gif" }
     if signature(bytes, offset, [255,216]) { return "image/jpeg" }
     if signature(bytes, offset, [82,73,70,70]) && signature(bytes, offset + 8, [87,69,66,80]) { return "image/webp" }
@@ -69,7 +71,7 @@ priv fn image_file(value: std.json.Value) -> std.json.Value fails { Error, SDKEr
                 let header = pieces[0].split(";")
                 let fields = header[0].split(":")
                 inline = true
-                mime = fields[1].clone()
+                if fields.len() >= 2 { mime = fields[1].clone() }
                 content = .Base64(pieces[1].clone())
             }
         }
@@ -98,7 +100,12 @@ priv fn image_prompt(value: std.json.Value) -> std.json.Value fails { Error, SDK
     if value.get_view("text") is .Some(text) { prompt.push("prompt", text) }
     prompt.push("files", .List(files.items))
     if value.get_view("mask") is .Some(mask) {
-        if !mask.is_null() && mask.as_str() != .Some("") { prompt.push("mask", image_file(mask)?) }
+        let present = true
+        if mask.is_null() { present = false }
+        else if mask.as_bool() is .Some(flag) { present = flag }
+        else if mask.as_f64() is .Some(number) { present = number != 0.0 }
+        else if mask.as_str() is .Some(text) { present = !text.is_empty() }
+        if present { prompt.push("mask", image_file(mask)?) }
     }
     prompt.finish()
 }
