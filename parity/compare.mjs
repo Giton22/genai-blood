@@ -1,3 +1,4 @@
+import { validateJSONRPCMessage } from '@ai-sdk/mcp';
 import { testAgent } from './agent.mjs';
 import { testUI } from './ui.mjs';
 import { testStream } from './stream.mjs';
@@ -78,3 +79,11 @@ for (const test of fixtures.cases) {
 await testStream(cwd, runner);
 await testUI(cwd, runner);
 await testAgent(cwd, runner);
+
+const mcp = execFileSync(runner,['mcp'],{cwd,encoding:'utf8'}).trim().split(/\r?\n/)
+  .map(line => validateJSONRPCMessage(JSON.parse(line)));
+assert.deepEqual(mcp.map(m=>m.method),
+  ['initialize','notifications/initialized','tools/list','tools/call']);
+assert.deepEqual(mcp.map(m=>m.id),[1,undefined,2,3]);
+assert.equal(mcp[3].params.arguments.text,'ok');
+console.log('MCP request and notification envelopes passed');

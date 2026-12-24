@@ -1,3 +1,6 @@
+import { capabilities } from '../sdk.mjs';
+import { providers } from '../providers.mjs';
+import catalog from '../catalog.json' with {type:'json'};
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execute } from '../sdk.mjs';
@@ -32,3 +35,9 @@ for (const [provider,create,endpoint,body] of samples) {
     assert.equal(result.text,'hello');
   });
 }
+
+test('pinned providers construct the catalogued local factories', () => {
+  for (const [name,operations] of Object.entries(catalog)) {
+    assert.deepEqual(capabilities(providers.get(name),'demo'),operations,name);
+  }
+});

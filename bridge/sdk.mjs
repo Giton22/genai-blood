@@ -12,6 +12,28 @@ export function modelFor(provider, factory, id) {
   }
 }
 
+const factories = {
+  text:'languageModel', embed:'embeddingModel', rerank:'rerankingModel', image:'imageModel',
+  speech:'speechModel', transcribe:'transcriptionModel', translate:'speechTranslationModel',
+  file:'files', skill:'skills', decision:'decisionModel', evaluation:'evaluationModel',
+  extraction:'extractionModel', realtime:'experimental_realtime', video:'videoModel',
+  batch:'experimental_batch',
+};
+
+// A factory can exist even when it throws NoSuchModelError. This only tests
+// local construction. It cannot certify account access or server support.
+export function capabilities(provider, id) {
+  const available = [];
+  for (const [operation,factory] of Object.entries(factories)) {
+    try {
+      if (modelFor(provider,factory,id)) available.push(operation);
+    } catch (e) {
+      if (!(e instanceof Unsupported) && !ai.UnsupportedFunctionalityError.isInstance(e)) throw e;
+    }
+  }
+  return available;
+}
+
 function media(file) {
   return {mediaType:file.mediaType, data:Buffer.from(file.uint8Array).toString('base64')};
 }
@@ -46,6 +68,7 @@ export async function execute(request, catalog, signal) {
   const target = factory => modelFor(api,factory,model);
   const options = {providerOptions, maxRetries:0, abortSignal:signal};
   switch (operation) {
+    case 'capabilities': return capabilities(api,model);
     case 'text': {
       const result = await ai.generateText({...options,model:target('languageModel'),
         messages:input.messages,system:input.system,maxOutputTokens:input.maxOutputTokens});
