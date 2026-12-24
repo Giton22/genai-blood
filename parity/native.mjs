@@ -1,3 +1,4 @@
+import * as mocks from 'ai/test';
 import { testSampling } from './sampling.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -238,3 +239,26 @@ await compareAsync('extract',['plain','```json\n{}\n```','```\n[1]\n```','<think
     return {text:result.content.at(-1).text,reasoning:result.content.find(p=>p.type==='reasoning')?.text,
       clean:json.content.at(-1).text};
   });
+
+const mockCases = [];
+for(const [name,Model] of Object.entries(mocks)) {
+  if (!name.includes('ModelV')) continue;
+  const family = name.replace('Experimental_','').replace('Mock','').replace(/ModelV[34]$/,'');
+  const version = name.endsWith('V3') ? 'v3' : 'v4';
+  const methods = Object.keys(new Model({})).filter(key=>key.startsWith('do')&&!key.endsWith('Calls'));
+  for(const method of methods) mockCases.push([name,family,version,method]);
+}
+await compareAsync('mocks',mockCases,async input=>{
+  const [name,family,version,method] = input;
+  const nextId = mocks.mockId({prefix:name});
+  const next = mocks.mockValues(false,null,'end');
+  const calls = [];
+  let model = new mocks[name]({[method]:params=>{calls.push(params);return 'mock result';}});
+  const Provider = version==='v3' ? mocks.MockProviderV3 : mocks.MockProviderV4;
+  const key = family[0].toLowerCase()+family.slice(1)+'Model';
+  const provider = new Provider({[key+'s']:{[model.modelId]:model}});
+  if (provider[key]) model = provider[key](model.modelId);
+  const result = await model[method](input);
+  return {version:model.specificationVersion,modelId:model.modelId,provider:model.provider,result,
+    calls:model[method+'Calls']??calls,ids:Array.from({length:5},nextId),sequence:Array.from({length:5},next)};
+});

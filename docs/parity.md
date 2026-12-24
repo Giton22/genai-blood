@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 52 verified, 65 partial, 26 delegated and 116 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 54 verified, 86 partial, 26 delegated and 93 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -64,6 +64,8 @@ The 259 entries currently include 52 verified, 65 partial, 26 delegated and 116 
 - [Streaming agents](../stream_agent.blood) use the buffered loop's tool policy, history, stop conditions and usage. A two-step tool fixture compares intermediate snapshots against `readUIMessageStream`, with a single finish and terminal marker. HTTP headers and connection ownership belong to the host.
 
 - [V4 middleware](../transform.blood) compares JSON parameter transforms for instructions and settings, including nested overrides and array replacement. Tests also exercise tool input examples, simulation, literal reasoning delimiters and fenced JSON. `Options.transforms` applies output transforms in order before final validation. Opting into transforms buffers streamed text until the final result. Untransformed streams remain incremental.
+
+- [Test doubles](../testing.blood) compare 26 V3 and V4 method invocations, including model IDs, provider lookup, inputs, outputs, deterministic `MockId` prefixes and `MockValues` exhaustion for JSON values. `MockModel.new(.Language)` selects a family. Use `respond` for fixed, sequential, failing or handler-based replies and `calls` for history. Test doubles use JSON payloads, with separate `MockStream`, `MockTransport` and stateless `MockBackend` layers. They do not reproduce JS promises, binary objects or streams.
 
 ## Version matrix
 

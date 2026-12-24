@@ -1,0 +1,186 @@
+namespace genai
+
+/// Deterministic fixtures. Never use these IDs for real sessions.
+pub struct MockId {
+    pub prefix: str = "id",
+    priv counter: u64 = 0,
+}
+
+pub fn MockId.next(mut ids: MockId) -> str {
+    let n = ids.counter
+    ids.counter += 1
+    "${ids.prefix}-$n"
+}
+
+pub struct MockValues {
+    pub values: Vec<std.json.Value>,
+    priv index: u64 = 0,
+}
+
+pub fn MockValues.next(mut mock: MockValues) -> Option<std.json.Value> {
+    if mock.values.is_empty() { return .None }
+    let i = mock.index
+    if i + 1 < mock.values.len() { mock.index += 1 }
+    if mock.values[i].is_null() { return mock.values.get_cloned(mock.values.len() - 1) }
+    mock.values.get_cloned(i)
+}
+
+@derive(Copy, Eq)
+pub enum MockVersion { V3, V4 }
+
+@derive(Copy, Eq)
+pub enum MockFamily {
+    Language, Embedding, Image, Speech, Transcription, Reranking, Video,
+    Decision, Evaluation, Extraction, SpeechTranslation, StreamingSpeech,
+}
+
+pub enum MockReply {
+    Fixed { value: std.json.Value },
+    Sequence { values: Vec<std.json.Value> },
+    Handler { apply: fn(std.json.Value) -> Result<std.json.Value, Error> },
+    Failure { error: Error },
+}
+
+pub struct MockModel {
+    pub family: MockFamily,
+    pub version: MockVersion = .V4,
+    pub provider: str = "mock-provider",
+    pub model_id: str = "mock-model-id",
+    pub max_per_call: u64 = 1,
+    pub parallel: bool = false,
+    priv replies: Map<str, MockReply>,
+    priv recorded: Map<str, Vec<std.json.Value>>,
+}
+
+pub fn MockModel.new(family: MockFamily) -> MockModel {
+    MockModel { family, replies: Map.new(), recorded: Map.new() }
+}
+
+priv fn mock_method(family: MockFamily, operation: str) -> str {
+    if (family == .Decision || family == .Evaluation) && operation == "doEvaluate" { return "doDecide" }
+    operation.clone()
+}
+
+pub fn MockModel.supports(model: MockModel, operation: str) -> bool {
+    let name = mock_method(model.family, operation)
+    let v4 = model.version == .V4
+    match model.family {
+        .Language => name == "doGenerate" || name == "doStream",
+        .Embedding => name == "doEmbed",
+        .Reranking => name == "doRerank",
+        .Image | .Speech => name == "doGenerate",
+        .Video => name == "doGenerate" || (v4 && (name == "doStart" || name == "doStatus")),
+        .Transcription => name == "doGenerate" || (v4 && (name == "doStream" || name == "doGenerateFromUrl")),
+        .Decision | .Evaluation => v4 && name == "doDecide",
+        .Extraction => v4 && name == "doExtract",
+        .SpeechTranslation => v4 && name == "doStream",
+        .StreamingSpeech => v4 && (name == "doStream" || name == "doGenerate"),
+    }
+}
+
+pub fn MockModel.respond(mut model: MockModel, operation: str, move reply: MockReply) fails { Error } {
+    if !model.supports(operation) { fail .Unsupported(operation.clone()) }
+    let key = mock_method(model.family, operation)
+    model.replies.insert(key.clone(), move reply)
+    let _ = model.recorded.remove(key)
+}
+
+pub fn MockModel.calls(model: MockModel, operation: str) -> Vec<std.json.Value> {
+    model.recorded.get(mock_method(model.family, operation)) ?? []
+}
+
+pub fn MockModel.invoke(mut model: MockModel, operation: str, params: std.json.Value)
+    -> Option<std.json.Value> fails { Error }
+{
+    let key = mock_method(model.family, operation)
+    let .Some(reply) = model.replies.get_view(key) else { fail .Unsupported(operation.clone()) }
+    let calls = model.recorded.remove(key) ?? []
+    let index = calls.len()
+    calls.push(params.clone())
+    model.recorded.insert(key.clone(), move calls)
+    match reply {
+        .Fixed(value) => .Some(value.clone()),
+        .Sequence(values) => values.get_cloned(index),
+        .Handler(apply) => match move apply(params) {
+            .Ok(value) => .Some(value.clone()),
+            .Err(err) => fail err.clone(),
+        },
+        .Failure(err) => fail err.clone(),
+    }
+}
+
+pub struct MockProvider {
+    pub version: MockVersion = .V4,
+    priv models: Vec<MockModel> = [],
+}
+
+pub fn MockProvider.register(mut provider: MockProvider, move model: MockModel) fails { Error } {
+    if model.version != provider.version { fail .Unsupported("version") }
+    for entry in provider.models {
+        if entry.family == model.family && entry.model_id == model.model_id { fail .InvalidInput("model_id") }
+    }
+    provider.models.push(move model)
+}
+
+priv fn mock_index(provider: MockProvider, family: MockFamily, id: str) -> u64 fails { Error } {
+    for i in 0..provider.models.len() {
+        if provider.models[i].family == family && provider.models[i].model_id == id { return i }
+    }
+    fail .InvalidInput("model_id")
+}
+
+pub fn MockProvider.resolve(provider: MockProvider, family: MockFamily, id: str) -> view MockModel from { provider } fails { Error } {
+    let index = mock_index(provider, family, id)?
+    let .Some(model) = provider.models.get_view(index) else { fail .InvalidInput("model_id") }
+    model
+}
+
+pub fn MockProvider.invoke(mut provider: MockProvider, family: MockFamily, id: str, operation: str, params: std.json.Value)
+    -> Option<std.json.Value> fails { Error }
+{
+    let index = mock_index(provider, family, id)?
+    provider.models[index].invoke(operation, params)?
+}
+
+/// Offline layers for exercising the same paths as live chat, streaming and model families.
+pub layer MockTransport(move response: Response): Transport {
+    fn post(_request: Request) -> Response { response.clone() }
+}
+
+pub layer MockStream(move chunks: Vec<str>): StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        for chunk in chunks {
+            if Observer.cancelled() { fail .Cancelled }
+            stream.feed(chunk)?
+        }
+    }
+}
+
+/// Stateless calls use fixed replies or handlers. Use MockProvider directly for sequences and call history.
+pub layer MockBackend(move model: MockModel): Backend {
+    fn invoke(endpoint: Endpoint, operation: str, payload: str) -> str fails { Error } {
+        if endpoint.model != model.model_id || endpoint.provider != model.provider { fail .InvalidInput("endpoint") }
+        let params = std.json.Value.parse(payload) catch { std.json.Bad { .. } => fail .InvalidInput("payload") }
+        let method = match operation {
+            "embed" => "doEmbed",
+            "rerank" => "doRerank",
+            "text" | "image" | "speech" | "video" | "transcribe" => "doGenerate",
+            "decision" | "evaluation" => "doDecide",
+            "extraction" => "doExtract",
+            "video-start" => "doStart",
+            "video-status" => "doStatus",
+            "translate" => "doStream",
+            _ => fail .Unsupported(operation.clone()),
+        }
+        if model.replies.get_view(method) is .Some(reply) {
+            if reply is .Sequence { .. } { fail .InvalidInput("stateless sequence") }
+        }
+        let fixture = model.clone()
+        let .Some(value) = fixture.invoke(method, params)? else { fail .Unsupported(operation.clone()) }
+        value.encode()
+    }
+}
+
+pub fn MockId.new(prefix: str) -> MockId { MockId { prefix: prefix.clone() } }
+pub fn MockValues.new(move values: Vec<std.json.Value>) -> MockValues { MockValues { values } }
+pub fn MockProvider.new(version: MockVersion) -> MockProvider { MockProvider { version } }
