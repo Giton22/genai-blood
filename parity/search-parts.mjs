@@ -12,6 +12,7 @@ const text=(value,annotations=[])=>({kind:'text',text:value,annotations});
 const web=(fields={})=>({kind:'web',fields});
 const file=(fields={})=>({kind:'file',fields});
 const code=(fields={},options={})=>({kind:'code',fields,...options});
+const image=(fields={},options={})=>({kind:'image',fields,...options});
 const call=(id)=>({kind:'call',id});
 const webFields=(fields={})=>({type:'web_search_call',id:'ws_1',status:'completed',
   action:{type:'search',query:'blood',sources:[
@@ -29,6 +30,7 @@ const fileFields=(fields={})=>({type:'file_search_call',id:'fs_1',queries:['q1',
     {attributes:{n:2,b:true},file_id:'file-2',filename:'two.txt',score:0.4,text:'world'}],...fields});
 const codeFields=(fields={})=>({type:'code_interpreter_call',id:'ci_1',code:'print(1)',container_id:'cntr',
   outputs:[{type:'logs',logs:'1'}],status:'completed',...fields});
+const imageFields=(fields={})=>({type:'image_generation_call',id:'ig_1',result:'FBASE64',...fields});
 
 function outputItem(block,index) {
   if(block.kind==='text') return {type:'message',role:'assistant',id:'msg_'+index,
@@ -40,6 +42,7 @@ function outputItem(block,index) {
     return webFields(fields.id===undefined?fields:{...fields});
   }
   if(block.kind==='code') return codeFields(block.fields??{});
+  if(block.kind==='image') return imageFields(block.fields??{});
   return fileFields(block.fields??{});
 }
 function response(blocks,extra={}) {
@@ -80,6 +83,15 @@ function frames(blocks,{lateAnnotations=false,complete=true,error=null,omitDone=
       if(block.codeDone!==false&&item.code!=null)output.push({type:'response.code_interpreter_call_code.done',
         output_index:index,item_id:item.id,code:block.codeDoneValue??item.code});
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+    } else if(block.kind==='image') {
+      const partials=(block.partials??['P1']).map(b64=>({type:'response.image_generation_call.partial_image',
+        output_index:index,item_id:block.partialItemId??item.id,partial_image_b64:b64}));
+      if(block.partialFirst)output.push(...partials);
+      output.push({type:'response.output_item.added',output_index:index,
+        item:{type:'image_generation_call',id:item.id}});
+      if(!block.partialFirst&&!block.partialAfter)output.push(...partials);
+      if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
+      if(block.partialAfter)output.push(...partials);
     } else {
       output.push({type:'response.output_item.added',output_index:index,item});
       if(omitDone!==index)output.push({type:'response.output_item.done',output_index:index,item});
@@ -136,6 +148,15 @@ function searchRows(){
   add([code(),call('a')]);
   add([call('a'),code(),text('after')]);
   add([code({id:'ci_2',container_id:'other'}),code()]);
+  add([text('before'),image(),text('after')]);
+  add([image({result:'',status:'failed'},{partials:['P1','P2']})]);
+  add([image({id:'ig_2',result:'R2'},{partials:[]})]);
+  add([image({id:'ig_3',result:'R3'},{partials:['A'],partialFirst:true})]);
+  add([image({id:'ig_4',result:'R4'},{partials:['AFTER'],partialAfter:true})]);
+  add([image({id:'ig_5',result:'R5'},{partials:['X'],partialItemId:'other'})]);
+  add([image(),call('a')]);
+  add([call('a'),image(),text('after')]);
+  add([image({id:'ig_1'}),image({id:'ig_2',result:'two'})]);
   // A stream that fails after a provider item must retry cleanly.
   const failed=[...frames([web()],{complete:false}),{type:'error',sequence_number:1,code:'server_error',message:'failed',param:null}];
   const ok=frames([text('ok')]);
@@ -145,6 +166,7 @@ function searchRows(){
   // Items that start but never finish, alone, before text and beside other items.
   const open=[[web()],[file()],[code()],[code({},{codeDone:false})],[web(),text('ok')],[file(),text('ok')],[text('ok'),web()],
     [code(),text('ok')],[text('ok'),code()],[code(),call('a')],[call('a'),code()],
+    [image()],[image(),text('ok')],[image(),call('a')],
     [web(),file(),call('a')],[call('a'),web()],[call('a'),file(),text('ok')],
     [call('a')],[call('a'),call('b')],[text('ok'),call('a')],[call('a'),web(),call('b')]];
   for(const blocks of open)for(const [omitDone,block] of blocks.entries()){
