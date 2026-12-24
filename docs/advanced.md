@@ -62,6 +62,8 @@ The [validator](../schema.blood) accepts typed schemas and `anyOf` branches. It 
 
 ## Tools and agents
 
+Run `blood run tool_demo.main` from the repository root for a complete [calculator example](../examples/tools/main.blood). The `Calculator` layer implements the tool. The `Offline` layer simulates the model and checks the result on its next turn. To use a hosted model, replace `Offline` in the `provide` block with `genai.Curl` and supply a tool-capable model ID and API key as in the [chat example](../examples/chat/main.blood). Hosted requests can incur charges.
+
 Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. Streaming argument deltas are previews. Always validate the completed calls before execution.
 
 ```blood

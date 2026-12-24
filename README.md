@@ -26,7 +26,15 @@ Native Blood also supports structured output, tools, agent loops, MCP tool sessi
 
 Use Blood 0.0.19 with its native build tools and `curl` on PATH. The default transport runs one curl process per request. Run `blood pkg fetch` from the repository root to install the official Blood packages `jsonrpc` and `schedule` pinned in [package.lock](package.lock).
 
-From the repository root, set the relevant API key in the environment. Replace `MODEL_ID` in the commands with an ID available to your account or local server. Hosted requests may incur charges.
+Try [the calculator agent](examples/tools/main.blood) offline. It registers an `add` tool, validates arguments against its JSON Schema, runs a Blood function and sends the result back to a simulated model. It prints `17 + 25 = 42` without using an API key or making network requests.
+
+```sh
+blood run tool_demo.main
+```
+
+See [tools and agents](docs/advanced.md#tools-and-agents) for approval checks, parallel execution and streaming.
+
+For the chat example, set the relevant API key in the environment. Replace `MODEL_ID` in the commands with an ID available to your account or local server. Hosted requests may incur charges.
 
 ```sh
 blood run chat.main -- openai MODEL_ID "Explain rainbows in one sentence."
