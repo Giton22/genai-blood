@@ -1,0 +1,138 @@
+namespace parity
+
+priv fn text_field(value: std.json.Value, key: str) -> str {
+    let .Some(child) = value.get_view(key) else { return "" }
+    child.as_str() ?? ""
+}
+
+priv fn put_field(value: std.json.Value, name: str, item: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != name { out.push(keys.get(i), values.get(i)) } }
+    }
+    out.push(name, item)
+    out.finish()
+}
+
+// Shape validation exposes a generic cause; nested Zod diagnostics are out of scope.
+priv fn public_issue(issue: genai.SDKError) -> std.json.Value {
+    let value = issue.json()
+    let .Some(cause) = value.get_view("cause") else { return value }
+    if cause.is_object() && cause.get_view("cause").is_some() {
+        let trimmed = std.json.object()
+        if cause is .Object { keys, values } {
+            for i in 0..keys.len() { if keys.get(i) != "cause" { trimmed.push(keys.get(i), values.get(i)) } }
+        }
+        return put_field(value, "cause", trimmed.finish())
+    }
+    value
+}
+
+priv fn shape_from_spec(spec: std.json.Value) -> genai.Shape fails { genai.Error } {
+    match (spec.get("type") ?? .Null).as_str() ?? "" {
+        "scalar" => genai.Shape.scalar(text_field(spec, "kind")),
+        "literal" => genai.Shape.literal(text_field(spec, "value")),
+        "choices" => {
+            let values: Vec<str> = []
+            let items = spec.get("values") ?? .Null
+            for i in 0..items.len() { values.push((items.at(i) ?? .Null).as_str() ?? "") }
+            genai.Shape.choices(values)
+        },
+        "array" => genai.Shape.array(shape_from_spec(spec.get("items") ?? .Null)?),
+        "union" => {
+            let choices: Vec<genai.Shape> = []
+            let items = spec.get("choices") ?? .Null
+            for i in 0..items.len() { choices.push(shape_from_spec(items.at(i) ?? .Null)?) }
+            genai.Shape.union(choices)
+        },
+        "nullable" => genai.Shape.nullable(shape_from_spec(spec.get("inner") ?? .Null)?),
+        "object" => {
+            let shape = genai.Shape.object()
+            let fields = spec.get("fields") ?? .Null
+            for i in 0..fields.len() {
+                let entry = fields.at(i) ?? .Null
+                let child = shape_from_spec(entry.at(1) ?? .Null)?
+                let selected = if (entry.at(2) ?? .Null).as_bool() ?? false { child.optional_field() } else { child }
+                shape.field((entry.at(0) ?? .Null).as_str() ?? "", selected)?
+            }
+            shape
+        },
+        _ => fail .InvalidInput("shape"),
+    }
+}
+
+priv fn structured_output_spec(input: std.json.Value) -> genai.Output fails { genai.Error, genai.SDKError } {
+    let kind = text_field(input, "kind")
+    let schema = input.get("schema") ?? .Null
+    let shape = input.get("shape") ?? .Null
+    let spec = match kind {
+        "text" => genai.Output.text(),
+        "json" => genai.Output.json(),
+        "choice" => {
+            let values: Vec<str> = []
+            let options = input.get("options") ?? .Null
+            for i in 0..options.len() { values.push((options.at(i) ?? .Null).as_str() ?? "") }
+            genai.Output.choice(values)
+        },
+        "object" => if !schema.is_null() { genai.Output.object_schema(schema) }
+            else { genai.Output.object(shape_from_spec(shape)?) },
+        _ => if !schema.is_null() { genai.Output.array_schema(schema) }
+            else { genai.Output.array(shape_from_spec(shape)?) },
+    }
+    spec.name = (input.get("name") ?? .Null).as_str()
+    spec.description = (input.get("description") ?? .Null).as_str()
+    if kind == "array" {
+        spec.checked_bounds(input.get("minItems") ?? .Null, input.get("maxItems") ?? .Null)?
+    }
+    spec
+}
+
+priv fn structured_output(input: std.json.Value) -> str fails { genai.Error } {
+    let spec = structured_output_spec(input) catch {
+        genai.SDKError { name, message, details, kind } => {
+            let issue = genai.SDKError { name, message, details, kind }
+            return public_issue(issue).encode()
+        },
+        _ => ?,
+    }
+    let text = text_field(input, "text")
+    let out = std.json.object()
+    out.push("name", .Str(spec.mode_name()))
+    out.push("format", spec.response_format())
+    if spec.parse_partial(text) is .Some(value) { out.push("partial", value) }
+    match (try spec.parse_complete(text, input.get("context") ?? .Null)) {
+        .Ok(value) => out.push("value", value),
+        .Err(issue) => out.push("error", public_issue(issue)),
+    }
+    out.finish().encode()
+}
+
+priv fn structured_shape(input: std.json.Value) -> str fails { genai.Error } {
+    let shape = shape_from_spec(input.get("shape") ?? .Null)?
+    let out = std.json.object()
+    out.push("schema", genai.as_schema(.Some(shape.json_schema())))
+    let text = input.get("text") ?? .Null
+    let mode = text_field(input, "mode")
+    if mode == "raw" {
+        let raw = text.as_str() ?? ""
+        match (try genai.validate_json(raw, text_field(input, "value"))) {
+            .Ok(value) => out.push("value", value),
+            .Err(err) => out.push("error", .Null),
+        }
+        return out.finish().encode()
+    }
+    match (try shape.parse_output(text.as_str() ?? "", .Null)) {
+        .Ok(value) => out.push("value", value),
+        .Err(err) => {
+            out.push("error", err.json())
+        },
+    }
+    out.finish().encode()
+}
+
+priv fn test_structured(input: std.json.Value) -> str fails { genai.Error } {
+    let op = text_field(input, "op")
+    if op == "output" { return structured_output(input)? }
+    if op == "shape" { return structured_shape(input)? }
+    fail .InvalidInput("structured op")
+}
