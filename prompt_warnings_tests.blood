@@ -1,0 +1,61 @@
+namespace genai
+
+priv layer OlderImage: Tools {
+    fn execute(_call: ToolCall) -> str { "{}" }
+    fn to_model_output(_call: ToolCall, _output: std.json.Value) -> Option<std.json.Value> {
+        (try std.json.Value.parse(r#"{"type":"content","value":[{"type":"image-data","data":"iVBORw0KGgo=","mediaType":"image/png"}]}"#)).ok()
+    }
+}
+
+// Drops the first turn of the prompt before the second step.
+priv layer ForgetFirst(move forget: bool): Middleware {
+    fn prepare(step: u64, mut messages: Vec<Message>, mut _options: Options) {
+        if forget && step == 1 { assert (try messages.remove(0)).is_ok() }
+    }
+}
+
+priv layer LookupSteps: Transport {
+    fn post(req: Request) -> Response {
+        if req.body.contains("tool_call_id") {
+            return Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":"Nice"},"finish_reason":"stop"}]}"# }
+        }
+        Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"# }
+    }
+}
+
+priv fn warned_settings(step: Generation) -> str {
+    std.text.join(step.sdk_warnings.map { warning => json_text(warning,if json_text(warning,"feature").is_empty() { "setting" } else { "feature" }) },",")
+}
+
+test "each step reports deprecated content before provider warnings" {
+    let input = std.json.Value.parse(r#"{"messages":[{"role":"user","content":[{"type":"image","image":"iVBORw0KGgo=","mediaType":"image/png"}]},{"role":"user","content":"Look"}]}"#)?
+    let config = AgentOptions.for_text(Options.sdk())
+    config.options.tools = [Tool { name: "lookup", schema: lookup_tool().schema }]
+    config.options.top_k = .Some(3)
+    config.max_steps = 2
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    for forget in [false,true] {
+        provide { LookupSteps, OlderImage, ForgetFirst(forget), std.tasks.PoolTasks } {
+            let run = generate_text_with_tools(model,input,config)?
+            assert run.steps.len() == 2
+            assert warned_settings(run.steps[0]) == "\"image\" content part,topK"
+            let tool = "\"tool-result\" content of type \"image-data\""
+            assert warned_settings(run.steps[1]) == (if forget { "$tool,topK" } else { "\"image\" content part,$tool,topK" })
+        }
+    }
+}
+
+test "warnings stay with the message that caused them" {
+    let source = std.json.Value.parse(r#"[
+        {"role":"system","content":"Rules"},
+        {"role":"user","content":"Hi"},
+        {"role":"assistant","content":[{"type":"tool-call","toolCallId":"t","toolName":"lookup","input":{}}]},
+        {"role":"tool","content":[{"type":"tool-result","toolCallId":"t","toolName":"lookup","output":{"type":"content","value":[{"type":"file-data","data":"aGk=","mediaType":"text/plain"}]}}]},
+        {"role":"user","content":[{"type":"image","image":"iVBORw0KGgo="}]}]"#)?
+    let messages: Vec<Message> = [Message { role: .User, text: "Hi" }, Message { role: .Assistant }, Message { role: .User, results: [ToolResult { id: "t", name: "lookup", json: "[]" }] },
+        Message { role: .User }]
+    let items: Vec<std.json.Value> = []
+    for i in 0..source.len() { items.push(source.at(i)?) }
+    note_prompt_warnings(mut messages,items)
+    assert messages.map { message => message.prompt_warnings.len() } == [0,0,1,1]
+}

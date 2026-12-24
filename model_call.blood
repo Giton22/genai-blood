@@ -195,13 +195,12 @@ pub fn stream_model_call(model: Model, input: std.json.Value, options: Options =
     if !system.is_null() { prompt.instructions = .Some(move system) }
     let review = PromptReview {}
     let converted = checked_prompt_messages(prompt,config.prompt_assets,mut review)?
-    let warnings = prompt_warnings(prompt.messages)
     let family = object_provider(model,config).split(".")[0]
-    ModelCallHost.on_prompt(current_tool_files(converted,family,config.prompt_assets)?,warnings)
+    ModelCallHost.on_prompt(current_tool_files(converted,family,config.prompt_assets)?,prompt_warnings(prompt.messages))
     let messages = native_prompt(model,converted,mut config)?
+    note_prompt_warnings(mut messages,prompt.messages)
     let request = prepare_stream(model,messages,config)?
-    for warning in request.sdk_warnings { warnings.push(warning.clone()) }
-    request.sdk_warnings = move warnings
+    add_prompt_warnings(mut request,messages)
     let metadata = generation_request(request,model.provider)
     // The request carries the choice and the format. The call reports a
     // violated choice as a part and leaves the answer unparsed.
@@ -363,26 +362,108 @@ priv fn deprecated_part(setting: str, message: str) -> std.json.Value {
 priv fn prompt_warnings(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
     let warnings: Vec<std.json.Value> = []
     for message in messages {
+        let .List(parts) = message.get("content") ?? .Null else { continue }
+        for i in 0..parts.len() { add_part_warnings(mut warnings,json_text(message,"role"),parts[i]) }
+    }
+    warnings
+}
+
+priv fn add_part_warnings(mut warnings: Vec<std.json.Value>, role: str, part: std.json.Value) {
+    let kind = json_text(part,"type")
+    if role == "user" && kind == "image" {
+        warnings.push(deprecated_part("\"image\" content part",
+            "The \"image\" content part type is deprecated. Use a \"file\" part with mediaType: 'image' (or a more specific image/* subtype) instead."))
+    }
+    if (role != "assistant" && role != "tool") || kind != "tool-result" { return }
+    add_output_warnings(mut warnings,part.get("output") ?? .Null)
+}
+
+priv fn add_output_warnings(mut warnings: Vec<std.json.Value>, output: std.json.Value) {
+    if json_text(output,"type") != "content" { return }
+    let items = output.get("value") ?? .Null
+    for i in 0..items.len() {
+        if tool_part_warning(items.at(i) ?? .Null) is .Some(warning) { warnings.push(warning.clone()) }
+    }
+}
+
+// Each native message keeps the warnings of its own content, so a history
+// that Middleware prunes stops reporting them.
+priv fn note_prompt_warnings(mut messages: Vec<Message>, source: Vec<std.json.Value>) {
+    if messages.is_empty() { return }
+    let start: u64 = 0
+    for message in source {
         let role = json_text(message,"role")
-        let content = message.get("content") ?? .Null
-        let .List(parts) = content else { continue }
+        let .List(parts) = message.get("content") ?? .Null else {
+            if role == "user" { start = next_user_turn(messages,start)+1 }
+            continue
+        }
+        if role == "user" {
+            let index = next_user_turn(messages,start)
+            start = index+1
+            for i in 0..parts.len() { add_part_warnings(mut messages[index].prompt_warnings,role,parts[i]) }
+            continue
+        }
         for i in 0..parts.len() {
-            let part = parts[i]
-            let kind = json_text(part,"type")
-            if role == "user" && kind == "image" {
-                warnings.push(deprecated_part("\"image\" content part",
-                    "The \"image\" content part type is deprecated. Use a \"file\" part with mediaType: 'image' (or a more specific image/* subtype) instead."))
-            }
-            if (role != "assistant" && role != "tool") || kind != "tool-result" { continue }
-            let output = part.get("output") ?? .Null
-            if json_text(output,"type") != "content" { continue }
-            let items = output.get("value") ?? .Null
-            for j in 0..items.len() {
-                if tool_part_warning(items.at(j) ?? .Null) is .Some(warning) { warnings.push(warning.clone()) }
-            }
+            let warnings: Vec<std.json.Value> = []
+            add_part_warnings(mut warnings,role,parts[i])
+            if warnings.is_empty() { continue }
+            let index = result_turn(messages,start,json_text(parts[i],"toolCallId"))
+            for warning in move warnings { messages[index].prompt_warnings.push(move warning) }
+        }
+    }
+}
+
+// A prepared request has only the provider's warnings. A call reports those of the prompt before them.
+priv fn add_prompt_warnings(mut request: Request, messages: Vec<Message>) {
+    let warnings: Vec<std.json.Value> = []
+    for message in messages {
+        for warning in message.prompt_warnings { warnings.push(warning.clone()) }
+    }
+    for warning in request.sdk_warnings { warnings.push(warning.clone()) }
+    request.sdk_warnings = move warnings
+}
+
+priv fn stream_prompt_call(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, mut previews: InputPreviews,
+    steering: Vec<SteeringMessage> = []) -> Generation needs { StreamTransport, Observer } fails { Error }
+{
+    let request = prepare_stream(model,history,options)?
+    add_prompt_warnings(mut request,history)
+    prepared_stream(model,history,options,true,mut ids,mut previews,steering,move request,false)?
+}
+
+priv fn next_user_turn(messages: Vec<Message>, start: u64) -> u64 {
+    for i in start..messages.len() {
+        let message = messages[i]
+        if message.role == .User && !message.system && message.results.is_empty() && message.provider_approvals.is_empty() { return i }
+    }
+    messages.len()-1
+}
+
+priv fn result_turn(messages: Vec<Message>, start: u64, id: str) -> u64 {
+    for i in start..messages.len() {
+        let known = messages[i].results.any { result => result.id == id } || messages[i].provider_results.any { result => result.id == id }
+        if known { return i }
+    }
+    messages.len()-1
+}
+
+// Tools that ran in this call can also return older content types.
+priv fn result_warnings(results: Vec<ToolResult>) -> Vec<std.json.Value> fails { Error } {
+    let warnings: Vec<std.json.Value> = []
+    for result in results {
+        if result.model_output is .Some(output) { add_output_warnings(mut warnings,output) }
+        else if result.kind == .Content {
+            let items = with_field(with_field(.Null,"type",.Str("content")),"value",result.value()?)
+            add_output_warnings(mut warnings,items)
         }
     }
     warnings
+}
+
+priv fn add_warnings(mut history: Vec<Message>, move warnings: Vec<std.json.Value>) {
+    if warnings.is_empty() || history.is_empty() { return }
+    let last = history.len()-1
+    for warning in move warnings { history[last].prompt_warnings.push(move warning) }
 }
 
 priv fn tool_part_warning(item: std.json.Value) -> Option<std.json.Value> {

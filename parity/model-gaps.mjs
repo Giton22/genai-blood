@@ -358,7 +358,7 @@ async function objectCall(input) {
     return new Response(body, { status: reply.status ?? 200, headers: reply.headers });
   });
   const config = {
-    model, ...settings(input, trace), maxRetries: input.maxRetries, headers: input.callHeaders,
+    model, ...settings(input, trace), ...(input.messages ? { prompt: undefined, messages: input.messages } : {}), topK: input.topK, maxRetries: input.maxRetries, headers: input.callHeaders,
     providerOptions: input.providerOptions, abortSignal: stop.signal,
     repairText: ({ text, error }) => {
       trace.push(['repair', [text, JSON.parse(JSON.stringify(error))]]);
@@ -449,6 +449,10 @@ function objectCallCases() {
     for (const callHeaders of [undefined, {}, { 'x-a': '1' }, { 'X-A': '  padded\t' }, { Authorization: 'Bearer own' }, { authorization: 'Bearer lower' },
       { 'User-Agent': 'mine/1' }, { 'user-agent': '' }, { 'x-a': '1', 'X-A': '2' }, { 'Content-Type': 'text/x' }, { 'content-type': 'text/y' },
       { 'x-a': null, 'x-b': '' }, { Authorization: null }, { authorization: null }, { 'x-api-key': 'own' }, { 'x-api-key': null }, { 'x-goog-api-key': 'own' }]) add([ok], { callHeaders });
+    // Unlike text calls, objects do not report deprecated prompt content.
+    for (const type of ['image', 'file']) for (const topK of [undefined, 3]) {
+      add([ok], { messages: [{ role: 'user', content: [{ type: 'text', text: 'Look' }, { type, [type === 'image' ? 'image' : 'data']: 'iVBORw0KGgo=', mediaType: 'image/png' }] }], topK });
+    }
     if (key === 'anthropic') {
       for (const anthropicBeta of [undefined, ['opt'], ['opt', 'user-a']]) {
         for (const name of ['anthropic-beta', 'Anthropic-Beta']) for (const value of ['user-a', ' User-A , user-b,,user-a', '']) {
