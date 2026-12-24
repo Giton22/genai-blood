@@ -119,7 +119,9 @@ async function sdkResponseBody(input) {
   };
   const response = ai.createUIMessageStreamResponse(options);
   const body = await response.text();
-  return {ok:true,headers:Object.fromEntries(response.headers),body};
+  const headers = Object.fromEntries(response.headers), cookies = response.headers.getSetCookie();
+  if (cookies.length > 1) headers['set-cookie'] = cookies;
+  return {ok:true,headers,body};
 }
 
 async function sdkChatFetch(input) {
@@ -603,6 +605,7 @@ export async function testUIGaps(compare, compareAsync) {
     for (const init of [{},{status:201,statusText:'Created'},
       {status:401,headers:{'X-Test':'a','x-test':'b','Cache-Control':'no-store'}},
       {status:200,headers:[['X-List','a'],['x-list','b'],['Set-Cookie','a=1']]},
+      {status:200,headers:[['Set-Cookie','a=1; Path=/'],['X','y'],['set-cookie','b=2'],['SET-COOKIE','a=1; Path=/']]},
       {status:200,keepAliveMs:60000}]) {
       responseCases.push({what:'response-body',chunks,...init});
     }

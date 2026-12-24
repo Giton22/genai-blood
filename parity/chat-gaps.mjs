@@ -206,6 +206,12 @@ function wsValidCases() {
 }
 
 // ---------- Group 3: UI message stream response and piping ----------
+// Object.fromEntries keeps one cookie. Several become a list.
+function headerFields(headers) {
+  const fields=Object.fromEntries(headers), cookies=headers.getSetCookie();
+  if(cookies.length>1) fields['set-cookie']=cookies;
+  return fields;
+}
 async function httpBodyExpected(sdk,[values,plain,status,statusText,headers,keepAliveMs]) {
   const create=plain?sdk.createTextStreamResponse:sdk.createUIMessageStreamResponse;
   const stream=ReadableStream.from(values);
@@ -217,7 +223,7 @@ async function httpBodyExpected(sdk,[values,plain,status,statusText,headers,keep
     const transform=ReadableStream.from(values).pipeThrough(new sdk.JsonToSseTransformStream());
     assert.deepEqual(frames,await Array.fromAsync(transform));
   }
-  return [sdk.UI_MESSAGE_STREAM_HEADERS,result.status,result.statusText,Object.fromEntries(result.headers),frames];
+  return [sdk.UI_MESSAGE_STREAM_HEADERS,result.status,result.statusText,headerFields(result.headers),frames];
 }
 
 function httpBodyCases() {
@@ -226,6 +232,7 @@ function httpBodyCases() {
   const headerSets=[{'X':'a','x':'b'},{'Content-Type':'text/custom','content-type':'text/other'},
     {'x':null},{'x':''},{'x':42},{'x':true},{'__proto__':'hidden','X-Present':'yes'},
     JSON.parse('{"__proto__":"hidden","X-Present":"yes"}'),[['set-cookie','a=1'],['set-cookie','b=2']],
+    {'Set-Cookie':'a=1','set-cookie':'b=2; Path=/','X':'1'},[['Set-Cookie',' a=1, x '],['Y','2'],['set-cookie','']],{'set-cookie':'a=1'},
     [['__proto__','pair'],['X','1']],[['X','a','b']],[['','a']],[[null,'a']]];
   const cases=[];
   for(const headers of headerSets) for(const status of [200,206,299,300,599,199,600])
@@ -257,9 +264,7 @@ async function pipeRun(input) {
   const response=Object.assign(new EventEmitter(),{
     destroyed:!!input.destroyed,
     setHeaders(headers){
-      const fields=Object.fromEntries(headers); const cookies=headers.getSetCookie();
-      if(cookies.length>1) fields['set-cookie']=cookies;
-      events.push(['headers',fields]);
+      events.push(['headers',headerFields(headers)]);
     },
     writeHead(...args){events.push(['head',args]);},
     write(bytes){
@@ -299,6 +304,7 @@ function pipeCases() {
   const headerSets=[{'X':'a','x':'b'},{'Content-Type':'text/custom','content-type':'text/other'},
     {'x':null},{'x':''},{'x':42},{'x':true},{'__proto__':'hidden','X-Present':'yes'},
     JSON.parse('{"__proto__":"hidden","X-Present":"yes"}'),[['set-cookie','a=1'],['set-cookie','b=2']],
+    {'Set-Cookie':'a=1','set-cookie':'b=2; Path=/','X':'1'},[['Set-Cookie',' a=1, x '],['Y','2'],['set-cookie','']],{'set-cookie':'a=1'},
     [['__proto__','pair'],['X','1']],{'content-type':'  text/plain  '},{'connection':'close'}];
   for(const plain of [true,false]) {
     const chunks=plain?text:data;
