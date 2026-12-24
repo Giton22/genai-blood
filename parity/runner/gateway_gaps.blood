@@ -119,10 +119,238 @@ priv fn gateway_gap_endpoint(input: std.json.Value) needs { std.sys.Stdio } fail
     print_line("]")?
 }
 
-pub fn test_gateway_gap(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError, genai.Error } {
+priv fn gap_option_signature(value: std.json.Value) -> str {
+    if !value.is_object() { return "none" }
+    if value.get_view("count") is .Some(count) {
+        let n = count.as_u64() ?? 0
+        return "count=$n"
+    }
+    if value.get_view("mode") is .Some(mode) {
+        let .Some(text) = mode.as_str() else { return "other" }
+        return "mode=$text"
+    }
+    "other"
+}
+
+priv fn gap_bind(tool: genai.Tool, targets: Vec<genai.Tool>) -> genai.Tool {
+    let bound = tool.clone()
+    let items: Vec<str> = []
+    for target in targets {
+        items.push("${target.name}(${gap_option_signature(target.provider_options)})")
+    }
+    bound.description = "calls ${std.text.join(items, ",")}"
+    bound
+}
+
+priv fn gap_announce(targets: Vec<genai.Tool>) -> Option<str> {
+    let names: Vec<str> = []
+    for target in targets { names.push(target.name.clone()) }
+    .Some("sees ${std.text.join(names, ",")}")
+}
+
+priv fn gap_announce_null(_targets: Vec<genai.Tool>) -> Option<str> { .None }
+
+priv fn gap_provider_add(options: std.json.Value) -> std.json.Value {
+    let count: u64 = 0
+    if options.is_object() {
+        count = (options.get("count") ?? .Null).as_u64() ?? 0
+    }
+    let out = std.json.object()
+    let next = count + 1
+    out.push("count", .Number(std.json.Number { text: "$next" }))
+    out.finish()
+}
+
+priv fn gap_provider_replace(_options: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("mode", .Str("replace"))
+    out.finish()
+}
+
+priv fn gateway_gap_caller(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError, genai.Error } {
+    let tools: Vec<genai.Tool> = []
+    let source = input.get("tools") ?? .Null
+    for i in 0..source.len() {
+        let entry = source.at(i) ?? .Null
+        let tool = genai.Tool {
+            name: (entry.at(0) ?? .Null).as_str() ?? "",
+            description: (entry.at(1) ?? .Null).as_str() ?? "",
+            schema: r#"{"type":"object"}"#,
+        }
+        if entry.len() > 2 { tool.provider_options = entry.at(2) ?? .Null }
+        tools.push(tool)
+    }
+    let routes: Vec<genai.ToolRoute> = []
+    let route_data = input.get("routes") ?? .Null
+    for i in 0..route_data.len() {
+        let entry = route_data.at(i) ?? .Null
+        let callers = std.json.decode<Vec<str>>((entry.get("callers") ?? .Null).encode()) catch {
+            std.json.Bad { .. } => fail .InvalidInput("callers"),
+        }
+        routes.push(genai.ToolRoute { name: (entry.get("name") ?? .Null).as_str() ?? "", callers })
+    }
+    let definitions: Vec<genai.ToolCaller> = []
+    let def_data = input.get("definitions") ?? .Null
+    for i in 0..def_data.len() {
+        let entry = def_data.at(i) ?? .Null
+        let kind = (entry.get("kind") ?? .Null).as_str() ?? ""
+        let name = (entry.get("name") ?? .Null).as_str() ?? ""
+        let mode = (entry.get("mode") ?? .Null).as_str() ?? ""
+        if kind == "local" {
+            let announce: Option<fn(Vec<genai.Tool>) -> Option<str>> = if mode == "none" { .None }
+                else if mode == "null" { .Some(gap_announce_null) }
+                else { .Some(gap_announce) }
+            definitions.push(.Local { name: name.clone(), bind: gap_bind, announce })
+        } else if kind == "provider" {
+            if mode == "replace" {
+                definitions.push(.Provider { name: name.clone(), prepare: gap_provider_replace })
+            } else {
+                definitions.push(.Provider { name: name.clone(), prepare: gap_provider_add })
+            }
+        } else { fail .InvalidInput("definition") }
+    }
+    let plan = genai.ToolRoutes { definitions, routes }
+    plan.validate(tools)?
+    let prepared = plan.prepare(tools)?
+    let history: Vec<genai.Message> = []
+    let history_data = input.get("history") ?? .Null
+    for i in 0..history_data.len() {
+        history.push(genai.Message { role: .User, text: (history_data.at(i) ?? .Null).as_str() ?? "" })
+    }
+    prepared.append_messages(mut history)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("model")
+    w.begin_array()
+    for tool in prepared.model {
+        w.begin_array()
+        w.str(tool.name)
+        w.str(tool.description)
+        w.value(tool.provider_options)
+        w.end_array()
+    }
+    w.end_array()
+    w.key("messages")
+    w.begin_array()
+    for message in history { w.str(message.text) }
+    w.end_array()
+    w.key("bindings")
+    w.begin_array()
+    for binding in prepared.bindings {
+        w.begin_array()
+        w.str(binding.name)
+        w.begin_array()
+        for target in binding.targets { w.str(target.name) }
+        w.end_array()
+        let matched = for tool in prepared.execution {
+            if tool.name == binding.name {
+                w.str(tool.description)
+                w.value(tool.provider_options)
+                break true
+            }
+        } else { false }
+        if !matched {
+            w.str("")
+            w.value(std.json.Value.Null)
+        }
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+    print_line(w.finish())?
+}
+
+priv layer GapSteerTransport(move reason: str): genai.Transport {
+    fn post(_request: genai.Request) -> genai.Response {
+        genai.Response { status: 200, body: "{\"choices\":[{\"index\":0,\"message\":{\"content\":\"ok\"},\"finish_reason\":${std.json.encode(reason)}}]}" }
+    }
+}
+
+priv layer GapSteerTools: genai.Tools {
+    fn execute(_call: genai.ToolCall) -> str { "null" }
+}
+
+priv layer GapSteerMiddleware(move remove_step: Option<u64>, move remove_text: str,
+    move extra_step: Option<u64>, move extra_id: str, move extra_text: str, move extra_queued: bool): genai.Middleware {
+    fn prepare(step: u64, mut messages: Vec<genai.Message>, mut _options: genai.Options) {
+        if remove_step is .Some(target) && step == target {
+            messages = messages.filter { message => message.text != remove_text }
+        }
+    }
+    fn steer(info: genai.StepInfo, mut state: genai.Steering) {
+        if extra_step is .Some(target) && info.step == target {
+            if extra_queued { state.queue(extra_id, extra_text) }
+            else { state.steer(extra_id, extra_text) }
+        }
+    }
+}
+
+priv fn input_optional_u64(input: std.json.Value, key: str) -> Option<u64> {
+    let .Some(value) = input.get_view(key) else { return .None }
+    if value.is_null() { return .None }
+    .Some(value.as_u64() ?? 0)
+}
+
+priv fn gateway_gap_steering(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, genai.Error } {
+    let finish = (input.get("finish") ?? .Null).as_str() ?? "stop"
+    let limit = (input.get("limit") ?? .Null).as_u64() ?? 1
+    let messages: Vec<genai.SteeringMessage> = []
+    let source = input.get("messages") ?? .Null
+    for i in 0..source.len() {
+        let entry = source.at(i) ?? .Null
+        messages.push(genai.SteeringMessage {
+            id: (entry.get("id") ?? .Null).as_str() ?? "",
+            text: (entry.get("text") ?? .Null).as_str() ?? "",
+            queued: (entry.get("queued") ?? .Null).as_bool() ?? false,
+        })
+    }
+    let remove_step = input_optional_u64(input, "removeStep")
+    let remove_text = (input.get("removeText") ?? .Null).as_str() ?? ""
+    let extra_step = input_optional_u64(input, "extraStep")
+    let extra_id = (input.get("extraId") ?? .Null).as_str() ?? ""
+    let extra_text = (input.get("extraText") ?? .Null).as_str() ?? ""
+    let extra_queued = (input.get("extraQueued") ?? .Null).as_bool() ?? false
+    let options = genai.AgentOptions { max_steps: limit, steering: messages }
+    let model = genai.Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { GapSteerTransport(finish), GapSteerTools,
+        GapSteerMiddleware(remove_step, remove_text, extra_step, extra_id, extra_text, extra_queued) } {
+        let run = genai.run_agent(model, [genai.Message { role: .User, text: "begin" }], options)?
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.value(std.json.Value.Number(std.json.Number { text: "${run.steps.len()}" }))
+        w.begin_array()
+        for outcome in run.deliveries {
+            let parsed = std.json.Value.parse(outcome.json()) catch { std.json.Bad { .. } => std.json.Value.Null }
+            w.value(parsed)
+        }
+        w.end_array()
+        w.end_array()
+        print_line(w.finish())?
+    }
+}
+
+pub fn test_gateway_gap(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, genai.Error } {
     let kind = (input.get("kind") ?? .Null).as_str() ?? ""
     if kind.is_empty() && input.get_view("mode").is_some() { kind = "answers" }
     if kind == "answers" { gateway_gap_answers(input)?; return }
     if kind == "gateway" { gateway_gap_endpoint(input)?; return }
+    if kind == "fingerprint" {
+        let out = genai.fingerprint_tools(input.get("input") ?? .Null)?
+        print_line(out.encode())?
+        return
+    }
+    if kind == "search" {
+        let out = test_search(input.get("input") ?? .Null)?
+        print_line(out)?
+        return
+    }
+    if kind == "caller" {
+        gateway_gap_caller(input)?
+        return
+    }
+    if kind == "steering" {
+        gateway_gap_steering(input)?
+        return
+    }
     fail .InvalidInput("kind")
 }

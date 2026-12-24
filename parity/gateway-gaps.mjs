@@ -367,8 +367,357 @@ export async function testGatewayGaps(compare, compareAsync) {
   try {
     await compareAsync('gateway-gap', answerCases(), answerReference);
     await compareAsync('gateway-gap', gatewayCases(), gatewayReference, projectBloodTrace);
+    await testGroup2Gaps(compareAsync);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = logging;
   }
+}
+
+async function fingerprintReference(catalog) {
+  const resolve = source => Object.fromEntries(Object.entries(source).map(([name, tool]) => [
+    name,
+    tool.inputSchema == null ? { ...tool } : { ...tool, inputSchema: ai.jsonSchema(tool.inputSchema) },
+  ]));
+  return ai.fingerprintTools(resolve(catalog));
+}
+
+function fingerprintCases() {
+  const cases = [];
+  const add = tool => cases.push({ tool: { a: tool } });
+  const titles = [undefined, null, '', 'title', 0, -1, 1.5, true, false, [], [1, 'x', null],
+    {}, { b: 2, a: 1 }, { '😀': 1, '\uE000': 2, a: 3 }];
+  const descriptions = [undefined, null, '', 'demo', 'line\n"quote"\\ slash/ \u2028\u2029 \u0000',
+    5, true, {}, ['x'], 'é 𐐀 中文'];
+  for (const title of titles) {
+    for (const description of descriptions) {
+      for (const inputSchema of [undefined, null, {}, { type: 'object' }, false,
+        { type: 'object', properties: { z: { type: 'number', default: 1e21 },
+          a: { type: 'string', const: 'x\u2028y' } }, required: ['z'] }]) {
+        const tool = {};
+        if (description !== undefined) tool.description = description;
+        if (inputSchema !== undefined) tool.inputSchema = inputSchema;
+        if (title !== undefined) tool.title = title;
+        add(tool);
+      }
+    }
+  }
+  const numbers = [0, -0, 1, -1, 1.5, 0.1, 0.30000000000000004, 1e-7, 1e-6, 1e-5,
+    1e20, 1e21, 1e22, 1e-21, 1e308, 5e-324, 9007199254740991, 9007199254740992,
+    9007199254740993, 123456789012345678901234567890, 1.2345678901234567];
+  for (const value of numbers) {
+    add({ description: 'number', inputSchema: { type: 'object', properties: {
+      value: { type: 'number', default: value } } } });
+  }
+  const keys = ['a', 'A', 'z', 'Z', '10', '2', '01', '4294967294', '4294967295',
+    '', '\u0000', '\uD83D\uDE00', '\uFFFF', '\uE000', 'é', 'e\u0301', '中', '\\', '"', '\n'];
+  for (const a of keys) for (const b of keys) {
+    if (a === b) continue;
+    add({ description: 'keys', inputSchema: { type: 'object', properties: {
+      [a]: { type: 'string' }, [b]: { type: 'number' } } } });
+  }
+  return cases;
+}
+
+async function searchReference(input) {
+  if (input && !Array.isArray(input) && 'limit' in input) {
+    try {
+      const search = ai.toolSearch({ maxResults: input.limit });
+      return [search.description, await search.inputSchema.jsonSchema, await search.outputSchema.jsonSchema];
+    } catch (issue) {
+      if (!ai.InvalidArgumentError.isInstance(issue)) throw issue;
+      return { ...issue, message: issue.message };
+    }
+  }
+  const [entries, query, maxResults, custom] = input;
+  let definition;
+  const model = new mocks.MockLanguageModelV4({
+    doGenerate: async ({ tools }) => {
+      definition = tools.find(tool => tool.name === 'tool_search');
+      return {
+        content: [{ type: 'tool-call', toolCallId: 'x', toolName: 'tool_search',
+          input: JSON.stringify({ query }) }],
+        finishReason: { unified: 'tool-calls' }, warnings: [],
+        usage: { inputTokens: {}, outputTokens: {} },
+      };
+    },
+  });
+  const tools = Object.fromEntries(entries.map(entry => {
+    const [name, description] = entry;
+    const item = { inputSchema: ai.jsonSchema({ type: 'object' }), deferLoading: true };
+    if (entry.length > 1) item.description = description;
+    return [name, item];
+  }));
+  const search = custom ? () => ['unknown', 'sendMail', 'sendMail', 'lookup', 'nope'] : undefined;
+  tools.tool_search = ai.toolSearch({ maxResults, ...(search && { search }) });
+  const result = await ai.generateText({ model, prompt: 'go', tools });
+  return [definition.description, definition.inputSchema, result.toolResults[0].output];
+}
+
+function searchCases() {
+  const cases = [];
+  const entries = [
+    ['İstanbul', 'İzmir'], ['straße', 'STRAßE'], ['STRASSE', 'straße'], ['ΣΟΣ', 'Σ ΑΣ'],
+    ['Σ\'Σ', '..'], ['aAaA', 'x'], ['a1B2c3D', 'digits'], ['HTTP2Server', 'HTTP 2'],
+    ['XMLHttpRequest', ''], ['_leading', 'trailing_'], ['can\'t', 'can`t'],
+    ['a.b:c^d`e', ''], ['AΣ', 'Σ'], ['ΑΣ\u0301', ''], ['Σ\u00ADΣ', ''],
+    ['\u00DF', '\u1E9E'], ['\u0130\u0307', 'i'], ['\u03A3\u0330\u0331', '\u03C2'],
+    ['\u1F88', '\u1F80'], ['\u2160\u2160', 'ii'], ['\u00B2\u00B3', '23'],
+    ['\u0660\u0661', '01'], ['\u1D7D8', '0'], ['\u3007', 'zero'],
+  ];
+  const queries = ['i', 'i\u0307', '\u0307', 'istanbul', 'İSTANBUL', 'straße', 'STRASSE',
+    'strasse', 'σ', 'ς', 'σσ', 'σς', 'ας', 'as', 'a aaa a', 'a1 b2c3 d', 'http2 server',
+    'xmlhttp request', 'can', 't', 'a b c d e', '\u00DF', '\u1E9E', 'ß', 'Σ', 'σ',
+    '\u03A3\u0330\u0331', '\u03C2', '\u1F88', '\u1F80', 'i i', 'ii', '23', '01', '0', 'zero',
+    '', ' ', '!!!', 'a a', '\u00AD', 'Σ\u00ADΣ', '\u0301'];
+  for (const query of queries) {
+    for (const limit of [1, 3, 10]) cases.push([entries, query, limit, false]);
+  }
+  for (const limit of [0, 1, 5, -0, 1.5, 9007199254740991, 9007199254740992, null, true, '3', {}, []]) {
+    cases.push({ limit });
+  }
+  for (const [query, custom] of [['lookup', true], ['lookup', false], ['none', true], ['', false]]) {
+    cases.push([entries, query, 5, custom]);
+  }
+  return cases;
+}
+
+function callerOptionSignature(value) {
+  if (value == null || typeof value !== 'object') return 'none';
+  if ('count' in value) return 'count=' + value.count;
+  if ('mode' in value) return 'mode=' + value.mode;
+  return 'other';
+}
+
+async function callerReference(input) {
+  const tools = {};
+  const bound = [];
+  const definitions = new Map((input.definitions ?? []).map(d => [d.name, d]));
+  for (const entry of input.tools ?? []) {
+    const [name, description, providerOptions] = entry;
+    const base = { description, inputSchema: ai.jsonSchema({ type: 'object' }) };
+    if (entry.length > 2) base.providerOptions = providerOptions;
+    const def = definitions.get(name);
+    let tool = base;
+    if (def) {
+      if (def.kind === 'local') {
+        const mode = def.mode ?? '';
+        tool = ai.experimental_toolCaller(base, {
+          type: 'local',
+          bind: targets => {
+            const entries = Object.entries(targets);
+            const result = { ...base, description: 'calls ' + entries.map(([targetName, target]) =>
+              `${targetName}(${callerOptionSignature(target.providerOptions)})`).join(',') };
+            bound.push([def.name, entries.map(([targetName]) => targetName), result.description,
+              result.providerOptions ?? null]);
+            return result;
+          },
+          ...(mode === 'none' ? {} : {
+            prepareModelMessage: targets => mode === 'null' ? undefined
+              : 'sees ' + Object.keys(targets).join(','),
+          }),
+        });
+      } else if (def.kind === 'provider') {
+        tool = ai.experimental_toolCaller(base, {
+          type: 'provider',
+          prepareProviderOptions: options => {
+            if (def.mode === 'replace') return { mode: 'replace' };
+            const count = options && typeof options === 'object' && typeof options.count === 'number'
+              ? options.count : 0;
+            return { count: count + 1 };
+          },
+        });
+      }
+    }
+    tools[name] = tool;
+  }
+  const callers = {};
+  for (const route of input.routes ?? []) callers[route.name] = route.callers;
+  const capture = {};
+  const model = new mocks.MockLanguageModelV4({
+    doGenerate: async ({ tools: modelTools, prompt }) => {
+      capture.model = (modelTools ?? []).map(tool => [tool.name, tool.description,
+        tool.providerOptions ?? null]);
+      capture.messages = prompt.map(message => message.content[0].text);
+      return {
+        content: [{ type: 'text', text: 'ok' }], warnings: [],
+        finishReason: { unified: 'stop' }, usage: { inputTokens: {}, outputTokens: {} },
+      };
+    },
+  });
+  await ai.generateText({
+    model,
+    messages: (input.history ?? []).map(text => ({ role: 'user', content: text })),
+    tools,
+    experimental_toolCallers: callers,
+    maxRetries: 0,
+  });
+  return { model: capture.model, messages: capture.messages, bindings: bound };
+}
+
+function callerCases() {
+  const cases = [];
+  const local = ['local', 'local tool'];
+  const remote = ['remote', 'remote tool'];
+  const hidden = ['hidden', 'find hidden'];
+  const other = ['other', 'other tool'];
+  const direct = 'AI_SDK_DIRECT_TOOL_CALL';
+  const baseTools = [local, remote, hidden, other];
+  const baseDefs = [
+    { kind: 'local', name: 'local', mode: 'none' },
+    { kind: 'provider', name: 'remote', mode: 'add' },
+  ];
+  const baseRoutes = [
+    { name: 'hidden', callers: ['remote'] },
+    { name: 'other', callers: ['local'] },
+  ];
+  for (const localMode of ['none', 'text', 'null']) {
+    for (const announceRoute of [['local'], [direct, 'local'], ['local', 'remote']]) {
+      for (const history of [['Hi'], [''], ['Hi', 'sees hidden,other'], ['sees hidden,other', 'Hi']]) {
+        cases.push({
+          tools: baseTools,
+          definitions: [{ kind: 'local', name: 'local', mode: localMode },
+            { kind: 'provider', name: 'remote', mode: 'add' }],
+          routes: [{ name: 'hidden', callers: ['remote'] },
+            { name: 'other', callers: announceRoute }],
+          history,
+        });
+      }
+    }
+  }
+  // Provider caller chains, direct visibility and initial provider options.
+  for (const tools of [
+    baseTools,
+    [['hidden', 'find hidden', { count: 5 }], ...baseTools.filter(([name]) => name !== 'hidden')],
+    [local, remote, other, hidden],
+  ]) {
+    for (const routes of [
+      [{ name: 'hidden', callers: ['remote'] }],
+      [{ name: 'hidden', callers: ['remote', 'remote'] }],
+      [{ name: 'hidden', callers: ['local', 'remote'] }],
+      [{ name: 'hidden', callers: [direct, 'remote'] }],
+      [{ name: 'hidden', callers: ['missing', 'remote'] }],
+      [{ name: 'hidden', callers: ['missing'] }],
+      [{ name: 'hidden', callers: [] }],
+      [{ name: 'hidden', callers: ['remote'] }, { name: 'other', callers: ['remote'] }],
+      [{ name: 'other', callers: ['local'] }, { name: 'hidden', callers: ['remote'] }],
+    ]) {
+      for (const defs of [
+        baseDefs,
+        [{ kind: 'local', name: 'local', mode: 'text' },
+          { kind: 'provider', name: 'remote', mode: 'add' }],
+        [{ kind: 'provider', name: 'remote', mode: 'add' },
+          { kind: 'local', name: 'local', mode: 'none' }],
+        [{ kind: 'provider', name: 'remote', mode: 'replace' },
+          { kind: 'local', name: 'local', mode: 'text' }],
+        [{ kind: 'local', name: 'local', mode: 'text' },
+          { kind: 'provider', name: 'remote', mode: 'add' },
+          { kind: 'provider', name: 'other', mode: 'add' }],
+      ]) {
+        cases.push({ tools, definitions: defs, routes, history: ['Hi'] });
+      }
+    }
+  }
+  // Two local callers and definition/order variations.
+  const twoLocalTools = [['z', 'z tool'], ['a', 'a tool'], ['hidden', 'hidden'], ['other', 'other']];
+  for (const defs of [
+    [{ kind: 'local', name: 'z', mode: 'text' }, { kind: 'local', name: 'a', mode: 'text' }],
+    [{ kind: 'local', name: 'a', mode: 'text' }, { kind: 'local', name: 'z', mode: 'text' }],
+    [{ kind: 'local', name: 'z', mode: 'none' }, { kind: 'local', name: 'a', mode: 'text' }],
+  ]) for (const routes of [
+    [{ name: 'hidden', callers: ['z', 'a'] }, { name: 'other', callers: ['a', 'z'] }],
+    [{ name: 'other', callers: ['a'] }, { name: 'hidden', callers: ['z'] }],
+    [{ name: 'hidden', callers: ['a'] }, { name: 'other', callers: ['z', 'a'] }],
+  ]) cases.push({ tools: twoLocalTools, definitions: defs, routes, history: ['Hi'] });
+  return cases;
+}
+
+async function steeringReference(input) {
+  const steering = ai.experimental_createSteering();
+  const resolved = [];
+  const pending = [];
+  const seen = new Set();
+  const track = outcomePromise => {
+    const wrapped = outcomePromise.then(outcome => {
+      resolved.push(JSON.parse(JSON.stringify(outcome)));
+      return outcome;
+    });
+    pending.push(wrapped);
+    return wrapped;
+  };
+  const add = (id, text, queued) => {
+    const repeated = seen.has(id);
+    const promise = queued ? steering.queue(text, { id }) : steering.steer(text, { id });
+    if (!repeated) {
+      seen.add(id);
+      track(promise);
+    }
+  };
+  for (const message of input.messages ?? []) add(message.id, message.text, message.queued === true);
+  const model = new mocks.MockLanguageModelV4({
+    doGenerate: async () => ({
+      content: [{ type: 'text', text: 'ok' }], warnings: [],
+      usage: { inputTokens: {}, outputTokens: {} },
+      finishReason: { unified: input.finish.replace('_', '-') },
+    }),
+  });
+  const removeStep = input.removeStep ?? null;
+  const extraStep = input.extraStep ?? null;
+  const result = await ai.generateText({
+    model, prompt: 'begin', experimental_steering: steering,
+    stopWhen: ai.stepCountIs(input.limit),
+    prepareStep: ({ stepNumber, messages }) => removeStep === stepNumber
+      ? { messages: messages.filter(message => message.content !== input.removeText) } : {},
+    onStepFinish: ({ stepNumber }) => {
+      if (extraStep === stepNumber) add(input.extraId, input.extraText, input.extraQueued === true);
+    },
+  });
+  await Promise.all(pending);
+  return [result.steps.length, resolved];
+}
+
+function steeringCases() {
+  const cases = [];
+  const baseMessages = [
+    { id: 'a', text: 'first' },
+    { id: 'b', text: 'second', queued: true },
+    { id: 'c', text: 'third', queued: true },
+  ];
+  for (const finish of ['stop', 'length', 'content_filter']) {
+    for (const limit of [1, 2, 3, 4]) {
+      for (const messages of [
+        [], [{ id: 'a', text: 'first' }], [{ id: 'q', text: 'queued', queued: true }],
+        baseMessages, [{ id: 'a', text: 'first' }, { id: 'b', text: 'second', queued: true }],
+        [{ id: 'q1', text: 'one', queued: true }, { id: 'q2', text: 'two', queued: true }],
+        [{ id: 'p1', text: 'one' }, { id: 'p2', text: 'two' }, { id: 'q', text: 'three', queued: true }],
+      ]) {
+        cases.push({ finish, limit, messages });
+      }
+    }
+  }
+  for (const removeStep of [0, 1]) {
+    for (const removeText of ['first', 'second', 'begin', 'missing']) {
+      for (const extraStep of [null, 0, 1]) {
+        for (const extraQueued of [false, true]) {
+          cases.push({
+            finish: 'stop', limit: 4, messages: baseMessages,
+            removeStep, removeText, extraStep,
+            extraId: 'extra', extraText: 'next', extraQueued,
+          });
+        }
+      }
+    }
+  }
+  return cases;
+}
+
+async function testGroup2Gaps(compareAsync) {
+  await compareAsync('gateway-gap', fingerprintCases().map(tool => ({ kind: 'fingerprint', input: tool.tool })),
+    input => fingerprintReference(input.input));
+  await compareAsync('gateway-gap', searchCases().map(input => ({ kind: 'search', input })),
+    input => searchReference(input.input));
+  await compareAsync('gateway-gap', callerCases().map(input => ({ kind: 'caller', ...input })),
+    callerReference);
+  await compareAsync('gateway-gap', steeringCases().map(input => ({ kind: 'steering', ...input })),
+    steeringReference);
 }
