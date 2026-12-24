@@ -413,3 +413,4 @@ await liveStreams.testConsumeStream(compareAsync);
 await liveStreams.testLiveUI(compareAsync);
 await (await import('./pipe-live.mjs')).testPipe(compareAsync);
 await (await import('./smooth-live.mjs')).testPacing(compareAsync);
+await (await import('./retry.mjs')).testRetries(compareAsync);

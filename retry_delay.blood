@@ -1,0 +1,100 @@
+namespace genai
+
+// JavaScript parseFloat accepts the longest leading decimal, including a
+// complete exponent. Headers such as "1.5 seconds" therefore set a delay.
+priv fn retry_number(value: str) -> Option<f64> {
+    let raw = value.trim()
+    let i: u64 = 0
+    if raw.starts_with("+") || raw.starts_with("-") { i += 1 }
+    if raw[i..raw.len()].starts_with("Infinity") { return .Some(-1.0) }
+    let start = i
+    while json_digit(raw, i) { i += 1 }
+    let digit = i > start
+    if i < raw.len() && raw.byte(i) == '.' {
+        i += 1
+        let fraction = i
+        while json_digit(raw, i) { i += 1 }
+        digit = digit || i > fraction
+    }
+    if !digit { return .None }
+    if i < raw.len() && (raw.byte(i) == 'e' || raw.byte(i) == 'E') {
+        let exponent = i
+        i += 1
+        if i < raw.len() && (raw.byte(i) == '+' || raw.byte(i) == '-') { i += 1 }
+        if !json_digit(raw, i) { i = exponent }
+        else { while json_digit(raw, i) { i += 1 } }
+    }
+    let number = raw[start..i].clone()
+    if number.starts_with(".") { number = "0$number" }
+    if number.ends_with(".") { number.push("0") }
+    if raw.starts_with("-") { number = "-$number" }
+    // A numeric overflow still takes precedence over Retry-After.
+    .Some(std.num.parse_f64(number) ?? -1.0)
+}
+
+priv fn retry_date(value: str, offset_seconds: i64) -> Option<i64> {
+    let words: Vec<str> = []
+    for word in value.trim().split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    let day = ""
+    let month = ""
+    let year = ""
+    let time = ""
+    if words.len() == 6 && words[5].lower() == "gmt" {
+        day = words[1].clone()
+        month = words[2].lower()
+        year = words[3].clone()
+        time = words[4].clone()
+    } else if words.len() == 4 && words[3].lower() == "gmt" {
+        let date = words[1].split("-")
+        if date.len() != 3 || date[2].len() != 2 || !decimal_digits(date[2]) { return .None }
+        day = date[0].clone()
+        month = date[1].lower()
+        year = if date[2].byte(0) >= '5' { "19${date[2]}" } else { "20${date[2]}" }
+        time = words[2].clone()
+    } else if words.len() == 5 {
+        month = words[1].lower()
+        day = words[2].clone()
+        time = words[3].clone()
+        year = words[4].clone()
+    } else { return .None }
+    if day.len() == 1 { day = "0$day" }
+    if day.len() != 2 || year.len() != 4 || time.len() != 8 { return .None }
+    let m = match month {
+        "jan" => "01", "feb" => "02", "mar" => "03", "apr" => "04", "may" => "05", "jun" => "06",
+        "jul" => "07", "aug" => "08", "sep" => "09", "oct" => "10", "nov" => "11", "dec" => "12",
+        _ => return .None,
+    }
+    let .Ok(stamp) = try std.time.parse_rfc3339("$year-$m-${day}T${time}Z") else { return .None }
+    // Date.parse uses local time for the legacy asctime form without a zone.
+    let offset = if words.len() == 5 && offset_seconds >= -86400 && offset_seconds <= 86400 { offset_seconds } else { 0 }
+    .Some(stamp.ns / 1000000 - offset * 1000)
+}
+
+pub fn retry_delay_at(headers: std.json.Value, fallback: u64, now_ms: i64, offset_seconds: i64 = 0) -> f64 {
+    let millis = ""
+    let seconds = ""
+    if headers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(value) = values[i].as_str() else { continue }
+            match keys[i].lower() {
+                "retry-after-ms" => millis = value.clone(),
+                "retry-after" => seconds = value.clone(),
+                _ => {},
+            }
+        }
+    }
+    let delay = -1.0
+    if retry_number(millis) is .Some(ms) { delay = ms }
+    else if retry_number(seconds) is .Some(n) { delay = n * 1000.0 }
+    else if retry_date(seconds, offset_seconds) is .Some(stamp) { delay = stamp.to_f64() - now_ms.to_f64() }
+    if delay >= 0.0 && (delay < 60000.0 || delay < fallback.to_f64()) { return delay }
+    fallback.to_f64()
+}
+
+pub fn retry_delay(headers: std.json.Value, fallback: u64) -> u64 {
+    let delay = retry_delay_at(headers, fallback, 0)
+    if delay == fallback.to_f64() { return fallback }
+    delay.to_u64()
+}

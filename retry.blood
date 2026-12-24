@@ -32,40 +32,61 @@ pub struct RetryState {
 
 pub fn RetryState.new(max_retries: u64) -> RetryState { RetryState { max_retries } }
 
-pub fn retry_delay(headers: std.json.Value, fallback: u64) -> u64 {
-    let millis: Option<f64> = .None
-    let seconds: Option<f64> = .None
-    if headers is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let .Some(value) = values[i].as_str() else { continue }
-            let parsed = (try std.num.parse_f64(value.trim())).ok()
-            match keys[i].lower() {
-                "retry-after-ms" => millis = parsed,
-                "retry-after" => seconds = parsed,
-                _ => {},
-            }
+/// Parse SDK options before making the first request. An explicit JSON null
+/// uses the same default as a missing setting.
+pub fn RetryState.prepare(value: std.json.Value = .Null, parameter: str = "maxRetries", fallback: u64 = 2)
+    -> RetryState fails { SDKError }
+{
+    if value.is_null() { return RetryState.new(fallback) }
+    if value.as_u64() is .Some(limit) { return RetryState.new(limit) }
+    if value.as_f64() is .Some(n) {
+        if n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n {
+            if n < 0.0 { fail SDKError.invalid_argument(parameter, value, "$parameter must be >= 0") }
+            return RetryState.new(n.to_u64())
         }
     }
-    let delay = millis ?? ((seconds ?? -1.0) * 1000.0)
-    if delay >= 0.0 && (delay < 60000.0 || delay < fallback.to_f64()) { return delay.to_u64() }
-    fallback
+    fail SDKError.invalid_argument(parameter, value, "$parameter must be an integer")
+}
+
+priv fn retry_fields(issue: SDKError) -> std.json.Value {
+    let details = with_field(issue.details, "name", .Str(issue.name.clone()))
+    let attempts = details.get("errors") ?? .Null
+    let fields: Vec<std.json.Value> = []
+    for i in 0..attempts.len() {
+        fields.push(without_fields(attempts.at(i) ?? .Null, ["message"]))
+    }
+    if fields.len() > 0 { details = with_field(details, "lastError", fields[fields.len()-1]) }
+    with_field(details, "errors", .List(fields.items))
+}
+
+pub fn SDKError.is_abort(error: SDKError) -> bool {
+    error.name == "AbortError" || error.name == "TimeoutError" || error.name == "ResponseAborted"
+}
+
+pub fn SDKError.retryable_call(error: SDKError) -> bool {
+    error.kind == .Some(.ApiCall) && json_flag(error.details, "isRetryable")
 }
 
 pub fn RetryState.failed(mut state: RetryState, error: SDKError) -> u64 fails { SDKError } {
-    if state.max_retries == 0 || error.name == "AbortError" || error.name == "TimeoutError" || error.name == "ResponseAborted" {
-        fail error.clone()
-    }
-    let retry = json_flag(error.details, "isRetryable")
+    let ms = state.failed_at(error, 0)?
+    ms.to_u64()
+}
+
+/// Return the exact delay, including fractional milliseconds, for an SDK call.
+/// now_ms is the current Unix time used to interpret HTTP-date headers.
+pub fn RetryState.failed_at(mut state: RetryState, error: SDKError, now_ms: i64, offset_seconds: i64 = 0) -> f64 fails { SDKError } {
+    if state.max_retries == 0 || error.is_abort() { fail error.clone() }
+    let retry = error.retryable_call()
     if !retry && state.errors.is_empty() { fail error.clone() }
     state.errors.push(error.json())
     let count = state.errors.len()
     if retry && count <= state.max_retries {
-        let delay = retry_delay(error.details.get("responseHeaders") ?? .Null, state.delay_ms)
+        let delay = retry_delay_at(error.details.get("responseHeaders") ?? .Null, state.delay_ms, now_ms, offset_seconds)
         state.delay_ms = std.num.min(state.delay_ms, 4611686018427387903) * 2
         return delay
     }
     let exhausted = count > state.max_retries
-    let cause = if error.message.is_empty() { error.name.clone() } else { "${error.name}: ${error.message}" }
+    let cause = error.text()
     let message = if exhausted { "Failed after $count attempts. Last error: $cause" }
                   else { "Failed after $count attempts with non-retryable error: '$cause'" }
     let reason = if exhausted { "maxRetriesExceeded" } else { "errorNotRetryable" }
