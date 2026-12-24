@@ -28,6 +28,7 @@ pub fn ApprovalEvent.request_chunk(event: ApprovalEvent) -> std.json.Value {
     if event.decision.status == .UserApproval {
         if event.decision.reason is .Some(reason) { out.push("reason", .Str(reason.clone())) }
     } else { out.push("isAutomatic", .Bool(true)) }
+    if event.request.input_schema_input is .Some(input) { out.push("inputSchemaInput", input) }
     if event.request.signature is .Some(signature) { out.push("signature", .Str(signature.clone())) }
     out.finish()
 }
@@ -58,17 +59,17 @@ priv fn denied_result(call: ToolCall, reason: Option<str>) -> ToolResult {
 priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>,
     options: Option<AgentApprovals>, recover: bool = false, restriction: ToolChoice = .Auto) -> AgentBatch needs { Tools } fails { Error }
 {
-    if !recover && options.is_none() {
-        let authorized = session.authorize(tools, calls)?
-        return AgentBatch { calls: authorized.clone(), execute: move authorized }
-    }
     let batch = AgentBatch {}
     let ids: Set<str> = Set.new()
     for call in calls {
         if call.id.is_empty() || session.consumed.contains(call.id) || !ids.insert(call.id.clone()) {
             fail .InvalidInput("tool call id")
         }
-        let checked = if recover { recover_agent_call(tools, call, history) } else { checked_call(tools, call, false)? }
+        let parsed = if recover { recover_agent_call(tools, call, history) } else {
+            let valid = checked_call(tools, call, false)?
+            refine_agent_call(valid, tool_input(valid)?) catch { _ => fail .InvalidTool(valid.name.clone()) }
+        }
+        let checked = parsed.call
         batch.calls.push(checked.clone())
         if checked.input_error is .Some(err) {
             batch.synthetic.push(invalid_result(checked, err))
@@ -102,6 +103,7 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
                 request = sign_tool_approval(key.view_of(), request.id, checked)?
             }
         }
+        request.input_schema_input = parsed.original
         if decision.status == .UserApproval { batch.pending.push(request.clone()) }
         else if decision.status == .Denied { batch.synthetic.push(denied_result(checked, decision.reason)) }
         else { batch.execute.push(move checked) }

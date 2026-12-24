@@ -8,7 +8,22 @@ pub enum ToolRepair {
     Failed { cause: ErrorCause },
 }
 
-priv fn validated_agent_call(tools: Vec<Tool>, call: ToolCall) -> ToolCall needs { Tools } fails { SDKError } {
+priv struct AgentInput {
+    priv call: ToolCall,
+    priv original: Option<std.json.Value> = .None,
+}
+
+priv fn refine_agent_call(call: ToolCall, input: std.json.Value) -> AgentInput needs { Tools } fails { SDKError } {
+    let checked = call.clone()
+    let original: Option<std.json.Value> = .None
+    if Tools.refine_input(call.name, input)? is .Some(output) {
+        if !is_deep_equal_data(input, output) { original = .Some(input.clone()) }
+        checked.arguments = output.encode()
+    }
+    AgentInput { call: move checked, original }
+}
+
+priv fn validated_agent_call(tools: Vec<Tool>, call: ToolCall) -> AgentInput needs { Tools } fails { SDKError } {
     for tool in tools {
         if tool.name != call.name { continue }
         let args = if call.arguments.trim().is_empty() { "{}" } else { call.arguments.clone() }
@@ -20,26 +35,29 @@ priv fn validated_agent_call(tools: Vec<Tool>, call: ToolCall) -> ToolCall needs
         }
         let checked = decorated_call(call, tool)
         checked.arguments = input.encode()
-        return checked
+        return refine_agent_call(checked, input)?
     }
     let names = tools.map { tool => tool.name.clone() }
     fail SDKError.no_such_tool(call.name, .Some(names))
 }
 
-priv fn invalid_agent_call(tools: Vec<Tool>, call: ToolCall, error: SDKError) -> ToolCall {
+priv fn invalid_agent_call(tools: Vec<Tool>, call: ToolCall, error: SDKError) -> AgentInput {
     let invalid = call.clone()
     invalid.dynamic = true
     for tool in tools {
         if tool.name == call.name { invalid = decorated_call(call, tool); break }
     }
     invalid.input_error = .Some(error.clone())
-    invalid
+    AgentInput { call: move invalid }
 }
 
-priv fn recover_agent_call(tools: Vec<Tool>, call: ToolCall, history: Vec<Message>) -> ToolCall needs { Tools } {
+priv fn recover_agent_call(tools: Vec<Tool>, call: ToolCall, history: Vec<Message>) -> AgentInput needs { Tools } {
     let original = match (try validated_agent_call(tools, call)) {
         .Ok(valid) => return valid.clone(),
         .Err(err) => err.clone(),
+    }
+    if original.kind != .Some(.NoSuchTool) && original.kind != .Some(.InvalidToolInput) {
+        return invalid_agent_call(tools, call, original)
     }
     let candidate = call.clone()
     let repair = Tools.repair_call(call, original, history)

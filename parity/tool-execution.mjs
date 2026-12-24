@@ -1,20 +1,21 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createOpenAI } from '@ai-sdk/openai';
-import { tool, dynamicTool, ToolLoopAgent, jsonSchema, toolSearch } from 'ai';
+import { InvalidToolInputError, tool, dynamicTool, ToolLoopAgent, jsonSchema, toolSearch } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 
 function agent(model,fixture) {
   const { dynamic,metadata,title,value,error,mapped } = fixture;
   const factory = dynamic ? dynamicTool : tool;
   const work = factory({
-    metadata,title,inputSchema:fixture.repair ? jsonSchema({type:'object',properties:{x:{type:'integer',const:42}},required:['x']},{
+    metadata,title,needsApproval:fixture.ask,inputSchema:fixture.repair && fixture.refine!=='repairable' ? jsonSchema({type:'object',properties:{x:{type:'integer',const:42}},required:['x']},{
       validate:input=>input?.x===42 ? {success:true,value:input} : {success:false,error:new Error('expected 42')},
     }) : jsonSchema({type:'object'}),
     execute:fixture.yields ? async function* (_input,{toolCallId}) {
       yield* fixture.yields;
       if(toolCallId!=='success') throw error;
     } : async (_input,{toolCallId})=>{
+      if (fixture.refine) return _input;
       if (fixture.repair) return 42;
       if (toolCallId!=='success') throw error;
       return value;
@@ -51,6 +52,15 @@ function agent(model,fixture) {
     }
   }
   return new ToolLoopAgent({model,tools,maxOutputTokens:1024,maxRetries:0,
+    experimental_refineToolInput:fixture.refine ? {work:async input=>{
+      if(fixture.refine==='reject')throw new Error('refinement failed');
+      if(fixture.refine==='identity')return input;
+      if(fixture.refine==='repairable'&&input.x===1){
+        throw new InvalidToolInputError({toolName:'work',toolInput:JSON.stringify(input),message:'fix input'});
+      }
+      return {x:43,original:input};
+    }} : undefined,
+    _internal:{generateId:()=> 'approval-success'},
     toolCallConcurrency:Object.hasOwn(fixture,'toolCallConcurrency')?fixture.toolCallConcurrency:fixture.parallel?2:1,
     repairToolCall:fixture.repair ? repairToolCall : undefined});
 }
@@ -171,6 +181,18 @@ export async function testExecution(compareAsync,cwd,runner) {
     }
   }
   await compareAsync('execution',invalidCases,capture);
+  const refinements=[];
+  for(const refine of ['change','identity','reject','repairable']) {
+    for(const repair of ['none','replace','failed']){
+      for(const [name,args] of [['work','{"x":42}'],['work','{"x":1}'],['work','{"x":41}'],
+          ['other','{}'],['work','{oops'],['work','{"x":42,"other":"🌏"}']]){
+        const first=reply(['success','next']);
+        first.choices[0].message.tool_calls[1].function={name,arguments:args};
+        for(const style of styles)refinements.push({...style,refine,repair,first});
+      }
+    }
+  }
+  await compareAsync('execution',refinements,capture);
   const streamed = ['success','fail'].map(id=>({id,toolName:'work',input:'{"x":42}'}));
   for (const repair of ['none','unknown','bad','replace','failed']) {
     for (const [toolName,input] of [['work','{}'],['other','{"x":1}'],['work','{oops']]) {
@@ -187,12 +209,20 @@ export async function testExecution(compareAsync,cwd,runner) {
     streamed.push({ids:['one','two','success','three','four'],toolName:'work',input:'{"x":42}',output,
       toolCallConcurrency,parallel:toolCallConcurrency===1});
   }
+  for(const refine of ['change','identity','reject','repairable']){
+    for(const ask of [true,false]){
+      for(const [toolName,input] of [['work','{"x":42}'],['work','{"x":1}'],['other','{}']]){
+        streamed.push({id:'success',refine,ask,toolName,input,repair:'replace'});
+      }
+    }
+  }
   for(const options of mixedCalls()) streamed.push({...options,output:generators[4]});
   for (const style of styles) for (const redact of [false,true]) for (const entry of streamed) {
     const {id,ids=[id],toolName,input,repair,output,parallel,toolCallConcurrency}=entry;
     const source=output??{...outputs[3],error:errors.at(-1)};
     const fixture = repair ? {...style,redact,repair} : {...style,redact,...source,parallel};
     if(toolCallConcurrency!=null) fixture.toolCallConcurrency=toolCallConcurrency;
+    if(entry.refine) Object.assign(fixture,{refine:entry.refine,ask:entry.ask});
     if(entry.searches) fixture.searches=entry.searches;
     if(entry.sdk) fixture.sdk=true;
     const calls=entry.calls??ids.map(key=>({...call(key),function:{name:toolName,arguments:input}}));

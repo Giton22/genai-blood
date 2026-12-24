@@ -228,6 +228,12 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 
 The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
+### Refining tool inputs
+
+Implement `Tools.refine_input(name, input)` in the agent's tool layer to normalize a validated input before policy checks, execution and reporting. Return `.None` to leave it alone or `.Some(value)` to use a new JSON value. The host is responsible for preserving the tool's input contract. A failed refinement stops the agent by default. With `recover_invalid_tools: true`, the agent reports the failure as a tool error. Only `InvalidToolInput` and `NoSuchTool` errors can trigger repair.
+
+An approval binds the refined value. When it differs from the original, the pending request and UI chunk also contain the original schema input. Keep the entire pending request when saving an agent run. On resume the agent validates and refines the saved input again and checks that it matches the approved value before execution. Use a deterministic refiner. [Signed resume tests](../tool_refinement_tests.blood) show this with a non-idempotent refiner. The standalone `ToolSession` API retains its existing validation and approval behavior.
+
 ### Reading a live stream
 
 Bind a `StreamSource` to a request. Its `acquire` operation locks the input and registers the host's abort listener. Each `pull(index)` returns `.Chunk(value)`, `.Done` or `.Aborted`. Wake a pending read when the signal fires. The library checks `aborted()` before each pull, calls `cancel(reason)` on early exit, and calls `release()` once after successful acquisition. Remove the listener and release the lock there.

@@ -1,0 +1,72 @@
+namespace genai
+
+priv layer RefinedLookup(move suffix: str): Tools {
+    fn refine_input(name: str, input: std.json.Value) -> Option<std.json.Value> {
+        assert name == "lookup"
+        let city = json_text(input, "city")
+        .Some(with_field(.Null, "city", .Str("$city$suffix")))
+    }
+    fn decision(call: ToolCall, _history: Vec<Message>) -> ApprovalDecision {
+        assert call.arguments == r#"{"city":"Rome!"}"#
+        ApprovalDecision {}
+    }
+    fn execute(call: ToolCall) -> str {
+        assert call.arguments == r#"{"city":"Rome!"}"#
+        r#"{"weather":"sunny"}"#
+    }
+}
+
+test "signed agent resume replays the schema input and rejects drift before approval policy" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let key: Vec<u8> = [2,3,7]
+    let policy = AgentApprovals { secret: .Some(key.clone()) }
+    let answers: Vec<ApprovalAnswer> = [ApprovalAnswer { id: "approval-a", approved: true },
+        ApprovalAnswer { id: "approval-b", approved: true }]
+    provide { TwoSteps, DefaultMiddleware, std.tasks.PoolTasks } {
+        for recover in [false,true] {
+            let cfg = AgentOptions { options: Options { tools: [lookup_tool()] }, approvals: .Some(policy.clone()),
+                recover_invalid_tools: recover }
+            let run = provide { RefinedLookup("!") } { run_agent(model, history(), cfg)? }
+            assert run.pending.len() == 2
+            let request = run.steps[0].approvals[0].request_chunk()
+            assert json_text(request.get("inputSchemaInput") ?? .Null, "city") == "Rome"
+            let verified = run.pending[0].verify(key.view_of(), run.history[run.history.len()-1].calls)?
+            assert verified.arguments == r#"{"city":"Rome!"}"#
+            provide { RefinedLookup("?") } {
+                let strict = cfg.clone()
+                strict.recover_invalid_tools = false
+                assert resume_failure(model, mut run, answers, strict) == .InvalidTool("lookup")
+                assert run.pending.len() == 2
+            }
+            provide { RefinedLookup("!") } {
+                let missing = run.clone()
+                missing.pending[0].input_schema_input = .None
+                let strict = cfg.clone()
+                strict.recover_invalid_tools = false
+                assert resume_failure(model, mut missing, answers, strict) == .InvalidTool("lookup")
+                let resumed = resume_agent(model, mut run, answers, cfg)?
+                assert run.pending.is_empty() && resumed.steps[0].text == "Nice day"
+            }
+        }
+    }
+}
+
+priv layer RejectInput: Tools {
+    fn refine_input(_name: str, _input: std.json.Value) -> Option<std.json.Value> fails { SDKError } {
+        fail SDKError { name: "Error", message: "no input" }
+    }
+    fn repair_call(_call: ToolCall, _issue: SDKError, _history: Vec<Message>) -> ToolRepair { assert false; .Default }
+    fn approve(_call: ToolCall) -> bool { assert false; false }
+    fn execute(_call: ToolCall) -> str { assert false; "null" }
+}
+
+test "ordinary refinement failures skip repair, approval and execution" {
+    let session = ToolSession.new()
+    let calls: Vec<ToolCall> = [ToolCall { id: "a", name: "lookup", arguments: r#"{"city":"Rome"}"# }]
+    provide { RejectInput } {
+        assert (try agent_batch(mut session, [lookup_tool()], calls, history(), .None)).err() == .Some(Error.InvalidTool("lookup"))
+        let batch = agent_batch(mut session, [lookup_tool()], calls, history(), .None, true)?
+        assert batch.execute.is_empty() && batch.synthetic[0].value()? == .Str("Error: no input")
+        assert batch.calls[0].part()?.get("error")?.len() == 0
+    }
+}

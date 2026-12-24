@@ -29,8 +29,23 @@ priv layer ExecutionHost(move fixture: std.json.Value): genai.Tools {
         if call.id != "success" { fail .InvalidOutput }
         .None
     }
+    fn refine_input(name: str, input: std.json.Value) -> Option<std.json.Value> fails { genai.SDKError } {
+        if name != "work" { return .None }
+        let mode = (fixture.get("refine") ?? .Null).as_str() ?? ""
+        if mode.is_empty() { return .None }
+        if mode == "reject" { fail genai.SDKError { name: "Error", message: "refinement failed" } }
+        if mode == "identity" { return .Some(input.clone()) }
+        if mode == "repairable" && (input.get("x") ?? .Null).as_u64() == .Some(1) {
+            fail genai.SDKError.invalid_tool_input(name, input.encode(), .Absent, .Some("fix input"))
+        }
+        let out = std.json.object()
+        out.push("x", .Number(std.json.Number { text: "43" }))
+        out.push("original", input)
+        .Some(out.finish())
+    }
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
         assert fixture.get_view("yields").is_none()
+        if fixture.get_view("refine").is_some() { return call.arguments.clone() }
         if fixture.get_view("repair").is_some() {
             assert call.input_error.is_none()
             assert call.name == "work" && call.arguments == r#"{"x":42}"#
@@ -59,7 +74,7 @@ priv layer ExecutionHost(move fixture: std.json.Value): genai.Tools {
         (try fixture.get("error")).ok()
     }
     fn to_model_output(call: genai.ToolCall, output: std.json.Value) -> Option<std.json.Value> {
-        if fixture.get_view("repair").is_some() { return .None }
+        if fixture.get_view("repair").is_some() || fixture.get_view("refine").is_some() { return .None }
         assert call.id == "success"
         assert genai.is_deep_equal_data(output, fixture.get("value") ?? .Null)
         (try fixture.get("mapped")).ok()
@@ -83,13 +98,14 @@ priv fn execution_config(input: std.json.Value) -> genai.AgentOptions {
         metadata: input.get("metadata") ?? .Null, title: (input.get("title") ?? .Null).as_str(),
     }
     let repair = input.get_view("repair").is_some()
-    if repair { tool.schema = r#"{"type":"object","properties":{"x":{"type":"integer","const":42}},"required":["x"]}"# }
+    if repair && (input.get("refine") ?? .Null).as_str() != .Some("repairable") { tool.schema = r#"{"type":"object","properties":{"x":{"type":"integer","const":42}},"required":["x"]}"# }
     let config = genai.AgentOptions {
         recover_invalid_tools: repair,
         redact_tool_errors: (input.get("redact") ?? .Null).as_bool() ?? false,
         parallel: (input.get("parallel") ?? .Null).as_bool() ?? false,
         options: genai.Options { tools: [tool] },
     }
+    if fixture_flag(input,"ask") { config.approvals = .Some(genai.AgentApprovals {}); config.options.tools[0].approval = true }
     if input.get_view("searches") is .Some(searches) {
         if fixture_flag(input, "sdk") { config.options.sdk_defaults = true }
         for name in ["alpha","beta","gamma"] {
