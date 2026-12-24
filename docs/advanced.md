@@ -690,9 +690,11 @@ Background and foreground calls share a queue. The concurrency limit applies acr
 
 When `Middleware.prepare` changes `active_tools`, the provider still receives the declarations needed to interpret past running results. A nonempty selection retains the wait tool. An empty selection sends `tool_choice` set to `none`. Historical declarations alone never authorize execution of disabled custom tools.
 
-Use `Middleware.poll_steering(step, mut inbox)` to check a host inbox while the agent waits for background results. Return promptly from this callback. Call `inbox.steer(id, text)` for a message that should wake the wait. The running job continues and the message goes to the next model step. The UI emits `steering-message` before that step starts. An ordinary held wait polls at intervals of up to 25 ms. A final step or an approval pause still drains outstanding work.
+Use `Middleware.poll_steering(step, mut inbox)` to check a host inbox while the agent waits for background results. Return promptly from this callback. Call `inbox.steer(id, text)` for a message that should wake the wait. The running job continues and the message goes to the next model step. Set `SteeringMessage.message` to an SDK user message for images and files. The UI emits `steering-message` before that step starts. An ordinary held wait polls at intervals of up to 25 ms. A final step or an approval pause still drains outstanding work.
 
 A wait timeout limits how long the agent waits for news. It leaves the worker running. Set `timeout_seconds` to zero to poll. If a tool can block indefinitely, implement `Tools.cancel_background` so early exit can release it. The agent joins its workers before returning. See the [cancellation test](../anthropic_wait_tests.blood). The comparison suite uses an injected transport. Timing under load, changes to the wait declaration mid-run and interleaving several pending calls with approvals remain unverified.
+
+To steer from your own object, create one `Steering` per run and pass it to `run_agent_steered` or `stream_agent_steered`. Its `outcomes()` tell which messages were delivered and why others were not, also after a failed run. A message with `interrupt: true` repeats the current model call with that message, as long as the call has produced no output. Return true from `Middleware.interrupts()`, add the message in `poll_interrupt`, and let your transport fail with `Cancelled` to stop the request in flight.
 
 ### Streaming tool results
 
@@ -806,7 +808,7 @@ Set `Options.tool_order` to `.Some(["lookup", "discover"])` to put those declara
 
 ### Agent controls
 
-Replace `DefaultMiddleware` to prepare each step, observe usage and finish reasons, request cancellation between operations or stop after a tool batch. The host chooses how to export telemetry. Cancellation cannot undo side effects or interrupt an already running synchronous tool.
+Replace `DefaultMiddleware` to prepare each step, observe usage and finish reasons, request cancellation between operations or stop after a tool batch. The host chooses how to export telemetry. `Middleware.trace` receives a start and a finish for each run, step, tool and model attempt, with the provider, the model and a `failed` mark. Call `config.assign_call_id()?` to put one ID on every event of a run. Cancellation cannot undo side effects or interrupt an already running synchronous tool.
 
 For a serialized SDK tool set, use `ActiveToolCatalog.new(catalog)?` and `catalog.active(names)`. Call `retain(name)?` while a provider call is outstanding and `release(name)` when it settles. A nonempty allowlist can keep a retained provider tool available. Replacing or removing the declaration clears its retention, even if a replacement has the same schema. An empty list selects nothing. This filter does not grant permission to execute a local tool.
 
@@ -894,7 +896,7 @@ provide { std.sys.Host, genai.SDK("bridge/worker.mjs") } {
 The [backend](../backend.blood) launches one worker per invocation and exchanges JSON over stdin and stdout. Each embedding batch is a separate invocation. The Blood input payload limit is 32 MiB and the process deadline is 180 seconds. For operations outside the native provider matrix, you can implement your own `genai.Backend.invoke(endpoint, operation, payload)` returning JSON. See [offline examples](../families_tests.blood).
 
 - Use `endpoint.capabilities()?` to probe local factories. Check the [factory matrix](../bridge/catalog.json) and select a suitable model for each operation. Set `Endpoint.provider_options` to serialized SDK provider options.
-- For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.
+- For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. For typed Gateway errors, retries, a base URL or extra headers, use `gateway_request`, `gateway_embed` or `gateway_rerank` with `GatewaySettings`. The base URL receives your API key and must use HTTPS, except on localhost. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.
 - [Embedding and ranking](../families.blood) calls include `embed`, `embed_many` and `rerank(endpoint, query, documents, top)`. Batches preserve input order and check row counts and dimensions. Ranked rows contain the original index and score.
 - `generate_image`, `generate_speech` and `generate_video` return `Media` with a MIME type and bytes. `transcribe` and `translate_speech` return buffered text. Media input is limited to 24,000,000 bytes and crosses the worker boundary as base64. `upload_file` and `upload_skill` return provider result JSON.
 
