@@ -1,6 +1,6 @@
 namespace genai
 
-/// Checked OpenAI generations. File edits use a separate multipart protocol.
+/// Checked OpenAI generations and inline image edits.
 pub layer NativeOpenAIImage(move key: str): ImageModel needs { ParallelTransport } {
     fn max_images_per_call(endpoint: Endpoint) -> Option<u64> {
         let id = endpoint.model
@@ -19,14 +19,15 @@ pub layer NativeOpenAIImage(move key: str): ImageModel needs { ParallelTransport
             fail SDKError.invalid_argument("model", .Str(endpoint.model.clone()), "Missing or invalid model ID.")
         }
         let params = call.params
-        if params.get_view("files").is_some() {
-            fail SDKError.invalid_argument("prompt", .Null, "This backend only supports text-to-image requests.")
-        }
         let settings = (params.get("providerOptions") ?? .Null).get("openai") ?? .Null
-        let post = openai_image_request(endpoint.model, params, settings)?
-        let request = provider_json_request("openai", key, post, params.get("headers") ?? .Null, call.attempt)?
+        let editing = params.get_view("files").is_some()
         let timestamp = image_response_date(ParallelTransport.wall_ms())
-        let response = provider_json_post("openai", request)?
+        validate_image_call(params, settings, editing)?
+        let post = if editing { JsonPost { url: "https://api.openai.com/v1/images/edits", body: "" } }
+            else { openai_image_request(endpoint.model, params, settings) }
+        let request = provider_json_request("openai", key, post, params.get("headers") ?? .Null, call.attempt)?
+        let response = if editing { openai_edit_post(mut request, endpoint.model, params, settings)? }
+            else { provider_json_post("openai", request)? }
         let body = parse_json(response.body) catch { _ => fail invalid_http_json(request, response) }
         openai_image_result(body, endpoint.model, timestamp, response.headers, params, settings) catch {
             _ => fail invalid_http_json(request, response),
@@ -50,7 +51,7 @@ priv fn image_integer(options: std.json.Value, key: str, min: u64, max: u64) -> 
     value >= min && value <= max
 }
 
-priv fn valid_image_settings(options: std.json.Value) -> bool {
+priv fn valid_image_settings(options: std.json.Value, editing: bool) -> bool {
     if options.is_null() { return true }
     if !options.is_object() || !optional_string(options,"user") || !optional_string(options,"safetyIdentifier") { return false }
     let units: u64 = 0
@@ -62,24 +63,32 @@ priv fn valid_image_settings(options: std.json.Value) -> bool {
             if !reasoning.is_object() || !provider_enum(reasoning, "effort", ["none","minimal","low","medium","high","xhigh","max"]) { return false }
         }
     }
+    if editing {
+        if !provider_enum(options, "inputFidelity", ["high","low"]) || !optional_string(options, "markup") ||
+            !provider_enum(options, "outputFormat", ["png","jpeg","webp","svg"]) { return false }
+    } else if !provider_enum(options, "style", ["vivid","natural"]) ||
+        !provider_enum(options, "outputFormat", ["png","jpeg","webp","gif","svg"]) ||
+        !image_integer(options, "frameCount", 2, 64) || !image_integer(options, "frameDurationMs", 20, 2000) { return false }
     provider_enum(options, "quality", ["standard","hd","low","medium","high","xhigh","max","auto"]) &&
-        provider_enum(options, "style", ["vivid","natural"]) &&
         provider_enum(options, "background", ["transparent","opaque","auto"]) &&
-        provider_enum(options, "outputFormat", ["png","jpeg","webp","gif","svg"]) &&
         provider_enum(options, "complexity", ["low","medium","high"]) &&
         provider_enum(options, "moderation", ["auto","low"]) &&
-        image_integer(options, "outputCompression", 0, 100) &&
-        image_integer(options, "frameCount", 2, 64) &&
-        image_integer(options, "frameDurationMs", 20, 2000)
+        image_integer(options, "outputCompression", 0, 100)
 }
 
-priv fn openai_image_request(model: str, params: std.json.Value, options: std.json.Value) -> JsonPost fails { SDKError } {
-    if !valid_image_settings(options) { fail provider_options_argument("invalid openai provider options") }
+priv fn validate_image_call(params: std.json.Value, options: std.json.Value, editing: bool) fails { SDKError } {
+    if !valid_image_settings(options, editing) { fail provider_options_argument("invalid openai provider options") }
+    if editing && options.get_view("markup").is_some() && params.get_view("mask").is_some() {
+        fail markup_argument("`markup` cannot be combined with `mask`.")
+    }
     if json_text(options, "outputFormat") == "svg" && ((params.get("n") ?? .Null).as_f64() ?? 1.0) > 1.0 {
         fail SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError",
             message: "OpenAI SVG output only supports `n: 1` per request. Set `maxImagesPerCall: 1` in `generateImage` to generate multiple SVGs.",
             details: with_field(.Null, "argument", .Str("n")) }
     }
+}
+
+priv fn openai_image_request(model: str, params: std.json.Value, options: std.json.Value) -> JsonPost {
     let body = with_field(.Null, "model", .Str(model.clone()))
     for field in ["prompt","n","size"] { mapped_field(mut body, params, field, field) }
     for field in ["quality","style","background","moderation","complexity","user"] { mapped_field(mut body, options, field, field) }

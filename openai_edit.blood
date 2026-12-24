@@ -1,0 +1,83 @@
+namespace genai
+
+priv fn markup_argument(message: str) -> SDKError {
+    SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError", message: message.clone(),
+        details: with_field(.Null, "argument", .Str("providerOptions.openai.markup")) }
+}
+
+priv fn inline_markup(data: str) -> std.json.Value fails { SDKError } {
+    if !data.starts_with("data:") { fail markup_argument("Remote markup downloads are unsupported.") }
+    let parts = data.split(",")
+    if parts.len() != 2 || !parts[0].ends_with(";base64") {
+        fail markup_argument("`markup` data URLs must be base64 encoded.")
+    }
+    let mime = parts[0][5..parts[0].len()-7]
+    let file = std.json.object()
+    file.push("mediaType", .Str(if mime.is_empty() { "image/png" } else { mime.clone() }))
+    file.push("data", .Str(parts[1].clone()))
+    file.finish()
+}
+
+// The SDK exposes scalar form values and empty File objects on errors.
+priv struct EditForm {
+    multipart: Multipart,
+    values: std.json.Value,
+}
+
+priv fn EditForm.add(mut form: EditForm, key: str, value: std.json.Value) {
+    if value.is_null() { return }
+    let text = value.as_str() ?? value.encode()
+    if value.as_f64().is_some() && text.ends_with(".0") { text = text[0..text.len()-2].clone() }
+    form.values = with_field(form.values, key, .Str(text.clone()))
+    let lines = text.replace("\r\n","\n").replace("\r","\n").replace("\n","\r\n")
+    multipart_field(mut form.multipart, key, lines)
+}
+
+priv fn EditForm.blob(mut form: EditForm, key: str, file: std.json.Value) fails { SDKError } {
+    if json_text(file, "type") == "url" {
+        fail SDKError.invalid_argument("prompt", .Null, "Remote image downloads are unsupported. Supply inline image data.")
+    }
+    multipart_file(mut form.multipart, key, "blob", json_text(file,"mediaType"), file) catch {
+        _ => fail SDKError.invalid_argument(key, .Null, "Invalid inline image."),
+    }
+    form.values = with_field(form.values, key, std.json.object().finish())
+}
+
+priv fn openai_edit_post(mut request: Request, model: str, params: std.json.Value, options: std.json.Value)
+    -> Response needs { ParallelTransport } fails { SDKError }
+{
+    let raw = std.bytes.of_str("$model${params.encode()}")
+    let digest = std.enc.base64_str(std.crypto.sha256(raw.view_of()), .UrlNoPad)
+    let boundary = "----genai-$digest"
+    let form = EditForm { multipart: Multipart { boundary: boundary.clone(), body: std.bytes.Bytes.new() },
+        values: std.json.object().finish() }
+    form.add("model", .Str(model.clone()))
+    form.add("prompt", params.get("prompt") ?? .Null)
+    let files = params.get("files") ?? .Null
+    let field = if files.len() == 1 { "image" } else { "image[]" }
+    for i in 0..files.len() { form.blob(field, files.at(i) ?? .Null)? }
+    if params.get_view("mask") is .Some(mask) { form.blob("mask", mask)? }
+    if options.get_view("markup") is .Some(value) { form.blob("markup", inline_markup(value.as_str() ?? "")?)? }
+    for key in ["n","size"] { form.add(key, params.get(key) ?? .Null) }
+    for key in ["quality","background"] { form.add(key, options.get(key) ?? .Null) }
+    form.add("output_format", options.get("outputFormat") ?? .Null)
+    form.add("output_compression", options.get("outputCompression") ?? .Null)
+    form.add("complexity", options.get("complexity") ?? .Null)
+    let svg = options.get("svg") ?? .Null
+    form.add("svg[model]", svg.get("model") ?? .Null)
+    form.add("svg[reasoning][effort]", (svg.get("reasoning") ?? .Null).get("effort") ?? .Null)
+    form.add("input_fidelity", options.get("inputFidelity") ?? .Null)
+    for key in ["moderation","user"] { form.add(key, options.get(key) ?? .Null) }
+    form.add("safety_identifier", options.get("safetyIdentifier") ?? .Null)
+    form.multipart.body.push_str("--$boundary--\r\n")
+    let headers: Vec<str> = []
+    for line in request.headers { if !line.starts_with("content-type:") { headers.push(line.clone()) } }
+    headers.push("content-type: multipart/form-data; boundary=$boundary")
+    request.headers = move headers
+    let result = try ParallelTransport.post_bytes(request, form.multipart.body.view_of())
+    if result is .Err(Error.Unsupported(_)) {
+        fail SDKError.unsupported_functionality("binary POST", .Some("Image editing needs ParallelUploadCurl or a transport with post_bytes."))
+    }
+    request.body = form.values.encode()
+    provider_post_result("openai", request, move result)?
+}

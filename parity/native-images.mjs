@@ -23,9 +23,12 @@ async function reference(input) {
     const waits=()=>{ for(const delay of timers.splice(0)) trace.push(['wait',delay]); };
     const model=createOpenAI({apiKey:'synthetic',fetch:async(url,init)=>{
       waits();
-      const sent=JSON.parse(init.body);
+      const form=init.body instanceof FormData;
+      const request=form?new Request(url,init):null;
+      const sent=form?{n:Number(init.body.get('n'))}:JSON.parse(init.body);
+      const submitted=form?Buffer.from(await request.arrayBuffer()).toString('base64'):sent;
       const attempt=input.failures||input.empty?input.replies.length:0;
-      trace.push(['post',{url,headers:Object.fromEntries(new Headers(init.headers)),body:sent}]);
+      trace.push(['post',{url,headers:Object.fromEntries(form?request.headers:new Headers(init.headers)),body:submitted}]);
       const status=attempt<input.failures?input.status??429:200;
       const body=JSON.stringify(status!==200?{error:{message:'busy',type:'try_again',code:status}}:
         response(input,attempt<input.empty?0:sent.n));
@@ -49,6 +52,14 @@ async function reference(input) {
 
 function project(trace) {
   normalize(trace);
+  for(const [type,post] of trace.slice(1)) {
+    if(type!=='post'||!post.url.endsWith('/images/edits')) continue;
+    const match=/^multipart\/form-data; boundary=([A-Za-z0-9_-]+)$/.exec(post.headers['content-type']);
+    if(!match) throw Error('Missing multipart boundary');
+    const wire=Buffer.from(post.body,'base64').toString('latin1');
+    post.body=wire.replaceAll('--'+match[1],'--BOUNDARY');
+    post.headers['content-type']='multipart/form-data';
+  }
   const [kind,data]=trace.at(-1);
   if(kind==='error' && data.name==='AI_InvalidArgumentError') delete data.cause;
   // Parallel HTTP calls can start in either order. The returned images and
@@ -84,6 +95,25 @@ export async function testNativeImages(compare) {
   for(const openai of [{style:'bad'},{quality:'test'},{outputCompression:-1},{frameCount:65},{frameDurationMs:19},
     {user:1},{background:'bad'},{svg:{model:''}},{svg:{reasoning:{effort:'invalid'}}},{safetyIdentifier:'🌎'.repeat(65)}]) {
     cases.push({modelId:'gpt-image-1',prompt:'options',providerOptions:{openai}});
+  }
+  const png='data:image/png;base64,AP8NCgE=', jpg='data:image/jpeg;base64,/9g=';
+  for(const modelId of ['dall-e-2','gpt-image-1','gpt-image-2.6-flare']) {
+    for(const images of [[png],[png,jpg]]) {
+      const prompt={text:'add a leaf 🌿\nnear the tree',images};
+      const base={modelId,prompt,maxRetries:1,rich:true,size:'1024x1024',seed:42,aspectRatio:'1:1',
+        headers:{'X-Mode':' value ','user-agent':'client'}};
+      const settings={outputCompression:0,quality:'high',background:'auto',moderation:'low',complexity:'low',
+        inputFidelity:'high',user:'fixture',safetyIdentifier:'abc',style:'ignored',frameCount:0};
+      cases.push({...base},{...base,prompt:{images}},{...base,n:2,format:'png',prompt:{...prompt,mask:png}},
+        {...base,prompt:{...prompt,mask:png},providerOptions:{openai:{markup:png}}},
+        {...base,failures:1},{...base,failures:2},{...base,failures:1,status:401},{...base,empty:1});
+      for(const openai of [settings,{...settings,markup:png,outputFormat:'jpeg'},
+        {markup:'data:;base64,AA=='},{markup:'data:image/png,abc'},{markup:false},
+        {outputFormat:'svg',svg:{model:'author',reasoning:{effort:'max'}}},
+        {inputFidelity:'invalid'},{outputFormat:'gif'},{outputCompression:101}]) {
+        cases.push({...base,providerOptions:{openai}});
+      }
+    }
   }
   const old=globalThis.AI_SDK_LOG_WARNINGS, RealDate=Date;
   try {

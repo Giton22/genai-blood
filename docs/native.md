@@ -187,7 +187,24 @@ provide { std.sys.Host, std.tasks.PoolTasks, genai.ParallelCurl, genai.NativeOpe
 }
 ```
 
-The [OpenAI adapter](../openai_image.blood) sends text prompts to the generations endpoint. It handles size, quality, output formats, SVG options and per-image token details. It rejects multipart edits before sending a request. The transport uses the same provider-scoped key for each batch.
+The [OpenAI adapter](../openai_image.blood) sends text prompts to the generations endpoint. It handles size, quality, output formats, SVG options and per-image token details. The transport uses the same provider-scoped key for each batch.
+
+For [OpenAI edits](../openai_edit.blood), use a transport with binary POST support. The following example takes an existing base64 PNG string in `input_png`. Read the optional Windows path once before starting workers. The curl transport requires curl 8.3 or newer.
+
+```blood
+let root = std.sys.Env.var("SystemRoot")
+let prompt = std.json.object()
+prompt.push("text", .Str("Make the sky cloudy"))
+let files: Vec<std.json.Value> = [.Str("data:image/png;base64,$input_png")]
+prompt.push("images", .List(files.items))
+let options = genai.ImageOptions { prompt: prompt.finish() }
+provide { std.tasks.PoolTasks, genai.ParallelUploadCurl(move root), genai.NativeOpenAIImage(key) } {
+    let result = genai.generate_image_checked(endpoint, options)?
+    let image = result.image()?
+}
+```
+
+Inline images can include a mask in the prompt or a base64 data URL in `providerOptions.openai.markup`. These options are mutually exclusive. Remote image, mask and markup URLs are rejected before dispatch. The adapter supplies the multipart content type and boundary.
 
 For a custom model supporting editing, set `prompt` to an object with `images`, optional `text` and optional `mask`. The host receives files as URLs or base64 strings with media types. Each call includes its group and attempt indices. The model returns a JSON object with `images`, `warnings`, `response` and optional `mediaTypes`, `usage`, `providerMetadata` and `isRetryable`. Supply raw bytes as byte arrays or base64.
 
