@@ -18,6 +18,8 @@ pub service Observer {
     /// on_model_part replaces text callbacks and Delta / Arguments.
     fn model_parts() -> bool { false }
     fn ordered_inputs() -> bool { false }
+    fn input_previews() -> bool { false }
+    fn on_input_preview(_name: str, _id: str, _delta: str, _start: bool, _history: Vec<Message>) fails { Error } {}
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
     /// SDK tool-result parts emitted while an agent tool is still running.
     fn on_preliminary_tool_result(_part: std.json.Value) fails { Error } {}
@@ -101,6 +103,7 @@ pub struct Stream {
     priv preview: str = "",
     priv pending: Vec<PendingCall> = [],
     priv fragments: Vec<Fragment> = [],
+    priv previews: InputPreviews = InputPreviews {},
     priv steering: Vec<SteeringMessage> = [],
     priv received: u64 = 0,
 }
@@ -127,7 +130,7 @@ pub fn stream_text_low_memory(model: Model, messages: Vec<Message>, options: Opt
     stream_call(model, messages, options, collect, mut ids)?
 }
 
-priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, collect: bool, mut ids: Set<str>, steering: Vec<SteeringMessage> = []) -> Generation
+priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, collect: bool, mut ids: Set<str>, steering: Vec<SteeringMessage> = [], agent: bool = false) -> Generation
     needs { StreamTransport, Observer } fails { Error }
 {
     let request = prepare_stream(model, messages, options)?
@@ -146,6 +149,13 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         stream.sdk = request.capture_headers
         stream.summary.stored = options.provider_options is .OpenAI(true)
         stream.parts = parts
+        if !options.tools.is_empty() && !(options.tool_choice is .None) && Observer.input_previews() {
+            stream.previews.agent = agent
+            stream.previews.history = messages.clone()
+            for tool in filter_active_tools(options.tools, options.active_tools) {
+                let _ = stream.previews.allowed.insert(tool.name.clone())
+            }
+        }
         if stream.sdk && format == .Gemini {
             for message in messages {
                 for call in message.calls { let _ = stream.google.ids.insert(call.id.clone()) }
@@ -252,6 +262,12 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             stream.output_delta(result.text.clone())?
             stream.end_output()?
         } else if close && stream.pipeline.stages.is_empty() { stream.close_text()? }
+        if incomplete {
+            for item in result.following_previews {
+                Observer.on_input_preview(item.name, item.id, item.delta, item.start, messages)?
+            }
+            result.following_previews.clear()
+        }
         if stream.parts {
             if incomplete {
                 for item in result.following_inputs { Observer.on_model_part(item.part)? }
@@ -584,6 +600,10 @@ priv fn Stream.end_output(mut stream: Stream) needs { Observer } fails { Error }
 }
 
 priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { Observer } fails { Error } {
+    if !stream.previews.allowed.is_empty() {
+        notify_tool_input(mut stream.previews, fragment, stream.closed_inputs, mut stream.result.following_previews)?
+        if !stream.parts && fragment.delta.is_empty() { return }
+    }
     if !stream.parts { return Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })? }
     if !fragment.name.is_empty() {
         let part = v4_boundary("tool-input-start", fragment.id)

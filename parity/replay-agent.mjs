@@ -23,6 +23,9 @@ export async function run(input) {
       tools:{lookup:tool({inputSchema:input.wide?jsonSchema({$schema:'http://json-schema.org/draft-07/schema#',
           type:'object',properties:{city:{type:'string'}},required:['city'],additionalProperties:true}):z.object({city:z.string()}),
         providerOptions:input.eager==null?undefined:{anthropic:{eagerInputStreaming:input.eager}},
+        onInputStart:({toolCallId})=>{trace.push(['input-start',toolCallId])},
+        onInputDelta:({toolCallId,inputTextDelta})=>{trace.push(['input-delta',[toolCallId,inputTextDelta]])},
+        onInputAvailable:({toolCallId,input})=>{trace.push(['input-available',[toolCallId,input]])},
         execute:async ({city},{toolCallId})=>{
         assert.equal(city,'Rome');
         trace.push(['execute',toolCallId]);
@@ -69,8 +72,9 @@ export function project([, ...trace]) {
     if (!aliases.has(event.id)) aliases.set(event.id,'random-'+aliases.size);
     event.id = aliases.get(event.id);
   }
-  return {requests:trace.filter(([type])=>['post','execute','wait'].includes(type)),
-    stream:trace.filter(([type])=>!['post','execute','wait'].includes(type))};
+  const requestEvents=['post','execute','wait','input-start','input-delta','input-available'];
+  return {requests:trace.filter(([type])=>requestEvents.includes(type)),
+    stream:trace.filter(([type])=>!requestEvents.includes(type))};
 }
 
 export async function testReplayAgent(compare) {

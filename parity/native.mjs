@@ -410,6 +410,7 @@ await (await import('./convert-ui.mjs')).testConversion(compareAsync);
 await (await import('./active-catalog.mjs')).testActiveCatalog(compare);
 (await import('./ui-chunk.mjs')).testUIChunks(compare);
 await (await import('./ui-chunk.mjs')).testUIStreams(compareAsync);
+await (await import('./tool-inputs.mjs')).testToolInputs(compareAsync);
 await (await import('./agent-resume.mjs')).testAgentResume(compareAsync);
 await (await import('./agent-resume.mjs')).testResumeUI(cwd,runner);
 (await import('./agent-resume.mjs')).testApprovalErrors(compare);

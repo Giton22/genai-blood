@@ -228,6 +228,16 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 
 The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
+### Observing tool inputs
+
+Implement these optional methods on your `Tools` layer. Each receives the messages sent into the current step.
+
+- `on_input_start(name, id, history)` announces an input. Buffered agents call it for validated calls.
+- `on_input_delta(name, id, delta, history)` receives unvalidated argument text from the stream. Treat it as a preview. The input may be incomplete, rejected or repaired.
+- `on_input_available(call, history)` receives the validated and refined call before approval and execution. Both buffered and streaming agents call it. Failed inputs skip this callback.
+
+For streaming starts and deltas, include `genai.ToolInputObserver` after your observer in the same `provide` block as your tool layer and stream transport. For example, use `genai.AgentUI, genai.ToolInputObserver` with a UI sink and `stream_agent_ui`. Existing observers keep their normal events. The wrapper retains the step messages while decoding and discards buffered fragments from retried attempts. When one tool input closes before the next starts, later previews wait until the preceding input is validated. The [callback tests](../tool_input_observer_tests.blood) show how to stop a stream from a callback.
+
 ### Refining tool inputs
 
 Implement `Tools.refine_input(name, input)` in the agent's tool layer to normalize a validated input before policy checks, execution and reporting. Return `.None` to leave it alone or `.Some(value)` to use a new JSON value. The host is responsible for preserving the tool's input contract. A failed refinement stops the agent by default. With `recover_invalid_tools: true`, the agent reports the failure as a tool error. Only `InvalidToolInput` and `NoSuchTool` errors can trigger repair.
