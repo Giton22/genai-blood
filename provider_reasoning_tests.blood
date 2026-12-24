@@ -48,3 +48,39 @@ test "low memory observer separates provider summaries without retaining text" {
         assert full.reasoning == .Some("note") && full.text == "answer"
     }
 }
+
+test "Responses summary metadata never replaces edits or travels to other providers" {
+    let source = Response { status: 200, body: r#"{"output":[{"type":"reasoning","id":"rs_original","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"note"}]},{"type":"message","id":"msg_original","content":[{"type":"output_text","text":"answer"}]}]}"# }
+    let step = parse_adapter_result(.Responses, source, true, "", true)?
+    assert step.reasoning == .Some("note") && step.text == "answer"
+    let message = Message { role: .Assistant, text: step.text.clone(), response_text: step.response_text.clone() }
+    let model = Model { provider: .Responses, id: "gpt-5.1", api_key: "test" }
+    let options = Options.sdk()
+    let stored = prepare(model, [message.clone()], options)?
+    assert stored.body.contains("rs_original") && stored.body.contains("msg_original")
+    assert !stored.body.contains("opaque") && !stored.body.contains("note")
+    options.provider_options = .OpenAI(false)
+    let inline = prepare(model, [message.clone()], options)?
+    assert inline.body.contains("opaque") && inline.body.contains("note") && inline.body.contains("answer")
+    let others: Vec<Provider> = [.Gemini, .Anthropic, .OpenAI]
+    for provider in move others {
+        let other = Model { provider: move provider, id: "demo", api_key: "test" }
+        let request = prepare(other, [message.clone()], Options.sdk())?
+        assert request.body.contains("answer") && !request.body.contains("original")
+        assert !request.body.contains("note") && !request.body.contains("opaque")
+    }
+    message.text = "edited"
+    let edited = prepare(model, [message.clone()], options)?
+    assert edited.body.contains("edited") && !edited.body.contains("opaque") && !edited.body.contains("original")
+    let legacy = parse(.Responses, source)?
+    assert legacy.reasoning.is_none() && legacy.sdk_reasoning().is_empty() && legacy.text == "answer"
+}
+
+test "Responses accepts encrypted reasoning without a stored ID" {
+    let metadata = with_field(.Null, "openai", with_field(.Null, "reasoningEncryptedContent", .Str("opaque")))
+    let item = ResponseText { reasoning_provider: .Some("openai"), provider_metadata: metadata, text: "note", after_calls: 0 }
+    let message = Message { role: .Assistant, text: "", response_text: [item] }
+    let model = Model { provider: .Responses, id: "gpt-5.1", api_key: "test" }
+    let request = prepare(model, [message], Options.sdk())?
+    assert request.body.contains("opaque") && request.body.contains("note") && !request.body.contains("item_reference")
+}

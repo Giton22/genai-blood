@@ -1,0 +1,130 @@
+namespace genai
+
+priv fn response_reason_metadata(id: str) -> std.json.Value {
+    with_field(.Null, "openai", with_field(.Null, "itemId", .Str(id.clone())))
+}
+
+priv fn response_reason_item(id: str, encrypted: std.json.Value) -> std.json.Value {
+    let details = with_field(.Null, "itemId", .Str(id.clone()))
+    with_field(.Null, "openai", with_field(details, "reasoningEncryptedContent", encrypted))
+}
+
+priv fn read_response_reasoning(mut result: Generation, item: std.json.Cursor) fails { std.json.Bad } {
+    let metadata = response_reason_item(item.field("id")?.as_str()?, google_field(item, "encrypted_content")?)
+    let parts = item.field("summary")?
+    let after = result.calls.len()
+    let empty = true
+    while parts.next_elem()? is .Some(part) {
+        add_reasoning(mut result, "openai", part.field("text")?.as_str()?, metadata, after)
+        empty = false
+    }
+    // Even an empty summary carries an item ID for the next turn.
+    if empty { add_reasoning(mut result, "openai", "", metadata, after) }
+}
+
+priv struct ResponsesReasoning {
+    id: str = "",
+    encrypted: std.json.Value = .Null,
+    open: bool = false,
+    stored: bool = false,
+}
+
+priv fn start_response_reasoning(mut stream: Stream, item: std.json.Cursor) fails { std.json.Bad } {
+    let id = item.field("id")?.as_str()?
+    stream.summary.id = id.clone()
+    stream.summary.open = true
+    stream.summary.encrypted = google_field(item, "encrypted_content")?
+    let metadata = response_reason_item(id, stream.summary.encrypted)
+    queue_part(mut stream, .ReasonStart { id: "$id:0", metadata })
+}
+
+priv fn finish_response_reasoning(mut stream: Stream, item: std.json.Cursor) fails { std.json.Bad } {
+    if stream.summary.open {
+        let metadata = response_reason_item(stream.summary.id, google_field(item, "encrypted_content")?)
+        queue_part(mut stream, .ReasonEnd(move metadata))
+    }
+    stream.summary = ResponsesReasoning { stored: stream.summary.stored }
+}
+
+priv fn response_summary_event(mut stream: Stream, root: std.json.Cursor, kind: str) fails { std.json.Bad } {
+    let id = stream.summary.id.clone()
+    if id.is_empty() { return }
+    let metadata = response_reason_metadata(id)
+    if kind == "response.reasoning_summary_part.added" {
+        let index = root.field("summary_index")?.as_u64()?
+        // The item itself starts summary 0. Only the last summary can
+        // receive the encrypted content from output_item.done.
+        if index == 0 { return }
+        if stream.summary.open { queue_part(mut stream, .ReasonEnd(move metadata)) }
+        stream.summary.open = true
+        let start = response_reason_item(id, stream.summary.encrypted)
+        queue_part(mut stream, .ReasonStart { id: "$id:$index", metadata: move start })
+    } else if kind == "response.reasoning_summary_text.delta" {
+        queue_part(mut stream, .ReasonDelta { text: root.field("delta")?.as_str()?, metadata })
+    } else if stream.summary.stored && stream.summary.open {
+        stream.summary.open = false
+        queue_part(mut stream, .ReasonEnd(move metadata))
+    }
+}
+
+priv struct ResponseSummary {
+    encrypted: Option<str> = .None,
+    texts: Vec<str> = [],
+}
+
+// Group parts by ID before writing. The final delta can supply the only
+// encrypted content, but the item belongs at the first part's position.
+priv fn response_summaries(message: Message, stored: bool) -> Map<str, ResponseSummary> {
+    let groups: Map<str, ResponseSummary> = Map.new()
+    for item in message.response_text {
+        if item.reasoning_provider != .Some("openai") { continue }
+        let fields = item.provider_metadata.get("openai") ?? .Null
+        let id = json_text(fields, "itemId")
+        if id.is_empty() { continue }
+        let group = groups.remove(id) ?? ResponseSummary {}
+        if !stored {
+            if !item.text.is_empty() { group.texts.push(item.text.clone()) }
+            if (fields.get("reasoningEncryptedContent") ?? .Null).as_str() is .Some(data) {
+                group.encrypted = .Some(data)
+            }
+        }
+        groups.insert(move id, move group)
+    }
+    groups
+}
+
+priv fn write_response_summary(mut w: std.json.Writer, item: ResponseText, stored: bool, mut groups: Map<str, ResponseSummary>) {
+    if item.reasoning_provider != .Some("openai") { return }
+    let fields = item.provider_metadata.get("openai") ?? .Null
+    let id = json_text(fields, "itemId")
+    let group = ResponseSummary {}
+    if id.is_empty() {
+        group.encrypted = (fields.get("reasoningEncryptedContent") ?? .Null).as_str()
+        if !item.text.is_empty() { group.texts.push(item.text.clone()) }
+    } else {
+        let .Some(parts) = groups.remove(id) else { return }
+        group = move parts
+        if stored {
+            w.begin_object()
+            w.field_str("type", "item_reference")
+            w.field_str("id", id)
+            w.end_object()
+            return
+        }
+    }
+    let .Some(data) = group.encrypted else { return }
+    w.begin_object()
+    w.field_str("type", "reasoning")
+    if !id.is_empty() { w.field_str("id", id) }
+    w.field_str("encrypted_content", data)
+    w.key("summary")
+    w.begin_array()
+    for text in group.texts {
+        w.begin_object()
+        w.field_str("type", "summary_text")
+        w.field_str("text", text)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

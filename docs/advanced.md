@@ -44,7 +44,9 @@ Custom observers can opt into `model_parts()` and implement `on_model_part(part:
 
 ### Provider reasoning summaries
 
-With `Options.sdk()`, Anthropic and Gemini summaries are available in `step.reasoning`. The answer in `step.text` excludes these summaries. Use `step.sdk_reasoning()` for SDK parts with provider options, including signatures and opaque redacted blocks. Agent history preserves their positions across tool calls. Keep the complete history on the server and treat provider metadata as sensitive.
+With `Options.sdk()`, OpenAI Responses, Anthropic and Gemini summaries are available in `step.reasoning`. The answer in `step.text` excludes these summaries. Use `step.sdk_reasoning()` for SDK parts with provider options, including signatures and opaque redacted blocks. Agent history preserves their positions across tool calls. Keep the complete history on the server and treat provider metadata as sensitive.
+
+OpenAI Responses uses stored item references by default. With `options.provider_options = .OpenAI(false)`, Blood groups summaries by item ID, includes the encrypted content in the next request and skips items missing that content. When streaming, an explicit `.OpenAI(true)` closes each summary immediately. Other settings keep the last summary open until the item finishes so it can receive encrypted content. Use the same storage setting throughout a conversation.
 
 The UI sends reasoning events by default. Implement `fn send_reasoning() -> bool { false }` in your `UISink` to omit them while retaining the model history. A custom observer can receive the incremental V4 events via `on_reasoning`. An observer with `model_parts()` enabled receives them via `on_model_part`. The plain low-memory stream forwards the events without collecting the summaries.
 

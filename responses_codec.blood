@@ -19,10 +19,10 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
         let settings = tool.provider_options.get("openai") ?? .Null
         if (settings.get("outputSchema") ?? .Null).is_object() { state.output_schemas.push(tool.name.clone()) }
     }
-    let stored = !(options.provider_options is .OpenAI(false)) && !openai_reasoning(model)
+    let stored = !(options.provider_options is .OpenAI(false))
     for message in messages {
         if !message.response_text.is_empty() && message.role == .Assistant && message.parts.is_empty() && message.results.is_empty() {
-            if write_response_items(mut w, message, stored)? { continue }
+            if write_response_items(mut w, message, stored, openai_reasoning(model))? { continue }
         }
         if !message.calls.is_empty() || !message.results.is_empty() {
             write_exchange(mut w, .Responses, message, mut state)?
@@ -78,6 +78,8 @@ priv fn read_responses(root: std.json.Cursor, xai: bool, sdk: bool) -> Generatio
                         phase: item.opt_str("phase")?, after_calls: result.calls.len() })
                 }
             }
+        } else if sdk && !xai && kind == "reasoning" {
+            read_response_reasoning(mut result, item)?
         } else if kind == "function_call" {
             result.finish = .ToolCalls
             if sdk && item.opt_str("id")?.is_some() { result.calls.push(response_function_call(item, .None)?) }
@@ -148,8 +150,10 @@ priv fn current_response_items(message: Message) -> bool {
     joined == message.text
 }
 
-priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool) -> bool fails { Error } {
+priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool, reasoning_model: bool) -> bool fails { Error } {
     if !current_response_items(message) { return false }
+    let groups = response_summaries(message, stored)
+    let can_reference = !reasoning_model
     let used: Set<str> = Set.new()
     let count: u64 = 0
     for item in message.response_text {
@@ -157,8 +161,12 @@ priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: b
             write_response_function(mut w, message.calls[count])?
             count += 1
         }
-        if item.reasoning_provider.is_some() { continue }
-        if stored && !item.item_id.is_empty() {
+        if item.reasoning_provider.is_some() {
+            write_response_summary(mut w, item, stored, mut groups)
+            can_reference = true
+            continue
+        }
+        if stored && can_reference && !item.item_id.is_empty() {
             if !used.insert(item.item_id.clone()) { continue }
             w.begin_object()
             w.field_str("type", "item_reference")

@@ -84,3 +84,57 @@ export async function testReasoningAgents(compare) {
   }
   await compare('replay-agent',cases,run,project);
 }
+
+const summary=(id,fragments,encrypted_content)=>({type:'reasoning',id,encrypted_content,
+  summary:fragments.map(chunks=>({type:'summary_text',text:chunks.join('')})),fragments});
+
+function responseWithSummaries(blocks,buffer) {
+  const ordinary=blocks.map(block=>block.type==='reasoning'?'':block);
+  if(buffer) {
+    const row=buffered('responses',ordinary);
+    const body=JSON.parse(row.body);
+    for(const [i,{fragments,...item}] of blocks.entries()) {
+      if(fragments) body.output[i]=item;
+    }
+    return {...row,body:JSON.stringify(body)};
+  }
+  const frames=responses(ordinary);
+  const output=[];
+  for(const [output_index,block] of blocks.entries()) {
+    if(block.type!=='reasoning') {
+      output.push(...frames.filter(frame=>frame.output_index===output_index));
+      continue;
+    }
+    const {fragments,...item}=block;
+    output.push({type:'response.output_item.added',output_index,item:{type:'reasoning',id:item.id}});
+    for(const [summary_index,chunks] of fragments.entries()) {
+      const fields={output_index,summary_index,item_id:item.id};
+      output.push({type:'response.reasoning_summary_part.added',...fields});
+      for(const delta of chunks) output.push({type:'response.reasoning_summary_text.delta',...fields,delta});
+      output.push({type:'response.reasoning_summary_part.done',...fields});
+    }
+    output.push({type:'response.output_item.done',output_index,item});
+  }
+  return events([...output,frames.at(-1)]);
+}
+
+export async function testResponsesReasoning(compare) {
+  const cases=[];
+  const one=summary('rs_one',[['one',' 😀'],['two']],'opaque');
+  const empty=summary('rs_empty',[],'hidden');
+  const missing=summary('rs_none',[['note']]);
+  const next=summary('rs_next',[['end']],'final');
+  for(const buffered of [false,true]) for(const id of [ids.responses,'gpt-5.1']) {
+    const last=responseWithSummaries([next,'ok'],buffered);
+    for(const blocks of [[one,'hello',tool],[empty],[missing,tool],[empty,tool],[one,missing,'answer'],
+      [tool,one,'after'],['first',one,'second',tool],[one,tool,empty,'last']]) {
+      const first=responseWithSummaries(blocks,buffered);
+      for(const store of [false,true,undefined]) {
+        const opts={store,id,buffered};
+        cases.push(setup('responses',first,last,opts));
+        if(!buffered) cases.push(setup('responses',first,last,{...opts,noReplay:true,sendReasoning:false}));
+      }
+    }
+  }
+  await compare('replay-agent',cases,run,project);
+}
