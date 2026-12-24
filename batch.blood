@@ -1,0 +1,195 @@
+namespace genai
+
+priv fn batch_id(input: std.json.Value, provider: str) -> str fails { Error } {
+    let batch = input.get("batch") ?? .Null
+    if json_text(batch, "provider") != provider { fail .InvalidInput("provider") }
+    let id = json_text(batch, "id")
+    if id.trim().is_empty() { fail .InvalidInput("batch") }
+    id
+}
+
+priv fn batch_requests(mut w: std.json.Writer, input: std.json.Value) -> str fails { Error } {
+    let .Some(rows) = input.get_view("requests") else { fail .InvalidInput("requests") }
+    if !rows.is_array() || rows.len() == 0 { fail .InvalidInput("requests") }
+    let model = ""
+    let ids: Set<str> = Set.new()
+    w.key("requests")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { fail .InvalidInput("requests") }
+        let id = json_text(row, "id")
+        let name = json_text(row, "model")
+        if id.trim().is_empty() || !ids.insert(id.clone()) { fail .InvalidInput("id") }
+        if name.is_empty() || !is_visible(name) || (i > 0 && name != model) { fail .InvalidInput("model") }
+        model = name.clone()
+        if json_text(row, "type") != "text" || !string_fields(row, ["prompt"]) || row.get_view("tools").is_some() {
+            fail .Unsupported("batch request")
+        }
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("id", id)
+        w.field_str("modelId", model)
+        w.key("options")
+        w.begin_object()
+        for field in ["maxOutputTokens","temperature","topP","topK","presencePenalty","frequencyPenalty","stopSequences","seed","providerOptions"] {
+            copy_setting(mut w, row, field, field)?
+        }
+        ui_json(mut w, "toolChoice", r#"{"type":"auto"}"#)?
+        w.key("prompt")
+        w.begin_array()
+        if row.get_view("system") is .Some(system) {
+            let .Some(text) = system.as_str() else { fail .Unsupported("system") }
+            write_message(mut w, "system", text)
+        }
+        w.begin_object()
+        w.field_str("role", "user")
+        w.key("content")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", json_text(row, "prompt"))
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    model
+}
+
+priv fn batch_counts(counts: std.json.Value) -> bool {
+    let sum: u64 = 0
+    for field in ["pending","completed","failed"] {
+        let .Some(n) = (counts.get(field) ?? .Null).as_u64() else { return false }
+        if n > 9007199254740991 { return false }
+        sum += n
+    }
+    sum <= 9007199254740991 && (counts.get("total") ?? .Null).as_u64() == .Some(sum)
+}
+
+priv fn gateway_batch(e: Endpoint, key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
+    let headers: Vec<str> = [
+        "Content-Type: application/json", "Authorization: Bearer $key",
+        "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
+    ]
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    if op == "batch-start" {
+        let model = batch_requests(mut writer, input)?
+        headers.push("ai-model-id: $model")
+        ui_json(mut writer, "providerOptions", e.provider_options)?
+    } else {
+        writer.field_str("batchId", batch_id(input, "gateway.batch")?)
+    }
+    writer.end_object()
+    let url = "https://ai-gateway.vercel.sh/v4/ai/batch/${op[6..op.len()]}"
+    let response = send_once(Request { url, headers, body: writer.finish() })?
+    if op == "batch-results" { return batch_results(response.body)? }
+    let reply = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+    match json_text(reply, "status") {
+        "pending" | "completed" | "failed" => {},
+        _ => fail .InvalidResponse,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    copy_setting(mut w, reply, "providerMetadata", "providerMetadata")?
+    if op == "batch-start" {
+        if !string_fields(reply, ["batchId"]) { fail .InvalidResponse }
+        w.field_str("id", json_text(reply, "batchId"))
+        w.field_str("provider", "gateway.batch")
+        w.field_u64("version", 2)
+        if (reply.get("warnings") ?? .Null).is_array() { copy_setting(mut w, reply, "warnings", "warnings")? }
+        else { ui_json(mut w, "warnings", "[]")? }
+    }
+    if op != "batch-cancel" {
+        for field in ["status","rawStatus","createdAt","expiresAt"] { copy_setting(mut w, reply, field, field)? }
+        if reply.get_view("error") is .Some(error) {
+            if error.is_object() {
+                w.key("error")
+                w.begin_object()
+                for field in ["message","type","code","statusCode"] { copy_setting(mut w, error, field, field)? }
+                w.end_object()
+            }
+        }
+        if reply.get_view("requestCounts") is .Some(counts) {
+            if batch_counts(counts) { w.field("requestCounts", project_fields(counts, ["total","pending","completed","failed"])) }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn batch_usage(mut w: std.json.Writer, usage: std.json.Value) fails { Error } {
+    let input = usage.get("inputTokens") ?? .Null
+    let output = usage.get("outputTokens") ?? .Null
+    let x = (input.get("total") ?? .Null).as_u64()
+    let y = (output.get("total") ?? .Null).as_u64()
+    w.key("usage")
+    w.begin_object()
+    w.field_opt("inputTokens", x)
+    w.field_opt("outputTokens", y)
+    if x.is_some() && y.is_some() { w.field_u64("totalTokens", token_sum(x ?? 0, y ?? 0)?) }
+    w.key("inputTokenDetails")
+    w.begin_object()
+    copy_setting(mut w, input, "noCache", "noCacheTokens")?
+    copy_setting(mut w, input, "cacheRead", "cacheReadTokens")?
+    copy_setting(mut w, input, "cacheWrite", "cacheWriteTokens")?
+    w.end_object()
+    w.key("outputTokenDetails")
+    w.begin_object()
+    copy_setting(mut w, output, "text", "textTokens")?
+    copy_setting(mut w, output, "reasoning", "reasoningTokens")?
+    w.end_object()
+    copy_setting(mut w, usage, "raw", "raw")?
+    w.end_object()
+}
+
+priv fn batch_results(body: str) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let count: u64 = 0
+    for line in body.lines() {
+        if line.trim().is_empty() { continue }
+        count += 1
+        if count > 10000 { fail .InvalidInput("result limit") }
+        let row = std.json.Value.parse(line) catch { std.json.Bad { .. } => fail .InvalidResponse }
+        if json_text(row, "type") != "text" || !string_fields(row, ["id"]) { fail .InvalidResponse }
+        match json_text(row, "status") {
+            "cancelled" | "expired" | "failed" => {
+                w.value(row)
+                continue
+            },
+            "succeeded" => {},
+            _ => fail .InvalidResponse,
+        }
+        let result = row.get("result") ?? .Null
+        let content = result.get("content") ?? .Null
+        if !content.is_array() { fail .InvalidResponse }
+        let text = ""
+        for i in 0..content.len() {
+            let part = content.at(i) ?? .Null
+            match json_text(part, "type") {
+                "text" => text.push(json_text(part, "text")),
+                "reasoning" => {},
+                _ => fail .Unsupported("batch content"),
+            }
+        }
+        w.begin_object()
+        for field in ["type","id","status"] { copy_setting(mut w, row, field, field)? }
+        w.field("content", content)
+        w.field_str("text", text)
+        let reason = result.get("finishReason") ?? .Null
+        copy_setting(mut w, reason, "unified", "finishReason")?
+        copy_setting(mut w, reason, "raw", "rawFinishReason")?
+        batch_usage(mut w, result.get("usage") ?? .Null)?
+        if result.get_view("response") is .Some(response) {
+            w.field("response", project_fields(response, ["id","timestamp","modelId"]))
+        }
+        copy_setting(mut w, result, "providerMetadata", "providerMetadata")?
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}

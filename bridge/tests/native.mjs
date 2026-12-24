@@ -38,7 +38,19 @@ const google = {candidates:[{index:0,finishReason:'STOP',content:{role:'model',
 const decision = {state:'Ready',questions:{ok:{type:'boolean',instructions:'Ready?'}}};
 const answer = {answers:{ok:{type:'boolean',probability:1}},warnings:[]};
 const video = {type:'base64',data:'AA==',mediaType:'video/mp4'};
+const batch={id:'b1',provider:'gateway.batch'};
+const row={type:'text',id:'r',model:'openai/demo',prompt:'Hi'};
+const pending={status:'pending',requestCounts:{pending:1,completed:0,failed:1,total:2}};
+const batchLines = [{id:'r',type:'text',status:'succeeded',result:gateway},
+  ...['cancelled','failed','expired'].map(status=>({id:status,type:'text',status,error:{message:'failure'}}))];
 const gatewayCases = [
+  ['batch-start',{requests:[row]},{batchId:'b1',status:'pending'}],
+  ['batch-start',{requests:[{...row,system:'be kind',maxOutputTokens:12,temperature:0.3},{...row,id:'q'}]},
+    {...pending,batchId:'b1'}],
+  ['batch-status',{batch},{...pending,createdAt:'2026-01-02T00:00:00.000Z'}],
+  ['batch-status',{batch},{...pending,requestCounts:{...pending.requestCounts,total:4}}],
+  ['batch-cancel',{batch},{status:'pending',providerMetadata:{x:{y:2}}}],
+  ['batch-results',{batch},batchLines.map(line=>JSON.stringify(line)).join('\n')+'\n'],
   ['embed',{values},{embeddings:rows}],
   ['rerank',{documents:values,query:'q',topN:1},{ranking:[{index:1,relevanceScore:.8}]}],
   ['image',{prompt:'demo'},{images:[pngHeader],warnings:[]}],
@@ -95,13 +107,14 @@ export async function compareNative(cwd,runner) {
     const api = factories[provider]({apiKey:'synthetic',fetch:async(url,init)=>{
       assert.equal(init.method,'POST');
       requests.push(trace(url,init.headers,init.body));
+      if(operation==='batch-results') return new Response(response,{headers:{'content-type':'application/x-ndjson'}});
       if(operation==='video') return new Response('data: '+JSON.stringify(response)+'\n\n',
         {headers:{'content-type':'text/event-stream'}});
       return Response.json(response);
     }});
     const providerOptions = {[provider]:settings};
     const expected = await execute({provider,model,operation,input,providerOptions},new Map([[provider,api]]));
-    const actual = execFileSync(runner,['backend',provider,'200',JSON.stringify(response),model,
+    const actual = execFileSync(runner,['backend',provider,'200',typeof response==='string'?response:JSON.stringify(response),model,
       JSON.stringify(providerOptions),operation,JSON.stringify(input)],{cwd,encoding:'utf8',timeout:10000});
     const lines = actual.trim().split(/\r?\n/).map(line=>JSON.parse(line));
     const result = lines.pop();
