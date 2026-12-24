@@ -83,3 +83,5 @@
 - **Responses settings** compare [OpenAI and xAI endpoint options](../response_settings.blood), including continuations, service tier, storage, reasoning, log probabilities, sampling with reasoning disabled and encrypted content inclusions. The typed Responses request also requests encrypted reasoning for unpersisted reasoning models. Coverage is limited to tested catalog variants and fields.
 
 - **Gemini and Claude settings** compare generation config, labels, cache control, safety rules, thinking levels and budgets, service tiers, and combined Anthropic beta headers including task budgets. [The option matrix](native.md#text-generation-settings) covers all eight endpoints. These cases use injected replies and do not establish hosted model support.
+
+- **Multipart prompt history** compares [user and assistant turns](../text_turns.blood) on all eight native text adapters. The 45 comparisons cover adjacent messages, multipart text, assistant prefixes, and inline PNGs as image, data URL and file parts. Native rejects remote URLs and non-image files here.

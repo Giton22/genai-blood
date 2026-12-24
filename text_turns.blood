@@ -1,0 +1,123 @@
+namespace genai
+
+priv fn inline_image(part: std.json.Value, field: str) -> Part fails { Error } {
+    let source = json_text(part, field)
+    let media_type = json_text(part, "mediaType")
+    if source.starts_with("data:") {
+        let segments = source.split(",")
+        if segments.len() != 2 || !segments[0].ends_with(";base64") { fail .InvalidInput("image") }
+        let mime = segments[0].split(";")[0]
+        if media_type.is_empty() { media_type = mime[5..mime.len()].clone() }
+        source = segments[1].clone()
+    }
+    if source.starts_with("http:") || source.starts_with("https:") { fail .Unsupported("remote image") }
+    let bytes = decode_base64(source)?
+    .Image { media_type, data: bytes }
+}
+
+priv fn text_parts(content: std.json.Value) -> Vec<Part> fails { Error } {
+    if content.as_str() is .Some(text) { return [.Text(text.clone())] }
+    let .List(items) = content else { fail .InvalidInput("content") }
+    if items.len() == 0 { fail .InvalidInput("content") }
+    let parts: Vec<Part> = []
+    for i in 0..items.len() {
+        let part = items.get(i)
+        match json_text(part, "type") {
+            "text" => parts.push(.Text(json_text(part, "text"))),
+            "image" => parts.push(inline_image(part, "image")?),
+            "file" => parts.push(inline_image(part, "data")?),
+            _ => fail .Unsupported("content part"),
+        }
+    }
+    parts
+}
+
+priv fn text_turns(provider: str, input: std.json.Value) -> Vec<Message> fails { Error } {
+    let .Some(messages) = input.get_view("messages") else { fail .InvalidInput("messages") }
+    let .List(items) = messages else { fail .InvalidInput("messages") }
+    if items.len() == 0 { fail .InvalidInput("messages") }
+    let turns: Vec<Message> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let role: Role = match json_text(item, "role") {
+            "user" => .User,
+            "assistant" => .Assistant,
+            _ => fail .InvalidInput("role"),
+        }
+        let .Some(content) = item.get_view("content") else { fail .InvalidInput("content") }
+        let message = Message { role, parts: text_parts(content)? }
+        validate_message(message)?
+        if (provider == "openai" || provider == "xai") && role == .Assistant {
+            // Each assistant text part is a separate Responses input item.
+            for part in message.parts {
+                if part is .Text(text) { turns.push(Message { role, text: text.clone() }) }
+            }
+            continue
+        }
+        if provider == "anthropic" {
+            if role == .Assistant && i + 1 == items.len() {
+                let last = message.parts.len() - 1
+                if message.parts[last] is .Text(text) {
+                    let trimmed = text.trim().clone()
+                    message.parts[last] = .Text(trimmed)
+                }
+            }
+            // Adjacent turns from the same role belong to a single Messages block.
+            if !turns.is_empty() && turns[turns.len() - 1].role == role {
+                let index = turns.len() - 1
+                for part in move message.parts { turns[index].parts.push(move part) }
+                continue
+            }
+        }
+        turns.push(move message)
+    }
+    turns
+}
+
+priv fn extended_turn(mut w: std.json.Writer, provider: str, message: Message, last: bool) {
+    w.begin_object()
+    let assistant = message.role == .Assistant
+    w.field_str("role", if assistant { "assistant" } else { "user" })
+    let gateway = provider == "gateway"
+    let mistral = provider == "mistral"
+    let image = false
+    for part in message.parts { if part is .Image { .. } { image = true } }
+    if !gateway && !image && (assistant || provider == "cohere" || (provider == "groq" && message.parts.len() == 1)) {
+        let text = ""
+        for part in message.parts { if part is .Text(value) { text.push(value) } }
+        w.field_str("content", text)
+        if assistant && last && mistral { w.field_bool("prefix", true) }
+    } else if !gateway && !mistral {
+        write_content(mut w, .OpenAI, message)
+    } else {
+        w.key("content")
+        w.begin_array()
+        for part in message.parts {
+            w.begin_object()
+            match part {
+                .Text(text) => {
+                    w.field_str("type", "text")
+                    w.field_str("text", text)
+                },
+                .Image { media_type, data } => {
+                    let base64 = std.enc.base64_str(data, .Standard)
+                    if gateway {
+                        w.field_str("type", "file")
+                        w.field_str("mediaType", media_type)
+                        w.key("data")
+                        w.begin_object()
+                        w.field_str("type", "data")
+                        w.field_str("data", base64)
+                        w.end_object()
+                    } else {
+                        w.field_str("type", "image_url")
+                        w.field_str("image_url", "data:$media_type;base64,$base64")
+                    }
+                },
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}

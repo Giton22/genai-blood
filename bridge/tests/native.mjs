@@ -95,6 +95,17 @@ function detailedUsage(provider,reply) {
   else res.usage={prompt_tokens:10,prompt_tokens_details:{cached_tokens:2},completion_tokens:5,completion_tokens_details:{reasoning_tokens:2},total_tokens:15,unknown:1};
   return res;
 }
+const histories = [
+  {system:'Be helpful',messages:[...textInput.messages,{role:'user',content:'second'},
+    {role:'assistant',content:'sure'},{role:'user',content:'next'}]},
+  {messages:[{role:'user',content:[{type:'text',text:'Hi'},{type:'text',text:' all'}]},
+    {role:'assistant',content:[{type:'text',text:' yes'},{type:'text',text:' okay'}]},
+    {role:'assistant',content:'more  '}]},
+  {messages:[{role:'user',content:[{type:'text',text:'describe'},{type:'image',image:pngHeader,mediaType:'image/png'}]}]},
+  {messages:[{role:'user',content:[{type:'image',image:'data:image/png;base64,'+pngHeader}]}]},
+  {messages:[{role:'user',content:[{type:'file',data:pngHeader,mediaType:'image/png'}]},
+    {role:'assistant',content:[{type:'text',text:' sure \n'},{type:'text',text:' yes   '}]}]},
+];
 const providerSettings = {
   google:[{thinkingConfig:{thinkingBudget:512,includeThoughts:true},
     safetySettings:[{category:'HARM_CATEGORY_HARASSMENT',threshold:'BLOCK_NONE'}],responseModalities:['TEXT'],
@@ -141,6 +152,7 @@ const fixtures = [
   ...textModels.flatMap(([provider,model,reply])=>[
     [provider,model,'text',textInput,reply,{}],
     [provider,model,'text',sampled,reply,{}],
+    ...histories.map(input=>[provider,model,'text',input,reply,{}]),
     ...(providerSettings[provider]??[]).map(settings=>[provider,model,'text',sampled,reply,settings]),
     [provider,model,'text',textInput,detailedUsage(provider,reply),{}],
     ...(['mistral','anthropic','gateway'].includes(provider)?[]:[

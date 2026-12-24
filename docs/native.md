@@ -32,7 +32,7 @@ Set `Endpoint.provider_options` to a JSON string keyed by provider, for example 
 | [Cohere](../text_settings.blood) | Safety mode, thinking and citation mode |
 | Gateway | Forwards the provider options object |
 
-The native text endpoint accepts plain user and assistant turns. Direct adapters reject unrecognized option keys. Model-specific behavior is tested against the [pinned fixtures](../bridge/tests/native.mjs). Untested model variants, adapter warnings and all SDK option combinations remain outside the verified coverage.
+User and assistant turns accept a string or an array of text parts. User turns can also include inline PNG, JPEG, GIF and WebP images. Supply a base64 `image` with `mediaType`, a base64 image data URL, or an image `file` part with base64 `data` and `mediaType`. Native does not download remote image URLs. Direct adapters reject unrecognized option keys. Model-specific behavior is tested against the [pinned fixtures](../bridge/tests/native.mjs). Untested model variants, adapter warnings and all SDK option combinations remain outside the verified coverage.
 
 ### Model selection
 
