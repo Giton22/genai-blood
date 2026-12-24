@@ -199,7 +199,7 @@ export async function testModelPrompts(compare){
     }
     await compare('model-prompt',cases,capture,project);
     const local=[];
-    for(const mode of ['agent','agent-stream']){
+    for(const mode of ['agent','agent-stream','generate','stream','direct']){
       const base={key,id,mode,local:true,attempts:[reply(key,id,!['generate','agent'].includes(mode))]};
       for(const row of await localApprovalCases(mode))local.push({...base,...row});
     }

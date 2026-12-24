@@ -201,12 +201,15 @@ pub fn DirectChatTransport.model_messages(client: DirectChatTransport, request: 
     convert_to_model_messages(validated,client.conversion)?
 }
 
-priv fn direct_history(client: DirectChatTransport, request: ChatRequest) -> PreparedPrompt fails { Error, SDKError } {
+priv fn direct_history(client: DirectChatTransport, request: ChatRequest, mut review: PromptReview) -> PreparedPrompt fails { Error, SDKError } {
     let messages = client.model_messages(request)?
     let input = with_field(.Null,"prompt",.List(messages.items))
     let options = Options.sdk()
     options.prompt_assets = client.agent.options.options.prompt_assets.clone()
-    prepare_stream_prompt(client.agent.model,input,move options)?
+    options.compatible_name = client.agent.options.options.compatible_name.clone()
+    options.multipart_tool_content = client.agent.options.options.multipart_tool_content
+    let history = reviewed_history(client.agent.model,input,mut options,false,true,mut review)?
+    PreparedPrompt { messages:history, options:move options }
 }
 
 priv fn history_error(kind: Option<SDKErrorKind>) -> Error {
@@ -215,7 +218,8 @@ priv fn history_error(kind: Option<SDKErrorKind>) -> Error {
 }
 
 pub fn DirectChatTransport.history(client: DirectChatTransport, request: ChatRequest) -> Vec<Message> fails { Error } {
-    let prepared = direct_history(client,request) catch {
+    let review = PromptReview {}
+    let prepared = direct_history(client,request,mut review) catch {
         SDKError { kind, .. } => fail history_error(kind),
         _ => ?,
     }
@@ -236,8 +240,9 @@ pub fn DirectChatTransport.send(client: DirectChatTransport, request: ChatReques
 pub fn DirectChatTransport.send_checked(client: DirectChatTransport, request: ChatRequest, response_id: str) -> AgentRun
     needs { StreamTransport, Tools, Middleware, UISink, std.tasks.Tasks } fails { Error, SDKError }
 {
-    let prepared = direct_history(client,request)?
     let config = client.agent.options.clone()
+    let review = PromptReview { enabled:config.execute_prompt_approvals }
+    let prepared = direct_history(client,request,mut review)?
     config.options.prompt_denials = move prepared.options.prompt_denials
     let id = response_id.clone()
     if !request.messages.is_empty() {
@@ -245,6 +250,9 @@ pub fn DirectChatTransport.send_checked(client: DirectChatTransport, request: Ch
         if json_text(last,"role") == "assistant" { id = json_text(last,"id") }
     }
     provide { AgentUI } {
+        if !review.approved.is_empty() {
+            return stream_approved_ui(id,client.agent.model,move prepared.messages,move config,review)?
+        }
         stream_agent_ui(id,client.agent.model,prepared.messages,config)?
     }
 }

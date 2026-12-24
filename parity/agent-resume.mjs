@@ -12,7 +12,7 @@ function messages({omit,answers,sources}) {
   return [{ role:'user', content:'hello' }, { role:'assistant', content:[...calls,...requests] }, {role:'tool',content:answers}];
 }
 
-export function resumeSettings({veto,dynamic,metadata}) {
+export function resumeSettings({veto,dynamic,metadata,effect}) {
   const factory=dynamic?dynamicTool:tool;
   return {
     tools:{work:factory({
@@ -20,7 +20,17 @@ export function resumeSettings({veto,dynamic,metadata}) {
       inputSchema:jsonSchema({type:'object'},{validate:value=>
         value && typeof value==='object' && !Array.isArray(value)
           ? {success:true,value} : {success:false,error:new Error('object expected')}}),
-      execute:async (_input,{toolCallId})=>toolCallId,
+      execute:effect?.startsWith('yield')?async function* (){
+        if(effect==='yield-empty')return;
+        yield 'starting';
+        if(effect==='yield-failed')throw 'work failed';
+        yield {done:true};
+      }:async (_input,{toolCallId})=>{
+        if(effect==='failed')throw 'work failed';
+        if(effect==='mapped')return {data:'visible'};
+        return toolCallId;
+      },
+      toModelOutput:effect==='mapped'?()=>({type:'text',value:'for model'}):undefined,
     })},
     experimental_refineToolInput:{work:async input=>{
       if(input.operation==='reject')throw new Error('refinement failed');

@@ -41,6 +41,18 @@ When preparing manually, use `prepare_stream_prompt` before `stream_text`. Obser
 
 When a host has authenticated the decisions in a saved conversation, set `agent.options.execute_prompt_approvals = true` before calling `agent.generate_prompt` or `agent.stream_prompt`. Keep that setting under host control. A client-supplied approval flag alone is insufficient. Supply `agent.options.approvals` with the original secret to verify signed requests. Signatures bind the original tool call and its input. The host still needs to authenticate the decision and prevent replay across requests.
 
+The same setting applies to `DirectChatTransport.send_checked` and the tool-enabled text APIs. For direct chat, validate decisions on the server before passing the request to the transport. UI validation errors occur before the stream starts. After the start event, signature failures produce a redacted error chunk and the detailed error remains in `AgentRun.start_error`.
+
+For a single model step with tool execution, use `AgentOptions.for_text` and bind `Tools`, `Middleware`, `std.tasks.Tasks` and the usual transport. The streaming variant also needs `Observer`.
+
+```blood
+let settings = genai.AgentOptions.for_text()
+settings.options.tools = [lookup]
+let run = genai.generate_text_with_tools(model,input,settings)?
+```
+
+Set `settings.execute_prompt_approvals = true` only for authenticated history. Set `settings.max_steps` above one for follow-up calls. `stream_text_with_tools` takes the same arguments. Both APIs return an `AgentRun` with the history and each completed step. `AgentOptions.for_text` enables parallel execution and invalid-input recovery by default. Set `settings.tool_call_concurrency = .Some(1)` to run tools sequentially.
+
 Blood uses the current tool definitions and active tool list, checks the original schema input, reapplies refinement and checks the current approval policy before dispatch. Set `recover_invalid_tools = true` to return invalid approved inputs as tool errors. Approved tools execute in call order by default. Responses for calls that already have results in the final tool message are skipped. A partial set of approvals can execute authorized calls before raising a missing-results error. Persist execution records even if the request fails.
 
 ### Prompt files
