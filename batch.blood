@@ -339,6 +339,97 @@ priv fn iso_timestamp(text: str) -> Option<str> {
     .Some(format_utc_iso(ms))
 }
 
+// Batch results never declare tools, so only the provider's own dynamic calls are valid.
+priv fn batch_call(part: std.json.Value) -> std.json.Value {
+    let name = json_text(part, "toolName")
+    let input = part.get("input") ?? .Null
+    let raw = if part.get_view("input").is_none() { "undefined" } else { js_string(input) }
+    let issue: Option<SDKError> = .None
+    let parsed: Option<std.json.Value> = .None
+    match (try parse_json(raw)) {
+        .Ok(value) => parsed = .Some(value),
+        .Err(err) => issue = .Some(err),
+    }
+    let call = with_field(.Null, "type", .Str("tool-call"))
+    for key in ["toolCallId","toolName"] { copy_json_field(mut call, part, key) }
+    let error = SDKError.no_such_tool(name, .None)
+    if part.get_view("toolName").is_none() { error.details = std.json.object().finish() }
+    if json_flag(part, "providerExecuted") && json_flag(part, "dynamic") {
+        let accepted: Option<std.json.Value> = if raw.trim().is_empty() { .Some(std.json.object().finish()) } else { parsed.clone() }
+        if accepted is .Some(value) {
+            call = with_field(with_field(call, "input", value), "providerExecuted", .Bool(true))
+            call = with_field(call, "dynamic", .Bool(true))
+            copy_json_field(mut call, part, "providerMetadata")
+            return call
+        }
+        if issue is .Some(cause) { error = SDKError.invalid_tool_input(name, raw, .Sdk(cause.clone())) }
+    }
+    if parsed is .Some(value) { call = with_field(call, "input", value) }
+    else { copy_json_field(mut call, part, "input") }
+    call = with_field(with_field(call, "dynamic", .Bool(true)), "invalid", .Bool(true))
+    call = with_field(call, "error", error.fields())
+    for key in ["providerExecuted","providerMetadata"] { copy_json_field(mut call, part, key) }
+    call
+}
+
+priv fn batch_file(part: std.json.Value, kind: str) -> std.json.Value fails { Error } {
+    let data = part.get("data") ?? .Null
+    // The SDK downloads URLs here. Blood never follows provider URLs.
+    if json_text(data, "type") == "url" { fail .Unsupported("batch file url") }
+    if json_text(data, "type") != "data" || !string_fields(data, ["data"]) { fail .InvalidResponse }
+    let file = with_field(.Null, "base64Data", .Str(json_text(data, "data")))
+    copy_json_field(mut file, part, "mediaType")
+    let out = with_field(with_field(.Null, "type", .Str(kind.clone())), "file", file)
+    mapped_field(mut out, part, "providerMetadata", "providerMetadata")
+    out
+}
+
+
+
+priv fn batch_tool_result(part: std.json.Value, call: std.json.Value) -> std.json.Value {
+    let failed = json_flag(part, "isError")
+    let out = with_field(.Null, "type", .Str(if failed { "tool-error" } else { "tool-result" }))
+    for key in ["toolCallId","toolName"] { copy_json_field(mut out, part, key) }
+    copy_json_field(mut out, call, "input")
+    if part.get_view("result") is .Some(value) { out = with_field(out, if failed { "error" } else { "output" }, value.to_owned()) }
+    out = with_field(with_field(out, "providerExecuted", .Bool(true)), "dynamic", .Bool(true))
+    mapped_field(mut out, part, "providerMetadata", "providerMetadata")
+    out
+}
+
+/// Converts model content the way experimental_getBatchResults does without tools.
+priv fn batch_content(content: std.json.Value) -> std.json.Value fails { Error } {
+    let calls: Vec<std.json.Value> = []
+    for i in 0..content.len() {
+        let part = content.at(i) ?? .Null
+        if !part.is_object() { fail .InvalidResponse }
+        if json_text(part, "type") == "tool-call" { calls.push(batch_call(part)) }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..content.len() {
+        let part = content.at(i) ?? .Null
+        let kind = json_text(part, "type")
+        match kind {
+            "text" | "reasoning" | "custom" | "source" => out.push(part),
+            "file" | "reasoning-file" => out.push(batch_file(part, kind)?),
+            "tool-call" | "tool-result" | "tool-approval-request" => {
+                let id = json_text(part, "toolCallId")
+                // The first call with an ID wins, also for later calls that repeat it.
+                let .Some(call) = calls.find { call => json_text(call, "toolCallId") == id } else { fail .InvalidResponse }
+                if kind == "tool-call" { out.push(call.clone()) }
+                else if kind == "tool-result" { out.push(batch_tool_result(part, call)) }
+                else {
+                    let request = with_field(.Null, "type", .Str(kind.clone()))
+                    copy_json_field(mut request, part, "approvalId")
+                    out.push(with_field(request, "toolCall", call))
+                }
+            },
+            _ => {},
+        }
+    }
+    .List(out.items)
+}
+
 priv fn batch_results(body: str) -> str fails { Error } {
     let w = std.json.Writer.new()
     w.begin_array()
@@ -370,21 +461,14 @@ priv fn batch_results(body: str) -> str fails { Error } {
         let text = ""
         for i in 0..content.len() {
             let part = content.at(i) ?? .Null
-            match json_text(part, "type") {
-                "text" => {
-                    let part_text = ""
-                    if part.get_view("text") is .Some(value) && !value.is_null() { part_text = js_string(value) }
-                    text.push(part_text)
-                },
-                "reasoning" => {},
-                _ => fail .Unsupported("batch content"),
-            }
+            if json_text(part, "type") != "text" { continue }
+            if part.get_view("text") is .Some(value) && !value.is_null() { text.push(js_string(value)) }
         }
         w.begin_object()
         w.field_str("type", "text")
         w.field_str("id", json_text(row, "id"))
         w.field_str("status", "succeeded")
-        w.field("content", content)
+        w.field("content", batch_content(content)?)
         w.field_str("text", text)
         copy_present(mut w, result.get("finishReason") ?? .Null, "unified", "finishReason")
         copy_present(mut w, result.get("finishReason") ?? .Null, "raw", "rawFinishReason")

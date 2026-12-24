@@ -173,3 +173,33 @@ test "gateway settings refuse unsafe URLs and headers before sending the key" {
         }
     }
 }
+
+priv layer VideoEvents(calls: view std.sync.Atomic<u64>): Transport {
+    fn post(_request: Request) -> Response {
+        if next_attempt(calls) == 0 {
+            return Response { status: 200, body: "data: {\"type\":\"error\",\"message\":\"busy\",\"errorType\":\"rate_limit_exceeded\",\"statusCode\":429,\"param\":null}\n\n" }
+        }
+        Response { status: 200, body: "data: {\"type\":\"result\",\"videos\":[{\"type\":\"base64\",\"data\":\"AQID\",\"mediaType\":\"video/mp4\"}]}\n\n" }
+    }
+}
+
+test "a video error event is a typed Gateway error that can be retried" {
+    let endpoint = Endpoint { provider: "gateway", model: "openai/demo" }
+    let calls = std.sync.Atomic.new<u64>(0)
+    provide { VideoEvents(calls) } {
+        assert gateway_request(GatewaySettings {}, endpoint, "test", "video", r#"{"prompt":"Hi"}"#)?.contains("AQID")
+    }
+    assert next_attempt(calls) == 2
+    let once = std.sync.Atomic.new<u64>(0)
+    provide { VideoEvents(once) } {
+        let failed = gateway_request(GatewaySettings { max_retries: 0 }, endpoint, "test", "video", r#"{"prompt":"Hi"}"#) catch {
+            GatewayError { name, status, is_retryable, .. } => "$name $status $is_retryable",
+            _ => ?,
+        }
+        assert failed == "GatewayRateLimitError 429 true"
+    }
+    let plain = std.sync.Atomic.new<u64>(0)
+    provide { Native("gateway", "test"), VideoEvents(plain) } {
+        assert (try endpoint.call("video", r#"{"prompt":"Hi"}"#)).err() == .Some(Error.Http(429))
+    }
+}

@@ -29,3 +29,66 @@ test "realtime session bounds recent events and closes on malformed data" {
         assert session.receive()?.is_none()
     }
 }
+
+priv layer TalkSocket(writes: view std.sync.Channel<str>, reads: view std.sync.Channel<str>): RealtimeSocket {
+    fn open(_url: str, _headers: Vec<str>) {}
+    fn write(text: str) fails { Error } {
+        if text.contains("refuse") { fail .TransportFailed(.None) }
+        assert writes.send(text.clone()).is_ok()
+    }
+    fn read() -> Option<str> { reads.try_recv().ok() }
+    fn close(_code: u64) { assert writes.send("close").is_ok() }
+}
+
+test "realtime messages hold speech, answers and tool calls in conversation order" {
+    let writes = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move writes)
+    let reads = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move reads)
+    let script: Vec<str> = [
+        r#"{"type":"input_audio_buffer.committed","item_id":"u"}"#,
+        r#"{"type":"response.output_text.delta","item_id":"i","delta":"Hi"}"#,
+        r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"u","transcript":"Hello?"}"#,
+        r#"{"type":"response.function_call_arguments.delta","call_id":"c","delta":"{}"}"#,
+        r#"{"type":"response.function_call_arguments.done","call_id":"c","name":"lookup","arguments":"{}"}"#,
+        r#"{"type":"response.function_call_arguments.done","call_id":"d","name":"lookup","arguments":"{x"}"#,
+        r#"{"type":"response.done","response":{"id":"r"}}"#,
+    ]
+    for event in script { assert reads.send(event.clone()).is_ok() }
+    let session = RealtimeSession.openai("demo", false)
+    provide { TalkSocket(writes, reads) } {
+        session.connect("synthetic", .Some(.Bool(false)))?
+        for _ in script { let _ = session.receive()? }
+        assert session.messages.len() == 2
+        assert json_text(session.messages[0], "id") == "user-u"
+        assert message_parts(session.messages[1]).len() == 2
+        assert session.take_problems() == ["Failed to parse tool arguments: {x"]
+        let calls = session.take_calls()
+        assert calls.len() == 1 && calls[0].name == "lookup" && session.take_calls().is_empty()
+        assert writes.try_recv().ok().is_none()
+        session.add_tool_output("c", .Bool(true))?
+        assert (writes.try_recv().ok() ?? "").contains(r#""output":"true""#)
+        assert (writes.try_recv().ok() ?? "").contains("response.create")
+        session.close()
+        assert (try session.add_tool_output("c", .Null)).err() == .Some(Error.InvalidInput("closed"))
+        assert (try session.send_text("late")).err() == .Some(Error.InvalidInput("closed"))
+        assert session.messages.len() == 2
+        session.connect("synthetic", .Some(.Bool(false)))?
+        assert session.messages.len() == 2
+    }
+}
+
+test "a refused realtime text is not added to the messages" {
+    let writes = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.release(move writes)
+    let reads = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.release(move reads)
+    let session = RealtimeSession.openai("demo", false)
+    provide { TalkSocket(writes, reads) } {
+        session.connect("synthetic", .Some(.Bool(false)))?
+        assert (try session.send_text("refuse this")).is_err()
+        assert session.messages.is_empty()
+        session.send_text("hello")?
+        assert json_text(session.messages[0], "id") == "user-message-1"
+    }
+}

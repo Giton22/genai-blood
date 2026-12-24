@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import * as ai from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createAnthropic } from '@ai-sdk/anthropic';
@@ -202,11 +203,17 @@ const gatewayFailure = error => {
 async function gatewayReference(input) {
   const trace = [];
   const abort = new AbortController();
-  let index = 0;
+  let index = 0, jobKey;
   const fetch = async (url, init) => {
     const headers = Object.fromEntries(new Headers(init.headers));
     // The user agent names the runtime, so it differs by design.
     delete headers['user-agent'];
+    // The key is random, but every retry of one job must send the same one.
+    if (headers['idempotency-key'] !== undefined) {
+      assert.equal(headers['idempotency-key'], jobKey ??= headers['idempotency-key']);
+      assert.match(jobKey, /^aisdk_vid_\w+$/);
+      headers['idempotency-key'] = 'aisdk_vid_token';
+    }
     trace.push({ url: String(url), headers, body: JSON.parse(init.body) });
     const reply = input.replies[index++];
     if (input.abort === 'request') abort.abort();
@@ -229,6 +236,15 @@ async function gatewayReference(input) {
       if (input.operation === 'embed') {
         return { trace, result: (await ai.embedMany({ ...settings,
           model: api.embeddingModel('openai/demo'), values: ['one', 'two'] })).embeddings };
+      }
+      if (input.operation.startsWith('video')) {
+        const model = api.video('openai/demo');
+        const { response, ...result } = input.operation === 'video-status'
+          ? await ai.experimental_getVideoStatus(model, { ...settings, ...input.payload })
+          : input.operation === 'video-start' ? await ai.experimental_startVideo({ ...settings, model, generateAudio: false, ...input.payload })
+          : await ai.experimental_generateVideo({ ...settings, model, generateAudio: false, ...input.payload });
+        return { trace, result: input.operation !== 'video' ? JSON.parse(JSON.stringify(result))
+          : { data: result.video.base64, mediaType: result.video.mediaType } };
       }
       const { ranking } = await ai.rerank({ ...settings, model: api.rerankingModel('openai/demo'),
         query: 'q', documents: ['one', 'two'], topN: 1 });
@@ -268,6 +284,47 @@ function gatewayCases() {
     '{"error":{"message":"m","type":"forbidden","constructor":{"prototype":{}}},"generationId":"g"}',
     'oops', '{', '');
   const text = body => typeof body === 'string' && body !== 'text' ? body : JSON.stringify(body);
+
+  const event = value => 'data: ' + JSON.stringify(value) + '\n\n';
+  const clip = { type: 'result', videos: [{ type: 'base64', data: 'AAECAw==', mediaType: 'video/mp4' }] };
+  const problem = (statusCode, extra) => ({ type: 'error', message: 'job failed', errorType: 'internal_server_error', statusCode, param: null, ...extra });
+  const ready = {
+    video: { status: 200, body: event(clip), headers: { 'content-type': 'text/event-stream' } },
+    'video-start': { status: 200, body: JSON.stringify({ operation: { id: 'v' } }) },
+    'video-status': { status: 200, body: JSON.stringify({ status: 'pending' }) },
+  };
+  for (const operation of ['video', 'video-start', 'video-status']) {
+    const payload = operation === 'video-status' ? { operation: { id: 'v' } } : { prompt: 'Hi' };
+    const add = (replies, fields = {}) => cases.push({ kind: 'gateway', operation, payload, replies, ...fields });
+    const busy = failure(503, 'internal_server_error', { generationId: 'gen-5' });
+    add([busy, busy, ready[operation]]);
+    add([busy, busy, busy]);
+    add([failure(400, 'invalid_request_error')]);
+    add([{ ...busy, headers: { 'retry-after': '3' } }, ready[operation]]);
+    add([{ status: 200, body: '' }], { maxRetries: 0 });
+    add([busy, ready[operation]], { abort: 'request' });
+    for (const network of ['refused', 'timeout']) add([{ status: 0 }, ready[operation]], { network });
+  }
+  // A video job reports its failure as the first event of a successful response.
+  const job = (replies, fields = {}) => cases.push({ kind: 'gateway', operation: 'video', payload: { prompt: 'Hi' },
+    replies: replies.map(body => ({ status: 200, headers: { 'content-type': 'text/event-stream' }, body })), ...fields });
+  for (const status of [400, 401, 403, 404, 408, 409, 424, 429, 500, 503]) {
+    for (const errorType of ['invalid_request_error', 'rate_limit_exceeded', 'model_not_found', 'forbidden', 'future_type']) {
+      job([event(problem(status, { errorType }))], { maxRetries: 0 });
+    }
+    job([event(problem(status)), event(clip)]);
+  }
+  for (const extra of [{ param: { modelId: 'm1' } }, { param: 'x' }, { param: undefined }, { message: '' }, { message: 5 }, { message: undefined },
+    { errorType: null }, { errorType: undefined }, { statusCode: '500' }, { statusCode: null }, { extra: 1 }]) job([event(problem(500, extra))], { maxRetries: 0 });
+  job([event(problem(429)), event(problem(503)), event(problem(500))]);
+  job([event(problem(500)) + event(clip)], { maxRetries: 0 });
+  job([event(clip) + event(problem(500))]);
+  job([': wait\n\n' + event(clip)]);
+  job([event({ type: 'progress', value: 1 }) + event(clip)], { maxRetries: 0 });
+  job(['data: {oops\n\n'], { maxRetries: 0 });
+  job(['data: [DONE]\n\n'], { maxRetries: 0 });
+  job(['event: x\ndata: ' + JSON.stringify(clip)], { maxRetries: 0 });
+  job([event(clip).replaceAll('\n', '\r\n')]);
 
   for (const operation of ['embed', 'rerank']) {
     const add = (replies, fields = {}) => cases.push({ kind: 'gateway', operation, replies, ...fields });
@@ -454,6 +511,204 @@ function steeringCases() {
   return cases;
 }
 
+async function batchResultsReference(input) {
+  const fetch = async () => new Response(input.response.body, { headers: { 'content-type': 'application/x-ndjson' } });
+  const rows = [];
+  try {
+    const results = ai.experimental_getBatchResults({ provider: createGateway({ apiKey: 'synthetic', fetch }), maxRetries: 0, batch: input.payload.batch });
+    for await (const row of results) rows.push(row);
+  } catch (error) {
+    // Only failures that the SDK raises on purpose count as expected.
+    assert.match(error.message, /^(Tool call .* not found|Invalid data content|Type validation failed|JSON parsing failed)/);
+    return { failed: true };
+  }
+  return { rows };
+}
+
+function batchResultsCases() {
+  const cases = [];
+  const line = (content, extra = {}) => ({ type: 'text', id: 'r', status: 'succeeded', result: { content, finishReason: { unified: 'tool-calls', raw: 'tool_calls' },
+    usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } }, ...extra } });
+  const add = (...lines) => cases.push({ kind: 'preview', provider: 'gateway', model: 'openai/demo', operation: 'batch-results',
+    payload: { batch: { version: 2, id: 'b', provider: 'gateway.batch' } },
+    response: { status: 200, body: lines.map(value => typeof value === 'string' ? value : JSON.stringify(value)).join('\n') } });
+  const call = (extra = {}) => ({ type: 'tool-call', toolCallId: 'c', toolName: 't', input: '{"a":1}', ...extra });
+  const result = (extra = {}) => ({ type: 'tool-result', toolCallId: 'c', toolName: 't', result: { ok: 1 }, ...extra });
+  const text = { type: 'text', text: 'x' };
+  const metadata = { p: { q: 1 } };
+  const inputs = ['{"a":1}', '', ' ', '{x', '[1]', '5', 'null', '"s"', '{"__proto__":1}', '{"a":{"constructor":{"prototype":1}}}', '{"é":"\u00e9"}'];
+  const flags = [{}, { providerExecuted: true }, { dynamic: true }, { providerExecuted: true, dynamic: true }, { providerExecuted: false, dynamic: false }];
+  for (const input of inputs) for (const flag of flags) add(line([call({ input, ...flag })]));
+  for (const input of [{ a: 1 }, 5, null, undefined, true]) add(line([call({ input })]));
+  for (const flag of flags) for (const extra of [{}, { isError: true }, { isError: false, providerMetadata: metadata }, { result: null, providerMetadata: null }, { preliminary: true, dynamic: true }]) {
+    add(line([call({ ...flag, providerMetadata: metadata }), result(extra), text]));
+    add(line([result(extra), call(flag)]));
+  }
+  add(line([call({ providerMetadata: null, title: 'T', extra: 1 })]));
+  add(line([call({ toolCallId: undefined })]));
+  add(line([call({ toolName: undefined })]));
+  add(line([call(), call({ toolName: 'u', input: '{}' }), call({ toolCallId: 'd' })]));
+  add(line([result()]));
+  add(line([call(), result({ toolCallId: 'd' })]));
+  add(line([call(), { type: 'tool-approval-request', approvalId: 'p', toolCallId: 'c' }]));
+  add(line([{ type: 'tool-approval-request', approvalId: 'p', toolCallId: 'c' }]));
+  add(line([{ type: 'source', sourceType: 'url', id: 's', url: 'https://example.invalid', title: 't', extra: 1 }, { type: 'custom', kind: 'a.b', providerMetadata: {} }]));
+  for (const type of ['file', 'reasoning-file']) for (const data of ['aGk=', '', '!!', 5, [1], null]) for (const providerMetadata of [undefined, null, metadata]) {
+    if (data === null) continue;
+    add(line([{ type, mediaType: 'image/png', data: { type: 'data', data }, providerMetadata, extra: 1 }, text]));
+  }
+  add(line([{ type: 'file', data: { type: 'data', data: 'aGk=' } }]));
+  add(line([{ type: 'later', a: 1 }, text, {}]));
+  add(line([text], { warnings: [{ type: 'other' }], structuredOutputText: 'y', request: { body: 1 }, headers: {} }));
+  const ended = (id, status) => ({ type: 'text', id, status });
+  add(ended('a', 'expired'), line([call()]), ended('a', 'cancelled'), '', '  ', ended('z', 'failed'));
+  add({ ...ended('i', 'succeeded'), type: 'image', result: { images: ['aGk='], warnings: [], response: {} } });
+  add({ ...ended('', 'expired') });
+  add({ id: 'r', status: 'expired' });
+  return cases;
+}
+
+function projectBatchResults(value) {
+  if (!Array.isArray(value)) return value;
+  const rows = value.find(entry => entry[0] === 'result');
+  return rows ? { rows: rows[1] } : { failed: true };
+}
+
+// The browser objects that AbstractRealtimeSession needs. Nothing leaves the process.
+class ScriptedSocket {
+  static OPEN = 1;
+  static current;
+  readyState = 1;
+  bufferedAmount = 0;
+  constructor() { ScriptedSocket.current = this; }
+  send(data) { ScriptedSocket.log.push(JSON.parse(data)); }
+  close() { this.readyState = 3; ScriptedSocket.log.push('close'); }
+}
+
+class ReferenceSession extends ai.Experimental_AbstractRealtimeSession {
+  setState() {}
+  get view() { return this.state; }
+}
+
+async function realtimeReference(input) {
+  const saved = { WebSocket: globalThis.WebSocket, AudioContext: globalThis.AudioContext, fetch: globalThis.fetch };
+  const sent = [], calls = [], errors = [], refused = [];
+  ScriptedSocket.log = sent;
+  globalThis.WebSocket = ScriptedSocket;
+  globalThis.AudioContext = class { state = 'suspended'; close() { return Promise.resolve(); } };
+  globalThis.fetch = async () => Response.json({ token: 'synthetic', url: 'wss://example.invalid/v1/realtime' });
+  const settle = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const session = new ReferenceSession({
+    model: createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime'),
+    api: { token: 'https://example.invalid/setup' },
+    onToolCall: ({ toolCall }) => { calls.push(toolCall); },
+    onError: error => { errors.push(error.message); },
+  });
+  const connect = async () => {
+    await session.connect();
+    ScriptedSocket.current.onopen?.();
+    await settle();
+  };
+  try {
+    await connect();
+    for (const [index, step] of input.steps.entries()) {
+      const broken = session.view.status === 'error';
+      try {
+        if ('server' in step || 'raw' in step) ScriptedSocket.current.onmessage?.({ data: step.raw ?? JSON.stringify(step.server) });
+        else if ('text' in step) session.sendTextMessage(step.text);
+        else if ('output' in step) session.addToolOutput(step.callId, step.output);
+        else if ('modalities' in step) session.requestResponse({ modalities: step.modalities });
+        else if (step.act === 'respond') session.requestResponse();
+        else if (step.act === 'cancel') session.cancelResponse();
+        else if (step.act === 'commit') session.commitAudio();
+        else if (step.act === 'clear') session.clearAudioBuffer();
+        else if (step.act === 'audio') session.sendAudio('AQI=');
+        else if (step.act === 'close') await session.close();
+        else await connect();
+      } catch (error) {
+        assert.match(error.message, /not accepting submissions|already active/);
+        refused.push(index);
+      }
+      await settle();
+      if (!broken && session.view.status === 'error') {
+        assert.equal(errors.pop(), 'Invalid JSON in realtime server message');
+        refused.push(index);
+      }
+    }
+    const { messages, events, status } = session.view;
+    // dispose() closes the socket again, so copy the log first.
+    return { sent: [...sent], messages, calls, errors, refused, events: events.length, failed: status === 'error' };
+  } finally {
+    session.dispose();
+    Object.assign(globalThis, saved);
+  }
+}
+
+// Message IDs hold a clock and random text in the SDK and a counter in Blood.
+const projectRealtime = value => ({ ...value, messages: value.messages.map(message => ({ ...message,
+  id: message.id.replace(/^user-(\d{13}|message-\d+)$/, 'user').replace(/^assistant-(\d{13}-\w+|message-\d+)$/, 'assistant') })) });
+
+function realtimeCases() {
+  const cases = [];
+  const on = (type, extra = {}) => ({ server: { type, ...extra } });
+  const ready = on('session.created', { session: { id: 's' } });
+  const add = (...steps) => cases.push({ kind: 'realtime', steps: [ready, ...steps] });
+  const words = (item, kind = 'output_text') => [on(`response.${kind}.delta`, { item_id: item, delta: 'Hel' }), on(`response.${kind}.delta`, { item_id: item, delta: 'lo' })];
+  const done = (item, extra = {}) => on('response.output_text.done', { item_id: item, ...extra });
+  const args = (id, delta) => on('response.function_call_arguments.delta', { call_id: id, delta });
+  const call = (id, extra = {}) => on('response.function_call_arguments.done', { call_id: id, name: 'lookup', arguments: '{"a":1}', ...extra });
+  const start = on('response.created', { response: { id: 'r' } }), end = on('response.done', { response: { id: 'r' } });
+  const heard = (item, transcript = 'spoken') => on('conversation.item.input_audio_transcription.completed', { item_id: item, transcript });
+  const committed = item => on('input_audio_buffer.committed', { item_id: item });
+
+  // Text parts, their order and their final text.
+  for (const finish of [[], [done('i')], [done('i', { text: 'Final' })], [done('i', { text: '' })], [done('i', { text: null })], [done('x', { text: 'no' })],
+    [done('i', { text: 'a' }), done('i', { text: 'b' })], [done('i', { text: 'a' }), ...words('i')]]) add(start, ...words('i'), ...finish, end);
+  add(start, ...words('i', 'output_audio_transcript'), on('response.output_audio_transcript.done', { item_id: 'i', transcript: 'Said' }), end);
+  add(start, ...words('i'), ...words('j'), done('j'), done('i', { text: 'first' }), end, start, ...words('k'), end);
+  add(...words('i'), start, on('response.output_text.delta', { item_id: 'i', delta: '!' }), done('i'));
+  add(...words('i'), on('input_audio_buffer.speech_started', { item_id: 'u' }), ...words('j'));
+  add(on('response.output_text.delta', { delta: 'x' }), on('response.output_text.delta', { delta: 'y' }), on('response.output_text.done', { text: 'z' }));
+  add(on('response.output_text.delta', { item_id: 'i' }), on('response.output_text.delta', { item_id: 'i', delta: null }), done('i'));
+  add(done('i', { text: 'none' }));
+
+  // Speech can be transcribed after the answer started. It keeps its place.
+  add(committed('u'), start, ...words('i'), heard('u'), end);
+  add(start, ...words('i'), heard('u'), heard('u', 'again'), heard('v', ''), heard('w', null));
+  add(committed('u'), committed('v'), ...words('i'), heard('v', 'second'), heard('u', 'first'));
+  add({ text: 'typed' }, committed('u'), { text: 'more' }, heard('u'));
+  add(on('conversation.item.input_audio_transcription.completed', { transcript: 'no item' }), on('input_audio_buffer.committed'), heard('u'));
+
+  // Tool calls, bad arguments and the single follow-up response.
+  const outputs = [{ ok: 1 }, 'text', '', null, 0, false, [1], { nested: { b: 'é' } }];
+  for (const output of outputs) add(start, args('c', '{"a"'), args('c', ':1}'), call('c'), end, { callId: 'c', output });
+  for (const text of ['', ' ', '{x', '[]', '5', 'null', '{"__proto__":1}', '{}', undefined, null]) add(start, args('c', 'x'), call('c', { arguments: text }), end, { callId: 'c', output: 1 });
+  add(start, call('c'), { callId: 'c', output: 1 }, end);
+  add(start, args('c', '{}'), args('d', '{}'), call('c'), call('d'), { callId: 'c', output: 1 }, end, { callId: 'd', output: 2 }, { callId: 'd', output: 3 });
+  add(start, args('c', '{}'), call('c'), call('c', { name: 'other', arguments: '{"b":2}' }), end, { callId: 'c', output: 1 }, { callId: 'c', output: 2 });
+  add(start, args('c', '{}'), ...words('i'), call('c'), args('d', '{}'), end, { callId: 'c', output: 1 }, ...words('i'), end);
+  add(start, args('c', '{}'), call('c'), end, start, args('d', '{}'), call('d'), { callId: 'c', output: 1 }, end, { callId: 'd', output: 1 });
+  add({ callId: 'zzz', output: 1 }, end);
+  add(start, args('c', '{}'), end, { callId: 'c', output: 1 }, call('c'), end);
+
+  // Errors from the server do not end the session. Invalid JSON does.
+  add(on('error', { error: { message: 'boom', code: 'c' } }), on('error', { message: 'outer' }), on('error'), ...words('i'));
+  add(start, ...words('i'), { raw: '{bad' }, { text: 'late' }, ...words('j'), { act: 'respond' });
+  add({ raw: '' });
+  add({ raw: '{"__proto__":1}' }, { callId: 'c', output: 1 });
+  add(on('unrecognized'), on('session.updated'), on('conversation.item.added', { item: { id: 'x' } }));
+
+  // Commands, and commands after the session closed.
+  const commands = [{ text: 'hi' }, { text: '' }, { modalities: ['text'] }, { modalities: [] }, { act: 'respond' }, { act: 'cancel' }, { act: 'commit' }, { act: 'clear' }, { act: 'audio' }, { callId: 'c', output: 1 }];
+  for (const command of commands) { add(command); add(...words('i'), { act: 'close' }, command); }
+  add(...commands);
+  // Messages and events stay after a reconnect. Open calls and text parts do not.
+  add(start, ...words('i'), args('c', '{}'), call('c'), { act: 'close' }, { act: 'connect' }, ready, ...words('i'), { callId: 'c', output: 1 }, end);
+  add({ act: 'connect' }, ...words('i'));
+  add({ raw: '{bad' }, { act: 'connect' }, ready, ...words('i'));
+  return cases;
+}
+
 export async function testServiceGaps(compare, compareAsync) {
   const logging = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;
@@ -461,6 +716,8 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', telemetryCases(), telemetryReference);
     await compareAsync('service-gap', gatewayCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', steeringCases(), steeringReference);
+    await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);
+    await compareAsync('experimental', batchResultsCases(), batchResultsReference, projectBatchResults);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = logging;

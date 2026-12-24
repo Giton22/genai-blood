@@ -1,0 +1,243 @@
+namespace genai
+
+/// Where a streamed text part lives in the message list.
+priv struct TalkPart {
+    priv message: str,
+    priv part: u64,
+    priv text: str,
+}
+
+/// Private bookkeeping for the messages of one connection.
+priv struct RealtimeTalk {
+    priv assistant: Option<str> = .None,
+    priv texts: Map<str, TalkPart> = Map.new(),
+    priv call_messages: Map<str, str> = Map.new(),
+    priv call_names: Map<str, std.json.Value> = Map.new(),
+    priv audio_places: Map<str, u64> = Map.new(),
+    priv open_calls: Vec<str> = [],
+    priv submitted: Set<str> = Set.new(),
+    priv calls_closed: bool = false,
+}
+
+// JavaScript coerces a missing field to "undefined" when it joins or keys text.
+priv fn talk_text(source: std.json.Value, key: str) -> str {
+    if source.get_view(key) is .Some(value) { js_string(value.to_owned()) } else { "undefined" }
+}
+
+priv fn talk_part(text: std.json.Value, state: str) -> std.json.Value {
+    with_field(with_field(with_field(.Null, "type", .Str("text")), "text", text), "state", .Str(state.clone()))
+}
+
+priv fn talk_message(id: str, role: str, parts: Vec<std.json.Value>) -> std.json.Value {
+    with_field(with_field(with_field(.Null, "id", .Str(id.clone())), "role", .Str(role.clone())), "parts", .List(parts.clone().items))
+}
+
+priv fn message_parts(message: std.json.Value) -> Vec<std.json.Value> {
+    let parts = message.get("parts") ?? .Null
+    let out: Vec<std.json.Value> = []
+    for i in 0..parts.len() { out.push(parts.at(i) ?? .Null) }
+    out
+}
+
+priv fn RealtimeSession.place(s: RealtimeSession, id: str) -> Option<u64> {
+    for i in 0..s.messages.len() { if json_text(s.messages[i], "id") == id { return .Some(i) } }
+    .None
+}
+
+// A counter replaces the SDK's clock and random suffix.
+priv fn RealtimeSession.next_message_id(mut s: RealtimeSession, role: str) -> str {
+    s.message_count += 1
+    "$role-message-${s.message_count}"
+}
+
+priv fn RealtimeSession.assistant_message(mut s: RealtimeSession) -> str {
+    if s.talk.assistant is .Some(id) { return id.clone() }
+    let id = s.next_message_id("assistant")
+    s.messages.push(talk_message(id, "assistant", []))
+    s.talk.assistant = .Some(id.clone())
+    id
+}
+
+priv fn RealtimeSession.set_part(mut s: RealtimeSession, message: str, index: u64, part: std.json.Value) {
+    let .Some(at) = s.place(message) else { return }
+    let parts = message_parts(s.messages[at])
+    if index < parts.len() { parts[index] = part.clone() } else { parts.push(part.clone()) }
+    s.messages[at] = with_field(s.messages[at], "parts", .List(parts.items))
+}
+
+priv fn RealtimeSession.text_delta(mut s: RealtimeSession, event: std.json.Value) {
+    let item = talk_text(event, "itemId")
+    let current = s.assistant_message()
+    let entry = TalkPart { message: current.clone(), part: 0, text: "" }
+    if s.talk.texts.lookup(item) is .Some(known) { entry = known }
+    else if s.place(current) is .Some(at) { entry.part = message_parts(s.messages[at]).len() }
+    entry.text.push(talk_text(event, "delta"))
+    s.set_part(entry.message, entry.part, talk_part(.Str(entry.text.clone()), "streaming"))
+    let _ = s.talk.texts.insert(item, entry)
+}
+
+priv fn RealtimeSession.text_done(mut s: RealtimeSession, event: std.json.Value, field: str) {
+    let item = talk_text(event, "itemId")
+    let .Some(entry) = s.talk.texts.remove(item) else { return }
+    let text = event.get(field) ?? .Null
+    if text.is_null() { text = .Str(entry.text.clone()) }
+    s.set_part(entry.message, entry.part, talk_part(text, "done"))
+}
+
+priv fn RealtimeSession.heard(mut s: RealtimeSession, event: std.json.Value) {
+    let item = talk_text(event, "itemId")
+    let id = "user-$item"
+    let parts: Vec<std.json.Value> = [talk_part(event.get("transcript") ?? .Null, "done")]
+    if s.place(id) is .Some(at) {
+        s.messages[at] = with_field(s.messages[at], "parts", .List(parts.items))
+        return
+    }
+    let place = s.messages.len()
+    if s.talk.audio_places.lookup(item) is .Some(before) && before < place { place = before }
+    let messages = s.messages.slice(0, place)
+    messages.push(talk_message(id, "user", parts))
+    for i in place..s.messages.len() { messages.push(s.messages[i].clone()) }
+    s.messages = messages
+}
+
+// Changes the tool part of a call, or returns false when the message has none.
+priv fn RealtimeSession.change_call(mut s: RealtimeSession, call: str, fields: std.json.Value) -> bool {
+    let .Some(message) = s.talk.call_messages.lookup(call) else { return false }
+    let .Some(at) = s.place(message) else { return false }
+    let parts = message_parts(s.messages[at])
+    let found = false
+    for i in 0..parts.len() {
+        if json_text(parts[i], "type") != "dynamic-tool" || talk_text(parts[i], "toolCallId") != call { continue }
+        parts[i] = realtime_provider_options(parts[i], fields)
+        found = true
+    }
+    if found { s.messages[at] = with_field(s.messages[at], "parts", .List(parts.items)) }
+    found
+}
+
+priv fn RealtimeSession.call_delta(mut s: RealtimeSession, event: std.json.Value) {
+    let call = talk_text(event, "callId")
+    let message = s.assistant_message()
+    let _ = s.talk.call_messages.insert(call.clone(), message.clone())
+    if s.change_call(call, std.json.object().finish()) { return }
+    let part = with_field(with_field(.Null, "type", .Str("dynamic-tool")), "toolName", .Str(""))
+    copy_value_present(mut part, event, "callId", "toolCallId")
+    part = with_field(part, "state", .Str("input-streaming"))
+    if s.place(message) is .Some(at) { s.set_part(message, message_parts(s.messages[at]).len(), part) }
+}
+
+priv fn RealtimeSession.call_done(mut s: RealtimeSession, event: std.json.Value) {
+    let call = talk_text(event, "callId")
+    let raw = talk_text(event, "arguments")
+    let _ = s.talk.call_names.insert(call.clone(), event.get("name") ?? .Null)
+    let input: Option<std.json.Value> = try_json(raw)
+    let fields = with_field(.Null, "state", .Str("input-available"))
+    copy_value_present(mut fields, event, "name", "toolName")
+    fields = with_field(fields, "input", input.clone() ?? std.json.object().finish())
+    let _ = s.change_call(call, fields)
+    if input.is_none() {
+        s.problems.push("Failed to parse tool arguments: $raw")
+        return
+    }
+    if !s.talk.open_calls.contains(call) { s.talk.open_calls.push(call.clone()) }
+    s.calls.push(ToolCall { id: call, name: json_text(event, "name"), arguments: raw })
+}
+
+priv fn try_json(raw: str) -> Option<std.json.Value> { (try parse_json(raw)).ok() }
+
+/// Updates messages, calls and problems the way AbstractRealtimeSession does.
+priv fn realtime_reduce(mut s: RealtimeSession, event: std.json.Value) needs { RealtimeSocket } fails { Error } {
+    match json_text(event, "type") {
+        "audio-committed" => {
+            if event.get_view("itemId") is .Some(id) && !id.is_null() {
+                let _ = s.talk.audio_places.insert(js_string(id.to_owned()), s.messages.len())
+            }
+        },
+        "audio-transcript-delta" | "text-delta" => s.text_delta(event),
+        "audio-transcript-done" => s.text_done(event, "transcript"),
+        "text-done" => s.text_done(event, "text"),
+        "input-transcription-completed" => s.heard(event),
+        "response-created" | "speech-started" => s.talk.assistant = .None,
+        "function-call-arguments-delta" => s.call_delta(event),
+        "function-call-arguments-done" => s.call_done(event),
+        "error" => s.problems.push(talk_text(event, "message")),
+        "response-done" => {
+            s.talk.assistant = .None
+            if s.talk.open_calls.len() > 0 {
+                s.talk.calls_closed = true
+                s.answer_calls()?
+            }
+        },
+        _ => {},
+    }
+}
+
+// Asks for one response after the last output of the finished response.
+priv fn RealtimeSession.answer_calls(mut s: RealtimeSession) needs { RealtimeSocket } fails { Error } {
+    if !s.talk.calls_closed || s.talk.open_calls.len() == 0 { return }
+    for call in s.talk.open_calls { if !s.talk.submitted.contains(call) { return } }
+    s.request_response(.None)?
+    s.talk.open_calls.clear()
+    s.talk.submitted = Set.new()
+    s.talk.calls_closed = false
+}
+
+/// Returns the tool calls that arrived since the last call. Answer each with add_tool_output.
+/// Tool arguments come from the model, so validate them and check permission first.
+pub fn RealtimeSession.take_calls(mut s: RealtimeSession) -> Vec<ToolCall> { std.mem.take(mut s.calls) }
+
+/// Returns the errors that the SDK passes to onError. They do not close the session.
+pub fn RealtimeSession.take_problems(mut s: RealtimeSession) -> Vec<str> { std.mem.take(mut s.problems) }
+
+/// Sends a tool result. After the results for every call in a finished response, this also asks for the next response.
+pub fn RealtimeSession.add_tool_output(mut s: RealtimeSession, call_id: str, result: std.json.Value)
+    needs { RealtimeSocket } fails { Error }
+{
+    if !s.open { fail .InvalidInput("closed") }
+    let fields = with_field(with_field(.Null, "state", .Str("output-available")), "output", result)
+    let _ = s.change_call(call_id, fields)
+    let item = with_field(with_field(.Null, "type", .Str("function-call-output")), "callId", .Str(call_id.clone()))
+    if s.talk.call_names.lookup(call_id) is .Some(name) && !name.is_null() { item = with_field(item, "name", name) }
+    s.create_item(with_field(item, "output", .Str(result.encode())))?
+    let _ = s.talk.submitted.insert(call_id.clone())
+    s.answer_calls()?
+}
+
+priv fn RealtimeSession.create_item(s: RealtimeSession, item: std.json.Value) needs { RealtimeSocket } fails { Error } {
+    s.send(with_field(with_field(.Null, "type", .Str("conversation-item-create")), "item", item))?
+}
+
+/// Sends a user message and asks for a response.
+pub fn RealtimeSession.send_text(mut s: RealtimeSession, text: str) needs { RealtimeSocket } fails { Error } {
+    let item = with_field(with_field(.Null, "type", .Str("text-message")), "role", .Str("user"))
+    s.create_item(with_field(item, "text", .Str(text.clone())))?
+    s.request_response(.None)?
+    let id = s.next_message_id("user")
+    s.messages.push(talk_message(id, "user", [talk_part(.Str(text.clone()), "done")]))
+}
+
+pub fn RealtimeSession.request_response(s: RealtimeSession, modalities: Option<Vec<str>>) needs { RealtimeSocket } fails { Error } {
+    let event = with_field(.Null, "type", .Str("response-create"))
+    if modalities is .Some(names) {
+        let list: Vec<std.json.Value> = names.map { name => std.json.Value.Str(name.clone()) }
+        event = with_field(event, "options", with_field(.Null, "modalities", .List(list.items)))
+    }
+    s.send(event)?
+}
+
+pub fn RealtimeSession.cancel_response(s: RealtimeSession) needs { RealtimeSocket } fails { Error } {
+    s.send(with_field(.Null, "type", .Str("response-cancel")))?
+}
+
+/// Takes base64 PCM16 audio. See encode_realtime_audio.
+pub fn RealtimeSession.send_audio(s: RealtimeSession, audio: str) needs { RealtimeSocket } fails { Error } {
+    s.send(with_field(with_field(.Null, "type", .Str("input-audio-append")), "audio", .Str(audio.clone())))?
+}
+
+pub fn RealtimeSession.commit_audio(s: RealtimeSession) needs { RealtimeSocket } fails { Error } {
+    s.send(with_field(.Null, "type", .Str("input-audio-commit")))?
+}
+
+pub fn RealtimeSession.clear_audio(s: RealtimeSession) needs { RealtimeSocket } fails { Error } {
+    s.send(with_field(.Null, "type", .Str("input-audio-clear")))?
+}
