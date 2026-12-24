@@ -34,6 +34,12 @@ Set `Endpoint.provider_options` to a JSON string keyed by provider, for example 
 
 User and assistant turns accept a string or an array of text parts. User turns can also include inline PNG, JPEG, GIF and WebP images. Supply a base64 `image` with `mediaType`, a base64 image data URL, or an image `file` part with base64 `data` and `mediaType`. Native does not download remote image URLs. Direct adapters reject unrecognized option keys. Model-specific behavior is tested against the [pinned fixtures](../bridge/tests/native.mjs). Untested model variants, adapter warnings and all SDK option combinations remain outside the verified coverage.
 
+### Gemini long responses
+
+`chat`, `generate_text` and Native Google text requests follow Gemini's `CONTINUATION` signal when a token is present. Each follow-up sends the original request with the new token and the same output budget. Blood joins the text, validates structured output once, and adds usage across requests. A repeated continuation token fails with `InvalidResponse` to prevent a request loop.
+
+A `MAX_TOKENS` response stops the call. If `Generation.continuation_token` is present, resume by passing it to `Options.continuation_token` with the original history and a higher cumulative `max_tokens`. `Generation.initial_prompt_tokens` reports the first request's prompt count for an automatically continued answer when available. `input_tokens` includes repeated prompt billing. The Native endpoint's short text result exposes the cumulative usage and omits the resume fields.
+
 ### Model selection
 
 ```blood

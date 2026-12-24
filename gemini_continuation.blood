@@ -1,0 +1,110 @@
+namespace genai
+
+// Preserve first-seen modality order while adding separate requests' token counts.
+priv fn sum_modalities(a: std.json.Value, b: std.json.Value) -> std.json.Value fails { Error } {
+    let order: Vec<str> = []
+    let totals: Map<str, u64> = Map.new()
+    for list in [a.clone(), b.clone()] {
+        let .List(items) = list else { fail .InvalidResponse }
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let .Some(modality) = (item.get("modality") ?? .Null).as_str() else { fail .InvalidResponse }
+            let .Some(n) = (item.get("tokenCount") ?? .Null).as_u64() else { fail .InvalidResponse }
+            if !totals.contains(modality) { order.push(modality.clone()) }
+            let sum = token_sum(totals.get(modality) ?? 0, n)?
+            totals.insert(modality.clone(), sum)
+        }
+    }
+    let details: Vec<std.json.Value> = []
+    for modality in order {
+        let item = std.json.object()
+        item.push("modality", .Str(modality.clone()))
+        let count = totals.get(modality) ?? 0
+        item.push("tokenCount", .Number(std.json.Number { text: "$count" }))
+        details.push(item.finish())
+    }
+    .List(details.items)
+}
+
+priv fn sum_google_usage(previous: std.json.Value, next: std.json.Value) -> std.json.Value fails { Error } {
+    if previous.is_null() { return next.clone() }
+    if next.is_null() { return previous.clone() }
+    let total = overlay(previous, next)
+    for name in ["promptTokenCount", "candidatesTokenCount", "toolUsePromptTokenCount",
+                 "totalTokenCount", "cachedContentTokenCount", "thoughtsTokenCount"] {
+        let first = (previous.get(name) ?? .Null).as_u64()
+        let second = (next.get(name) ?? .Null).as_u64()
+        if first.is_none() && second.is_none() { continue }
+        let count = token_sum(first ?? 0, second ?? 0)?
+        total = with_field(total, name, .Number(std.json.Number { text: "$count" }))
+    }
+    for name in ["promptTokensDetails", "cacheTokensDetails", "candidatesTokensDetails", "toolUsePromptTokensDetails"] {
+        let first = previous.get(name) ?? .Null
+        let second = next.get(name) ?? .Null
+        if first.is_null() { continue }
+        if second.is_null() { total = with_field(total, name, first) }
+        else { total = with_field(total, name, sum_modalities(first, second)?) }
+    }
+    total
+}
+
+priv struct GeminiChain {
+    seen: Set<str>,
+    usage: std.json.Value = .Null,
+    first_prompt: Option<u64> = .None,
+}
+
+priv fn GeminiChain.new() -> GeminiChain { GeminiChain { seen: Set.new() } }
+
+// Request usage is cumulative within one response. Account for it once, at
+// the request boundary. Only CONTINUATION authorizes an automatic follow-up.
+priv fn GeminiChain.advance(mut chain: GeminiChain, mut request: Request, mut result: Generation) -> bool fails { Error } {
+    let resume = result.finish_reason == .Some("CONTINUATION") && result.continuation_token.is_some()
+    if !resume && chain.seen.len() == 0 { return false }
+    let usage = std.json.Value.parse(result.raw_usage ?? "null") catch { std.json.Bad { .. } => fail .InvalidResponse }
+    if chain.seen.len() == 0 { chain.first_prompt = (usage.get("promptTokenCount") ?? .Null).as_u64() }
+    chain.usage = sum_google_usage(chain.usage, usage)?
+    if !resume {
+        result.initial_prompt_tokens = chain.first_prompt
+        if !chain.usage.is_null() {
+            let raw = chain.usage.encode()
+            gemini_usage(mut result, std.json.Cursor.new(raw)) catch {
+                std.json.Bad { .. } => fail .InvalidResponse,
+                _ => ?,
+            }
+        }
+        return false
+    }
+    let token = result.continuation_token ?? ""
+    let body = std.json.Value.parse(request.body) catch { std.json.Bad { .. } => fail .InvalidInput("body") }
+    if chain.seen.len() == 0 {
+        if (body.get("continuationToken") ?? .Null).as_str() is .Some(initial) {
+            let _ = chain.seen.insert(initial.clone())
+        }
+    }
+    if !chain.seen.insert(token.clone()) { fail .InvalidResponse }
+    request.body = with_field(body, "continuationToken", .Str(token.clone())).encode()
+    true
+}
+
+priv fn gemini_generate(original: Request, allow_empty: bool) -> Generation needs { Transport } fails { Error } {
+    let request = original.clone()
+    let chain = GeminiChain.new()
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    loop {
+        let result = parse_adapter_result(.Gemini, send_once(request)?, true, "google")?
+        let more = chain.advance(mut request, mut result)?
+        if !more && chain.seen.len() == 0 {
+            if !allow_empty && result.text.is_empty() && result.calls.is_empty() { fail .NoText(result.finish_reason.clone()) }
+            return result
+        }
+        text.push(result.text)
+        for call in move result.calls { calls.push(move call) }
+        if more { continue }
+        if !allow_empty && text.is_empty() && calls.is_empty() { fail .NoText(result.finish_reason.clone()) }
+        result.text = move text
+        result.calls = move calls
+        return result
+    }
+}

@@ -1,0 +1,39 @@
+namespace genai
+
+priv layer LongReply(move status: u64): Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains(r#""maxOutputTokens":111"#)
+        if request.body.contains(r#""continuationToken":"next""#) {
+            return Response { status, body: r#"{"candidates":[{"content":{"parts":[{"text":"42}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"# }
+        }
+        Response { status: 200, body: r#"{"candidates":[{"content":{"parts":[{"text":"{\"n\":"}]},"finishReason":"CONTINUATION","continuationToken":"next"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":4}}"# }
+    }
+}
+
+test "Gemini verifies structured output once after joining requests and reports the original prompt size" {
+    let model = Model { provider: .Gemini, id: "gemini-4-flash", api_key: "test" }
+    let options = Options { max_tokens: 111, output_schema: r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"# }
+    provide { LongReply(200) } {
+        let reply = chat(model, history(), options)?
+        assert reply.finish == .Stop && reply.continuation_token.is_none()
+        assert reply.initial_prompt_tokens == .Some(5)
+        assert reply.input_tokens == .Some(14) && reply.output_tokens == .Some(7)
+        assert (reply.output ?? .Null).encode() == r#"{"n":42}"#
+    }
+    provide { LongReply(403) } {
+        assert (try chat(model, history(), options)).err() == .Some(Error.Http(403))
+    }
+}
+
+test "Gemini refuses continuation cycles and overflowing usage" {
+    let model = Model { provider: .Gemini, id: "gemini-4-flash", api_key: "test" }
+    let duplicate = r#"{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"same"}]}"#
+    provide { MockTransport(Response { status: 200, body: duplicate }) } {
+        assert (try chat(model, history(), Options {})).err() == .Some(Error.InvalidResponse)
+    }
+    let first = std.json.Value.parse(r#"{"promptTokenCount":18446744073709551615}"#)?
+    let second = std.json.Value.parse(r#"{"promptTokenCount":1}"#)?
+    assert (try sum_google_usage(first, second)).err() == .Some(Error.InvalidResponse)
+    let other = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    assert (try prepare(other, history(), Options { continuation_token: .Some("no") })).is_err()
+}
