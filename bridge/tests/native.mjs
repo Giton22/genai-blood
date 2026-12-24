@@ -136,7 +136,36 @@ const providerSettings = {
     {thinking:{type:'disabled'}},{thinking:{tokenBudget:10},citationOptions:{mode:'FAST'}}],
   gateway:[{tags:['sample'],user:'caller'}],
 };
+const finishReasons = {
+  gateway:['stop','length','error','content-filter','tool-calls','interrupted','other'],
+  google:['STOP','MAX_TOKENS','CONTINUATION','SAFETY','IMAGE_SAFETY','RECITATION','BLOCKLIST',
+    'PROHIBITED_CONTENT','SPII','MALFORMED_FUNCTION_CALL','OTHER','FINISH_REASON_UNSPECIFIED','stop'],
+  anthropic:['pause_turn','end_turn','stop_sequence','max_tokens','model_context_window_exceeded',
+    'compaction','refusal','schema_enforcement_failed','tool_use'],
+  mistral:['stop','length','model_length','error','unknown','content_filter','tool_calls'],
+  cohere:['COMPLETE','STOP_SEQUENCE','MAX_TOKENS','ERROR','other','stop','TOOL_CALL'],
+  groq:['stop','length','content_filter','unknown','error','completed','function_call','tool_calls'],
+  openai:['max_output_tokens','content_filter','refusal'],
+  xai:['max_output_tokens','content_filter','refusal'],
+};
+function withReason(provider,reply,reason) {
+  const res=structuredClone(reply);
+  if(provider==='gateway') res.finishReason={unified:reason,raw:reason};
+  else if(provider==='anthropic') res.stop_reason=reason;
+  else if(provider==='cohere') res.finish_reason=reason;
+  else if(provider==='google') res.candidates[0].finishReason=reason;
+  else if(provider==='groq'||provider==='mistral') res.choices[0].finish_reason=reason;
+  else if(reason==='refusal') res.output[0].content=[{type:'refusal',refusal:'no'}];
+  else {res.status='incomplete';res.incomplete_details={reason};}
+  return res;
+}
 const fixtures = [
+  ['mistral','mistral-large','text',textInput,{...chat,choices:[{...chat.choices[0],message:{
+    role:'assistant',content:[{type:'text',text:'Hi'},{type:'thinking',thinking:[{type:'text',text:'hidden'}]},
+    {type:'text',text:' all'}]}}]},{}],
+  ...['SAFETY','OTHER','BLOCK_REASON_UNSPECIFIED'].map(blockReason=>['google','gemini-2.5-flash','text',textInput,
+    {usageMetadata:google.usageMetadata,promptFeedback:{blockReason}},{}]),
+  ['google','gemini-2.5-flash','text',textInput,{...google,promptFeedback:{blockReason:'SAFETY'}},{}],
   ['openai','demo','file',file,uploaded,{}],
   ['openai','demo','file',file,{id:'file-id'},{purpose:'batch',expiresAfter:7200}],
   ['anthropic','demo','file',file,{id:'file-id',size_bytes:3,mime_type:'text/markdown'},{}],
@@ -152,6 +181,7 @@ const fixtures = [
   ...textModels.flatMap(([provider,model,reply])=>[
     [provider,model,'text',textInput,reply,{}],
     [provider,model,'text',sampled,reply,{}],
+    ...finishReasons[provider].map(reason=>[provider,model,'text',textInput,withReason(provider,reply,reason),{}]),
     ...histories.map(input=>[provider,model,'text',input,reply,{}]),
     ...(providerSettings[provider]??[]).map(settings=>[provider,model,'text',sampled,reply,settings]),
     [provider,model,'text',textInput,detailedUsage(provider,reply),{}],
