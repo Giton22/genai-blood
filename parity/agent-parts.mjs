@@ -217,6 +217,39 @@ export async function testChatContent(compare){
   }
 }
 
+export async function testChatUsage(compare){
+  const token={token:'yes',logprob:-0.3,bytes:[1],top_logprobs:[{token:'hi',logprob:-0.5,bytes:[0]}]};
+  const refusal={token:'no',logprob:-1,top_logprobs:[]};
+  const counts={prompt_tokens:9,completion_tokens:4,total_tokens:13,
+    prompt_tokens_details:{cached_tokens:2,cache_write_tokens:3,other:'a'},
+    completion_tokens_details:{reasoning_tokens:3,accepted_prediction_tokens:0,rejected_prediction_tokens:2},extra:true};
+  const measurements=[undefined,{},counts,{prompt_tokens:4,completion_tokens:2},
+    {prompt_tokens_details:{cached_tokens:2,cache_write_tokens:1}},
+    {completion_tokens:2,completion_tokens_details:{reasoning_tokens:3,accepted_prediction_tokens:4}},
+    {prompt_tokens:0,completion_tokens:0,prompt_tokens_details:{cache_write_tokens:0}}];
+  for(const provider of ['chat','compatible']){
+    const cases=[],id=ids[provider];
+    for(const usage of measurements){
+      for(const logprobs of [undefined,{content:[],refusal:null},{content:null,refusal:[refusal]},
+        {content:[token],refusal:[refusal]}]){
+        const row=buffered(provider,['ok']);
+        const message={content:'yes',refusal:'no'},finish_reason='stop';
+        row.body=JSON.stringify({choices:[{index:0,message,logprobs,finish_reason}],usage});
+        const add=(attempt,buffered,include)=>cases.push({provider,id,buffered,include,inspectContent:true,
+          first:{attempts:[attempt]},second:{attempts:[]}});
+        for(const rawChunks of [false,true]){
+          add(row,true,{responseBody:rawChunks});
+          add(events([{choices:[{index:0,delta:message,logprobs,finish_reason}]},
+            {choices:[],usage}]),false,{rawChunks});
+          add(events([{choices:[{index:0,delta:{content:'yes'},logprobs}],usage:counts},
+            {choices:[{index:0,delta:{refusal:'no'},logprobs,finish_reason}],usage}]),false,{rawChunks});
+        }
+      }
+    }
+    for(let i=0;i<cases.length;i+=72)await compare('agent-parts',cases.slice(i,i+72),capture,project);
+  }
+}
+
 export async function testMixedEvents(compare){
   for(const [provider,id] of Object.entries(ids)){
     const cases=[];

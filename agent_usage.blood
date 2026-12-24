@@ -16,7 +16,25 @@ pub fn Generation.sdk_usage(step: Generation, provider: Provider) -> std.json.Va
     }
     let writer = std.json.Writer.new()
     write_text_usage(mut writer, name, step)?
-    std.json.Value.parse(writer.finish()) catch { _ => fail .InvalidResponse }
+    let value = std.json.Value.parse(writer.finish()) catch { _ => fail .InvalidResponse }
+    if provider is .OpenAI | .Compatible { .. } && step.raw_usage.is_some() {
+        let cached = token_sum(step.cached_tokens ?? 0,step.cache_write_tokens ?? 0)?
+        if cached > (step.input_tokens ?? 0) { return chat_cache_balance(value)? }
+    }
+    value
+}
+
+// Chat adapters subtract both cache counts even if the server omitted
+// prompt_tokens. Keep the signed difference out of the unsigned ledger.
+priv fn chat_cache_balance(usage: std.json.Value) -> std.json.Value fails { Error } {
+    let details = usage.get("inputTokenDetails") ?? .Null
+    let read = (details.get("cacheReadTokens") ?? .Null).as_u64() ?? 0
+    let written = (details.get("cacheWriteTokens") ?? .Null).as_u64() ?? 0
+    let cached = token_sum(read,written)?
+    let total = (usage.get("inputTokens") ?? .Null).as_u64() ?? 0
+    let count = if cached > total { "-${cached-total}" } else { "${total-cached}" }
+    let corrected = with_field(details,"noCacheTokens",.Number(std.json.Number { text:move count }))
+    with_field(usage,"inputTokenDetails",corrected)
 }
 
 priv fn merge_token_fields(a: std.json.Value, b: std.json.Value, keys: Vec<str>) -> std.json.Value fails { Error } {
@@ -30,6 +48,12 @@ priv fn merge_token_fields(a: std.json.Value, b: std.json.Value, keys: Vec<str>)
         }
     }
     values.finish()
+}
+
+priv fn negative_cache_balance(value: std.json.Value) -> bool {
+    let .Some(details) = value.get_view("inputTokenDetails") else { return false }
+    let .Some(count) = details.get_view("noCacheTokens") else { return false }
+    (count.as_i64() ?? 0) < 0
 }
 
 priv fn empty_usage(value: std.json.Value) -> bool {
@@ -50,7 +74,9 @@ priv fn add_step_usage(a: std.json.Value, b: std.json.Value) -> std.json.Value f
     let completion = merge_token_fields(a.get("outputTokenDetails") ?? .Null, b.get("outputTokenDetails") ?? .Null,
         ["textTokens","reasoningTokens"])?
     output = with_field(output, "inputTokenDetails", prompt)
-    with_field(output, "outputTokenDetails", completion)
+    output = with_field(output, "outputTokenDetails", completion)
+    if negative_cache_balance(a) || negative_cache_balance(b) { return chat_cache_balance(output)? }
+    output
 }
 
 /// The SDK resolves totalUsage from the stream finish event. If a later

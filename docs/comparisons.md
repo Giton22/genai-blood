@@ -334,3 +334,5 @@
 - **Successful HTTP response validation.** [384 comparisons](../parity/provider-http.mjs) cover missing fields, invalid nested types, empty choices, missing output, errors returned with HTTP success, Gemini part selection, 200 and 201 responses, and a preceding retryable 503. They check diagnostic and wire errors, request bodies and attempts against the five pinned adapters. [Native checks](../stream_schema_tests.blood) verify raw body retention and validation before returning any tool proposal.
 
 - **Chat Completions content** — 528 pinned comparisons cover buffered and streamed text, empty deltas, refusal ordering and finish reasons, audio transcript fallback, compatible reasoning fields, mixed text and thinking arrays, raw events and response messages.
+
+- **Chat Completions usage and metadata** — 336 buffered and streamed comparisons exercise missing and repeated usage, cache reads and writes, reasoning counts, prediction counters, raw chunks and log probabilities for content and refusals. Native tests cover signed uncached totals across agent steps.

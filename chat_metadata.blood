@@ -1,0 +1,48 @@
+namespace genai
+
+// Chat records prediction counters as they arrive. A later usage frame
+// replaces token totals but only replaces counters it actually supplies.
+priv struct ChatMetadata {
+    predictions: std.json.Value = .Null,
+    has_logprobs: bool = false,
+    logprobs: Vec<std.json.Value> = [],
+}
+
+priv fn chat_predictions(fields: std.json.Value, usage: std.json.Value) -> std.json.Value {
+    let details = usage.get("completion_tokens_details") ?? .Null
+    let output = fields.clone()
+    if details.get_view("accepted_prediction_tokens") is .Some(count) && !count.is_null() {
+        output = with_field(output,"acceptedPredictionTokens",count)
+    }
+    if details.get_view("rejected_prediction_tokens") is .Some(count) && !count.is_null() {
+        output = with_field(output,"rejectedPredictionTokens",count)
+    }
+    output
+}
+
+priv fn chat_has_logprobs(root: std.json.Value) -> bool {
+    let .Some(choices) = root.get_view("choices") else { return false }
+    let .Some(choice) = choices.at_view(0) else { return false }
+    choice.get_view("logprobs").is_some()
+}
+
+priv fn collect_chat_metadata(mut state: ChatMetadata, root: std.json.Cursor, choice: Option<std.json.Cursor>) fails { std.json.Bad } {
+    if root.opt_field("usage")? is .Some(usage) {
+        state.predictions = chat_predictions(state.predictions,std.json.Value.parse(std.text.from_utf8_lossy(usage.raw()?))?)
+    }
+    let .Some(first) = choice else { return }
+    let .Some(field) = first.opt_field("logprobs")? else { return }
+    let logprobs = std.json.Value.parse(std.text.from_utf8_lossy(field.raw()?))?
+    for field in ["content","refusal"] {
+        if (logprobs.get(field) ?? .Null) is .List(items) {
+            state.has_logprobs = true
+            for i in 0..items.len() { state.logprobs.push(items[i].clone()) }
+        }
+    }
+}
+
+priv fn attach_chat_metadata(mut result: Generation, move state: ChatMetadata) {
+    let fields = move state.predictions
+    if state.has_logprobs { fields = with_field(fields,"logprobs",.List(state.logprobs.items)) }
+    if !fields.is_null() { result.provider_metadata = with_field(.Null,"openai",fields) }
+}
