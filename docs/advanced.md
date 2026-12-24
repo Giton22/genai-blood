@@ -38,9 +38,15 @@ When `stream_retries` is set, the observer's `fn retry_stream(issue: genai.SDKEr
 
 ### Agent UI during retries
 
-With `Options.sdk()`, `AgentUI` streams tool input starts and argument deltas. A retry can leave partial text on screen, so each text part needs a unique ID across attempts and agent steps. The first occurrence keeps the provider ID. Blood gives collisions a stream-local serial ID by default. To use random IDs like the SDK, implement `UISink.new_part_id` with `std.sys.Random` as shown in the [agent test sink](../parity/runner/replay_agent.blood).
+With `Options.sdk()`, `AgentUI` and the SSE mode of `UIObserver` stream tool input starts and argument deltas. Implement `UISink.retry_stream` to request a replay. A retry can leave partial text on screen, so each text part needs a unique ID across attempts and agent steps. The first occurrence keeps the provider ID. Blood gives collisions a stream-local serial ID by default. To use random IDs like the SDK, implement `UISink.new_part_id` with `std.sys.Random` as shown in the [agent test sink](../parity/runner/replay_agent.blood).
 
-Custom observers can opt into `model_parts()` and implement `on_model_part(part: std.json.Value)` to receive SDK text and tool input parts in place of text callbacks and `Delta` / `Arguments` events. Existing observers retain their original callbacks by default.
+Custom observers can opt into `model_parts()` and implement `on_model_part(part: std.json.Value)` to receive step starts, SDK text and tool input parts in place of text callbacks and `Delta` / `Arguments` events. Implement `on_model_start()` and `on_model_finish(generation, started_step)` for the outer boundaries. Existing observers retain their original callbacks by default.
+
+### Agent results on startup failure
+
+If the SDK stream fails before a step starts, `run.start_error` holds the failure. No assistant message or step is added for that request. Check for an empty `run.steps` before indexing it. Like awaiting the SDK steps promise, `run.completed_steps()?` returns earlier steps or raises `AI_NoOutputGeneratedError` when none were recorded.
+
+Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps. The [agent comparison](../parity/replay-agent.mjs) covers Chat and compatible adapters.
 
 ## UI streams
 

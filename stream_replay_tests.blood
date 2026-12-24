@@ -54,3 +54,40 @@ test "a cancelled retry stops before the next request" {
         assert (try stream_text(model, history(), options)).err() == .Some(Error.Cancelled)
     }
 }
+
+priv layer FailedStart: StreamTransport {
+    fn send(_request: Request, mut _stream: Stream) fails { Error } { fail .Http(401) }
+}
+
+test "SDK startup errors leave no phantom step or assistant history" {
+    provide { Silent, FailedStart, Lookup, DefaultMiddleware, std.tasks.PoolTasks } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let run = stream_agent(model, history(), AgentOptions { options: Options.sdk() })?
+        assert run.history.len() == history().len() && run.steps.is_empty()
+        let .Some(issue) = run.start_error else { fail Error.InvalidResponse }
+        assert issue.kind == .Some(.ApiCall)
+        let .Err(no_output) = try run.completed_steps() else { fail Error.InvalidResponse }
+        assert no_output.kind == .Some(.NoOutputGenerated)
+    }
+}
+
+priv layer SerialSink: UISink {
+    fn write(bytes: str) {
+        if bytes.contains("text-delta") {
+            if bytes.contains("aitxt-") { assert bytes.contains(r#""id":"aitxt-000000000000000000000001""#) }
+            else { assert bytes.contains(r#""id":"0""#) }
+        }
+        assert !bytes.contains("errorText")
+    }
+    fn retry_stream(_error: SDKError) -> bool { true }
+}
+
+test "UI sinks without a random service can opt in to one callback replay" {
+    provide { UIObserver("response", false), SerialSink, ReplayTape } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let options = Options.sdk()
+        options.stream_retries = .Some(0)
+        let result = stream_text(model, history(), options)?
+        assert result.text == r#"{"x":2}"# && result.step_started
+    }
+}

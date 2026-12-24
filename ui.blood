@@ -220,14 +220,34 @@ priv fn send_ui_source(source: std.json.Value) needs { UISink } fails { Error } 
 
 /// Write each frame to an HTTP body, or append it to an application-owned journal.
 pub service UISink {
+    fn retry_stream(_error: SDKError) -> bool { false }
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
     fn send_sources() -> bool { false }
     fn write(bytes: str) fails { Error }
     fn cancelled() -> bool { false }
 }
 
+priv fn write_model_part(part: std.json.Value) needs { UISink } fails { Error } {
+    if to_ui_message_chunk(part, UIChunkOptions {})? is .Some(chunk) { write_agent_chunk(chunk)? }
+}
+
 /// One observer per call. The sink owns any persistence needed for reconnects.
 pub layer UIObserver(move id: str, move plain: bool): Observer needs { UISink } {
+    fn model_parts() -> bool { !plain }
+    fn retry_stream(error: SDKError) -> bool { UISink.retry_stream(error) }
+    fn new_part_id(serial: u64) -> str fails { Error } { UISink.new_part_id(serial)? }
+    fn on_model_start() fails { Error } {
+        write_agent_chunk(with_field(with_field(.Null, "type", .Str("start")), "messageId", .Str(id.clone())))?
+    }
+    fn on_model_part(part: std.json.Value) fails { Error } { write_model_part(part)? }
+    fn on_model_finish(generation: Generation, started_step: bool) fails { Error } {
+        if started_step {
+            for call in generation.calls { write_model_part(call.part()?)? }
+            write_agent_chunk(with_field(.Null, "type", .Str("finish-step")))?
+            UISink.write(generation_finish_frame(generation))?
+        }
+        UISink.write("data: [DONE]\n\n")?
+    }
     fn on_source(source: std.json.Value) fails { Error } {
         if !plain { send_ui_source(source)? }
     }

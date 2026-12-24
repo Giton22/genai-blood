@@ -14,10 +14,13 @@ pub enum Event {
 pub service Observer {
     fn on_event(event: Event) fails { Error }
     /// In SDK mode opt in to text and tool input parts with provider IDs
-    /// in place of text callbacks and Delta / Arguments events.
+    /// and step starts. on_model_start/finish replace Start and Finish,
+    /// on_model_part replaces text callbacks and Delta / Arguments.
     fn model_parts() -> bool { false }
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
+    fn on_model_start() fails { Error } {}
     fn on_model_part(_part: std.json.Value) fails { Error } {}
+    fn on_model_finish(_generation: Generation, _started_step: bool) fails { Error } {}
     fn on_text_start() fails { Error } {}
     fn on_text_end() fails { Error } {}
     /// V4 reasoning parts from an explicitly configured extraction transform.
@@ -57,6 +60,7 @@ priv fn wire(provider: Provider) -> Wire fails { Error } {
 pub struct Stream {
     priv format: Wire,
     priv parts: bool = false,
+    priv started_step: bool = false,
     priv used_ids: Set<str>,
     priv provider_id: str = "0",
     priv text_id: str = "",
@@ -117,13 +121,17 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
     let retry = StreamRetries { call: RetryState.new(options.max_retries) }
     let format = wire(model.provider)?
     if Observer.cancelled() { fail .Cancelled }
-    Observer.on_event(.Start)?
+    let parts = request.capture_headers && Observer.model_parts()
+    let started_step = false
+    if parts { Observer.on_model_start()? }
+    else { Observer.on_event(.Start)? }
     loop (attempt: u64 = 0) {
         if Observer.cancelled() { fail .Cancelled }
         let stream = new_stream(format)
         stream.retain_text = collect
         stream.sdk = request.capture_headers
-        stream.parts = stream.sdk && Observer.model_parts()
+        stream.parts = parts
+        stream.started_step = started_step
         if stream.parts {
             stream.used_ids = move ids
             ids = Set.new()
@@ -154,10 +162,16 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         }
         if failure is .Some(issue) {
             let terminal = issue.clone()
+            if terminal.kind == .Some(.StreamProvider) || terminal.kind == .Some(.JsonParse) || missing_finish {
+                stream.begin_step()?
+            }
             if stream.sdk {
                 if next_stream_delay(mut retry, mut terminal, stream, options) is .Some(ms) {
                     stream.close_text()?
-                    if stream.parts { ids = move stream.used_ids }
+                    started_step = stream.started_step
+                    if stream.parts {
+                        ids = move stream.used_ids
+                    }
                     if Observer.cancelled() { fail .Cancelled }
                     Observer.on_event(.Retry(attempt + 1))?
                     StreamTransport.pause(ms)
@@ -170,7 +184,10 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             stream.result.stream_error = .Some(move terminal)
             stream.result.finish_reason = .None
             stream.result.finish = .Error
-        } else { stream.flush_deferred()? }
+        } else {
+            stream.begin_step()?
+            stream.flush_deferred()?
+        }
         if !stream.done && !stream.report_errors { fail .InvalidResponse }
         if stream.report_errors && stream.result.stream_error.is_none() {
             if format == .Chat && stream.result.finish_reason.is_none() {
@@ -180,6 +197,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
                 stream.result.continuation_token = .None
             }
         }
+        if stream.sdk { stream.result.step_started = stream.started_step }
         let incomplete = stream.result.interrupted || stream.result.stream_error.is_some()
         // Never dispatch tool fragments from an incomplete or invalid stream.
         if incomplete { stream.pending.clear() }
@@ -205,8 +223,10 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             stream.output_delta(result.text.clone())?
             stream.end_output()?
         } else if close && stream.pipeline.stages.is_empty() { stream.close_text()? }
-        if stream.parts { ids = move stream.used_ids }
-        Observer.on_event(.Finish(result.clone()))?
+        if stream.parts {
+            ids = move stream.used_ids
+            Observer.on_model_finish(result, stream.started_step)?
+        } else { Observer.on_event(.Finish(result.clone()))? }
         return result
     }
 }
@@ -255,6 +275,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
                 stream.result.stream_error = .Some(move issue)
                 fail .StreamFailed
             }
+            stream.begin_step()?
             Observer.on_stream_error(issue)?
             stream.result.stream_error = .Some(issue)
             stream.result.finish = .Error
@@ -265,6 +286,9 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     }
     // Chat adapters emit text before tool input within a single frame.
     // Earlier buffered tool calls still hold back all subsequent text.
+    if !delta.is_empty() || stream.boundary != .None || !stream.fragments.is_empty() || stream.result.sources.len() > first_source {
+        stream.begin_step()?
+    }
     if stream.sdk && stream.format == .Chat && !delta.is_empty() {
         stream.emitted = true
         if already_buffering { stream.deferred.push(.Text(move delta)) }
@@ -425,4 +449,11 @@ priv fn local_part_id(serial: u64) -> str {
     let prefix = "aitxt-"
     for _ in digits.len()..24 { prefix.push("0") }
     "$prefix$digits"
+}
+
+priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error } {
+    if !stream.started_step {
+        if stream.parts { Observer.on_model_part(with_field(.Null, "type", .Str("start-step")))? }
+        stream.started_step = true
+    }
 }

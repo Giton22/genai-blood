@@ -418,3 +418,4 @@ await (await import('./provider-http.mjs')).testProviderHTTP(compareAsync);
 await (await import('./retry-stream.mjs')).testStreamRetry(compareAsync);
 await (await import('./retry-stream.mjs')).testStreamReplay(compareAsync);
 await (await import('./replay-agent.mjs')).testReplayAgent(compareAsync);
+await (await import('./replay-agent.mjs')).testReplayUI(compareAsync);

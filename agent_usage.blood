@@ -1,0 +1,58 @@
+namespace genai
+
+/// SDK token usage keeps missing measurements distinct from zero.
+pub fn Generation.sdk_usage(step: Generation, provider: Provider) -> std.json.Value fails { Error } {
+    let name = match provider {
+        .OpenAI | .Responses | .Compatible { .. } => "openai",
+        .Gemini => "google",
+        .Anthropic => if step.raw_usage.is_some() { "anthropic" } else { "" },
+        .Custom { .. } => "",
+    }
+    let writer = std.json.Writer.new()
+    write_text_usage(mut writer, name, step)?
+    std.json.Value.parse(writer.finish()) catch { _ => fail .InvalidResponse }
+}
+
+priv fn merge_token_fields(a: std.json.Value, b: std.json.Value, keys: Vec<str>) -> std.json.Value fails { Error } {
+    let values = std.json.object()
+    for key in keys {
+        let left = (a.get(key) ?? .Null).as_u64()
+        let right = (b.get(key) ?? .Null).as_u64()
+        if left.is_some() || right.is_some() {
+            let count = token_sum(left ?? 0, right ?? 0)?
+            values.push(key, .Number(std.json.Number { text: "$count" }))
+        }
+    }
+    values.finish()
+}
+
+priv fn empty_usage(value: std.json.Value) -> bool {
+    value.get_view("raw").is_none() && value.get_view("inputTokens").is_none() &&
+    value.get_view("outputTokens").is_none() && value.get_view("totalTokens").is_none() &&
+    (value.get("inputTokenDetails") ?? .Null).len() == 0 &&
+    (value.get("outputTokenDetails") ?? .Null).len() == 0
+}
+
+// Raw metadata belongs to one contributing call only. The SDK drops it as
+// soon as another non-empty usage record contributes to the total.
+priv fn add_step_usage(a: std.json.Value, b: std.json.Value) -> std.json.Value fails { Error } {
+    if empty_usage(a) { return b.clone() }
+    if empty_usage(b) { return a.clone() }
+    let output = merge_token_fields(a, b, ["inputTokens","outputTokens","totalTokens"])?
+    let prompt = merge_token_fields(a.get("inputTokenDetails") ?? .Null, b.get("inputTokenDetails") ?? .Null,
+        ["noCacheTokens","cacheReadTokens","cacheWriteTokens"])?
+    let completion = merge_token_fields(a.get("outputTokenDetails") ?? .Null, b.get("outputTokenDetails") ?? .Null,
+        ["textTokens","reasoningTokens"])?
+    output = with_field(output, "inputTokenDetails", prompt)
+    with_field(output, "outputTokenDetails", completion)
+}
+
+/// The SDK resolves totalUsage from the stream finish event. If a later
+/// request failed before its step, earlier measurements remain in run.usage.
+pub fn AgentRun.sdk_total_usage(run: AgentRun, provider: Provider) -> std.json.Value fails { Error, SDKError } {
+    if run.steps.is_empty() { fail SDKError.no_output_generated(.Some("No output generated. Check the stream for errors.")) }
+    let total = Generation { text: "" }.sdk_usage(provider)?
+    if run.start_error.is_some() { return total }
+    for step in run.steps { total = add_step_usage(total, step.sdk_usage(provider)?)? }
+    total
+}
