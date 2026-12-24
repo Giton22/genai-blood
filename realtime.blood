@@ -35,12 +35,23 @@ pub fn RealtimeSession.url(session: RealtimeSession) -> str {
 
 pub fn RealtimeSession.connect(mut s: RealtimeSession, key: str, config: Option<std.json.Value>) needs { RealtimeSocket } fails { Error } {
     if s.open { fail .InvalidInput("already connected") }
-    if key.is_empty() || !is_visible(key) || s.model.is_empty() { fail .InvalidInput("credentials") }
+    if key.is_empty() || !is_visible(key) || s.model.is_empty() {
+        s.status = .Error
+        fail .InvalidInput("credentials")
+    }
     let send_config = true
     let initial = config ?? std.json.object().finish()
     if initial.as_bool() == .Some(false) { send_config = false }
-    if send_config && !initial.is_object() { fail .InvalidInput("sessionConfig") }
-    RealtimeSocket.open(s.url(), ["Authorization: Bearer $key"])?
+    if send_config && !initial.is_object() {
+        s.status = .Error
+        fail .InvalidInput("sessionConfig")
+    }
+    RealtimeSocket.open(s.url(), ["Authorization: Bearer $key"]) catch {
+        err => {
+            s.status = .Error
+            fail err
+        },
+    }
     s.open = true
     s.status = .Connected
     s.events.clear()
@@ -65,12 +76,21 @@ pub fn RealtimeSession.close(mut s: RealtimeSession) needs { RealtimeSocket } {
 
 pub fn RealtimeSession.send(s: RealtimeSession, event: std.json.Value) needs { RealtimeSocket } fails { Error } {
     if !s.open { fail .InvalidInput("closed") }
-    RealtimeSocket.write(s.serialize(event)?.encode())?
+    let wire = s.serialize(event)?
+    if wire.is_null() { return }
+    RealtimeSocket.write(wire.encode())?
 }
 
 pub fn RealtimeSession.receive(mut s: RealtimeSession) -> Option<std.json.Value> needs { RealtimeSocket } fails { Error } {
     if !s.open { return .None }
-    let .Some(raw) = RealtimeSocket.read()? else {
+    let next = RealtimeSocket.read() catch {
+        err => {
+            s.close()
+            s.status = .Error
+            fail err
+        },
+    }
+    let .Some(raw) = next else {
         s.close()
         return .None
     }
@@ -96,6 +116,31 @@ priv fn mapped_field(mut target: std.json.Value, source: std.json.Value, key: st
     }
 }
 
+priv fn realtime_provider_options(target: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    let output = target.clone()
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() { output = with_field(output, keys[i], values[i]) }
+    } else if changes is .List(items) {
+        for i in 0..items.len() { output = with_field(output, "$i", items.get(i)) }
+    } else if changes is .Str(text) {
+        let index: u64 = 0
+        for scalar in text.chars() {
+            output = with_field(output, "$index", .Str(std.text.from_scalar(scalar)))
+            index += 1
+        }
+    }
+    output
+}
+
+priv fn audio_format_value(format: std.json.Value) -> std.json.Value {
+    let output = std.json.object().finish()
+    if format.is_object() {
+        if format.get_view("type") is .Some(kind) { output = with_field(output, "type", kind.to_owned()) }
+        if format.get_view("rate") is .Some(rate) && !rate.is_null() { output = with_field(output, "rate", rate.to_owned()) }
+    }
+    output
+}
+
 priv fn realtime_config(session: RealtimeSession, config: std.json.Value) -> std.json.Value fails { Error } {
     let output = std.json.object().finish()
     if session.transcription {
@@ -112,10 +157,10 @@ priv fn realtime_config(session: RealtimeSession, config: std.json.Value) -> std
     let audio = std.json.object().finish()
     let input = std.json.object().finish()
     let out = std.json.object().finish()
-    if config.get_view("inputAudioFormat") is .Some(format) {
-        input = with_field(input, "format", project_fields(format, ["type","rate"]))
+    if config.get_view("inputAudioFormat") is .Some(format) && !format.is_null() {
+        input = with_field(input, "format", audio_format_value(format))
     }
-    if config.get_view("turnDetection") is .Some(turn) {
+    if config.get_view("turnDetection") is .Some(turn) && !turn.is_null() {
         let kind = json_text(turn,"type")
         let detection = std.json.Value.Null
         if kind != "disabled" {
@@ -127,34 +172,39 @@ priv fn realtime_config(session: RealtimeSession, config: std.json.Value) -> std
         input = with_field(input,"turn_detection",detection)
     }
     let transcription = config.get("inputAudioTranscription") ?? .Null
-    if session.transcription || transcription.is_object() {
-        let settings = project_fields(transcription,["language","prompt"])
+    if session.transcription || !transcription.is_null() {
+        let settings = std.json.object().finish()
         let fallback = if session.transcription { session.model.clone() } else { "gpt-realtime-whisper" }
-        settings = with_field(settings,"model",.Str((transcription.get("model") ?? .Null).as_str() ?? fallback))
+        let model_value: std.json.Value = .Str(fallback)
+        if transcription.is_object() {
+            mapped_field(mut settings, transcription, "language", "language")
+            mapped_field(mut settings, transcription, "prompt", "prompt")
+            if transcription.get_view("model") is .Some(model) && !model.is_null() { model_value = model.to_owned() }
+        }
+        settings = with_field(settings, "model", model_value)
         input = with_field(input,"transcription",settings)
     }
-    if config.get_view("outputAudioFormat") is .Some(format) {
-        out = with_field(out, "format", project_fields(format, ["type","rate"]))
+    if !session.transcription && config.get_view("outputAudioFormat") is .Some(format) && !format.is_null() {
+        out = with_field(out, "format", audio_format_value(format))
     }
-    mapped_field(mut out,config,"voice","voice")
+    if !session.transcription { mapped_field(mut out,config,"voice","voice") }
     if input.len() > 0 { audio = with_field(audio,"input",input) }
     if out.len() > 0 { audio = with_field(audio,"output",out) }
     if audio.len() > 0 { output = with_field(output,"audio",audio) }
-    if config.get_view("tools") is .Some(tools) {
-        if tools.len() > 0 {
-            let definitions: Vec<std.json.Value> = []
-            for i in 0..tools.len() {
-                definitions.push(project_fields(tools.at(i) ?? .Null,["type","name","description","parameters"]))
-            }
-            output = with_field(output,"tools",.List(definitions.items))
-            output = with_field(output,"tool_choice",.Str("auto"))
+    if config.get_view("tools") is .Some(tools) && tools.is_array() && tools.len() > 0 {
+        let definitions: Vec<std.json.Value> = []
+        for i in 0..tools.len() {
+            definitions.push(project_fields(tools.at(i) ?? .Null,["type","name","description","parameters"]))
         }
+        output = with_field(output,"tools",.List(definitions.items))
+        output = with_field(output,"tool_choice",.Str("auto"))
     }
-    overlay(output,config.get("providerOptions") ?? .Null)
+    realtime_provider_options(output, config.get("providerOptions") ?? .Null)
 }
 
 pub fn RealtimeSession.serialize(session: RealtimeSession, event: std.json.Value) -> std.json.Value fails { Error } {
     let kind = json_text(event,"type")
+    if kind == "input-video-append" { return .Null }
     let wire = match kind {
         "session-update" => "session.update",
         "input-audio-append" => "input_audio_buffer.append",
@@ -164,7 +214,7 @@ pub fn RealtimeSession.serialize(session: RealtimeSession, event: std.json.Value
         "conversation-item-truncate" => "conversation.item.truncate",
         "response-create" => "response.create",
         "response-cancel" => "response.cancel",
-        _ => fail .Unsupported(kind.clone()),
+        _ => return .Null,
     }
     let output = with_field(.Null,"type",.Str(wire))
     match kind {
@@ -183,10 +233,9 @@ pub fn RealtimeSession.serialize(session: RealtimeSession, event: std.json.Value
             let value = std.json.object().finish()
             if category == "function-call-output" {
                 value = with_field(value,"type",.Str("function_call_output"))
-                mapped_field(mut value,item,"callId","call_id")
+                copy_value_present(mut value,item,"callId","call_id")
                 copy_json_field(mut value,item,"output")
-            } else {
-                if category != "text-message" && category != "audio-message" { fail .Unsupported("realtime item") }
+            } else if category == "text-message" || category == "audio-message" {
                 value = with_field(value,"type",.Str("message"))
                 copy_json_field(mut value,item,"role")
                 let field = if category == "text-message" { "text" } else { "audio" }
@@ -194,18 +243,30 @@ pub fn RealtimeSession.serialize(session: RealtimeSession, event: std.json.Value
                 copy_json_field(mut part,item,field)
                 let parts: Vec<std.json.Value> = [part]
                 value = with_field(value,"content",.List(parts.items))
+            } else {
+                return .Null
             }
             output = with_field(output,"item",value)
         },
         "conversation-item-truncate" => {
-            mapped_field(mut output,event,"itemId","item_id")
-            mapped_field(mut output,event,"contentIndex","content_index")
-            mapped_field(mut output,event,"audioEndMs","audio_end_ms")
+            copy_value_present(mut output,event,"itemId","item_id")
+            copy_value_present(mut output,event,"contentIndex","content_index")
+            copy_value_present(mut output,event,"audioEndMs","audio_end_ms")
         },
         "response-create" => {
-            if event.get_view("options") is .Some(options) {
-                let response = project_fields(options,["instructions","metadata"])
-                mapped_field(mut response,options,"modalities","output_modalities")
+            if event.get_view("options") is .Some(options) && !options.is_null() {
+                let response = std.json.object().finish()
+                if options.is_object() {
+                    if options.get_view("modalities") is .Some(value) && !value.is_null() {
+                        response = with_field(response,"output_modalities",value.to_owned())
+                    }
+                    if options.get_view("instructions") is .Some(value) && !value.is_null() {
+                        response = with_field(response,"instructions",value.to_owned())
+                    }
+                    if options.get_view("metadata") is .Some(value) && !value.is_null() {
+                        response = with_field(response,"metadata",value.to_owned())
+                    }
+                }
                 output = with_field(output,"response",response)
             }
         },

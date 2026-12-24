@@ -1,5 +1,11 @@
 namespace genai
 
+priv fn copy_value_present(mut target: std.json.Value, source: std.json.Value, key: str, dest: str) {
+    if source.is_object() {
+        if source.get_view(key) is .Some(value) { target = with_field(target, dest, value.to_owned()) }
+    }
+}
+
 priv fn realtime_usage(raw: std.json.Value, transcription: bool) -> std.json.Value {
     let details = raw.get("input_token_details") ?? .Null
     let output = raw.get("output_token_details") ?? .Null
@@ -54,48 +60,94 @@ pub fn openai_realtime_event(raw: std.json.Value) -> std.json.Value {
     }
     let event = with_field(with_field(.Null,"type",.Str(kind.clone())), "raw",raw)
     match kind {
-        "custom" => mapped_field(mut event,raw,"type","rawType"),
-        "session-created" => mapped_field(mut event,raw.get("session") ?? .Null,"id","sessionId"),
+        "custom" => copy_value_present(mut event, raw, "type", "rawType"),
+        "session-created" => {
+            if raw.is_object() && raw.get_view("session") is .Some(session) && session.is_object() {
+                if session.get_view("id") is .Some(id) { event = with_field(event, "sessionId", id.to_owned()) }
+            }
+        },
         "session-updated" => {},
         "error" => {
-            let error = raw.get("error") ?? .Null
-            let message = (error.get("message") ?? .Null).as_str() ?? (raw.get("message") ?? .Null).as_str() ?? "Unknown error"
-            event = with_field(event,"message",.Str(message))
-            mapped_field(mut event,raw,"code","code")
-            mapped_field(mut event,error,"code","code")
-            mapped_field(mut event,error,"event_id","clientEventId")
+            let error: std.json.Value = if raw.is_object() { raw.get("error") ?? .Null } else { .Null }
+            let message: std.json.Value = .Str("Unknown error")
+            if error.is_object() && error.get_view("message") is .Some(value) && !value.is_null() {
+                message = value.to_owned()
+            } else if raw.is_object() && raw.get_view("message") is .Some(value) && !value.is_null() {
+                message = value.to_owned()
+            }
+            event = with_field(event, "message", message)
+            let code_set = false
+            if error.is_object() && error.get_view("code") is .Some(value) && !value.is_null() {
+                event = with_field(event, "code", value.to_owned())
+                code_set = true
+            }
+            if !code_set && raw.is_object() && raw.get_view("code") is .Some(value) {
+                event = with_field(event, "code", value.to_owned())
+            }
+            if error.is_object() && error.get_view("event_id") is .Some(value) && !value.is_null() {
+                event = with_field(event, "clientEventId", value.to_owned())
+            }
         },
         "response-created" | "response-done" => {
-            let response = raw.get("response") ?? .Null
-            mapped_field(mut event,raw,"response_id","responseId")
-            mapped_field(mut event,response,"id","responseId")
+            let response: std.json.Value = if raw.is_object() { raw.get("response") ?? .Null } else { .Null }
+            let response_id: Option<std.json.Value> = .None
+            if response.is_object() && response.get_view("id") is .Some(value) && !value.is_null() {
+                response_id = .Some(value.to_owned())
+            }
+            if response_id.is_none() && raw.is_object() && raw.get_view("response_id") is .Some(value) {
+                response_id = .Some(value.to_owned())
+            }
+            if response_id is .Some(value) { event = with_field(event, "responseId", value) }
             if kind == "response-done" {
-                event = with_field(event,"status",.Str((response.get("status") ?? .Null).as_str() ?? "completed"))
-                let usage = realtime_usage(response.get("usage") ?? .Null, false)
-                if usage.len() > 0 { event = with_field(event,"usage",usage) }
+                let status: std.json.Value = .Str("completed")
+                if response.is_object() && response.get_view("status") is .Some(value) && !value.is_null() {
+                    status = value.to_owned()
+                }
+                event = with_field(event, "status", status)
+                let usage = realtime_usage(if response.is_object() { response.get("usage") ?? .Null } else { .Null }, false)
+                if usage.len() > 0 { event = with_field(event, "usage", usage) }
             }
         },
         _ => {
-            mapped_field(mut event,raw,"item_id","itemId")
-            if name.starts_with("response.") { mapped_field(mut event,raw,"response_id","responseId") }
-            if kind.starts_with("output-item-") || kind == "conversation-item-added" {
-                mapped_field(mut event,raw.get("item") ?? .Null,"id","itemId")
+            copy_value_present(mut event, raw, "item_id", "itemId")
+            if name.starts_with("response.") { copy_value_present(mut event, raw, "response_id", "responseId") }
+            match kind {
+                "audio-committed" => copy_value_present(mut event, raw, "previous_item_id", "previousItemId"),
+                "conversation-item-added" => {
+                    if raw.is_object() && raw.get_view("item") is .Some(item) {
+                        event = with_field(event, "item", item.to_owned())
+                        if item.is_object() && item.get_view("id") is .Some(id) && !id.is_null() {
+                            event = with_field(event, "itemId", id.to_owned())
+                        }
+                    }
+                },
+                "output-item-added" | "output-item-done" => {
+                    if raw.is_object() && raw.get_view("item") is .Some(item) {
+                        if item.is_object() && item.get_view("id") is .Some(id) && !id.is_null() {
+                            event = with_field(event, "itemId", id.to_owned())
+                        }
+                    }
+                },
+                "input-transcription-completed" => {
+                    let transcript: std.json.Value = if raw.is_object() && raw.get_view("transcript") is .Some(value) && !value.is_null() {
+                        value.to_owned()
+                    } else {
+                        .Str("")
+                    }
+                    event = with_field(event, "transcript", transcript)
+                    let usage = realtime_usage(if raw.is_object() { raw.get("usage") ?? .Null } else { .Null }, true)
+                    if usage.len() > 0 { event = with_field(event, "usage", usage) }
+                },
+                "audio-transcript-done" => copy_value_present(mut event, raw, "transcript", "transcript"),
+                "text-done" => copy_value_present(mut event, raw, "text", "text"),
+                _ => {},
             }
-            if kind == "conversation-item-added" { copy_json_field(mut event,raw,"item") }
-            if kind == "audio-committed" { mapped_field(mut event,raw,"previous_item_id","previousItemId") }
-            if kind == "input-transcription-completed" {
-                event = with_field(event,"transcript",.Str(json_text(raw,"transcript")))
-                let usage = realtime_usage(raw.get("usage") ?? .Null, true)
-                if usage.len() > 0 { event = with_field(event,"usage",usage) }
-            }
-            if kind.ends_with("-delta") { copy_json_field(mut event,raw,"delta") }
-            if kind == "audio-transcript-done" { copy_json_field(mut event,raw,"transcript") }
-            if kind == "text-done" { copy_json_field(mut event,raw,"text") }
+            if kind.ends_with("-delta") { copy_value_present(mut event, raw, "delta", "delta") }
             if kind.starts_with("function-call-") {
-                mapped_field(mut event,raw,"call_id","callId")
+                copy_value_present(mut event, raw, "call_id", "callId")
                 if kind.ends_with("-done") {
-                    copy_json_field(mut event,raw,"name")
-                    copy_json_field(mut event,raw,"arguments")
+                    copy_value_present(mut event, raw, "name", "name")
+                    copy_value_present(mut event, raw, "arguments", "arguments")
                 }
             }
         },

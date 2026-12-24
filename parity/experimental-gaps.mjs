@@ -116,6 +116,7 @@ export async function testExperimentalGaps(compare, compareAsync) {
     await testBatchGaps(compareAsync, compare);
     await testMediaGaps(compareAsync);
     await testNativeMediaGaps(compareAsync);
+    await testRealtimeGaps(compare, compareAsync);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = logging;
@@ -586,4 +587,115 @@ async function testNativeMediaGaps(compareAsync) {
   ]) add({ kind: 'endpoint', operation: 'video', payload: { prompt: 'Hi' }, response: { body } });
 
   await compareAsync('experimental', cases, gatewayReference, projectBlood);
+}
+
+async function testRealtimeGaps(compare, compareAsync) {
+  const model = createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime');
+  const incoming = [];
+  const nulls = { session: { id: null }, item: { id: null }, item_id: null, response: { id: null, status: null, usage: null },
+    response_id: null, transcript: null, delta: null, text: null, previous_item_id: null, name: null, call_id: null,
+    arguments: null, usage: null, error: { message: null, code: null, event_id: null }, message: null, code: null };
+  for (const type of ['session.created', 'session.updated', 'input_audio_buffer.speech_started',
+    'input_audio_buffer.speech_stopped', 'input_audio_buffer.committed', 'conversation.item.added',
+    'conversation.item.input_audio_transcription.completed', 'response.created', 'response.done',
+    'response.output_item.added', 'response.output_item.done', 'response.content_part.added', 'response.content_part.done',
+    'response.output_audio.delta', 'response.output_audio.done', 'response.output_audio_transcript.delta',
+    'response.output_audio_transcript.done', 'response.output_text.delta', 'response.output_text.done',
+    'response.function_call_arguments.delta', 'response.function_call_arguments.done', 'error', 'unrecognized']) {
+    incoming.push({ type });
+    incoming.push({ type, ...nulls });
+    incoming.push({ type, ...Object.fromEntries(Object.keys(nulls).map(key => [key, key === 'usage' ? {} : key === 'error' ? {} : false])) });
+  }
+  for (const usage of [
+    { input_tokens: 0, output_tokens: 0, input_token_details: { audio_tokens: 0, text_tokens: 0, cached_tokens: 0,
+      cached_tokens_details: { audio_tokens: 0, text_tokens: 0 } }, output_token_details: { audio_tokens: 0, text_tokens: 0 } },
+    { input_tokens: null, output_tokens: null, input_token_details: null, output_token_details: null },
+    { input_tokens: 1, input_token_details: { cached_tokens_details: null }, output_token_details: {} },
+    { type: 'duration', seconds: 0 },
+    { type: 'duration', seconds: null },
+    { type: 'duration' },
+    { type: 'tokens', seconds: 5, input_tokens: 2, output_tokens: 3, input_token_details: { audio_tokens: 1, text_tokens: 1 } },
+    { seconds: 4 },
+  ]) {
+    incoming.push({ type: 'response.done', response: { id: 'r', status: 'completed', usage } });
+    incoming.push({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'hi', usage });
+  }
+  for (const transcript of ['', null, false, 0, 5, { a: 1 }]) {
+    incoming.push({ type: 'conversation.item.input_audio_transcription.completed', transcript });
+  }
+  for (const error of [null, false, { message: null, code: null, event_id: null }, { message: 'boom', code: 'c', event_id: 'e' }, { message: 5, code: 6, event_id: 7 }]) {
+    incoming.push({ type: 'error', error, message: null, code: null });
+    incoming.push({ type: 'error', error, message: 'outer', code: 'outer' });
+  }
+  for (const item of [null, undefined, {}, { id: null }, { id: '' }]) {
+    for (const id of [null, undefined, 'x']) {
+      const row = { type: 'conversation.item.added', item, item_id: id };
+      incoming.push(row);
+    }
+  }
+  for (const type of [null, false, 0, '', {}, []]) incoming.push({ type });
+  for (const raw of [false, 0, '', [], {}]) incoming.push(raw);
+  const cleanIncoming = incoming.map(value => JSON.parse(JSON.stringify(value)));
+  compare('rt-in', cleanIncoming, input => {
+    try { return JSON.parse(JSON.stringify(model.parseServerEvent(input))); }
+    catch (error) { return { parseError: error.name, message: error.message }; }
+  });
+
+  const events = [];
+  const configs = [
+    {}, { instructions: null, outputModalities: null },
+    { inputAudioFormat: null }, { inputAudioFormat: { type: 'pcm' } }, { inputAudioFormat: { type: 'pcm', rate: null } },
+    { inputAudioFormat: { type: null, rate: 0 } }, { inputAudioFormat: false }, { inputAudioFormat: {} },
+    { inputAudioTranscription: null }, { inputAudioTranscription: {} }, { inputAudioTranscription: false },
+    { inputAudioTranscription: { model: null, language: null, prompt: null } },
+    { inputAudioTranscription: { model: 'm', language: 'en', prompt: 'p', extra: 1 } },
+    { inputAudioTranscription: 'x' }, { inputAudioTranscription: [] }, { inputAudioTranscription: 0 },
+    { turnDetection: null }, { turnDetection: 'bad' }, { turnDetection: { type: 'disabled', threshold: 0.5 } },
+    { turnDetection: { type: 'server-vad', threshold: null, silenceDurationMs: 0, prefixPaddingMs: null, extra: 1 } },
+    { turnDetection: { type: 'semantic-vad', threshold: false } }, { turnDetection: { type: 'other' } },
+    { outputAudioFormat: null }, { outputAudioFormat: { type: 'pcm', rate: null } },
+    { outputAudioFormat: { type: 'mp3', rate: 0 } }, { outputAudioFormat: false }, { outputAudioFormat: {} },
+    { voice: null }, { voice: 'alloy', extra: 1 }, { tools: null }, { tools: [] }, { tools: {} },
+    { tools: [{}] }, { tools: [{ type: 'function', name: 'f', description: null, parameters: null, extra: 1 }] },
+    { providerOptions: null }, { providerOptions: {} }, { providerOptions: { type: 'override', custom: { a: 1 }, tools: null } },
+    { providerOptions: 'x' }, { providerOptions: [] },
+    { inputAudioFormat: { type: 'pcm' }, turnDetection: { type: 'disabled' }, outputAudioFormat: { type: 'pcm' },
+      inputAudioTranscription: { language: 'en' }, voice: 'alloy', instructions: 'hi', outputModalities: ['text'],
+      tools: [{ type: 'function', name: 'f', parameters: { type: 'object' } }], providerOptions: { foo: 1 } },
+  ];
+  for (const config of configs) events.push({ type: 'session-update', eventId: 'e', config });
+  events.push({ type: 'session-update', config: {}, eventId: null });
+  events.push({ type: 'session-update', config: false });
+  events.push({ type: 'input-audio-append', audio: 'AQI=', eventId: null });
+  events.push({ type: 'input-audio-append', audio: null });
+  events.push({ type: 'input-audio-append', eventId: 'e', audio: 'AQI=' });
+  events.push({ type: 'input-audio-append' });
+  for (const item of [
+    { type: 'text-message', role: null, text: null }, { type: 'text-message', role: 'user', text: 'hi', extra: 1 },
+    { type: 'text-message' }, { type: 'audio-message', role: 'user', audio: null }, { type: 'audio-message' },
+    { type: 'function-call-output', callId: null, output: null }, { type: 'function-call-output', callId: 'c', output: { a: 1 }, extra: 1 },
+    { type: 'function-call-output' }, {}, { type: 'bad' },
+  ]) events.push({ type: 'conversation-item-create', item });
+  for (const event of [
+    { type: 'conversation-item-truncate', itemId: null, contentIndex: null, audioEndMs: null },
+    { type: 'conversation-item-truncate', itemId: 'i', contentIndex: 0, audioEndMs: 10, eventId: 'e' }, { type: 'conversation-item-truncate' },
+    { type: 'response-create' }, { type: 'response-create', options: null }, { type: 'response-create', options: {} },
+    { type: 'response-create', options: { instructions: null, metadata: null, modalities: null } },
+    { type: 'response-create', options: { instructions: 'hi', metadata: { a: 1 }, modalities: ['text'], extra: 1 } },
+    { type: 'response-create', options: false }, { type: 'response-create', options: [] },
+    { type: 'response-cancel', eventId: 'e' }, { type: 'input-audio-commit' }, { type: 'input-audio-clear' },
+    { type: 'input-video-append', frame: 'x' }, { type: 'unknown-event' }, { type: null },
+  ]) events.push(event);
+
+  const cleanEvents = events.map(value => JSON.parse(JSON.stringify(value)));
+  await compareAsync('rt-out', [true, false].flatMap(flag => cleanEvents.map(event => [flag, event, true])),
+    async ([flag, event]) => {
+      const options = { intent: flag ? 'transcription' : 'conversation' };
+      const { url } = await model.getServerWebSocketConfig(options);
+      try {
+        return [url, model.serializeClientEvent(event, options) ?? null];
+      } catch {
+        return 'error';
+      }
+    });
 }
