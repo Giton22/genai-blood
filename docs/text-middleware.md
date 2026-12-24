@@ -31,3 +31,17 @@ Use `ReasoningTags { opening: "[thought]", closing: "[/thought]" }` for literal 
 An observer can implement `on_reasoning(part: std.json.Value)` to read V4 reasoning start, delta and end parts separately from `Event.Delta`. The built-in UI observers ignore that callback. The final `Generation.reasoning` contains extracted reasoning when the stream produced nonempty reasoning text. With a custom whole-generation callback the chain runs after collection.
 
 For decoded V4 results use `tags.generate(result)?`. For V4 streams call `tags.stream()?` once per request and `push(part)` on each part. A buffered result only extracts complete pairs. A stream switches channels on the opening tag and leaves the channel open if the closing tag never arrives. Treat the tags as formatting only. Keep sensitive information out of model output.
+
+## Plain text across step retries
+
+For decoded SDK `TextStreamPart` events, use [TextStream](../text_stream.blood). This layer receives a `text` field on a text delta. The earlier V4 model transforms receive a `delta` field.
+
+```blood
+let stream = genai.TextStream.new()
+for part in parts {
+    for chunk in move stream.push(part)? { std.sys.Stdio.write_out(chunk)? }
+}
+for chunk in move stream.finish() { std.sys.Stdio.write_out(chunk)? }
+```
+
+A `reset-step` event makes the next text for each ID a possible replay of the preceding attempt. The converter keeps the SDK's length and two rolling checksums per ID, then buffers retry chunks until it can compare them. It suppresses matching replays and releases other chunks in their original boundaries. Call `finish()` at normal EOF, or `cancel()` if the source fails or the consumer disconnects. The caller owns the upstream reader.

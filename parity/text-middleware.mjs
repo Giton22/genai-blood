@@ -153,3 +153,32 @@ export async function testReasoningExtraction(compareAsync) {
     }
   }
 }
+
+export async function testTextStream(compareAsync) {
+  const cases = [];
+  const reset = {type:'reset-step'};
+  const d = (id,text)=>({type:'text-delta',id,text});
+  const ends = [[],[end('a')],[{type:'start-step'}],[{type:'finish-step'}],[reset]];
+  const ignore = [{type:'reasoning-delta',id:'a',text:'private'},...passthrough,{type:'ping'},{type:'error',error:'failure'}];
+  cases.push([],ignore);
+  for (const id of ['a','__proto__','constructor','']) {
+    for (const original of ['','ab','🌺','e\u0301','one two']) {
+      const first = [start(id),d(id,original),end(id),reset,start(id)];
+      for (const chunks of [[],[original],Array.from(original),[''],['a'],['b','c'],['🌺'],['','ab'],
+        [original+'!'],[original,'!'],[original,reset,original]]) {
+        const events = chunks.map(c=>typeof c==='string' ? d(id,c) : c);
+        cases.push([...first,...events,...ignore,end(id),d(id,'tail')]);
+      }
+    }
+  }
+  for (const terminal of ends) for (const replay of ['ab','a','aa','abc','🌺','']) {
+    const initial = [d('a','a'),d('b','one'),d('a','b'),d('c','three'),reset];
+    const pending = [d('c','t'),d('b','o'),d('d','live'),d('a',replay)];
+    cases.push([...initial,...pending,...terminal],
+      [...initial,...pending,...terminal,d('a','b'),d('c','hree'),end('b')],
+      [...initial,...pending,...terminal,reset,...pending]);
+  }
+  // An unrelated one-shot id distinguishes immediate output from delayed flushes.
+  const inputs = cases.map(parts=>parts.flatMap((p,i)=>[p,d('marker-'+i,'@'+i)]));
+  await compareAsync('text-stream',inputs,parts=>Array.fromAsync(ai.toTextStream({stream:ReadableStream.from(parts)})));
+}

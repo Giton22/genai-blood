@@ -1,0 +1,113 @@
+namespace genai
+
+// Same two rolling 32-bit checksums and UTF-16 length as the SDK. This lets
+// each text id remember a completed step without retaining the original text.
+@derive(Copy, Eq)
+priv struct ReplayDigest {
+    priv units: u64 = 0,
+    priv first: u64 = 0x811c9dc5,
+    priv second: u64 = 0x9e3779b9,
+}
+
+priv fn ReplayDigest.unit(mut digest: ReplayDigest, code: u64) {
+    digest.first = ((digest.first ^ code) * 0x01000193) & 0xffffffff
+    digest.second = ((digest.second ^ code) * 0x85ebca6b) & 0xffffffff
+    digest.units += 1
+}
+
+priv fn ReplayDigest.append(mut digest: ReplayDigest, text: str) {
+    for ch in text.chars() {
+        let c = ch.to_u64()
+        if c < 65536 { digest.unit(c) }
+        else {
+            digest.unit(0xd800 + ((c - 65536) >> 10))
+            digest.unit(0xdc00 + ((c - 65536) & 1023))
+        }
+    }
+}
+
+priv struct PendingReplay {
+    priv digest: ReplayDigest = ReplayDigest {},
+    priv chunks: Vec<str> = [],
+}
+
+/// Convert SDK text stream parts to plain text, suppressing exact replays
+/// after reset-step. Create one converter per source stream.
+pub struct TextStream {
+    priv emitted: Map<str,ReplayDigest>,
+    priv targets: Map<str,ReplayDigest>,
+    priv pending: Map<str,PendingReplay>,
+    priv order: Vec<str> = [],
+    priv closed: bool = false,
+}
+
+pub fn TextStream.new() -> TextStream {
+    TextStream { emitted: Map.new(), targets: Map.new(), pending: Map.new() }
+}
+
+priv fn TextStream.release(mut stream: TextStream, id: str) -> Vec<str> {
+    let .Some(replay) = stream.pending.remove(id) else { return [] }
+    let _ = stream.targets.remove(id)
+    stream.emitted.insert(id.clone(), replay.digest)
+    move replay.chunks
+}
+
+priv fn TextStream.boundary(mut stream: TextStream) -> Vec<str> {
+    let result: Vec<str> = []
+    let ids = move stream.order
+    stream.order = []
+    for id in ids {
+        for chunk in move stream.release(id) { result.push(move chunk) }
+    }
+    stream.emitted = Map.new()
+    stream.targets = Map.new()
+    result
+}
+
+/// Pass decoded SDK TextStreamPart values (text-delta uses the text field).
+pub fn TextStream.push(mut stream: TextStream, part: std.json.Value) -> Vec<str> fails { Error } {
+    if stream.closed { fail .ProtocolError }
+    let kind = json_text(part, "type")
+    if kind == "start-step" || kind == "finish-step" { return stream.boundary() }
+    if kind == "reset-step" {
+        stream.targets = move stream.emitted
+        stream.emitted = Map.new()
+        stream.pending = Map.new()
+        stream.order.clear()
+        return []
+    }
+    let id = json_text(part, "id")
+    if kind == "text-end" { return stream.release(id) }
+    if kind != "text-delta" { return [] }
+    let text = json_text(part, "text")
+    let .Ok(target) = (try stream.targets.get(id)) else {
+        let digest = stream.emitted.get(id) ?? ReplayDigest {}
+        digest.append(text)
+        stream.emitted.insert(id, digest)
+        return [move text]
+    }
+    let replay = stream.pending.remove(id) ?? PendingReplay {}
+    if replay.chunks.is_empty() { stream.order.push(id.clone()) }
+    replay.digest.append(text)
+    replay.chunks.push(move text)
+    if replay.digest.units < target.units {
+        stream.pending.insert(id, move replay)
+        return []
+    }
+    let _ = stream.targets.remove(id)
+    stream.emitted.insert(id, replay.digest)
+    if replay.digest == target { return [] }
+    move replay.chunks
+}
+
+/// Normal EOF releases short replays in the order each id began its retry.
+pub fn TextStream.finish(mut stream: TextStream) -> Vec<str> {
+    stream.closed = true
+    stream.boundary()
+}
+
+/// Cancellation and upstream errors discard any incomplete replay.
+pub fn TextStream.cancel(mut stream: TextStream) {
+    stream = TextStream.new()
+    stream.closed = true
+}
