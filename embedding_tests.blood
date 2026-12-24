@@ -34,6 +34,48 @@ test "parallel embedding ranges count bytes and preserve independent retry state
     }
 }
 
+test "embedding options retain explicit nulls and large integer dimensions" {
+    let parsed = EmbeddingOptions.parse(std.json.Value.parse(r#"{"dimensions":1e21,"providerOptions":null,"runtimeContext":null,"maxParallelCalls":null}"#)?)?
+    assert parsed.dimensions.is_none() && parsed.dimensions_value.is_some()
+    assert parsed.provider_options_present && parsed.runtime_context_present
+    let .Some(invalid_null) = parsed.max_parallel_calls_invalid else { assert false; return }
+    assert invalid_null.is_null()
+    let max_safe = EmbeddingOptions.parse(std.json.Value.parse(r#"{"dimensions":9007199254740992,"maxParallelCalls":-0.5}"#)?)?
+    assert max_safe.dimensions == .Some(9007199254740992)
+    let .Some(invalid_fraction) = max_safe.max_parallel_calls_invalid else { assert false; return }
+    assert invalid_fraction.as_f64() == .Some(-0.5)
+    for bad in ["0", "-1", "1.5", "true", "null", "1e400"] {
+        let value = std.json.Value.parse("{\"dimensions\":$bad}")?
+        assert (try EmbeddingOptions.parse(value)).is_err()
+    }
+    let call = EmbeddingCall { values: ["x"], provider_options: .Null, provider_options_present: true }
+    let json = call.json()
+    assert json.get_view("providerOptions").is_some() && (json.get("providerOptions") ?? .Bool(false)).is_null()
+}
+
+priv layer NullMetadataEmbedding: EmbeddingModel {
+    fn do_embed(_endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        let rows: Vec<Vec<f64>> = []
+        for _ in call.values { rows.push([1.0]) }
+        EmbeddingBatch { embeddings: move rows, tokens: .Some(1), provider_metadata: .Null,
+            provider_metadata_present: true, response: .Null, response_present: true }
+    }
+}
+
+test "explicit null provider metadata and response are preserved in embedding results" {
+    provide { std.sys.Host, NullMetadataEmbedding, std.tasks.PoolTasks } {
+        let endpoint = Endpoint { provider: "demo", model: "test" }
+        let single = embed_checked(endpoint, "x")?
+        let one = single.json()
+        assert one.get_view("providerMetadata").is_some() && (one.get("providerMetadata") ?? .Bool(false)).is_null()
+        assert one.get_view("response").is_some() && (one.get("response") ?? .Bool(false)).is_null()
+        let many = embed_many_checked(endpoint, ["a", "b"])?
+        let all = many.json()
+        assert all.get_view("providerMetadata").is_some() &&
+            (all.get("providerMetadata") ?? .Bool(false)).is_null()
+    }
+}
+
 priv layer CancelEmbeddings: EmbeddingModel {
     fn cancelled() -> bool { true }
     fn do_embed(_endpoint: Endpoint, _call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {

@@ -16,21 +16,37 @@ pub struct EmbeddingOptions {
     pub headers: std.json.Value = .Null,
     pub provider_options: std.json.Value = .Null,
     pub runtime_context: std.json.Value = .Null,
+    pub max_parallel_calls_invalid: Option<std.json.Value> = .None,
+    pub provider_options_present: bool = false,
+    pub runtime_context_present: bool = false,
+    pub dimensions_value: Option<std.json.Value> = .None,
 }
 
 pub fn EmbeddingOptions.parse(input: std.json.Value) -> EmbeddingOptions fails { SDKError } {
     let options = EmbeddingOptions {
         headers: input.get("headers") ?? .Null,
         provider_options: input.get("providerOptions") ?? .Null,
+        provider_options_present: input.get_view("providerOptions").is_some(),
         runtime_context: input.get("runtimeContext") ?? .Null,
+        runtime_context_present: input.get_view("runtimeContext").is_some(),
         max_parallel_calls: (input.get("maxParallelCalls") ?? .Null).as_i64(),
     }
-    if input.get_view("dimensions") is .Some(value) {
-        let n = value.as_f64() ?? 0.0
-        if n <= 0.0 || n > 9007199254740991.0 || n.to_u64().to_f64() != n {
-            fail SDKError.invalid_argument("dimensions", value, "dimensions must be a positive integer")
+    if input.get_view("maxParallelCalls") is .Some(raw) {
+        if raw.is_null() {
+            options.max_parallel_calls_invalid = .Some(.Null)
+        } else if raw.as_f64() is .Some(n) && n <= 0.0 && options.max_parallel_calls.is_none() {
+            options.max_parallel_calls_invalid = .Some(input.get("maxParallelCalls") ?? .Null)
         }
-        options.dimensions = .Some(n.to_u64())
+    }
+    if input.get_view("dimensions") is .Some(value) {
+        let .Some(n) = value.as_f64() else {
+            fail SDKError.invalid_argument("dimensions", input.get("dimensions") ?? .Null, "dimensions must be a positive integer")
+        }
+        if !std.f64.is_finite(n) || n <= 0.0 || n != n.floor() {
+            fail SDKError.invalid_argument("dimensions", input.get("dimensions") ?? .Null, "dimensions must be a positive integer")
+        }
+        if n < 18446744073709551616.0 { options.dimensions = .Some(n.to_u64()) }
+        options.dimensions_value = .Some(input.get("dimensions") ?? .Null)
     }
     options.max_retries = RetryState.prepare(input.get("maxRetries") ?? .Null)?.max_retries
     options
@@ -39,8 +55,10 @@ pub fn EmbeddingOptions.parse(input: std.json.Value) -> EmbeddingOptions fails {
 pub struct EmbeddingCall {
     pub values: Vec<str>,
     pub dimensions: Option<u64> = .None,
+    pub dimensions_value: Option<std.json.Value> = .None,
     pub headers: std.json.Value = .Null,
     pub provider_options: std.json.Value = .Null,
+    pub provider_options_present: bool = false,
     pub start_index: u64 = 0,
     pub attempt: u64 = 0,
 }
@@ -48,9 +66,12 @@ pub struct EmbeddingCall {
 pub fn EmbeddingCall.json(call: EmbeddingCall) -> std.json.Value {
     let obj = std.json.object()
     obj.push("values", .List(call.values.map { x => std.json.Value.Str(x.clone()) }.items))
-    if call.dimensions is .Some(n) { obj.push("dimensions", .Number(std.json.Number { text: "$n" })) }
+    if call.dimensions_value is .Some(value) { obj.push("dimensions", value) }
+    else if call.dimensions is .Some(n) { obj.push("dimensions", .Number(std.json.Number { text: "$n" })) }
     obj.push("headers", call.headers)
-    if !call.provider_options.is_null() { obj.push("providerOptions", call.provider_options) }
+    if call.provider_options_present || !call.provider_options.is_null() {
+        obj.push("providerOptions", call.provider_options)
+    }
     obj.finish()
 }
 
@@ -60,6 +81,8 @@ pub struct EmbeddingBatch {
     pub warnings: Vec<std.json.Value> = [],
     pub provider_metadata: std.json.Value = .Null,
     pub response: std.json.Value = .Null,
+    pub provider_metadata_present: bool = false,
+    pub response_present: bool = false,
 }
 
 /// The provider owns transport, authentication and any per-range option
@@ -86,6 +109,8 @@ pub struct EmbeddingResult {
     pub provider_metadata: std.json.Value = .Null,
     pub responses: Vec<std.json.Value> = [],
     priv single: bool = false,
+    priv provider_metadata_present: bool = false,
+    priv response_present: bool = false,
 }
 
 priv fn embedding_usage(tokens: Option<u64>) -> std.json.Value {
@@ -98,7 +123,7 @@ pub fn EmbeddingResult.json(result: EmbeddingResult) -> std.json.Value {
     if result.single {
         obj.push("value", .Str(result.values[0].clone()))
         obj.push("embedding", std.json.Value.parse(std.json.encode(result.embeddings[0])) ?? .Null)
-        if !result.responses[0].is_null() { obj.push("response", result.responses[0]) }
+        if result.response_present || !result.responses[0].is_null() { obj.push("response", result.responses[0]) }
     } else {
         obj.push("values", .List(result.values.map { x => std.json.Value.Str(x.clone()) }.items))
         obj.push("embeddings", std.json.Value.parse(std.json.encode(result.embeddings)) ?? .Null)
@@ -106,22 +131,29 @@ pub fn EmbeddingResult.json(result: EmbeddingResult) -> std.json.Value {
     }
     obj.push("usage", embedding_usage(result.tokens))
     obj.push("warnings", .List(result.warnings.clone().items))
-    if !result.provider_metadata.is_null() { obj.push("providerMetadata", result.provider_metadata) }
+    if result.provider_metadata_present || !result.provider_metadata.is_null() {
+        obj.push("providerMetadata", result.provider_metadata)
+    }
     obj.finish()
 }
 
-priv fn append_embedding_batch(mut result: EmbeddingResult, move batch: EmbeddingBatch) fails { Error } {
-    if batch.provider_metadata is .Object { keys, values } {
+priv fn append_embedding_batch(mut result: EmbeddingResult, move batch: EmbeddingBatch, preserve_metadata: bool) fails { Error } {
+    if preserve_metadata && batch.provider_metadata_present {
+        result.provider_metadata_present = true
+        result.provider_metadata = batch.provider_metadata.clone()
+    } else if batch.provider_metadata is .Object { keys, values } {
         if result.provider_metadata.is_null() { result.provider_metadata = std.json.object().finish() }
         for i in 0..keys.len() {
             let previous = result.provider_metadata.get(keys[i]) ?? std.json.object().finish()
             result.provider_metadata = with_field(result.provider_metadata, keys[i], overlay(previous, values[i]))
         }
+        result.provider_metadata_present = true
     }
     if result.tokens.is_some() && batch.tokens.is_some() {
         result.tokens = .Some(token_sum(result.tokens ?? 0, batch.tokens ?? 0)?)
     } else { result.tokens = .None }
     for warning in move batch.warnings { result.warnings.push(move warning) }
+    result.response_present = batch.response_present || !batch.response.is_null()
     result.responses.push(move batch.response)
     for row in move batch.embeddings { result.embeddings.push(move row) }
 }
@@ -210,6 +242,9 @@ priv fn embedding_work(endpoint: Endpoint, values: Vec<str>, options: EmbeddingO
     let ranges = embedding_ranges(values, limits)?
     let width: u64 = 1
     if limits.parallel && (split || values.is_empty()) {
+        if options.max_parallel_calls_invalid is .Some(invalid) {
+            fail SDKError.invalid_argument("chunkSize", invalid, "chunkSize must be greater than 0")
+        }
         let n = options.max_parallel_calls ?? std.num.max(1, ranges.len()).to_i64()
         if n <= 0 { fail SDKError.invalid_argument("chunkSize", .Number(std.json.Number { text: "$n" }), "chunkSize must be greater than 0") }
         width = n.to_u64()
@@ -230,7 +265,7 @@ priv fn embedding_work(endpoint: Endpoint, values: Vec<str>, options: EmbeddingO
         for outcome in move outcomes {
             match move outcome {
                 .Err(issue) => fail issue,
-                .Ok(batch) => append_embedding_batch(mut result, move batch)?,
+                .Ok(batch) => append_embedding_batch(mut result, move batch, single || !split)?,
             }
         }
         cursor = end
@@ -247,7 +282,9 @@ priv fn embed_range(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOpti
         EmbeddingModel.transform(endpoint, options.provider_options, values, range.start, range.end)?
     } else { options.provider_options.clone() }
     let call = EmbeddingCall { values: values.slice(range.start, range.end), start_index: range.start,
-        headers: options.headers.clone(), dimensions: options.dimensions, provider_options: move provider_options }
+        headers: options.headers.clone(), dimensions: options.dimensions,
+        dimensions_value: options.dimensions_value.clone(), provider_options: move provider_options,
+        provider_options_present: options.provider_options_present || !options.provider_options.is_null() }
     let retry = RetryState.new(options.max_retries)
     loop {
         if EmbeddingModel.cancelled() { fail SDKError.abort() }
@@ -277,3 +314,4 @@ priv fn embed_range(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOpti
         return batch
     }
 }
+

@@ -1,5 +1,65 @@
 namespace genai
 
+test "rerank call json retains explicit null option values" {
+    let call = RerankCall { query: "q", documents: [], top_n_value: .Some(.Null), top_n_present: true,
+        headers: .Null, headers_present: true, provider_options: .Null, provider_options_present: true }
+    let json = call.json()
+    assert (json.get("topN") ?? .Bool(false)).is_null() && json.get_view("topN").is_some()
+    assert (json.get("headers") ?? .Bool(false)).is_null() && json.get_view("headers").is_some()
+    assert (json.get("providerOptions") ?? .Bool(false)).is_null() &&
+        json.get_view("providerOptions").is_some()
+}
+
+priv layer BadIndex(move value: std.json.Value): RerankingModel {
+    fn do_rerank(_endpoint: Endpoint, _call: RerankCall) -> RerankBatch fails { SDKError } {
+        let row = std.json.object()
+        row.push("index", value)
+        row.push("relevanceScore", .Number(std.json.Number { text: "1" }))
+        RerankBatch { ranking: [row.finish()] }
+    }
+}
+
+test "invalid rerank ranking indices use JavaScript string labels" {
+    let cases: Vec<Vec<str>> = [["[1,2]", "1,2"], ["{}", "[object Object]"], ["true", "true"]]
+    for item in cases {
+        let text = item[0]
+        let label = item[1]
+        let value = std.json.Value.parse(text)?
+        provide { std.sys.Host, BadIndex(value) } {
+            let endpoint = Endpoint { provider: "demo", model: "test" }
+            rerank_checked(endpoint, "q", [.Str("a")], RerankOptions { max_retries: 0 }) catch {
+                SDKError { message, .. } => {
+                    assert message == "Invalid ranking index $label. Expected an integer between 0 and 0."
+                    continue
+                },
+                _ => ?,
+            }
+            assert false
+        }
+    }
+}
+
+priv layer NullMetadataRank: RerankingModel {
+    fn do_rerank(_endpoint: Endpoint, _call: RerankCall) -> RerankBatch fails { SDKError } {
+        let row = std.json.object()
+        row.push("index", .Number(std.json.Number { text: "0" }))
+        row.push("relevanceScore", .Number(std.json.Number { text: "1" }))
+        RerankBatch { ranking: [row.finish()], provider_metadata: .Null, provider_metadata_present: true,
+            response: with_field(.Null, "modelId", .Number(std.json.Number { text: "5" })) }
+    }
+}
+
+test "rerank preserves null provider metadata and non-string response model ids" {
+    provide { std.sys.Host, NullMetadataRank } {
+        let endpoint = Endpoint { provider: "demo", model: "test" }
+        let result = rerank_checked(endpoint, "q", [.Str("a")], RerankOptions { max_retries: 0 })?
+        let json = result.json()
+        assert json.get_view("providerMetadata").is_some() &&
+            (json.get("providerMetadata") ?? .Bool(false)).is_null()
+        assert (json.get("response") ?? .Null).get("modelId")?.as_f64() == .Some(5.0)
+    }
+}
+
 priv layer CancelRanks: RerankingModel {
     fn cancelled() -> bool { true }
     fn do_rerank(_endpoint: Endpoint, _call: RerankCall) -> RerankBatch fails { SDKError } {
@@ -16,6 +76,9 @@ test "empty reranking bypasses cancellation and uses the clock and endpoint" {
         assert result.ranking.is_empty() && result.reranked_documents().is_empty()
         assert json_text(result.response, "timestamp") == "1970-01-01T00:00:01.234Z"
         assert json_text(result.response, "modelId") == "test"
+        let raw_retries = RerankOptions { max_retries_value: .Some(std.json.Value.parse("-1")?) }
+        let skipped = rerank_checked(endpoint, "q", [], raw_retries)?
+        assert skipped.ranking.is_empty()
       }
     }
 }
@@ -73,3 +136,4 @@ test "checked native reranking rejects mismatched providers and invalid span opt
         }
     }
 }
+

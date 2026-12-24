@@ -53,6 +53,23 @@ export async function testRerank(compare) {
   for(const index of [-1,0.2,3,200,'1',undefined,null]) cases.push({documents:['a','b','c'],query:'q',
     reply:{ranking:[{index:0,relevanceScore:1},{index,relevanceScore:0.1}]}});
   for(const maxRetries of [-1,0.2]) cases.push({documents:['a'],query:'x',maxRetries});
+  const reply={ranking:[{index:0,relevanceScore:1},{index:1,relevanceScore:0.2}]};
+  for(const settings of [
+    {providerOptions:null},{runtimeContext:null},{headers:null},
+    {providerOptions:null,runtimeContext:null,headers:null},{topN:null},
+    {topN:1.5},{topN:-0.5},{topN:'2'},{maxRetries:null},
+    {documents:[],maxRetries:-1},{documents:[],maxRetries:0.2},
+    {reply:{...reply,providerMetadata:null}},{reply:{...reply,providerMetadata:{}}},
+    {reply:{...reply,warnings:null}},{reply:{ranking:[],providerMetadata:null}},
+    {documents:[],reply:{ranking:[],providerMetadata:null}},
+  ]) cases.push({documents:['a','b','c'],query:'q',reply,...settings});
+  for(const index of [[],[1,2],{},true,false,{a:1},2.0,1e21]) cases.push({documents:['a','b','c'],query:'q',
+    reply:{ranking:[{index,relevanceScore:1}]}});
+  for(const documents of [['a',{x:1}],[{x:1},'a'],[1,2],[null,{x:1}],[true,false],[[],{}],['a',null]])
+    cases.push({documents,query:'q',reply:{ranking:documents.length?[{index:0,relevanceScore:0.5}]:[]}});
+  for(const response of [{modelId:null},{modelId:5},{id:null},{id:0},{timestamp:null},{timestamp:0},
+    {timestamp:'2020-01-01T00:00:00.000Z'},{headers:null},{headers:{}},{body:null},{body:false}])
+    cases.push({documents:['a','b','c'],query:'q',reply:{...reply,response}});
   const old=globalThis.AI_SDK_LOG_WARNINGS, DateImpl=globalThis.Date;
   try {
     globalThis.Date=class extends DateImpl { constructor(...args){ super(...(args.length?args:[0])); } };

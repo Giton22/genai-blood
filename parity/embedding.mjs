@@ -25,8 +25,10 @@ async function reference(input) {
         if (input.extra) embeddings.push([42]);
         const tokens = call.values.reduce((n,v)=>n+Buffer.byteLength(v),0);
         const first = call.values[0];
-        return {embeddings,usage:input.unknown?undefined:{tokens},...(input.rich ? {
-          response:call,providerMetadata:{mock:{latest:first,[first]:true,nested:{[first]:true}}},
+        const providerMetadata = input.metaNull ? null
+          : input.rich ? {mock:{latest:first,[first]:true,nested:{[first]:true}}} : undefined;
+        const response = input.responseNull ? null : input.rich ? call : undefined;
+        return {embeddings,usage:input.unknown?undefined:{tokens},providerMetadata,response,...(input.rich ? {
           warnings:[{type:'other',message:first}],
         } : {})};
       },
@@ -80,6 +82,29 @@ export async function testEmbeddings(compare) {
   for (const settings of [{count:0},{bytes:0},{maxRetries:-1},{maxRetries:0.1},{maxParallelCalls:0},
     {missing:true},{extra:true},{failures:1,maxRetries:0},{failures:2,maxRetries:1},{failures:2}]) {
     cases.push({values:['x','y'],...settings},{values:['z'],count:2,transform:true,...settings});
+  }
+  for (const dimensions of [9007199254740992,1e19,1e21,Number.MAX_VALUE]) {
+    cases.push({value:'x',dimensions},{values:['x'],dimensions});
+  }
+  for (const settings of [
+    {providerOptions:null},{runtimeContext:null},{headers:null},
+    {providerOptions:null,runtimeContext:null,headers:null},{maxRetries:null},
+  ]) {
+    cases.push({value:'x',...settings});
+    cases.push({values:['a','b'],count:1,...settings,transform:true});
+  }
+  for (const headers of [{},{'x-a':'1','X-A':'2'},{a:'',b:null}]) {
+    cases.push({value:'x',headers});
+    cases.push({values:['a','b'],count:1,headers,transform:true});
+  }
+  for (const maxParallelCalls of [null,0.1,1.5,-0.5,'2',2,9007199254740992]) {
+    cases.push({values:['a','b','c'],count:1,parallel:true,maxParallelCalls,transform:true,rich:true});
+  }
+  for (const settings of [{metaNull:true},{responseNull:true},{metaNull:true,responseNull:true},
+    {metaNull:true,rich:true},{responseNull:true,rich:true}]) {
+    cases.push({value:'x',...settings});
+    cases.push({values:['a','b'],count:1,transform:true,...settings});
+    cases.push({values:['a','b'],...settings});
   }
   const old = globalThis.AI_SDK_LOG_WARNINGS;
   try {
