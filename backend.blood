@@ -1,0 +1,61 @@
+namespace genai
+
+/// A provider-scoped model reference. Credentials belong to the backend.
+pub struct Endpoint {
+    pub provider: str,
+    pub model: str,
+    pub provider_options: str = "{}",
+}
+
+/// Backend operations exchange JSON. Binary fields use standard padded base64.
+pub service Backend {
+    fn invoke(endpoint: Endpoint, operation: str, payload: str) -> str fails { Error }
+}
+
+pub fn Endpoint.call(endpoint: Endpoint, operation: str, payload: str) -> str needs { Backend } fails { Error } {
+    if endpoint.provider.is_empty() || endpoint.model.is_empty() { fail .InvalidInput("endpoint") }
+    if payload.len() > 33554432 { fail .InvalidInput("payload size") }
+    let input = std.json.Value.parse(payload) catch { std.json.Bad { .. } => fail .InvalidInput("payload") }
+    if !input.is_object() { fail .InvalidInput("payload") }
+    Backend.invoke(endpoint, operation, payload)?
+}
+
+/// Optional pinned SDK worker, launched without a shell. Only pass trusted script paths.
+pub layer SDK(move worker: str): Backend needs { std.sys.Process } {
+    fn invoke(endpoint: Endpoint, operation: str, payload: str) -> str fails { Error } {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("operation", operation)
+        w.field_str("provider", endpoint.provider)
+        w.field_str("model", endpoint.model)
+        ui_json(mut w, "input", payload)?
+        ui_json(mut w, "providerOptions", endpoint.provider_options)?
+        w.end_object()
+        let out = try { run_worker(worker, w.finish())? } catch {
+            std.sys.IoError { .. } | std.os.Errno { .. } => fail .TransportFailed(.None),
+        }
+        let .Code(code) = out.status else { fail .TransportFailed(.None) }
+        if code == 2 { fail .Unsupported(operation.clone()) }
+        if code == 3 { fail .InvalidInput(operation.clone()) }
+        if code != 0 { fail .TransportFailed(.Some(code)) }
+        out.stdout.clone()
+    }
+}
+
+priv fn run_worker(worker: str, payload: str) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno }
+{
+    let cmd = std.sys.command("node")
+    cmd.args = ["--", worker.clone()]
+    cmd.timeout_ns = 180000000000
+    let guard = std.sys.ignore_sigpipe_scoped()?
+    defer guard.restore()
+    let child = std.sys.spawn_stdin(cmd)?
+    child.write_all(payload) catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    child.close()?
+}
