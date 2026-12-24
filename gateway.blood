@@ -1,24 +1,142 @@
 namespace genai
 
 priv fn audio_type(encoded: str, fallback: str) -> str fails { Error } {
-    let bytes = decode_base64(encoded)?
-    if bytes.len() < 2 { return fallback.clone() }
-    if bytes[0] == 255 {
-        match bytes[1] {
-            240 | 241 | 248 | 249 => return "audio/aac",
-            251 | 250 | 243 | 242 | 227 | 226 => return "audio/mpeg",
-            _ => {},
+    if sniff_media(encoded, "audio")? is .Some(found) { return found.clone() }
+    fallback.clone()
+}
+
+priv fn output_format_audio_type(output_format: std.json.Value) -> Option<str> {
+    if output_format.is_null() { return .None }
+    let .Some(raw) = output_format.as_str() else { return .None }
+    match raw.trim().lower() {
+        "pcm" | "audio/pcm" => .Some("audio/pcm"),
+        "audio/l16" => .Some("audio/l16"),
+        "mulaw" | "audio/mulaw" => .Some("audio/mulaw"),
+        "alaw" | "audio/alaw" => .Some("audio/alaw"),
+        _ => .None,
+    }
+}
+
+priv fn response_audio_type(headers: std.json.Value) -> Option<str> {
+    if headers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i).lower() == "content-type" {
+                let header_value = values.get(i)
+                let .Some(raw) = header_value.as_str() else { return .None }
+                let normalized = raw.split(";")[0].trim().lower()
+                if normalized.is_empty() || !normalized.starts_with("audio/") { return .None }
+                return .Some(normalized)
+            }
         }
     }
-    if bytes.len() < 4 { return fallback.clone() }
-    let magic = bytes.slice(0, 4)
-    if magic == [79,103,103,83] { return "audio/ogg" }
-    if magic == [102,76,97,67] { return "audio/flac" }
-    if magic == [26,69,223,163] { return "audio/webm" }
-    if magic == [64,21,0,0] { return "audio/aac" }
-    if bytes.len() >= 8 && bytes.slice(0,3) == [0,0,0] && bytes.slice(4,8) == [102,116,121,112] { return "audio/mp4" }
-    if bytes.len() >= 12 && magic == [82,73,70,70] && bytes.slice(8,12) == [87,65,86,69] { return "audio/wav" }
-    fallback.clone()
+    .None
+}
+
+priv fn gateway_warning(item: std.json.Value) -> std.json.Value fails { Error } {
+    if !item.is_object() { fail .InvalidResponse }
+    let kind = json_text(item, "type")
+    let out = std.json.object()
+    out.push("type", .Str(kind.clone()))
+    match kind {
+        "unsupported" | "compatibility" => {
+            if !string_fields(item, ["feature"]) { fail .InvalidResponse }
+            out.push("feature", .Str(json_text(item, "feature")))
+            if item.get_view("details") is .Some(details) {
+                if !details.is_str() { fail .InvalidResponse }
+                out.push("details", .Str(json_text(item, "details")))
+            }
+        },
+        "deprecated" => {
+            if !string_fields(item, ["setting", "message"]) { fail .InvalidResponse }
+            out.push("setting", .Str(json_text(item, "setting")))
+            out.push("message", .Str(json_text(item, "message")))
+        },
+        "other" => {
+            if !string_fields(item, ["message"]) { fail .InvalidResponse }
+            out.push("message", .Str(json_text(item, "message")))
+        },
+        _ => fail .InvalidResponse,
+    }
+    out.finish()
+}
+
+priv fn empty_json_list() -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    .List(rows.items)
+}
+
+priv fn gateway_response_warnings(reply: std.json.Value, nullish: bool) -> std.json.Value fails { Error } {
+    if reply.get_view("warnings") is .Some(warnings) {
+        if warnings.is_null() {
+            if nullish { return empty_json_list() }
+            fail .InvalidResponse
+        }
+        if !warnings.is_array() { fail .InvalidResponse }
+        let .List(items) = warnings else { fail .InvalidResponse }
+        let rows: Vec<std.json.Value> = []
+        for i in 0..items.len() { rows.push(gateway_warning(items.get(i))?) }
+        return .List(rows.items)
+    }
+    empty_json_list()
+}
+
+priv fn gateway_provider_metadata(reply: std.json.Value, nullish: bool, video: bool) fails { Error } {
+    if reply.get_view("providerMetadata") is .Some(metadata) {
+        if metadata.is_null() {
+            if nullish { return }
+            fail .InvalidResponse
+        }
+        if !metadata.is_object() { fail .InvalidResponse }
+        let .Object { values, .. } = metadata else { fail .InvalidResponse }
+        for i in 0..values.len() {
+            let entry = values.get(i)
+            if !entry.is_object() { fail .InvalidResponse }
+            if video && entry.get_view("videos") is .Some(videos) && !videos.is_array() { fail .InvalidResponse }
+        }
+    }
+}
+
+priv fn gateway_usage_valid(reply: std.json.Value) -> bool {
+    if reply.get_view("usage") is .Some(usage) && !usage.is_object() { return false }
+    true
+}
+
+priv fn gateway_segments_valid(items: std.json.Value) -> bool {
+    if !items.is_array() { return false }
+    let .List(rows) = items else { return false }
+    for i in 0..rows.len() {
+        let row = rows.get(i)
+        if !row.is_object() || !string_fields(row, ["text"]) { return false }
+        if row.get_view("startSecond") is .Some(value) && !is_json_number(value) { return false }
+        if row.get_view("endSecond") is .Some(value) && !is_json_number(value) { return false }
+        let .Some(start) = row.get_view("startSecond") else { return false }
+        let .Some(end) = row.get_view("endSecond") else { return false }
+        if !is_json_number(start) || !is_json_number(end) { return false }
+    }
+    true
+}
+
+priv fn validate_transcription_response(reply: std.json.Value) fails { Error } {
+    if !reply.is_object() || !string_fields(reply, ["text"]) { fail .InvalidResponse }
+    if reply.get_view("segments") is .Some(segments) && !gateway_segments_valid(segments) { fail .InvalidResponse }
+    if reply.get_view("words") is .Some(words) && !words.is_null() && !gateway_segments_valid(words) { fail .InvalidResponse }
+    if !optional_batch_string(reply, "language") || !optional_batch_number(reply, "durationInSeconds") {
+        fail .InvalidResponse
+    }
+    gateway_response_warnings(reply, false)?
+    if !gateway_usage_valid(reply) { fail .InvalidResponse }
+    gateway_provider_metadata(reply, false, false)?
+}
+
+priv fn video_id() -> str needs { Transport } {
+    let value = Transport.monotonic_ns() % 10000000000000000
+    let digits = std.text.show(value)
+    let out = ""
+    if digits.len() < 16 {
+        for _ in 0..(16 - digits.len()) { out.push("0") }
+    }
+    out.push(digits)
+    out
 }
 
 priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> str needs { Transport } fails { Error } {
@@ -51,6 +169,8 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
         "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
         "ai-model-id: ${e.model}", "ai-${family}-model-specification-version: 4",
     ]
+    if op == "video" { headers.push("accept: text/event-stream") }
+    if op == "video-start" { headers.push("idempotency-key: aisdk_vid_${video_id()}") }
     let w = std.json.Writer.new()
     w.begin_object()
     if op != "video-status" { ui_json(mut w, "providerOptions", e.provider_options)? }
@@ -64,20 +184,42 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
             w.end_object()
             for field in ["query","topN"] { copy_setting(mut w, input, field, field)? }
         },
-        "image" | "video" | "video-start" => {
+        "image" => {
             if !string_fields(input, ["prompt"]) { fail .InvalidInput("prompt") }
             w.field_str("prompt", json_text(input, "prompt"))
             w.field_u64("n", 1)
-            if op != "image" {
-                w.field("generateAudio", false)
-                copy_setting(mut w, input, "duration", "duration")?
+        },
+        "video" | "video-start" => {
+            if !string_fields(input, ["prompt"]) { fail .InvalidInput("prompt") }
+            w.field_str("prompt", json_text(input, "prompt"))
+            let count: u64 = 1
+            if input.get_view("n") is .Some(n) && !n.is_null() {
+                if !is_js_integer(n) || (n.as_f64() ?? 0.0) < 1.0 { fail .InvalidInput("n") }
+                let .Some(value) = n.as_u64() else { fail .InvalidInput("n") }
+                count = value
+            }
+            w.field_u64("n", count)
+            for field in ["aspectRatio", "resolution", "duration", "fps"] {
+                if ui_json_truthy(input, field) { w.field(field, input.get(field) ?? .Null) }
+            }
+            if input.get_view("seed") is .Some(seed) && !seed.is_null() { w.field("seed", seed) }
+            w.field("generateAudio", false)
+            if op == "video-start" && ui_json_truthy(input, "webhookUrl") {
+                w.field("callbackUrl", input.get("webhookUrl") ?? .Null)
             }
         },
-        "video-status" => copy_setting(mut w, input, "operation", "operation")?,
+        "video-status" => {
+            if input.get_view("operation") is .Some(operation) { w.field("operation", operation.to_owned()) }
+        },
         "speech" => {
-            for field in ["text","voice"] {
-                let value = json_text(input, field)
-                if !value.is_empty() { w.field_str(field, value) }
+            if input.get_view("text") is .Some(text) { w.field("text", text) }
+            for field in ["voice","outputFormat","instructions","language"] {
+                if ui_json_truthy(input, field) {
+                    ui_json(mut w, field, (input.get(field) ?? .Null).encode())?
+                }
+            }
+            if input.get_view("speed") is .Some(speed) && !speed.is_null() {
+                w.field("speed", speed)
             }
         },
         "transcribe" => {
@@ -93,6 +235,15 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
     if op == "video" { return video_result(response.body)? }
     let reply = std.json.Value.parse(response.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
     match op {
+        "speech" => {
+            gateway_response_warnings(reply, false)?
+            if !gateway_usage_valid(reply) { fail .InvalidResponse }
+            gateway_provider_metadata(reply, false, false)?
+        },
+        "transcribe" => validate_transcription_response(reply)?,
+        _ => {},
+    }
+    match op {
         "embed" => {
             let .Some(rows) = reply.get_view("embeddings") else { fail .InvalidResponse }
             if !rows.is_array() { fail .InvalidResponse }
@@ -102,7 +253,11 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
         "speech" => {
             let audio = json_text(reply, "audio")
             if audio.is_empty() { fail .InvalidResponse }
-            image_payload(audio_type(audio, "audio/mp3")?, audio)?
+            let media_type: Option<str> = sniff_media(audio, "audio")?
+            if media_type.is_none() { media_type = response_audio_type(response.headers) }
+            if media_type.is_none() { media_type = output_format_audio_type(input.get("outputFormat") ?? .Null) }
+            let resolved = if media_type is .Some(value) { value } else { "audio/mp3" }
+            image_payload(resolved, audio)?
         },
         "transcribe" => {
             if !string_fields(reply, ["text"]) { fail .InvalidResponse }
@@ -116,22 +271,18 @@ priv fn gateway_call(e: Endpoint, key: str, op: str, input: std.json.Value) -> s
             image_payload(mime, data)?
         },
         "video-start" | "video-status" => {
-            if op == "video-start" && reply.get_view("operation").is_none() { fail .InvalidResponse }
-            if op == "video-status" {
-                match json_text(reply, "status") {
-                    "pending" | "cancelled" => {},
-                    "completed" => if !(reply.get("videos") ?? .Null).is_array() { fail .InvalidResponse },
-                    "error" => if !string_fields(reply, ["error"]) { fail .InvalidResponse },
-                    _ => fail .InvalidResponse,
+            if op == "video-start" {
+                if reply.get_view("operation").is_none() { fail .InvalidResponse }
+                let out = std.json.object()
+                out.push("operation", reply.get("operation") ?? .Null)
+                out.push("warnings", gateway_video_warnings(reply)?)
+                gateway_provider_metadata(reply, true, true)?
+                if reply.get_view("providerMetadata") is .Some(meta) && !meta.is_null() {
+                    out.push("providerMetadata", meta.to_owned())
                 }
+                return out.finish().encode()
             }
-            let result = project_fields(reply, ["status","operation","videos","warnings","providerMetadata","error"])
-            if op == "video-status" { result = without_fields(result, ["operation"]) }
-            if result.get_view("warnings").is_none() {
-                let empty: Vec<std.json.Value> = []
-                result = with_field(result, "warnings", .List(empty.items))
-            }
-            result.encode()
+            return gateway_video_status(reply)?.encode()
         },
         _ => {
             let .Some(schema) = validation else { fail .InvalidResponse }
@@ -146,11 +297,91 @@ priv fn video_result(body: str) -> str fails { Error } {
     let decoder = EventDecoder.new()
     let events = decoder.feed(std.bytes.of_str(body).view_of())?
     if events.is_empty() || json_text(events[0], "type") != "result" { fail .InvalidResponse }
-    let videos = events[0].get("videos") ?? .Null
+    let event = events[0]
+    gateway_response_warnings(event, false)?
+    gateway_provider_metadata(event, false, true)?
+    let .Some(raw_videos) = event.get_view("videos") else { fail .InvalidResponse }
+    let raw_first = first_video(raw_videos, []) catch { _ => fail .InvalidResponse }
+    if json_text(raw_first, "type") != "base64" { fail .Unsupported("non-inline video") }
+    let videos = gateway_video_list(raw_videos)?
     let video = first_video(videos, []) catch { _ => fail .InvalidResponse }
     if json_text(video, "type") != "base64" { fail .Unsupported("non-inline video") }
-    if !string_fields(video, ["data","mediaType"]) { fail .InvalidResponse }
-    project_fields(video, ["data","mediaType"]).encode()
+    if !string_fields(video, ["data", "mediaType"]) { fail .InvalidResponse }
+    let media_type = json_text(video, "mediaType")
+    if media_type.is_empty() { media_type = "video/mp4" }
+    let result = std.json.object()
+    result.push("data", .Str(json_text(video, "data")))
+    result.push("mediaType", .Str(media_type))
+    result.finish().encode()
+}
+
+priv fn gateway_video_warnings(reply: std.json.Value) -> std.json.Value fails { Error } {
+    gateway_response_warnings(reply, true)?
+}
+
+priv fn gateway_video_list(videos: std.json.Value) -> std.json.Value fails { Error } {
+    if !videos.is_array() { fail .InvalidResponse }
+    let .List(items) = videos else { fail .InvalidResponse }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if !item.is_object() { fail .InvalidResponse }
+        let kind = json_text(item, "type")
+        let row = std.json.object()
+        row.push("type", .Str(kind.clone()))
+        match kind {
+            "uploaded" => {
+                if !string_fields(item, ["mediaType"]) { fail .InvalidResponse }
+                row.push("mediaType", .Str(json_text(item, "mediaType")))
+            },
+            "url" => {
+                if !string_fields(item, ["url", "mediaType"]) { fail .InvalidResponse }
+                row.push("url", .Str(json_text(item, "url")))
+                row.push("mediaType", .Str(json_text(item, "mediaType")))
+            },
+            "base64" => {
+                if !string_fields(item, ["data", "mediaType"]) { fail .InvalidResponse }
+                row.push("data", .Str(json_text(item, "data")))
+                row.push("mediaType", .Str(json_text(item, "mediaType")))
+            },
+            _ => fail .InvalidResponse,
+        }
+        rows.push(row.finish())
+    }
+    .List(rows.items)
+}
+
+priv fn gateway_video_status(reply: std.json.Value) -> std.json.Value fails { Error } {
+    if !reply.is_object() { fail .InvalidResponse }
+    gateway_provider_metadata(reply, true, true)?
+    let status = json_text(reply, "status")
+    let out = std.json.object()
+    let metadata: Option<std.json.Value> = .None
+    if reply.get_view("providerMetadata") is .Some(meta) && !meta.is_null() { metadata = .Some(meta.to_owned()) }
+    match status {
+        "pending" => {
+            out.push("status", .Str("pending"))
+            out.push("warnings", gateway_video_warnings(reply)?)
+        },
+        "completed" => {
+            let .Some(videos) = reply.get_view("videos") else { fail .InvalidResponse }
+            out.push("status", .Str("completed"))
+            out.push("videos", gateway_video_list(videos)?)
+            out.push("warnings", gateway_video_warnings(reply)?)
+        },
+        "error" => {
+            if !string_fields(reply, ["error"]) { fail .InvalidResponse }
+            out.push("status", .Str("error"))
+            out.push("error", .Str(json_text(reply, "error")))
+        },
+        "cancelled" => {
+            out.push("status", .Str("error"))
+            out.push("error", .Str("Video generation was cancelled."))
+        },
+        _ => fail .InvalidResponse,
+    }
+    if metadata is .Some(meta) { out.push("providerMetadata", meta) }
+    out.finish()
 }
 
 priv fn answer_result(reply: std.json.Value, extraction: bool) -> str fails { Error } {

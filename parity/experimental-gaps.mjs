@@ -30,6 +30,11 @@ function canonicalRequest(request) {
   const headers = { ...request.headers };
   // The SDK appends a Node runtime user agent that a native host does not run.
   delete headers['user-agent'];
+  // Start video mints a random per-call idempotency token; compare its shape.
+  if (headers['idempotency-key']?.startsWith('aisdk_vid_')) {
+    if (!/^aisdk_vid_[A-Za-z0-9]{16}$/.test(headers['idempotency-key'])) throw new Error('bad idempotency key shape');
+    headers['idempotency-key'] = 'aisdk_vid_*';
+  }
   return { method: request.method, url: request.url, headers, body: request.body };
 }
 
@@ -110,6 +115,7 @@ export async function testExperimentalGaps(compare, compareAsync) {
   try {
     await testBatchGaps(compareAsync, compare);
     await testMediaGaps(compareAsync);
+    await testNativeMediaGaps(compareAsync);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;
     else globalThis.AI_SDK_LOG_WARNINGS = logging;
@@ -385,4 +391,199 @@ async function testMediaGaps(compareAsync) {
       return { events, error: error instanceof Error ? { ...error, message: error.message } : error };
     }
   });
+}
+
+const base64Of = bytes => Buffer.from(bytes).toString('base64');
+
+async function gatewayReference(input) {
+  const requests = [];
+  const fetch = async (url, init) => {
+    requests.push(canonicalRequest(requestFromSdk(url, init)));
+    const response = input.response;
+    const defaultType = input.kind === 'video' || input.operation === 'video' ? 'text/event-stream' : 'application/json';
+    const headers = new Headers({ 'content-type': defaultType });
+    for (const [name, value] of Object.entries(response.headers ?? {})) headers.set(name, value);
+    return new Response(response.body, { status: response.status ?? 200, headers });
+  };
+  const api = createGateway({ apiKey: 'synthetic', fetch });
+  const providerOptions = input.providerOptions === undefined ? undefined : JSON.parse(input.providerOptions);
+  const payload = input.payload ?? {};
+  const common = { ...(providerOptions !== undefined && { providerOptions }), maxRetries: 0 };
+  try {
+    let result;
+    if (input.kind === 'speech') {
+      result = await ai.generateSpeech({ model: api.speech(input.model), text: payload.text, voice: payload.voice, ...common });
+      result = { mediaType: result.audio.mediaType, data: base64Of(result.audio.uint8Array) };
+    } else if (input.kind === 'transcribe') {
+      const audio = Buffer.from(payload.data, 'base64');
+      const transcription = await ai.transcribe({ model: api.transcription(input.model), audio, ...common });
+      result = transcription.text;
+    } else if (input.kind === 'endpoint' && input.operation === 'speech') {
+      const speech = await ai.generateSpeech({ model: api.speech(input.model), text: payload.text, voice: payload.voice,
+        outputFormat: payload.outputFormat, instructions: payload.instructions, speed: payload.speed, language: payload.language, ...common });
+      result = { mediaType: speech.audio.mediaType, data: base64Of(speech.audio.uint8Array) };
+    } else if (input.kind === 'endpoint' && input.operation === 'video') {
+      const video = await ai.experimental_generateVideo({ model: api.video(input.model), prompt: payload.prompt,
+        duration: payload.duration, n: payload.n, aspectRatio: payload.aspectRatio, resolution: payload.resolution,
+        fps: payload.fps, seed: payload.seed, generateAudio: false, ...common });
+      result = { mediaType: video.video.mediaType, data: base64Of(video.video.uint8Array) };
+    } else if (input.kind === 'preview' && input.operation === 'video-start') {
+      const started = await ai.experimental_startVideo({ model: api.video(input.model), prompt: payload.prompt,
+        duration: payload.duration, n: payload.n, aspectRatio: payload.aspectRatio, resolution: payload.resolution,
+        fps: payload.fps, seed: payload.seed, webhookUrl: payload.webhookUrl, generateAudio: false, ...common });
+      result = JSON.parse(JSON.stringify(started));
+      delete result.response;
+    } else if (input.kind === 'preview' && input.operation === 'video-status') {
+      const status = await ai.experimental_getVideoStatus(api.video(input.model), { operation: payload.operation, maxRetries: 0 });
+      result = JSON.parse(JSON.stringify(status));
+      delete result.response;
+    } else {
+      throw new Error('unsupported reference ' + input.kind + ' ' + input.operation);
+    }
+    return { requests, result: JSON.parse(JSON.stringify(result)) };
+  } catch (error) {
+    return { requests, error: sdkError(error) };
+  }
+}
+
+async function testNativeMediaGaps(compareAsync) {
+  const cases = [];
+  const add = (entry) => { cases.push({ kind: entry.kind, provider: 'gateway', model: 'fixture', operation: entry.operation,
+    payload: entry.payload ?? {}, providerOptions: entry.providerOptions, response: { status: 200, ...entry.response } }); };
+
+  const audio = {
+    mp3: [0xff, 0xfb, 0x90, 0x00], aac: [0xff, 0xf1, 0x50, 0x80], wav: [0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4, 0x57, 0x41, 0x56, 0x45],
+    ogg: [0x4f, 0x67, 0x67, 0x53, 1, 2], flac: [0x66, 0x4c, 0x61, 0x43, 1], webm: [0x1a, 0x45, 0xdf, 0xa3, 1],
+    mp4: [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 1], unknown: [1, 2, 3],
+    id3: [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 12, 1, 2, 3, 4, 0xff, 0xfb, 0x90, 0x00],
+  };
+  for (const [name, bytes] of Object.entries(audio)) {
+    const encoded = base64Of(bytes);
+    add({ kind: 'speech', operation: 'speech', payload: { text: 'Hi', voice: 'alloy' }, response: { body: JSON.stringify({ audio: encoded, warnings: [] }) } });
+    add({ kind: 'transcribe', operation: 'transcribe', payload: { data: encoded, mediaType: 'audio/pcm' }, response: { body: JSON.stringify({ text: name }) } });
+  }
+  add({ kind: 'speech', operation: 'speech', payload: { text: '', voice: '' }, response: { body: JSON.stringify({ audio: base64Of(audio.mp3), warnings: [] }) } });
+  add({ kind: 'speech', operation: 'speech', payload: { text: 'Hi', voice: 'alloy' }, response: { headers: { 'Content-Type': 'audio/wav; codec=pcm' }, body: JSON.stringify({ audio: base64Of(audio.unknown), warnings: [] }) } });
+  add({ kind: 'speech', operation: 'speech', payload: { text: 'Hi', voice: 'alloy' }, response: { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ audio: base64Of(audio.unknown), warnings: [] }) } });
+  add({ kind: 'speech', operation: 'speech', payload: { text: 'Hi', voice: 'alloy' }, response: { body: JSON.stringify({ audio: base64Of(audio.id3), warnings: [] }) } });
+  add({ kind: 'speech', operation: 'speech', payload: { text: 'Hi', voice: 'alloy' }, providerOptions: JSON.stringify({ gateway: { tags: ['x'] } }), response: { body: JSON.stringify({ audio: base64Of(audio.mp3), warnings: [] }) } });
+  const id3Valid = [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4, 0xff, 0xfb, 0x90, 0x00];
+  add({ kind: 'speech', operation: 'speech', payload: { text: 'Hi', voice: 'alloy' }, response: { body: JSON.stringify({ audio: base64Of(id3Valid), warnings: [] }) } });
+  add({ kind: 'transcribe', operation: 'transcribe', payload: { data: base64Of(id3Valid), mediaType: 'audio/pcm' }, response: { body: JSON.stringify({ text: 'id3' }) } });
+  add({ kind: 'transcribe', operation: 'transcribe', payload: { data: base64Of(audio.wav), mediaType: 'audio/pcm' }, providerOptions: JSON.stringify({ gateway: { tags: ['x'] } }), response: { body: JSON.stringify({ text: 'wav' }) } });
+  // Endpoint speech options and media type fallbacks.
+  for (const extra of [{}, { outputFormat: 'pcm' }, { outputFormat: 'audio/l16' }, { outputFormat: 'mp3' },
+    { instructions: 'slow', speed: 1.5, language: 'en' }, { instructions: '', speed: 0, language: '' },
+    { outputFormat: null, instructions: null, speed: null, language: null }]) {
+    const payload = { text: 'Hi', voice: 'alloy', ...extra };
+    add({ kind: 'endpoint', operation: 'speech', payload, response: { body: JSON.stringify({ audio: base64Of(audio.unknown), warnings: [] }) } });
+  }
+  add({ kind: 'transcribe', operation: 'transcribe', payload: { data: base64Of(audio.unknown), mediaType: 'audio/pcm' }, response: { body: JSON.stringify({ text: '' }) } });
+  add({ kind: 'transcribe', operation: 'transcribe', payload: { data: base64Of(audio.unknown), mediaType: 'audio/pcm' }, response: { body: JSON.stringify({ text: 'hi', segments: [{ text: 'hi', startSecond: 0, endSecond: 1 }], language: 'en', durationInSeconds: 1.5 }) } });
+
+  const videoEvent = body => 'data: ' + JSON.stringify(body) + '\n\n';
+  const resultEvent = (videos, warnings = [], providerMetadata) => videoEvent({ type: 'result', videos, ...(warnings !== undefined && { warnings }), ...(providerMetadata !== undefined && { providerMetadata }) });
+  for (const [label, video] of [
+    ['mp4', { type: 'base64', data: base64Of([1, 2, 3]), mediaType: 'video/mp4' }],
+    ['webm', { type: 'base64', data: base64Of([1, 2, 3]), mediaType: 'video/webm' }],
+    ['empty media', { type: 'base64', data: base64Of([1, 2, 3]), mediaType: '' }],
+  ]) {
+    add({ kind: 'endpoint', operation: 'video', payload: { prompt: 'Hi' }, response: { body: resultEvent([video]) } });
+  }
+  add({ kind: 'endpoint', operation: 'video', payload: { prompt: '' }, response: { body: resultEvent([{ type: 'base64', data: base64Of([1]), mediaType: 'video/mp4' }]) } });
+  for (const duration of [0, null, 5]) {
+    add({ kind: 'endpoint', operation: 'video', payload: { prompt: 'Hi', duration }, response: { body: resultEvent([{ type: 'base64', data: base64Of([1]), mediaType: 'video/mp4' }]) } });
+  }
+
+  const startReply = (body) => JSON.stringify(body);
+  add({ kind: 'preview', operation: 'video-start', payload: { prompt: 'Hi' }, response: { body: startReply({ operation: { id: 'vid' }, warnings: [], providerMetadata: { gateway: { jobId: 'j' } } }) } });
+  add({ kind: 'preview', operation: 'video-start', payload: { prompt: 'Hi' }, response: { body: startReply({ operation: { id: 'vid' } }) } });
+  add({ kind: 'preview', operation: 'video-start', payload: { prompt: 'Hi' }, response: { body: startReply({ operation: { id: 'vid' }, warnings: null, providerMetadata: null }) } });
+  add({ kind: 'preview', operation: 'video-start', payload: { prompt: 'Hi' }, response: { body: startReply({ operation: 'op', warnings: [{ type: 'other', message: 'note' }], status: 'pending', videos: [] }) } });
+  for (const duration of [0, null, 5]) {
+    add({ kind: 'preview', operation: 'video-start', payload: { prompt: 'Hi', duration }, response: { body: startReply({ operation: { id: 'vid' }, warnings: [] }) } });
+  }
+  add({ kind: 'preview', operation: 'video-start', payload: { prompt: 'Hi' }, providerOptions: JSON.stringify({ gateway: { tags: ['x'] } }), response: { body: startReply({ operation: { id: 'vid' }, warnings: [] }) } });
+  for (const extra of [{ n: 2 }, { aspectRatio: '16:9' }, { resolution: '1280x720' }, { fps: 24 }, { seed: 0 },
+    { seed: null }, { webhookUrl: 'https://example.invalid/hook' }, { webhookUrl: '' },
+    { n: 1, aspectRatio: '16:9', resolution: '1280x720', fps: 24, seed: 7, duration: 4 }]) {
+    add({ kind: 'preview', operation: 'video-start', payload: { prompt: 'Hi', ...extra },
+      response: { body: startReply({ operation: { id: 'vid' }, warnings: [] }) } });
+  }
+  for (const extra of [{ n: 2 }, { aspectRatio: '16:9' }, { resolution: '1280x720' }, { fps: 24 }, { seed: 0 }]) {
+    add({ kind: 'endpoint', operation: 'video', payload: { prompt: 'Hi', ...extra },
+      response: { body: resultEvent([{ type: 'base64', data: base64Of([1]), mediaType: 'video/mp4' }]) } });
+  }
+
+  const statusCases = [
+    ['pending empty', { status: 'pending' }],
+    ['pending null fields', { status: 'pending', warnings: null, providerMetadata: null }],
+    ['pending extra', { status: 'pending', warnings: [{ type: 'other', message: 'w' }], providerMetadata: { x: { y: 1 } }, videos: [] }],
+    ['completed', { status: 'completed', videos: [{ type: 'base64', data: base64Of([1, 2, 3]), mediaType: 'video/mp4' }], warnings: [], providerMetadata: { x: { y: 1 } } }],
+    ['completed extra video field', { status: 'completed', videos: [{ type: 'base64', data: base64Of([1, 2, 3]), mediaType: '', extra: 1 }] }],
+    ['completed null fields', { status: 'completed', videos: [], warnings: null, providerMetadata: null }],
+    ['error', { status: 'error', error: 'failed' }],
+    ['error metadata', { status: 'error', error: 'failed', providerMetadata: { x: { y: 1 } }, warnings: [] }],
+    ['cancelled', { status: 'cancelled' }],
+    ['cancelled metadata', { status: 'cancelled', providerMetadata: { x: { y: 1 } } }],
+    ['unknown', { status: 'queued' }],
+  ];
+  for (const [label, body] of statusCases) {
+    add({ kind: 'preview', operation: 'video-status', payload: { operation: { id: 'vid' } }, response: { body: JSON.stringify(body) } });
+  }
+  for (const operation of [null, 'op', 5, { id: 'vid', extra: true }]) {
+    add({ kind: 'preview', operation: 'video-status', payload: { operation }, response: { body: JSON.stringify({ status: 'pending' }) } });
+  }
+
+  for (const body of [
+    { audio: base64Of(audio.mp3), warnings: null },
+    { audio: base64Of(audio.mp3), warnings: [{ type: 'bad' }] },
+    { audio: base64Of(audio.mp3), warnings: [{ type: 'other', message: 'x', extra: 1 }] },
+    { audio: base64Of(audio.mp3), usage: null },
+    { audio: base64Of(audio.mp3), usage: [] },
+    { audio: base64Of(audio.mp3), providerMetadata: null },
+    { audio: base64Of(audio.mp3), providerMetadata: { x: 1 } },
+    { audio: 5 },
+    {},
+  ]) add({ kind: 'speech', operation: 'speech', payload: { text: 'Hi', voice: 'alloy' }, response: { body: JSON.stringify(body) } });
+  for (const body of [
+    {}, { text: 5 }, { text: 'hi', segments: null }, { text: 'hi', segments: {} },
+    { text: 'hi', segments: [{ text: 'a', startSecond: '0', endSecond: 1 }] },
+    { text: 'hi', segments: [{ text: 'a', startSecond: 0, endSecond: 1, extra: 1 }] },
+    { text: 'hi', words: null }, { text: 'hi', words: [1] }, { text: 'hi', language: 5 }, { text: 'hi', language: null },
+    { text: 'hi', durationInSeconds: '2' }, { text: 'hi', durationInSeconds: null },
+    { text: 'hi', warnings: null }, { text: 'hi', warnings: [{ type: 'bad' }] },
+    { text: 'hi', usage: null }, { text: 'hi', usage: [] },
+    { text: 'hi', providerMetadata: null }, { text: 'hi', providerMetadata: { x: 1 } },
+  ]) add({ kind: 'transcribe', operation: 'transcribe', payload: { data: base64Of(audio.unknown), mediaType: 'audio/pcm' }, response: { body: JSON.stringify(body) } });
+
+  for (const body of [
+    { operation: { id: 'vid' }, warnings: [{ type: 'other', message: 'x', extra: 1 }] },
+    { operation: { id: 'vid' }, warnings: [{ type: 'unsupported', feature: 'f' }] },
+    { operation: { id: 'vid' }, warnings: [{ type: 'deprecated', setting: 'a', message: 'b', extra: 1 }] },
+    { operation: { id: 'vid' }, warnings: [{ type: 'bad' }] },
+    { operation: { id: 'vid' }, warnings: [{ type: 'other', message: 5 }] },
+    { operation: { id: 'vid' }, providerMetadata: { x: { videos: [] } } },
+    { operation: { id: 'vid' }, providerMetadata: { x: { videos: 'bad' } } },
+    { operation: { id: 'vid' }, providerMetadata: { x: 1 } },
+  ]) add({ kind: 'preview', operation: 'video-start', payload: { prompt: 'Hi' }, response: { body: JSON.stringify(body) } });
+  for (const body of [
+    { status: 'pending', warnings: [{ type: 'other', message: 'x', extra: 1 }] },
+    { status: 'pending', warnings: [{ type: 'deprecated' }] },
+    { status: 'pending', providerMetadata: { x: { videos: 'bad' } } },
+    { status: 'completed', videos: [{ type: 'unknown' }] },
+    { status: 'completed', videos: [{ type: 'base64', data: 'x' }] },
+    { status: 'completed', videos: [{ type: 'url', url: 'https://example.invalid/v', mediaType: 'video/mp4', extra: 1 }] },
+    { status: 'completed', videos: [{ type: 'uploaded', mediaType: 'video/mp4', extra: 1 }], warnings: null },
+  ]) add({ kind: 'preview', operation: 'video-status', payload: { operation: { id: 'vid' } }, response: { body: JSON.stringify(body) } });
+  for (const body of [
+    'data: ' + JSON.stringify({ type: 'result', videos: [{ type: 'base64', data: base64Of([1]), mediaType: 'video/mp4' }], warnings: null }) + '\n\n',
+    'data: ' + JSON.stringify({ type: 'result', videos: [{ type: 'base64', data: base64Of([1]), mediaType: 'video/mp4' }], warnings: [{ type: 'bad' }] }) + '\n\n',
+    'data: ' + JSON.stringify({ type: 'result', videos: [{ type: 'unknown' }] }) + '\n\n',
+    'data: ' + JSON.stringify({ type: 'result', videos: [{ type: 'base64', data: 'x' }] }) + '\n\n',
+    'data: ' + JSON.stringify({ type: 'result', videos: [{ type: 'base64', data: base64Of([1]), mediaType: 'video/mp4', extra: 1 }] }) + '\n\n',
+    '',
+  ]) add({ kind: 'endpoint', operation: 'video', payload: { prompt: 'Hi' }, response: { body } });
+
+  await compareAsync('experimental', cases, gatewayReference, projectBlood);
 }

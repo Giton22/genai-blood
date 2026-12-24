@@ -1,0 +1,147 @@
+namespace genai
+
+priv layer SpeechMediaTape: Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains("\"text\":\"\"")
+        assert request.body.contains("\"voice\":\"alloy\"")
+        assert request.body.contains("\"providerOptions\":{}")
+        Response { status: 200, body: r#"{"audio":"SUQzBAAAAAAABAECAwT/+5AA","warnings":[]}"# }
+    }
+}
+
+priv layer TranscribeMediaTape: Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains("\"audio\":\"SUQzBAAAAAAABAECAwT/+5AA\"")
+        assert request.body.contains("\"mediaType\":\"audio/mpeg\"")
+        Response { status: 200, body: r#"{"text":"hello"}"# }
+    }
+}
+
+priv layer VideoMediaTape: Transport {
+    fn post(request: Request) -> Response {
+        assert request.headers.contains("accept: text/event-stream")
+        assert request.body.contains("\"n\":2")
+        assert request.body.contains("\"aspectRatio\":\"16:9\"")
+        assert request.body.contains("\"resolution\":\"1280x720\"")
+        assert request.body.contains("\"fps\":24")
+        assert request.body.contains("\"seed\":0")
+        assert request.body.contains("\"generateAudio\":false")
+        assert !request.body.contains("\"duration\"")
+        let body = "data: {\"type\":\"result\",\"videos\":[{\"type\":\"base64\",\"data\":\"AQID\",\"mediaType\":\"\",\"extra\":1}],\"warnings\":[]}\n\n"
+        Response { status: 200, body }
+    }
+}
+
+priv layer VideoStartMediaTape: Transport {
+    fn post(request: Request) -> Response {
+        let keyed = false
+        for header in request.headers {
+            if header.starts_with("idempotency-key: aisdk_vid_") && header.len() == 43 { keyed = true }
+        }
+        assert keyed
+        assert request.body.contains("\"callbackUrl\":\"https://example.invalid/hook\"")
+        assert request.body.contains("\"duration\":4")
+        assert request.body.contains("\"seed\":0")
+        Response { status: 200, body: r#"{"operation":{"id":"vid"},"warnings":[{"type":"other","message":"note","extra":1}],"status":"pending","unchanged":1}"# }
+    }
+}
+
+test "Gateway speech requests include empty text and detect media type from ID3" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    provide { Native("gateway","test"), SpeechMediaTape } {
+        let media = generate_speech(endpoint, "", "alloy")?
+        assert media.media_type == "audio/mpeg" && media.bytes.len() == 18
+    }
+}
+
+test "Gateway speech falls back to response content type and output format" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let headers = std.json.Value.parse(r#"{"Content-Type":"audio/wav; codec=pcm"}"#)?
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        headers, body: r#"{"audio":"AQID","warnings":[]}"# }) } {
+        let media = generate_speech(endpoint, "Hi", "alloy")?
+        assert media.media_type == "audio/wav"
+    }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        body: r#"{"audio":"AQID","warnings":[]}"# }) } {
+        let result = endpoint.call("speech", r#"{"text":"Hi","voice":"alloy","outputFormat":"pcm"}"#)?
+        let parsed = std.json.Value.parse(result)?
+        assert parsed.get("mediaType")?.as_str() == .Some("audio/pcm")
+    }
+}
+
+test "Gateway speech and transcription reject malformed response fields" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        body: r#"{"audio":"AQID","warnings":[{"type":"bad"}]}"# }) } {
+        assert (try generate_speech(endpoint, "Hi", "alloy")).err() == .Some(Error.InvalidResponse)
+    }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        body: r#"{"audio":"AQID","warnings":null}"# }) } {
+        assert (try generate_speech(endpoint, "Hi", "alloy")).err() == .Some(Error.InvalidResponse)
+    }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        body: r#"{"text":"hi","segments":null}"# }) } {
+        assert (try endpoint.call("transcribe", r#"{"data":"AQID"}"#)).err() == .Some(Error.InvalidResponse)
+    }
+}
+
+test "Gateway transcription detects audio media type and returns text" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    provide { Native("gateway","test"), TranscribeMediaTape } {
+        let result = endpoint.call("transcribe", r#"{"data":"SUQzBAAAAAAABAECAwT/+5AA","mediaType":"audio/pcm"}"#)?
+        assert std.json.decode<str>(result)? == "hello"
+    }
+}
+
+test "Gateway video request carries shared options and empty media type falls back" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    provide { Native("gateway","test"), VideoMediaTape } {
+        let payload = r#"{"prompt":"Hi","n":2,"aspectRatio":"16:9","resolution":"1280x720","fps":24,"seed":0,"duration":0}"#
+        let result = endpoint.call("video", payload)?
+        let parsed = std.json.Value.parse(result)?
+        assert parsed.get("mediaType")?.as_str() == .Some("video/mp4")
+        assert parsed.get("data")?.as_str() == .Some("AQID")
+    }
+}
+
+test "Gateway video start and status project schema fields and cancellation" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    let payload = r#"{"prompt":"Hi","duration":4,"seed":0,"webhookUrl":"https://example.invalid/hook"}"#
+    provide { Native("gateway","test"), VideoStartMediaTape } {
+        let result = preview(endpoint, .VideoStart, payload)?
+        assert result.get_view("status").is_none() && result.get_view("unchanged").is_none()
+        let warnings = result.get("warnings")?.at(0) ?? .Null
+        assert warnings.get_view("extra").is_none() && warnings.get("message")?.as_str() == .Some("note")
+    }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        body: r#"{"status":"completed","videos":[{"type":"base64","data":"AQID","mediaType":"","extra":1}],"warnings":null,"providerMetadata":null}"# }) } {
+        let result = preview(endpoint, .VideoStatus, r#"{"operation":{"id":"vid"}}"#)?
+        assert result.get("status")?.as_str() == .Some("completed")
+        assert result.get_view("providerMetadata").is_none()
+        let video = result.get("videos")?.at(0) ?? .Null
+        assert video.get_view("extra").is_none() && video.get_view("mediaType") is .Some(.Str(""))
+        let warnings = result.get("warnings") ?? .Null
+        assert warnings.is_array() && warnings.len() == 0
+    }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        body: r#"{"status":"cancelled","providerMetadata":{"x":{"y":1}},"warnings":[]}"# }) } {
+        let result = preview(endpoint, .VideoStatus, r#"{"operation":{"id":"vid"}}"#)?
+        assert result.get("status")?.as_str() == .Some("error")
+        assert result.get("error")?.as_str() == .Some("Video generation was cancelled.")
+        assert result.get_view("warnings").is_none()
+        assert result.get_view("providerMetadata").is_some()
+    }
+}
+
+test "Gateway video response validation rejects invalid warnings and metadata" {
+    let endpoint = Endpoint { provider: "gateway", model: "fixture" }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        body: r#"{"status":"pending","warnings":[{"type":"bad"}]}"# }) } {
+        assert (try preview(endpoint, .VideoStatus, r#"{"operation":{"id":"vid"}}"#)).err() == .Some(Error.InvalidResponse)
+    }
+    provide { Native("gateway","test"), MockTransport(Response { status: 200,
+        body: "data: {\"type\":\"result\",\"videos\":[{\"type\":\"base64\",\"data\":\"AQID\",\"mediaType\":\"video/mp4\"}],\"warnings\":null}\n\n" }) } {
+        assert (try endpoint.call("video", r#"{"prompt":"Hi"}"#)).err() == .Some(Error.InvalidResponse)
+    }
+}
