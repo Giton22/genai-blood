@@ -1,0 +1,154 @@
+namespace parity
+
+// Differential probes for UI, chat and WebSocket gaps. Each input carries a
+// `what` field. Results are compared with the pinned SDK by parity/ui-gaps.mjs.
+
+priv fn uig_error_tag(error: genai.Error) -> str {
+    match error {
+        .InvalidInput { field } => "InvalidInput:$field",
+        .TransportFailed { .. } => "TransportFailed",
+        .Http { status } => "Http:$status",
+        .InvalidResponse => "InvalidResponse",
+        .MissingToolResults => "MissingToolResults",
+        .NoImage => "NoImage",
+        .Timeout => "Timeout",
+        .Cancelled => "Cancelled",
+        .ConsumerFailed => "ConsumerFailed",
+        .StreamFailed => "StreamFailed",
+        .ProtocolError => "ProtocolError",
+        .InvalidOutput => "InvalidOutput",
+        .InvalidTool { name } => "InvalidTool:$name",
+        .Denied { id } => "Denied:$id",
+        .Unsupported { feature } => "Unsupported:$feature",
+        .NoText { .. } => "NoText",
+    }
+}
+
+priv fn uig_ui_options(settings: std.json.Value) -> genai.UIChunkOptions {
+    let options = genai.UIChunkOptions {
+        tools: settings.get("tools") ?? .Null,
+        send_reasoning: (settings.get("sendReasoning") ?? .Null).as_bool() ?? true,
+        send_sources: (settings.get("sendSources") ?? .Null).as_bool() ?? false,
+        send_start: (settings.get("sendStart") ?? .Null).as_bool() ?? true,
+        send_finish: (settings.get("sendFinish") ?? .Null).as_bool() ?? true,
+        redact_tool_errors: (settings.get("redactToolErrors") ?? .Null).as_bool(),
+        response_message_id: (settings.get("responseMessageId") ?? .Null).as_str(),
+    }
+    if (settings.get("custom") ?? .Null).as_bool() == .Some(true) {
+        options.on_error = .Some(uig_mask_error)
+    }
+    options
+}
+
+priv fn uig_mask_error(_error: std.json.Value) -> str { "masked" }
+
+priv fn uig_to_stream(input: std.json.Value) -> std.json.Value {
+    let settings = input.get("settings") ?? .Null
+    let parts = input.get("parts") ?? .Null
+    let options = uig_ui_options(settings)
+    let track = (settings.get("track") ?? .Null).as_bool() ?? false
+    let history = settings.get("originalMessages") ?? .Null
+    let stream = genai.UIChunkStream.new(move options, history, track) catch {
+        err => {
+            let out = std.json.object()
+            out.push("ok", .Bool(false))
+            out.push("error", .Str(uig_error_tag(err)))
+            return out.finish()
+        },
+    }
+    let chunks: Vec<std.json.Value> = []
+    let steps: Vec<std.json.Value> = []
+    let failed: Option<str> = .None
+    for i in 0..parts.len() {
+        let part = parts.at(i) ?? .Null
+        let metadata = std.json.object()
+        if (settings.get("metadata") ?? .Null).as_bool() == .Some(true) {
+            metadata.push("part", part.get("type") ?? .Null)
+        }
+        let meta = metadata.finish()
+        match (try stream.push(part, if meta.len() == 0 { .Null } else { meta })) {
+            .Ok(outputs) => {
+                for chunk in outputs {
+                    chunks.push(chunk.clone())
+                    if (chunk.get("type") ?? .Null).as_str() == .Some("finish-step") {
+                        if stream.snapshot() is .Some(step) { steps.push(step.clone()) }
+                    }
+                }
+            },
+            .Err(error) => {
+                failed = .Some(uig_error_tag(error))
+                break
+            },
+        }
+    }
+    let out = std.json.object()
+    match failed {
+        .Some(tag) => {
+            out.push("ok", .Bool(false))
+            out.push("error", .Str(tag))
+        },
+        .None => out.push("ok", .Bool(true)),
+    }
+    out.push("chunks", .List(chunks.items))
+    out.push("steps", .List(steps.items))
+    out.push("warning", .Bool(stream.history_warning.is_some()))
+    if stream.finish((settings.get("cancel") ?? .Null).as_bool() ?? false) is .Some(event) {
+        out.push("end", event)
+    } else {
+        out.push("end", .Null)
+    }
+    out.finish()
+}
+
+priv fn uig_response_body(input: std.json.Value) -> std.json.Value {
+    let response = genai.StreamResponse {
+        protocol: if (input.get("plain") ?? .Null).as_bool() ?? false { .Text } else { .Data },
+        status: (input.get("status") ?? .Null).as_u64() ?? 200,
+        status_text: (input.get("statusText") ?? .Null).as_str() ?? "",
+        headers: input.get("headers") ?? .Null,
+        keep_alive_ms: (input.get("keepAliveMs") ?? .Null).as_u64(),
+    }
+    let out = std.json.object()
+    let headers = match (try response.response_headers()) {
+        .Ok(value) => value,
+        .Err(error) => {
+            out.push("ok", .Bool(false))
+            out.push("error", .Str(uig_error_tag(error)))
+            return out.finish()
+        },
+    }
+    let body = response.open(0) catch { err => {
+        out.push("ok", .Bool(false))
+        out.push("error", .Str(uig_error_tag(err)))
+        return out.finish()
+    } }
+    let frames: Vec<std.json.Value> = []
+    let prelude = body.prelude()
+    if !prelude.is_empty() { frames.push(.Str(prelude)) }
+    let chunks = input.get("chunks") ?? .Null
+    let push_error: Option<str> = .None
+    for i in 0..chunks.len() {
+        match (try body.push(chunks.at(i) ?? .Null, 0)) {
+            .Ok(text) => frames.push(.Str(text)),
+            .Err(error) => { push_error = .Some(uig_error_tag(error)); break },
+        }
+    }
+    if push_error is .None {
+        match (try body.finish()) {
+            .Ok(text) => if !text.is_empty() { frames.push(.Str(text)) },
+            .Err(error) => push_error = .Some(uig_error_tag(error)),
+        }
+    }
+    out.push("ok", .Bool(push_error.is_none()))
+    if push_error is .Some(tag) { out.push("error", .Str(tag)) }
+    out.push("headers", headers)
+    out.push("frames", .List(frames.items))
+    out.finish()
+}
+
+pub fn test_ui_gaps(input: std.json.Value) -> str {
+    let what = (input.get("what") ?? .Null).as_str() ?? ""
+    if what == "to-stream" { return uig_to_stream(input).encode() }
+    if what == "response-body" { return uig_response_body(input).encode() }
+    "{\"ok\":false,\"error\":\"InvalidInput:what\"}"
+}
