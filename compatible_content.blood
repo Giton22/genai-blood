@@ -1,0 +1,80 @@
+namespace genai
+
+priv fn compatible_media(part: std.json.Value) -> str fails { Error, SDKError } {
+    let media = json_text(part, "mediaType")
+    tool_media(part) catch {
+        Error.Unsupported { .. } => fail SDKError.unsupported_functionality("file of media type \"$media\" must specify subtype since it could not be auto-detected"),
+        _ => ?,
+    }
+}
+
+priv fn compatible_block(kind: str, field: str, value: std.json.Value) -> std.json.Value {
+    with_field(with_field(.Null, "type", .Str(kind.clone())), field, value)
+}
+
+priv fn compatible_content_part(part: std.json.Value, provider_id: str) -> std.json.Value fails { Error, SDKError } {
+    let kind = json_text(part, "type")
+    if kind == "custom" { fail SDKError.unsupported_functionality("custom tool content parts") }
+    if kind == "text" { return project_fields(part, ["type","text"]) }
+    let data = part.get("data") ?? .Null
+    let source = json_text(data, "type")
+    let media = json_text(part, "mediaType")
+    let top = media.split("/")[0]
+    if source == "reference" {
+        let id = resolve_provider_reference(provider_id, data.get("reference") ?? .Null)?
+        return compatible_block("file", "file", with_field(.Null, "file_id", .Str(id)))
+    }
+    if source == "text" {
+        if top != "text" { fail SDKError.unsupported_functionality("text file parts") }
+        return compatible_block("text", "text", .Str(json_text(data, "text")))
+    }
+    let url = source == "url"
+    let raw = json_text(data, if url { "url" } else { "data" })
+    if top == "image" || top == "video" {
+        let link = if url { raw.clone() } else { "data:${compatible_media(part)?};base64,$raw" }
+        let label = "${top}_url"
+        return compatible_block(label, label, with_field(.Null, "url", .Str(link)))
+    }
+    if top == "audio" {
+        if url { fail SDKError.unsupported_functionality("audio file parts with URLs") }
+        let mime = compatible_media(part)?
+        let format = match mime {
+            "audio/wav" => "wav",
+            "audio/mpeg" | "audio/mp3" => "mp3",
+            _ => fail SDKError.unsupported_functionality("audio media type $mime"),
+        }
+        let audio = with_field(with_field(.Null, "data", .Str(raw)), "format", .Str(format))
+        return compatible_block("input_audio", "input_audio", audio)
+    }
+    if top == "application" {
+        if url { fail SDKError.unsupported_functionality("PDF file parts with URLs") }
+        let mime = compatible_media(part)?
+        if mime != "application/pdf" { fail SDKError.unsupported_functionality("file part media type $mime") }
+        let file = with_field(.Null, "filename", part.get("filename") ?? .Str("document.pdf"))
+        file = with_field(file, "file_data", .Str("data:application/pdf;base64,$raw"))
+        return compatible_block("file", "file", file)
+    }
+    if top == "text" {
+        let text = if url { raw.clone() } else { decoded_text(decode_base64(raw)?) }
+        return compatible_block("text", "text", .Str(text))
+    }
+    fail SDKError.unsupported_functionality("file part media type $media")
+}
+
+priv fn compatible_blocks(parts: Vec<std.json.Value>, provider_id: str) -> std.json.Value fails { Error, SDKError } {
+    let blocks: Vec<std.json.Value> = []
+    for part in parts {
+        let block = compatible_content_part(part, provider_id)?
+        blocks.push(overlay(block, content_options(part, "openaiCompatible")))
+    }
+    .List(blocks.items)
+}
+
+/// Convert the SDK content output to native compatible multipart blocks.
+/// This adapter entry point exposes typed SDK failures before transport.
+pub fn ToolResult.compatible_content(result: ToolResult, provider_id: str) -> std.json.Value fails { Error, SDKError } {
+    let output = result.output()?
+    if json_text(output, "type") != "content" { fail .InvalidInput("tool content") }
+    let parts = normalized_content(output.get("value") ?? .Null, provider_id)?
+    compatible_blocks(parts, provider_id)?
+}

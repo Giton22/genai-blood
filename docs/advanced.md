@@ -172,6 +172,8 @@ For file references use `"data": {"type":"reference","reference":{"openai":"file
 
 OpenAI Chat and compatible endpoints serialize the content array as text by default. Responses, Anthropic and Gemini encode supported file parts directly. Use `Options.compatible_name` when converting legacy string file IDs for a named compatible provider. Check [provider conversions](../tool_content_codec.blood) before relying on a specific media type.
 
+For compatible servers that accept arrays of typed tool result blocks, set `Options.multipart_tool_content: true` and `compatible_name` to the provider key in file references. This supports text, images, video, inline WAV or MP3, inline PDFs and uploaded files. Use `result.compatible_content(provider_id)?` to inspect the blocks before dispatch. It exposes `SDKErrorKind.UnsupportedFunctionality` and `SDKErrorKind.NoSuchProviderReference` alongside ordinary input errors. `prepare` keeps its existing `genai.Error` interface and rejects unsupported formats before sending a request.
+
 ### Invalid tool calls
 
 By default an invalid call stops the run if the existing `repair` hook cannot correct it. Set `AgentOptions.recover_invalid_tools: true` to let the model try again within the step limit. The agent reports an unresolved input error in `call.input_error`, reserves the call ID and sends the model an error result. That call never reaches approval or execution. Other valid calls in the batch can still run.

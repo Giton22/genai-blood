@@ -84,3 +84,31 @@ test "appending examples keeps the original tool and its approval policy intact"
     bad.input_examples = .Some([.Null])
     assert (try prepare(model, history(), Options { tools: [bad] })).err() == .Some(Error.InvalidInput("tool example"))
 }
+
+test "compatible multipart blocks are opt-in and rejected files fail before sending" {
+    let model = Model { provider: .Compatible("https://example.invalid/v1"), id: "demo" }
+    let call = ToolCall { id: "c", name: "work", arguments: "{}" }
+    let raw = std.json.Value.parse(r#"{"type":"content","value":[{"type":"file","mediaType":"text/plain","data":{"type":"data","data":"SGVsbG8="}}]}"#)?
+    let result = ToolResult.from_output(call, raw)?
+    let turns: Vec<Message> = [Message { role: .Assistant, calls: [call.clone()] }, Message { role: .User, results: [result.clone()] }]
+    let options = Options { compatible_name: "demo" }
+    assert prepare(model, turns, options)?.body.contains("SGVsbG8=")
+    options.multipart_tool_content = true
+    let blocks = result.compatible_content("demo")?
+    assert blocks.encode() == r#"[{"type":"text","text":"Hello"}]"#
+    assert prepare_stream(model, turns, options)?.body.contains(blocks.encode())
+    let invalid = std.json.Value.parse(r#"{"type":"content","value":[{"type":"custom"}]}"#)?
+    let bad = ToolResult.from_output(call, invalid)?
+    let rejected = false
+    let _ = bad.compatible_content("demo") catch {
+        SDKError { kind, .. } => {
+            assert kind == .Some(SDKErrorKind.UnsupportedFunctionality)
+            rejected = true
+            std.json.Value.Null
+        },
+        _ => ?,
+    }
+    assert rejected
+    let broken: Vec<Message> = [turns[0].clone(), Message { role: .User, results: [bad] }]
+    assert (try prepare(model, broken, options)).err() == .Some(Error.Unsupported("custom tool content parts"))
+}

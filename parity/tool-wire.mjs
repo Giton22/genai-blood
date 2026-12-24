@@ -25,7 +25,7 @@ export async function testExamples(compareAsync,params) {
     ([params,options])=>middleware(options).transformParams({params}));
 }
 
-async function capture([key,choice,description,text,output,id,strict,signature,extra={},format,repeats=1]) {
+async function capture([key,choice,description,text,output,id,strict,signature,extra={},format,repeats=1,multipart=false]) {
   let request;
   const config = { apiKey:'synthetic',fetch:async (_url,init)=>{
     request = {body:JSON.parse(init.body),beta:init.headers['anthropic-beta']??null};
@@ -34,7 +34,7 @@ async function capture([key,choice,description,text,output,id,strict,signature,e
   const openai = createOpenAI(config);
   const google = createGoogleGenerativeAI(config);
   const providers = { chat:openai.chat, responses:openai, gemini:google, google3:google, anthropic:createAnthropic(config),
-    compatible:createOpenAICompatible({...config,name:'demo',baseURL:'https://example.com/v1'}) };
+    compatible:createOpenAICompatible({...config,name:'demo',supportsMultiPartToolContent:multipart,baseURL:'https://example.com/v1'}) };
 
   const call = { type:'tool-call', toolName:'lookup', toolCallId:'c', input:args };
   if (signature) call.providerOptions = {google:{thoughtSignature:signature}};
@@ -49,6 +49,9 @@ async function capture([key,choice,description,text,output,id,strict,signature,e
         tool({description,strict,inputSchema:jsonSchema(schema),...extra})])),
       toolChoice: choice === 'named' ? { type:'tool', toolName:'lookup' } : choice });
   } catch (error) {
+    if (!request && multipart && ['AI_UnsupportedFunctionalityError','AI_NoSuchProviderReferenceError'].includes(error.name)) {
+      return {...error,message:error.message};
+    }
     if (!request || error.statusCode !== 400) throw error;
   }
   return request;
@@ -129,6 +132,21 @@ export async function testToolWire(compareAsync) {
   for (const repeats of [3,4,5,6]) for (const output of [null,{type:'content',value:[cached]}]) {
     const extra = {providerOptions:{anthropic:{cacheControl:cache}}};
     content.push(['anthropic','auto','Weather','Check',output,ids.anthropic,undefined,undefined,extra,null,repeats]);
+  }
+  const multipartCases = [...groups,...legacy,[file('text/plain',inline('SGVsbG8='))],
+    [file('audio/mpeg',inline()),file('audio/mp3',inline()),file('audio/wav',inline())],
+    [file('image/png',{type:'reference',reference:{other:'id'}})],
+    [file('text/plain',{type:'url',url:'https://example.invalid/a'})],
+    [file('audio/wav',{type:'url',url:'https://example.invalid/song.wav'})],
+    [file('video/webm',{type:'url',url:'https://example.invalid/movie.webm'})],
+    [file('audio/ogg',inline())],[file('image',inline())],[file('application/zip',inline())],
+    [file('model/mesh',inline())],[file('image/png',{type:'text',text:'bad'})],
+    [{...label,providerOptions:{openaiCompatible:{tag:'demo'}}},
+      file('image/jpeg',inline(),'name',{openaiCompatible:{field:42}})],
+  ];
+  for (const value of multipartCases) for (const choice of ['auto','named']) {
+    content.push(['compatible',choice,'Weather','Check',{type:'content',value},ids.compatible,
+      undefined,undefined,{},null,1,true]);
   }
   const logging = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;

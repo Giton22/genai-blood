@@ -1,7 +1,7 @@
 import * as ai from 'ai';
 
 const types = ['EmptyResponseBodyError','NoContentGeneratedError','NoOutputGeneratedError','NoObjectGeneratedError',
-  'NoImageGeneratedError','NoVideoGeneratedError','NoSpeechGeneratedError','NoTranscriptGeneratedError','NoTranslationGeneratedError','APICallError','StreamProviderError'];
+  'NoImageGeneratedError','NoVideoGeneratedError','NoSpeechGeneratedError','NoTranscriptGeneratedError','NoTranslationGeneratedError','APICallError','StreamProviderError','UnsupportedFunctionalityError','NoSuchProviderReferenceError'];
 
 function construct(input) {
   const cause = input.exception ? new Error(input.exception.message) :
@@ -33,7 +33,7 @@ export function testResponseErrors(compare) {
   }
   compare('response-error',cases,construct);
   const retry = [];
-  for (const type of types.slice(9)) for (const statusCode of [undefined,0,200,400,408,409,429,499,500,502,600]) {
+  for (const type of types.slice(9,11)) for (const statusCode of [undefined,0,200,400,408,409,429,499,500,502,600]) {
     for (const isRetryable of [undefined,false,true]) for (const message of ['','bad']) {
       for (const cause of [{},{cause:null},{cause:{error:true}},{exception:{name:'Error',message:'bad'}},{nested:'bad'}]) {
         for (const fields of [{},{type:'quota',data:{limit:3},code:'busy',responseBody:'text',responseHeaders:{'retry-after':'2'}},
@@ -44,4 +44,11 @@ export function testResponseErrors(compare) {
     }
   }
   compare('response-error',retry,construct);
+  const files = [];
+  for (const type of types.slice(11)) for (const message of [undefined,'','custom']) {
+    for (const provider of ['demo','', 'provider 🌺', "a'b"]) for (const reference of [{},{a:'id'}, {z:'id',b:'other'}]) {
+      files.push({class:type,provider,reference,functionality:provider,message});
+    }
+  }
+  compare('response-error',files,construct);
 }
