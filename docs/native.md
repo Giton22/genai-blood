@@ -17,6 +17,23 @@ Use `Model` with `chat`, `stream_text` or `run_agent` when you need message hist
 
 Call `endpoint.capabilities()?` to inspect the backend's operation names. Availability depends on the selected model and provider. See the [provider fixtures](../bridge/tests/native.mjs) for exact payloads, response projections and tested options. Tests use synthetic inputs with injected responses. No hosted account, model availability or quota was tested.
 
+### Text generation settings
+
+Set `Endpoint.provider_options` to a JSON string keyed by provider, for example `r#"{"openai":{"store":false,"reasoningEffort":"high"}}"#`. Both `sdk_text` and `endpoint.call("text", payload)` read these options. The latter also accepts [sampling fields](advanced.md) and returns text, finish reason and token usage including available cache, reasoning and raw provider details.
+
+| Provider | Settings covered by the native text adapter |
+| --- | --- |
+| [OpenAI](../response_settings.blood) | Storage, include fields, previous response, conversation, instructions, user, metadata, service tier, prompt cache key and retention, safety identifier, parallel tool calls, max tool calls, truncation, verbosity, reasoning effort, summary, context and mode, log probabilities |
+| [xAI](../response_settings.blood) | Storage, include fields, previous response, user, service tier, prompt cache key, safety identifier, parallel tool calls, max turns, reasoning effort, log probabilities and minimum probability |
+| [Anthropic](../anthropic_settings.blood) | Thinking type, budget and display, effort, task budget, speed, service tier, inference geography, cache control and user metadata |
+| [Google](../google_settings.blood) | Thinking, response modalities, media resolution, audio timestamps, safety categories or a shared threshold, cached content, cache control, labels, service tier and continuation token |
+| [Groq](../text_settings.blood) | Reasoning format and effort, service tier, user and parallel tool calls |
+| [Mistral](../text_settings.blood) | Safety prompt, document limits and reasoning effort |
+| [Cohere](../text_settings.blood) | Safety mode, thinking and citation mode |
+| Gateway | Forwards the provider options object |
+
+The native text endpoint accepts plain user and assistant turns. Direct adapters reject unrecognized option keys. Model-specific behavior is tested against the [pinned fixtures](../bridge/tests/native.mjs). Untested model variants, adapter warnings and all SDK option combinations remain outside the verified coverage.
+
 ### Model selection
 
 ```blood

@@ -96,6 +96,17 @@ function detailedUsage(provider,reply) {
   return res;
 }
 const providerSettings = {
+  google:[{thinkingConfig:{thinkingBudget:512,includeThoughts:true},
+    safetySettings:[{category:'HARM_CATEGORY_HARASSMENT',threshold:'BLOCK_NONE'}],responseModalities:['TEXT'],
+    cachedContent:'cachedContents/test',labels:{demo:'yes'}},
+    {thinkingConfig:{thinkingLevel:'low'},audioTimestamp:true,mediaResolution:'MEDIA_RESOLUTION_HIGH',serviceTier:'priority'},
+    {threshold:'BLOCK_ONLY_HIGH',cacheControl:{mode:'OFF'},continuationToken:'token'},
+    {thinkingConfig:{includeThoughts:false,thinkingBudget:0},audioTimestamp:false}],
+  anthropic:[{thinking:{type:'enabled',budgetTokens:1500},metadata:{userId:'example'},disableParallelToolUse:true,
+    cacheControl:{type:'ephemeral'},effort:'high',speed:'fast'},
+    {thinking:{type:'enabled'}},{thinking:{type:'disabled'},speed:'standard',cacheControl:{type:'ephemeral',ttl:'1h'}},
+    {thinking:{type:'adaptive',display:'updates'},speed:'fast',serviceTier:'standard_only',inferenceGeo:'us',
+      taskBudget:{type:'tokens',total:30000,remaining:2300},metadata:{userId:'example'}}],
   openai:[{store:false,reasoningEffort:'high',reasoningSummary:'auto',textVerbosity:'low',
     parallelToolCalls:false,metadata:{key:'value'},previousResponseId:'resp_1',user:'test',instructions:'follow',
     serviceTier:'default',promptCacheKey:'my-key',safetyIdentifier:'test',truncation:'auto',maxToolCalls:4,
@@ -137,6 +148,11 @@ const fixtures = [
     ]),
     [provider,model,'text',{...textInput,temperature:0,topP:0,seed:-1,frequencyPenalty:0},reply,{}],
   ]),
+  ...['claude-opus-4-7','claude-sonnet-4-6','claude-sonnet-5-6'].flatMap(model=>[
+    ['anthropic',model,'text',sampled,anthropic,{thinking:{type:'adaptive',display:'summarized'},effort:'max'}],
+    ['anthropic',model,'text',sampled,anthropic,{thinking:{type:'enabled',budgetTokens:1500}}],
+  ]),
+  ['anthropic','claude-sonnet-4-5','text',textInput,anthropic,{thinking:{type:'enabled',budgetTokens:1500}}],
   ['xai','grok-4','text',textInput,{...response,usage:{...response.usage,input_tokens_details:{cached_tokens:7}}},{}],
   ['mistral','mistral-large','text',textInput,{...chat,usage:{...chat.usage,num_cached_tokens:1}},{}],
   ['cohere','command-a','text',textInput,{...cohere,usage:{billed_units:{input_tokens:6}}},{}],

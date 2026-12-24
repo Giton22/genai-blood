@@ -1,0 +1,84 @@
+namespace genai
+
+priv fn anthropic_settings(mut body: std.json.Value, mut headers: Vec<str>, id: str, settings: std.json.Value, limit: u64) fails { Error } {
+    supported_settings(settings, ["cacheControl", "metadata", "effort", "taskBudget", "thinking", "speed",
+        "serviceTier", "inferenceGeo", "disableParallelToolUse"])?
+    choice_setting(settings, "effort", ["low", "medium", "high", "xhigh", "max"])?
+    choice_setting(settings, "speed", ["fast", "standard"])?
+    choice_setting(settings, "serviceTier", ["auto", "standard_only", "standard", "priority"])?
+    choice_setting(settings, "inferenceGeo", ["us", "global"])?
+    if !optional_bool(settings, "disableParallelToolUse") { fail .InvalidInput("disableParallelToolUse") }
+    let betas: Vec<str> = []
+    let config = std.json.object().finish()
+    mapped_field(mut config, settings, "effort", "effort")
+    if settings.get_view("taskBudget") is .Some(task) {
+        supported_settings(task, ["type", "total", "remaining"])?
+        integer_setting(task, "remaining")?
+        if json_text(task, "type") != "tokens" || ((task.get("total") ?? .Null).as_u64() ?? 0) < 20000 {
+            fail .InvalidInput("taskBudget")
+        }
+        config = with_field(config, "task_budget", task)
+        betas.push("task-budgets-2026-03-13")
+    }
+    if config.len() > 0 { body = with_field(body, "output_config", config) }
+    mapped_field(mut body, settings, "speed", "speed")
+    if json_text(settings, "speed") == "fast" { betas.push("fast-mode-2026-02-01") }
+    let tier = json_text(settings, "serviceTier")
+    if tier == "auto" || tier == "standard_only" { mapped_field(mut body, settings, "serviceTier", "service_tier") }
+    mapped_field(mut body, settings, "inferenceGeo", "inference_geo")
+    if settings.get_view("cacheControl") is .Some(cache) {
+        supported_settings(cache, ["type", "ttl"])?
+        if json_text(cache, "type") != "ephemeral" { fail .InvalidInput("cacheControl") }
+        choice_setting(cache, "ttl", ["5m", "1h"])?
+        body = with_field(body, "cache_control", cache)
+    }
+    if settings.get_view("metadata") is .Some(meta) {
+        supported_settings(meta, ["userId"])?
+        if !optional_string(meta, "userId") { fail .InvalidInput("metadata") }
+        if meta.get_view("userId").is_some() {
+            let metadata = std.json.object().finish()
+            mapped_field(mut metadata, meta, "userId", "user_id")
+            body = with_field(body, "metadata", metadata)
+        }
+    }
+
+    let total = limit
+    let thinking = body.get("thinking") ?? std.json.object().finish()
+    let binding = thinking.get_view("block_binding").is_some()
+    if settings.get_view("thinking") is .Some(value) {
+        supported_settings(value, ["type", "budgetTokens", "display"])?
+        choice_setting(value, "type", ["disabled", "enabled", "adaptive"])?
+        choice_setting(value, "display", ["summarized", "omitted", "updates", "titles"])?
+        integer_setting(value, "budgetTokens")?
+        let kind = json_text(value, "type")
+        if kind.is_empty() { fail .InvalidInput("thinking") }
+        let modern = id.starts_with("claude-opus-5") || id.starts_with("claude-sonnet-5") ||
+            id.starts_with("claude-fable-5") || id.starts_with("claude-haiku-5")
+        if kind == "enabled" && (modern || id.starts_with("claude-opus-4-7") || id.starts_with("claude-opus-4-8")) {
+            kind = "adaptive"
+        }
+        if kind == "disabled" && binding { kind = "adaptive" }
+        thinking = with_field(thinking, "type", .Str(kind.clone()))
+        if kind != "disabled" { body = without_fields(body, ["temperature", "top_p", "top_k"]) }
+        if kind == "enabled" {
+            let budget = (value.get("budgetTokens") ?? .Null).as_u64() ?? 1024
+            total = std.u64.checked_add(total, budget) catch { std.Overflow => fail .InvalidInput("budgetTokens") }
+            thinking = with_field(thinking, "budget_tokens", .Number(std.json.Number { text: "$budget" }))
+        }
+        if kind == "adaptive" {
+            mapped_field(mut thinking, value, "display", "display")
+            let display = json_text(value, "display")
+            if display == "updates" { betas.push("thinking-display-updates-2026-08-18") }
+            if display == "titles" {
+                betas.push("thinking-display-titles-2026-12-01")
+                betas.push("thinking-token-count-2026-05-13")
+            }
+        }
+        body = with_field(body, "thinking", thinking)
+    }
+    if binding { betas.push("thinking-binding-controls-2026-08-01") }
+    if !betas.is_empty() { headers.push("anthropic-beta: ${std.text.join(betas, ",")}") }
+    let cap = anthropic_default_limit(id)
+    if cap != 4096 && total > cap { total = cap }
+    body = with_field(body, "max_tokens", .Number(std.json.Number { text: "$total" }))
+}

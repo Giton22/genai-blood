@@ -81,3 +81,5 @@
 - **Chat provider settings** compare Groq reasoning format, effort, service tier, user and parallel tool flags, Mistral safety and document settings, Cohere thinking budgets, citations and safety modes, and Gateway options. [Validation](../text_settings.blood) rejects unrecognized keys for direct adapters before sending.
 
 - **Responses settings** compare [OpenAI and xAI endpoint options](../response_settings.blood), including continuations, service tier, storage, reasoning, log probabilities, sampling with reasoning disabled and encrypted content inclusions. The typed Responses request also requests encrypted reasoning for unpersisted reasoning models. Coverage is limited to tested catalog variants and fields.
+
+- **Gemini and Claude settings** compare generation config, labels, cache control, safety rules, thinking levels and budgets, service tiers, and combined Anthropic beta headers including task budgets. [The option matrix](native.md#text-generation-settings) covers all eight endpoints. These cases use injected replies and do not establish hosted model support.
