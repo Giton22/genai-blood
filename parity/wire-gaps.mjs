@@ -305,7 +305,7 @@ async function repairs(input){
   // A native repair error keeps the fields of the first error, but not its message.
   const fields=error=>({name:error.name,toolName:error.toolName??null,availableTools:error.availableTools??null});
   const shown=error=>({message:error.message,...fields(error),...(error.originalError&&{original:fields(error.originalError)})});
-  const settings={model,prompt:'Hi',maxRetries:0,stopWhen:stepCountIs(2),onError(){},
+  const settings={model,prompt:'Hi',maxRetries:0,stopWhen:stepCountIs(2),onError(){},...(input.active&&{activeTools:input.active}),
     tools:input.tools&&Object.fromEntries(input.tools.map(name=>[name,tool({inputSchema:jsonSchema({type:'object',properties:{city:{type:'string'}},required:['city']},{validate:value=>typeof value?.city==='string'?{success:true,value}:{success:false,error:new Error('Input does not match the tool schema.')}}),execute:()=>'done'})])),
     repairToolCall:async({toolCall,error})=>{
       trace.push(['repair',{id:toolCall.toolCallId,name:toolCall.toolName,input:toolCall.input,error:shown(error)}]);
@@ -324,8 +324,8 @@ export async function testUndeclaredCalls(compare){
   const rows=[],wire=wires.chat,call=(name,args)=>({id:'a',type:'function',function:{name,arguments:args}});
   const plain=(message,finish_reason)=>json({id:'r',created:1,model:'m',choices:[{index:0,message:{role:'assistant',...message},finish_reason}]});
   const streamed=(name,args)=>lines([{id:'r',choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,...call(name,args)}]},finish_reason:null}]},...wire.close(true)]);
-  for(const tools of [undefined,['lookup'],['lookup','other']])for(const stream of [false,true])for(const repair of ['none','replace','fail'])
-    for(const [name,args] of [['gone','{"city":"Rome"}'],['gone','{bad'],['gone',''],['lookup','{"city":"Rome"}'],['lookup','{}']])rows.push({provider:'chat',id:models.chat,tools,stream,repair,
+  for(const tools of [undefined,['lookup'],['lookup','other']])for(const active of tools?[undefined,[],['other']]:[undefined])for(const stream of [false,true])for(const repair of ['none','replace','fail'])
+    for(const [name,args] of [['gone','{"city":"Rome"}'],['gone','{bad'],['gone',''],['lookup','{"city":"Rome"}'],['lookup','{}']])rows.push({provider:'chat',id:models.chat,tools,...(active&&{active}),stream,repair,
       first:{attempts:[stream?streamed(name,args):plain({content:null,tool_calls:[call(name,args)]},'tool_calls')]},second:{attempts:[stream?answers('chat'):plain({content:'ok'},'stop')]}});
   await compare('repairs',rows,repairs);
 }

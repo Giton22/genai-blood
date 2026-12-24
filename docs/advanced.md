@@ -754,7 +754,7 @@ fn repair_call(call: genai.ToolCall, _issue: genai.SDKError, _history: Vec<genai
 
 For Zod-style type diagnostics, set `Tool.zod_type_errors` to `true`. A failed agent validation or approval recheck can report the expected type, actual type and nested path, including array indices. This option only affects error reporting. It covers primitive type mismatches, objects, arrays and missing required properties. Integer-specific checks, unions, enums, constants and constraints such as minimum length still use `Tools.validation_error` when no supported type mismatch is found.
 
-The agent checks the replacement against the current tool catalog, schema and approval policy. It keeps the original call ID. `.Default` falls back to `repair` for known tools. Return `.Failed(cause)` if the repair itself fails. Use `validation_error` to supply a schema-specific error cause. Input errors can include the original arguments. UI redaction masks error text only, so keep secrets out of model arguments.
+The agent checks the replacement against the current tool catalog, schema and approval policy. If the request has no tools, a call fails with `AI_NoSuchToolError` without a repair. It keeps the original call ID. `.Default` falls back to `repair` for known tools. Return `.Failed(cause)` if the repair itself fails. Use `validation_error` to supply a schema-specific error cause. Input errors can include the original arguments. UI redaction masks error text only, so keep secrets out of model arguments.
 
 ### Agent approval policy
 
