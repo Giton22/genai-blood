@@ -52,7 +52,8 @@ priv fn revalidate_approval(call: ToolCall, tool: Tool, request: ToolApproval, a
     let source = request.input_schema_input.clone() ?? approved
     let validated = validate_json(tool.schema, source.encode()) catch {
         _ => {
-            let cause = SDKError.wrap_validation(source, tool_validation_cause(tool,call,source))
+            let reason = tool_validation_cause(tool,call,source)
+            let cause = if call.input_missing && source.is_null() { missing_value_issue("", reason, .Null) } else { SDKError.wrap_validation(source, reason) }
             fail SDKError.invalid_tool_input(call.name, approved.encode(), .Sdk(cause))
         },
     }
@@ -78,8 +79,10 @@ priv struct ApprovalBatch {
 
 // Rebind the current tool catalog, arguments and execution contexts for both
 // saved runs and prompt approvals. No tool is dispatched during this pass.
+// A prompt can approve a call whose tool is gone. That call stays without a
+// result, like a call to a tool without execution. A saved run refuses it.
 priv fn prepare_approvals(history: Vec<Message>, calls: Vec<ToolCall>, resolved: Vec<AnsweredCall>,
-    answers: Vec<ApprovalAnswer>, config: AgentOptions, policy: AgentApprovals, move denied: Vec<ToolResult>)
+    answers: Vec<ApprovalAnswer>, config: AgentOptions, policy: AgentApprovals, move denied: Vec<ToolResult>, saved: bool)
     -> ApprovalBatch needs { Tools, Middleware, AgentDriver } fails { Error, SDKError }
 {
     let loaded: Set<str> = Set.new()
@@ -105,6 +108,12 @@ priv fn prepare_approvals(history: Vec<Message>, calls: Vec<ToolCall>, resolved:
             for tool in tools.authorized {
                 if tool.name == call.name { trusted = .Some(tool.clone()); break }
             }
+            let catalog = tools.authorized.clone()
+            if trusted.is_none() && !saved {
+                let gone = Tool { name: call.name.clone(), schema: "{}", no_execute: true }
+                catalog.push(gone.clone())
+                trusted = .Some(gone)
+            }
             let .Some(tool) = trusted else { fail .InvalidTool(call.name.clone()) }
             let checked = decorated_call(call, tool)
             if AgentDriver.operation() == "streamText" { checked_calls.push(checked.clone()) }
@@ -117,7 +126,7 @@ priv fn prepare_approvals(history: Vec<Message>, calls: Vec<ToolCall>, resolved:
                 invalid.push(move output)
                 continue
             }
-            let pending = begin_decision(checked, history, tools.authorized, context)?
+            let pending = begin_decision(checked, history, catalog, context)?
             let decision = finish_decision(pending, checked, history, context.runtime_context)
             if decision.status == .Denied {
                 let reason = if decision.reason.is_some() { decision.reason.clone() } else { item.answer.reason.clone() }
@@ -171,7 +180,7 @@ priv fn saved_approval_batch(previous: AgentRun, answers: Vec<ApprovalAnswer>, c
         }
         if !item.answer.approved { denied.push(denied_result(item.call, item.answer.reason)) }
     }
-    prepare_approvals(previous.history, calls, resolved, answers, config, policy, move denied)?
+    prepare_approvals(previous.history, calls, resolved, answers, config, policy, move denied, true)?
 }
 
 priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAnswer>, config: AgentOptions)

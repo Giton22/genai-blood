@@ -286,6 +286,19 @@ let run = direct.send_checked(request,"new-reply")?
 
 `send_checked` preserves SDK prompt and validation errors. The existing `send` maps those failures to `genai.Error`. Both reuse the last message ID when continuing an assistant message. A new reply uses the supplied ID. Reconnection returns `.None` because the stream is local.
 
+To use the SDK's UI stream options, call `direct.stream(request)?` with `genai.UIMessages(options)` and `genai.UIMessageObserver` instead of `genai.AgentUI`. `UIMessageStreamOptions` holds the chunk settings, the original messages and `track`, which keeps the reply for the callbacks. A `genai.UIMessageHooks` layer supplies message metadata and receives the step and end events. Use `genai.DefaultUIMessageHooks` if you need none.
+
+```blood
+let options = genai.UIMessageStreamOptions { track: true }
+provide { SocketSink(), ChatHooks(), genai.UIMessages(options), genai.UIMessageObserver, ProviderTransport(), AppTools(), genai.DefaultMiddleware } {
+    let run = direct.stream(request)?
+}
+```
+
+`SocketSink`, `ChatHooks`, `ProviderTransport` and `AppTools` are your own layers. Invalid history fails before the first write. Later errors reach the client as an error chunk, followed by the end event. If the provider call refuses the history, `run.start_error` holds that error.
+
+`convert_ui_messages_for_tools(messages, tools, conversion)?` converts history for a request that has these tools. A saved result keeps its output if its tool is registered again.
+
 ## Structured output
 
 For the pinned SDK formats, set `Options.output`. This example requests a list of cities and validates each city before returning it.
@@ -517,7 +530,7 @@ Use `push` to collect available parts without a clock. A custom `.Detect` callba
 
 ### Piping to an HTTP server
 
-Bind a `StreamSource` and a `ResponseSink`, then call `response.pipe_to_response()?`. Use `StreamResponse { protocol: .Text }` for UTF-8 strings. The default protocol accepts decoded UI chunks and writes SSE. The host sets the headers and status in `head`. Repeated Set-Cookie fields arrive as a list. Other repeated headers are joined with a comma and space.
+Bind a `StreamSource` and a `ResponseSink`, then call `response.pipe_to_response()?`. Use `StreamResponse { protocol: .Text }` for UTF-8 strings. The default protocol accepts decoded UI chunks and writes SSE. The host sets the headers and status in `head`. Repeated Set-Cookie fields arrive as a list. `response.response_headers()` returns one entry for each cookie, so send all entries in order. Other repeated headers are joined with a comma and space.
 
 Return false from `write` when the socket is backed up. Blood calls `flush` and waits for `drain` before reading again. Return false from `drain` on disconnect. A premature close should also wake a pending read. Use `StreamSource.ready(timeout_ms)` to support idle heartbeats. Return false on timeout and keep the pending read alive.
 

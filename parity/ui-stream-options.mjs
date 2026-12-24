@@ -185,13 +185,9 @@ export function agentHistoryCases(tools) {
   for (const name of ['work','live','plain','gone']) {
     forms.push([name,{type:'tool-'+name}],...[{},{dynamic:true},{dynamic:false}].map(extra=>[name,{type:'dynamic-tool',toolName:name,...extra}]));
   }
-  // Left out: Blood refuses an approved call of a missing tool with InvalidTool
-  // and validates an approved call without input as null instead of undefined.
-  const open = (state,name,input) => state.approval?.approved && state.state === 'approval-responded' && (!tools.includes(name) || !('input' in input));
   forms.forEach(([name,form],at)=>{
     const inputs = form.type === 'dynamic-tool' ? [{input:rome},{}] : [{input:rome},{input:{city:1}},{input:{}},{}];
     for (const [index,state] of [...states,...(form.type === 'dynamic-tool' ? [] : rebuilt)].entries()) for (const input of inputs) {
-      if (form.type === 'dynamic-tool' && open(state,name,input)) continue;
       const saved = {id:'m',role:'assistant',parts:[{type:'step-start'},{...form,toolCallId:'c1',...input,...state}]};
       for (const messages of [[user,saved],[user,saved,{...user,id:'u2'}]]) {
         cases.push({what:'agent-stream',entry:(at+index)%2 ? 'direct' : 'stream',messages,settings:{responseMessageId:'reply',track:true},
