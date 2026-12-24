@@ -75,7 +75,7 @@ priv fn stream_failure(provider: Provider, request: Request, stream: Stream, err
         },
         .StreamFailed => {
             if stream.result.stream_error.is_some() { return stream.result.stream_error.clone() }
-            frame_failure(provider, request, stream)
+            frame_failure(provider, request.url, request.body, stream)
         },
         _ => .None,
     }
@@ -112,12 +112,51 @@ priv fn openai_stream_status(kind: str, code: str) -> u64 {
     500
 }
 
-priv fn frame_failure(provider: Provider, request: Request, stream: Stream) -> Option<SDKError> {
+// The early rejection includes the validated frame. After a step starts,
+// Responses moves usage and reasoning out of the error into step metadata.
+priv fn responses_error_data(frame: std.json.Value, failed: bool, early: bool) -> std.json.Value {
+    let head = project_fields(frame,["type","sequence_number"])
+    if failed {
+        let response = frame.get("response") ?? .Null
+        let fields = std.json.object().finish()
+        if early {
+            if response.get_view("prompt_cache_diagnostics") is .Some(data) {
+                fields = with_field(fields,"prompt_cache_diagnostics",response_diagnostics(data))
+            }
+            if response.get_view("input_transformations") is .Some(data) {
+                fields = with_field(fields,"input_transformations",response_transformations(data))
+            }
+        }
+        fields = with_field(fields,"error",project_fields(response.get("error") ?? .Null,["code","message"]))
+        if response.get_view("incomplete_details") is .Some(details) {
+            fields = with_field(fields,"incomplete_details",if details.is_null() { .Null } else { project_fields(details,["reason"]) })
+        }
+        if early {
+            if response.get_view("usage") is .Some(usage) { fields = with_field(fields,"usage",usage) }
+            if response.get_view("reasoning") is .Some(reasoning) {
+                fields = with_field(fields,"reasoning",if reasoning.is_null() { .Null } else { project_fields(reasoning,["context"]) })
+            }
+        }
+        if response.get_view("service_tier") is .Some(tier) { fields = with_field(fields,"service_tier",tier) }
+        return with_field(head,"response",fields)
+    }
+    if frame.get_view("error") is .Some(nested) {
+        return with_field(head,"error",project_fields(nested,["type","code","message","param"]))
+    }
+    project_fields(frame,["type","sequence_number","code","message","param"])
+}
+
+priv fn frame_failure(provider: Provider, url: str, request_body: str, stream: Stream) -> Option<SDKError> {
     let frame = stream.error_frame
     let error = frame.get("error") ?? frame.clone()
     let failed = json_text(frame, "type") == "response.failed"
     if failed { error = (frame.get("response") ?? .Null).get("error") ?? .Null }
-    if !string_fields(error, ["message"]) { return .None }
+    if !string_fields(error, ["message"]) {
+        if provider is .Compatible { .. } && frame.get_view("choices").is_some() {
+            return .Some(SDKError { name: "Error", message: error.as_str() ?? error.encode(), details: error })
+        }
+        return .None
+    }
     let message = json_text(error, "message")
     let kind = if failed { "response.failed" } else { json_text(error, "type") }
     let code = error.get("code") ?? .Null
@@ -158,7 +197,7 @@ priv fn frame_failure(provider: Provider, request: Request, stream: Stream) -> O
             if status == 0 { status = openai_stream_status(kind, key) }
             retry = retryable(.Http(status)) && key != "insufficient_quota" && kind != "insufficient_quota"
             if provider is .Responses {
-                data = if failed { frame.clone() } else { project_fields(frame, ["type","sequence_number","code","message","param"]) }
+                data = responses_error_data(frame,failed,early)
             }
         },
         .Custom { .. } => return .None,
@@ -167,9 +206,9 @@ priv fn frame_failure(provider: Provider, request: Request, stream: Stream) -> O
     fields.push("isRetryable", .Bool(retry))
     if status != 0 { fields.push("statusCode", .Number(std.json.Number { text: "$status" })) }
     if early {
-        let body = std.json.Value.parse(request.body) ?? .Null
+        let body = std.json.Value.parse(request_body) ?? .Null
         if provider is .Responses { body = without_fields(body, ["stream"]) }
-        fields.push("url", .Str(request.url.clone()))
+        fields.push("url", .Str(url.clone()))
         fields.push("requestBodyValues", body)
         fields.push("responseHeaders", stream.result.response_headers)
         fields.push("responseBody", .Str(data.encode()))

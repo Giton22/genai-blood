@@ -2,7 +2,7 @@ namespace genai
 
 /// Extract only incremental visible text. Completion frames may repeat
 /// everything generated so far. They contribute metadata only.
-priv fn decode_event(mut stream: Stream, data: str) -> str fails { std.json.Bad, Error } {
+priv fn decode_event(mut stream: Stream, data: str, error_field: bool) -> str fails { std.json.Bad, Error } {
     let source = std.json.Cursor.new(data)
     // Validate the entire event before any provider fields mutate the step.
     let empty = source.next_doc()?.is_none()
@@ -12,7 +12,7 @@ priv fn decode_event(mut stream: Stream, data: str) -> str fails { std.json.Bad,
         fail .InvalidResponse
     }
     let root = std.json.Cursor.new(data)
-    if root.opt_field("error")?.is_some() { fail .StreamFailed }
+    if error_field && root.opt_field("error")?.is_some() { fail .StreamFailed }
     match stream.format {
         .Chat => stream.chat_delta(root)?,
         .Anthropic => stream.anthropic_delta(root)?,
@@ -113,11 +113,31 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
         },
         "response.completed" | "response.incomplete" => {
             // The SDK emits identity only from response.created, never from a terminal snapshot.
-            responses_metadata(mut stream.result, root.field("response")?, stream.agent_start.is_none())?
+            let response = root.field("response")?
+            responses_metadata(mut stream.result, response, stream.agent_start.is_none())?
+            if stream.sdk {
+                let body = std.json.Value.parse(std.text.from_utf8_lossy(response.raw()?))?
+                stream.result.provider_metadata = responses_provider_metadata(stream.result,body,true,false)
+            }
             stream.done = true
             ""
         },
-        "response.failed" | "error" => fail .StreamFailed,
+        "response.failed" => {
+            if !stream.sdk { fail .StreamFailed }
+            let response = root.field("response")?
+            let rejected = response.opt_field("error")?.is_some()
+            if rejected && !stream.emitted && !stream.response_released { fail .StreamFailed }
+            responses_metadata(mut stream.result,response,false)?
+            let body = std.json.Value.parse(std.text.from_utf8_lossy(response.raw()?))?
+            stream.result.provider_metadata = responses_provider_metadata(stream.result,body,true,true)
+            stream.response_failed = true
+            stream.result.finish = .Error
+            if stream.result.finish_reason.is_none() { stream.result.finish_reason = .Some("error") }
+            if rejected { fail .StreamFailed }
+            stream.done = true
+            ""
+        },
+        "error" => fail .StreamFailed,
         _ => "",
     }
 }

@@ -172,6 +172,41 @@ export async function testAgentParts(compare){
   await compare('agent-parts',cases,capture,project);
 }
 
+export async function testMixedEvents(compare){
+  for(const [provider,id] of Object.entries(ids)){
+    const cases=[];
+    const partial=provider==='responses'?responses(['seen']).slice(0,2):
+      provider==='anthropic'?claude(['seen']).slice(0,3):
+      provider==='gemini'?[{candidates:[{index:0,content:{role:'model',parts:[{text:'seen'}]}}]}]:
+        [{choices:[{index:0,delta:{content:'seen'}}]}];
+    const ok=stream(provider,['ok']);
+    const frames=({
+      chat:[{choices:[{index:0,delta:{content:'hi'}}],error:{message:'unrelated'}},{choices:[],error:'unused'},
+        {choices:[{delta:{content:'missing index'}}],error:{message:'failure',type:'fatal',code:400}}],
+      compatible:[{choices:[{index:0,delta:{content:'hi'}}],error:{message:'unrelated'}},{choices:[],error:'unused'}],
+      responses:[{type:'response.unknown',error:{message:'unused'}},
+        {type:'error',sequence_number:0,error:{message:'failed',type:'fatal',code:'invalid_request_error',param:null}},
+        {type:'error',sequence_number:2,error:{message:'busy',type:'server_error',code:null,param:null}},
+        {type:'response.failed',sequence_number:1,response:{error:{message:'failed',code:'invalid_request_error'},id:'r',model:'test'}}],
+      gemini:[{error:null},{candidates:null}],
+      anthropic:[{type:'ping',error:'unused'}],
+    })[provider];
+    for(const frame of frames){
+      for(const prefix of [[],partial]){
+        const row=events([...prefix,frame]);
+        for(const rawChunks of [false,true]){
+          const add=(attempts,retry=false)=>cases.push({provider,id,include:{rawChunks},retry,first:{attempts},second:{attempts:[]}});
+          add([row]);
+          add([row,ok],true);
+          add([row,row],true);
+          add([{...row,body:row.body+ok.body}]);
+        }
+      }
+    }
+    for(let i=0;i<cases.length;i+=96)await compare('agent-parts',cases.slice(i,i+96),capture,project);
+  }
+}
+
 function providerError(provider){
   return {
     chat:{error:{message:'failure',type:'fatal',code:400}},
@@ -530,4 +565,62 @@ export async function testEventShapes(compare){
     }
     for(let i=0;i<cases.length;i+=96)await compare('agent-parts',cases.slice(i,i+96),capture,project);
   }
+}
+
+const responseMetadata=[
+  {service_tier:'auto',reasoning:{context:'all_turns'},prompt_cache_diagnostics:{type:'miss',reason:'prefix',
+    cache_missed_tokens:4,comparison_reusable_tokens:2,ignored:1},
+    input_transformations:[{id:'one',type:'text',action:'omit',reason:'limit',ignored:1}]},
+  {service_tier:null,reasoning:{context:null},prompt_cache_diagnostics:null,input_transformations:null},
+  {service_tier:'priority',reasoning:{context:'current_turn'},input_transformations:[]},
+];
+
+export async function testResponsesMetadata(compare){
+  const cases=[],provider='responses',id=ids.responses;
+  for(const fields of responseMetadata){
+    for(const responseBody of [true,false]){
+      const row=buffered(provider,['ok']);
+      row.body=JSON.stringify({...JSON.parse(row.body),...fields});
+      cases.push({provider,id,buffered:true,include:{responseBody},first:{attempts:[row]},second:{attempts:[]}});
+    }
+    for(const incomplete of [undefined,'max_output_tokens']){
+      for(const identity of [true,false]){
+        const frames=responses(['ok'],{incomplete});
+        Object.assign(frames.at(-1).response,fields);
+        if(identity)frames.unshift({type:'response.created',response:{id:'r',model:'returned',created_at:123}});
+        cases.push({provider,id,first:{attempts:[events(frames)]},second:{attempts:[]}});
+      }
+    }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testResponsesFailures(compare){
+  const cases=[],provider='responses',id=ids.responses;
+  const ok=stream(provider,['ok']);
+  const frames=[];
+  const usage={input_tokens:3,output_tokens:2,total_tokens:5};
+  for(const [type,code] of [['fatal','invalid_request_error'],['server_error',null],
+      ['rate_limit_error','insufficient_quota'],['authentication_error','401'],['overloaded','503']]){
+    const error={message:'failure',type,code,param:null,unknown:'drop'};
+    frames.push({type:'error',sequence_number:0,error,unknown:'drop'});
+    for(const details of [{},{usage,incomplete_details:{reason:'max_output_tokens'},service_tier:'auto'},...responseMetadata]){
+      frames.push({type:'response.failed',sequence_number:1,response:{id:'r',model:'test',error,...details}});
+    }
+  }
+  for(const error of [null,undefined])for(const incomplete_details of [null,{reason:'content_filter'}]){
+    frames.push({type:'response.failed',sequence_number:9,response:{id:'r',error,usage,incomplete_details}});
+  }
+  for(const frame of frames){
+    for(const prefix of [[],responses(['seen']).slice(0,2)]){
+      const row=events([...prefix,frame]);
+      for(const rawChunks of [false,true]){
+        const add=(attempts,retry=false)=>cases.push({provider,id,include:{rawChunks},retry,first:{attempts},second:{attempts:[]}});
+        add([row]);
+        add([row,ok],true);
+        add([row,row],true);
+      }
+    }
+  }
+  await compare('agent-parts',cases,capture,project);
 }
