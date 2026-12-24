@@ -72,13 +72,52 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
     }
 }
 
+priv fn anthropic_message_start(result: Generation) -> std.json.Value {
+    let details = std.json.object()
+    details.push("id", if result.response_id is .Some(id) { .Str(id.clone()) } else { .Null })
+    details.push("model", if result.model_id is .Some(name) { .Str(name.clone()) } else { .Null })
+    details.push("usage", std.json.Value.parse(result.raw_usage ?? "{}") ?? .Null)
+    let part = with_field(.Null, "type", .Str("custom"))
+    part = with_field(part, "kind", .Str("anthropic.message_start"))
+    with_field(part, "providerMetadata", with_field(.Null, "anthropic", details.finish()))
+}
+
 priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str fails { std.json.Bad, Error } {
     let kind = root.field("type")?.as_str()?
     if kind == "error" { fail .StreamFailed }
     if kind == "message_start" {
-        stream.message_started = true
         let message = root.field("message")?
+        if stream.sdk && stream.message_started {
+            let incoming = message.opt_str("id")?
+            if incoming == stream.result.response_id { return "" }
+            let current = if stream.result.response_id is .Some(id) { std.json.encode(id) } else { "undefined" }
+            let next = if incoming is .Some(id) { std.json.encode(id) } else { "undefined" }
+            let value = std.json.Value.parse(std.text.from_utf8_lossy(root.raw()?))?
+            stream.result.stream_error = .Some(SDKError.invalid_response_data(value,
+                .Some("Received message_start for message $next while message $current is still open.")))
+            fail .StreamFailed
+        }
+        stream.message_started = true
         read_metadata(mut stream.result, message)?
+        if stream.sdk {
+            stream.result.finish_reason = message.opt_str("stop_reason")?
+            if message.opt_field("content")? is .Some(content) {
+                let index: u64 = 0
+                while content.next_elem()? is .Some(part) {
+                    if part.field("type")?.as_str()? == "tool_use" {
+                        let id = part.field("id")?.as_str()?
+                        let name = part.field("name")?.as_str()?
+                        let args = if part.opt_field("input")? is .Some(value) {
+                            std.json.Value.parse(std.text.from_utf8_lossy(value.raw()?))?.encode()
+                        } else { "{}" }
+                        let call = ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() }
+                        stream.pending.push(PendingCall { index, call, resumed: true })
+                        stream.fragments.push(Fragment { index, delta: args, id, name, complete: true })
+                    }
+                    index += 1
+                }
+            }
+        }
         if message.opt_field("usage")? is .Some(usage) {
             anthropic_usage(mut stream.result, usage)?
         }
@@ -98,6 +137,12 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
         }
     } else if kind == "content_block_stop" {
         stream.boundary = .End
+        if stream.parts && !stream.pending.is_empty() {
+            let index = root.field("index")?.as_u64()?
+            for entry in stream.pending {
+                if !entry.resumed && entry.index == index { stream.input_closed = true; break }
+            }
+        }
     } else if kind == "content_block_delta" {
         let delta = root.field("delta")?
         if delta.str_or("type", "")? == "input_json_delta" {
@@ -107,7 +152,12 @@ priv fn Stream.anthropic_delta(mut stream: Stream, root: std.json.Cursor) -> str
     } else if kind == "message_delta" {
         stream.result.finish_reason = root.field("delta")?.opt_str("stop_reason")?
         if root.opt_field("usage")? is .Some(usage) {
+            let previous = stream.result.raw_usage.clone()
             anthropic_usage(mut stream.result, usage)?
+            if stream.sdk && previous is .Some(raw) {
+                let latest = std.json.Value.parse(stream.result.raw_usage ?? "{}")?
+                stream.result.raw_usage = .Some(overlay(std.json.Value.parse(raw)?, latest).encode())
+            }
         }
     } else if kind == "message_stop" {
         stream.done = true
@@ -148,12 +198,12 @@ priv fn Stream.gemini_delta(mut stream: Stream, root: std.json.Cursor) -> str fa
     chunk.text.clone()
 }
 
-priv struct PendingCall { index: u64, call: ToolCall }
-priv struct Fragment { index: u64, delta: str, id: str = "", name: str = "" }
+priv struct PendingCall { index: u64, call: ToolCall, resumed: bool = false }
+priv struct Fragment { index: u64, delta: str, complete: bool = false, id: str = "", name: str = "" }
 
 priv fn fragment(mut stream: Stream, index: u64, id: str, name: str, args: str) {
     for entry in mut stream.pending {
-        if entry.index == index {
+        if !entry.resumed && entry.index == index {
             if !id.is_empty() { entry.call.id = id.clone() }
             entry.call.name.push(name)
             entry.call.arguments.push(args)

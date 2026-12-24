@@ -42,6 +42,12 @@ With `Options.sdk()`, `AgentUI` and the SSE mode of `UIObserver` stream tool inp
 
 Custom observers can opt into `model_parts()` and implement `on_model_part(part: std.json.Value)` to receive step starts, SDK text and tool input parts in place of text callbacks and `Delta` / `Arguments` events. Implement `on_model_start()` and `on_model_finish(generation, started_step)` for the outer boundaries. Existing observers retain their original callbacks by default.
 
+### Anthropic streaming tools
+
+With `Options.sdk()`, streamed Anthropic tools request eager input by default. Set `options.anthropic_tool_streaming = .Some(false)` to disable it. The individual tool's `provider_options.anthropic.eagerInputStreaming` overrides that setting. The original `Options {}` defaults remain unchanged.
+
+The UI receives an `anthropic.message_start` custom event with the provider's ID, model and initial usage. Tool inputs from resumed messages go through the same validation and approval rules as new calls. The UI holds later parts until it can present the validated calls in order. Agent history preserves separate assistant text blocks using UTF-8 byte offsets in `text_block_ends`. Clear or recompute those offsets if middleware edits the text. An interrupted Anthropic step keeps provisional counts on the native generation. SDK usage is published only on completion.
+
 ### Agent results on startup failure
 
 If the SDK stream fails before a step starts, `run.start_error` holds the failure. No assistant message or step is added for that request. Check for an empty `run.steps` before indexing it. Like awaiting the SDK steps promise, `run.completed_steps()?` returns earlier steps or raises `AI_NoOutputGeneratedError` when none were recorded.

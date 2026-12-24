@@ -10,15 +10,19 @@ async function run(input) {
     const counters = {first:0,second:0};
     const model = fixtureModel(input.provider,input.id,async (url,init)=>{
       const body = JSON.parse(init.body);
-      const step = body.messages.some(m=>m.role==='tool')?'second':'first';
+      const step = body.messages?.some(m=>m.role==='tool'||m.content?.some?.(c=>c.type==='tool_result')) ||
+        body.input?.some?.(i=>i.type==='function_call_output') || body.contents?.some(m=>m.parts.some(p=>p.functionResponse))?'second':'first';
       for (const ms of delays.splice(0)) trace.push(['wait',ms]);
       trace.push(['post',{url,body}]);
       const row = input[step].attempts[counters[step]++];
       assert.ok(row,'extra attempt in '+step);
       return new Response(row.body,row);
     });
-    const agent = new ToolLoopAgent({model,streamRetries:1,onError(){},
-      tools:{lookup:tool({inputSchema:z.object({city:z.string()}),execute:async ({city},{toolCallId})=>{
+    const agent = new ToolLoopAgent({model,streamRetries:input.noReplay?undefined:1,onError(){},
+      providerOptions:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}},
+      tools:{lookup:tool({inputSchema:z.object({city:z.string()}),
+        providerOptions:input.eager==null?undefined:{anthropic:{eagerInputStreaming:input.eager}},
+        execute:async ({city},{toolCallId})=>{
         assert.equal(city,'Rome');
         trace.push(['execute',toolCallId]);
         return {weather:'sunny'};
@@ -154,4 +158,76 @@ export async function testReplayUI(compare) {
     }
   }
   await compare('replay-ui',cases,ui,project);
+}
+
+const events = frames=>({status:200,headers:{'content-type':'text/event-stream'},
+  body:frames.map(frame=>'data: '+JSON.stringify(frame)+'\n\n').join('')});
+
+function claude(blocks,{input=3,usage={},output=4,delta={},stop}={}) {
+  const frames=[{type:'message_start',message:{id:'m1',type:'message',role:'assistant',content:[],model:ids.anthropic,
+    stop_reason:null,stop_sequence:null,usage:{input_tokens:input,output_tokens:1,...usage}}}];
+  for (const [index,block] of blocks.entries()) {
+    const text=typeof block==='string';
+    const content_block=text?{type:'text',text:''}:{type:'tool_use',id:block.id,name:'lookup',input:{}};
+    frames.push({type:'content_block_start',index,content_block});
+    for (const part of text?[block]:block.args) {
+      const delta=text?{type:'text_delta',text:part}:{type:'input_json_delta',partial_json:part};
+      frames.push({type:'content_block_delta',index,delta});
+    }
+    frames.push({type:'content_block_stop',index});
+  }
+  frames.push({type:'message_delta',delta:{stop_reason:stop??(blocks.some(b=>b.id)?'tool_use':'end_turn'),stop_sequence:null},
+    usage:{output_tokens:output,...delta}},{type:'message_stop'});
+  return frames;
+}
+
+export async function testProviderAgents(compare) {
+  const cases=[];
+  const provider='anthropic';
+  const a={id:'a',args:['{"city":"Rome"}']};
+  const b={id:'b',args:['{"city":','"Rome"}']};
+  const add=(first,second=[])=>cases.push({provider,id:ids[provider],first:{attempts:first},second:{attempts:second}});
+  const fail={type:'error',error:{type:'invalid_request_error',message:'bad'}};
+  const busy={type:'error',error:{type:'overloaded_error',message:'Busy'}};
+  const success=events(claude(['ok']));
+  for(const opts of [{},{input:0,output:0},{usage:{extra:1,cache_creation_input_tokens:10,cache_read_input_tokens:7}},
+    {usage:{cache_creation_input_tokens:10,cache_read_input_tokens:7},delta:{input_tokens:5,cache_read_input_tokens:2}},
+    {delta:{output_tokens_details:{thinking_tokens:2}}},
+    {delta:{iterations:[{type:'message',input_tokens:9,output_tokens:1},{type:'compaction',input_tokens:3,output_tokens:5}]}}]) {
+    add([events(claude(['ok'],opts))]);
+    add([events(claude([a],opts))],[success]);
+  }
+  for(const blocks of [[a],[b],['before',a],['one','two',b],[a,b],[a,'after'],['first',a,'next',b,'end']]) {
+    add([events(claude(blocks))],[success]);
+  }
+  for(const toolStreaming of [undefined,false,true]) for(const eager of [undefined,false,true]) {
+    for(const noReplay of [false,true]) {
+      add([events(claude(['雪',a,'tail',b]))],[success]);
+      Object.assign(cases.at(-1),{toolStreaming,eager,noReplay});
+    }
+  }
+  const duplicate=claude([a]);
+  add([events([duplicate[0],...duplicate])],[success]);
+  const conflicting=structuredClone(duplicate[0]);
+  conflicting.message.id='other';
+  const conflict=events([duplicate[0],conflicting,...duplicate.slice(1)]);
+  add([conflict,success],[success]);
+  add([conflict,conflict]);
+  add([conflict]);
+  cases.at(-1).noReplay=true;
+  add([events([...claude(['shown']).slice(0,-2),fail]),events([...claude(['shown']).slice(0,-2),fail])]);
+  const resumed=claude([],{stop:'tool_use'});
+  resumed[0].message.content=[{type:'tool_use',id:'a',name:'lookup',input:{city:'Rome'}}];
+  add([events(resumed)],[success]);
+  const two=structuredClone(resumed);
+  two[0].message.content.push({...two[0].message.content[0],id:'b'});
+  add([events(two)],[success]);
+  const rejected=[events([busy]),events([fail]),...[[a],['seen'],['seen',a],[a,'hidden']].map(blocks=>
+    events([...claude(blocks).slice(0,-2),fail]))];
+  for(const failure of rejected) {
+    add([failure,success]);
+    add([failure,events(claude([b]))],[success]);
+    add([events(claude([b]))],[failure,success]);
+  }
+  await compare('replay-agent',cases,run,project);
 }

@@ -17,6 +17,7 @@ pub service Observer {
     /// and step starts. on_model_start/finish replace Start and Finish,
     /// on_model_part replaces text callbacks and Delta / Arguments.
     fn model_parts() -> bool { false }
+    fn ordered_inputs() -> bool { false }
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
     fn on_model_start() fails { Error } {}
     fn on_model_part(_part: std.json.Value) fails { Error } {}
@@ -61,6 +62,8 @@ pub struct Stream {
     priv format: Wire,
     priv parts: bool = false,
     priv started_step: bool = false,
+    priv input_closed: bool = false,
+    priv closed_inputs: u64 = 0,
     priv used_ids: Set<str>,
     priv provider_id: str = "0",
     priv text_id: str = "",
@@ -224,6 +227,10 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             stream.end_output()?
         } else if close && stream.pipeline.stages.is_empty() { stream.close_text()? }
         if stream.parts {
+            if incomplete {
+                for item in result.following_inputs { Observer.on_model_part(item.part)? }
+                result.following_inputs.clear()
+            }
             ids = move stream.used_ids
             Observer.on_model_finish(result, stream.started_step)?
         } else { Observer.on_event(.Finish(result.clone()))? }
@@ -250,6 +257,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         return
     }
     let first_source = stream.result.sources.len()
+    let message_open = stream.message_started
     let already_buffering = stream.replayable && !stream.pending.is_empty()
     stream.boundary = .None
     let delta: str = try { decode_event(mut stream, data)? } catch {
@@ -284,6 +292,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         },
         _ => ?,
     }
+    if stream.sdk && stream.format == .Anthropic && !message_open && stream.message_started {
+        stream.begin_step()?
+        if stream.parts { Observer.on_model_part(anthropic_message_start(stream.result))? }
+    }
     // Chat adapters emit text before tool input within a single frame.
     // Earlier buffered tool calls still hold back all subsequent text.
     if !delta.is_empty() || stream.boundary != .None || !stream.fragments.is_empty() || stream.result.sources.len() > first_source {
@@ -297,8 +309,13 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     }
     if stream.sdk && !stream.pending.is_empty() { stream.emitted = true }
     let defer_parts = stream.replayable && !stream.pending.is_empty()
+    if stream.input_closed {
+        stream.input_closed = false
+        if defer_parts { stream.deferred.push(.InputEnd) }
+        else { stream.closed_inputs += 1 }
+    }
     if stream.sdk && stream.boundary != .None {
-        if defer_parts { stream.deferred.push(.Boundary(stream.boundary)) }
+        if defer_parts { stream.deferred.push(.Boundary { boundary: stream.boundary, id: stream.provider_id.clone() }) }
         else { stream.text_boundary(stream.boundary)? }
     }
     for i in first_source..stream.result.sources.len() {
@@ -310,6 +327,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         stream.emitted = true
         if defer_parts { stream.deferred.push(.Arguments(fragment.clone())) }
         else { stream.output_arguments(fragment)? }
+        if fragment.complete {
+            if defer_parts { stream.deferred.push(.InputEnd) }
+            else { stream.closed_inputs += 1 }
+        }
     }
     stream.fragments.clear()
     if !delta.is_empty() {
@@ -325,7 +346,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
 priv enum TextBoundary { None, Start, End }
 
 priv enum DeferredPart {
-    Boundary { boundary: TextBoundary }, Source { index: u64 },
+    InputEnd, Boundary { boundary: TextBoundary, id: str }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
 }
 
@@ -335,7 +356,11 @@ priv fn Stream.flush_deferred(mut stream: Stream) needs { Observer } fails { Err
     for part in move parts {
         if Observer.cancelled() { fail .Cancelled }
         match move part {
-            .Boundary(boundary) => stream.text_boundary(boundary)?,
+            .InputEnd => stream.closed_inputs += 1,
+            .Boundary { boundary, id } => {
+                stream.provider_id = move id
+                stream.text_boundary(boundary)?
+            },
             .Source(index) => Observer.on_source(stream.result.sources[index])?,
             .Arguments(fragment) => stream.output_arguments(fragment)?,
             .Text(delta) => stream.accept_text(move delta)?,
@@ -354,6 +379,13 @@ priv fn Stream.text_boundary(mut stream: Stream, boundary: TextBoundary) needs {
 priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error } {
     if !stream.text_open { return }
     stream.text_open = false
+    if stream.sdk && stream.format == .Anthropic && stream.retain_text && stream.pipeline.stages.is_empty() {
+        let size = stream.result.text.len()
+        let ends = stream.result.text_block_ends.len()
+        if size > 0 && (ends == 0 || stream.result.text_block_ends[ends-1] < size) {
+            stream.result.text_block_ends.push(size)
+        }
+    }
     if stream.pipeline.stages.is_empty() { stream.end_output()? }
     else { stream.transformed(v4_boundary("text-end", "t0"))? }
 }
@@ -417,28 +449,37 @@ priv fn Stream.start_output(mut stream: Stream) needs { Observer } fails { Error
     }
     stream.used_ids.insert(id.clone())
     stream.text_id = move id
-    Observer.on_model_part(v4_boundary("text-start", stream.text_id))?
+    stream.emit_part(v4_boundary("text-start", stream.text_id))?
 }
 
-priv fn Stream.output_delta(stream: Stream, move delta: str) needs { Observer } fails { Error } {
+// The agent must validate or repair the completed input before its UI event.
+pub struct AfterInput { pub count: u64, pub part: std.json.Value }
+
+priv fn Stream.emit_part(mut stream: Stream, move part: std.json.Value) needs { Observer } fails { Error } {
+    if stream.closed_inputs > 0 && Observer.ordered_inputs() {
+        stream.result.following_inputs.push(AfterInput { count: stream.closed_inputs, part: move part })
+    } else { Observer.on_model_part(part)? }
+}
+
+priv fn Stream.output_delta(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {
     if !stream.parts { return Observer.on_event(.Delta(move delta))? }
     let part = v4_boundary("text-delta", stream.text_id)
-    Observer.on_model_part(with_field(part, "text", .Str(move delta)))?
+    stream.emit_part(with_field(part, "text", .Str(move delta)))?
 }
 
-priv fn Stream.end_output(stream: Stream) needs { Observer } fails { Error } {
+priv fn Stream.end_output(mut stream: Stream) needs { Observer } fails { Error } {
     if !stream.parts { return Observer.on_text_end()? }
-    Observer.on_model_part(v4_boundary("text-end", stream.text_id))?
+    stream.emit_part(v4_boundary("text-end", stream.text_id))?
 }
 
-priv fn Stream.output_arguments(stream: Stream, fragment: Fragment) needs { Observer } fails { Error } {
+priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { Observer } fails { Error } {
     if !stream.parts { return Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })? }
     if !fragment.name.is_empty() {
         let part = v4_boundary("tool-input-start", fragment.id)
-        Observer.on_model_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
+        stream.emit_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
     }
     if !fragment.delta.is_empty() {
-        Observer.on_model_part(v4_delta("tool-input-delta", fragment.id, fragment.delta))?
+        stream.emit_part(v4_delta("tool-input-delta", fragment.id, fragment.delta))?
     }
 }
 
