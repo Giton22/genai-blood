@@ -317,6 +317,30 @@ fn to_model_output(_call: genai.ToolCall, _output: std.json.Value) -> Option<std
 
 `to_model_output` runs only on success. Return a supported SDK tool output object or `.None` for the default conversion. The UI and step outputs retain the original value. This hook cannot hide private data from the UI.
 
+### Serial jobs
+
+Use [`with_serial_jobs`](../serial_jobs.blood) to run a single worker while callers submit jobs. Provide `std.tasks.PoolTasks` at the application boundary. The first callback handles each typed job. The second submits jobs and can return a value. The scope drains the queue and joins its worker on exit.
+
+```blood
+let finished = genai.with_serial_jobs<str,str,bool>({ queue, job =>
+    // Code up to the first suspension runs before an eager submission returns.
+    if job.is_empty() { return .Err("empty job") }
+    queue.yield_job()
+    .Ok(())
+}) { queue =>
+    let .Some(receipt) = queue.run("refresh", true) else { return false }
+    let outcome = receipt.wait()
+    genai.SerialReceipt.release(move receipt)
+    outcome.is_ok()
+}
+```
+
+Pass `true` for the SDK's eager start. On an idle queue the caller waits until `yield_job()` or completion. Call `yield_job()` before blocking on the caller. It releases the submitter while the job keeps its worker. Submissions to a busy queue return immediately. Omitting the flag allows submission without waiting for any part of the job.
+
+`receipt.wait()` returns the job's own result, even if later jobs are still running. A failure leaves the worker available. Call `queue.wait_for_idle()` to wait for the queue to drain, including nested work. To register an idle observer now and wait later, use `queue.on_idle()` and release the handle with `genai.SerialIdle.release`. A running job can enqueue work but must return before its children execute. Waiting on its own children or on idle from the worker would deadlock.
+
+The existing `SerialJobExecutor.new()` API remains available for batching work to run at `wait_for_idle`. See [native tests](../serial_jobs_tests.blood) for independent observers, concurrent submissions and teardown.
+
 ### Tool concurrency
 
 Set `AgentOptions.tool_call_concurrency` to `.Some(2)` for up to two active tool calls per step, including approved calls on resume. This limit overrides `parallel`. A free worker takes the next queued call without waiting for the entire group. Use `.Some(1)` for sequential execution.

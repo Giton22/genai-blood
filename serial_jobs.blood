@@ -1,0 +1,221 @@
+namespace genai
+
+/// A submission can be observed independently of the queue, including after
+/// the queue has shut down. Release the handle when it is no longer needed.
+pub struct SerialReceipt<E> {
+    priv done: std.sync.Shared<std.sync.Latch>,
+    priv result: std.sync.Shared<std.sync.Mutex<Result<(),E>>>,
+}
+
+priv fn serial_receipt<E: std.Portable>() -> SerialReceipt<E> {
+    SerialReceipt { done: std.sync.Shared.new(std.sync.Latch.new(1)),
+        result: std.sync.Shared.new_mutex<Result<(),E>>(.Ok(())) }
+}
+
+pub fn SerialReceipt.share<E: std.Portable>(receipt: SerialReceipt<E>) -> SerialReceipt<E> {
+    SerialReceipt { done: receipt.done.share(), result: receipt.result.share() }
+}
+
+pub fn SerialReceipt.release<E: std.Portable>(move receipt: SerialReceipt<E>) {
+    let SerialReceipt { done, result } = move receipt
+    std.sync.Shared.release(move done)
+    std.sync.Shared.release_mutex(move result)
+}
+
+pub fn SerialReceipt.ready<E: std.Portable>(receipt: SerialReceipt<E>) -> bool {
+    receipt.done.with { latch => latch.try_wait() }
+}
+
+pub fn SerialReceipt.wait<E: std.Portable + std.Clone + std.Storable>(receipt: SerialReceipt<E>) -> Result<(),E> {
+    receipt.done.with { latch => latch.wait() }
+    std.sync.Shared.with_mutex(receipt.result) { mut slot =>
+        let copy = slot.clone()
+        std.mem.replace(mut slot, move copy)
+    }
+}
+
+priv struct SerialRequest<T,E> {
+    job: T,
+    receipt: SerialReceipt<E>,
+}
+
+priv struct SerialBatch {
+    pending: u64 = 0,
+    idle: std.sync.Shared<std.sync.Latch>,
+    closed: bool = false,
+    prefix: Option<std.sync.Shared<std.sync.Latch>> = .None,
+}
+
+/// A worker processes portable jobs in submission order. Idle covers all
+/// submissions through the end of the current busy period, including jobs
+/// submitted from within another job. The worker never holds the queue lock
+/// while invoking application code.
+pub struct SerialJobQueue<T,E> {
+    priv jobs: std.sync.Channel<SerialRequest<T,E>>,
+    priv state: std.sync.Mutex<SerialBatch>,
+    priv started: std.sync.Atomic<bool>,
+}
+
+pub fn SerialJobQueue.new<T: std.Portable,E: std.Portable>() -> SerialJobQueue<T,E> {
+    SerialJobQueue { jobs: std.sync.Channel.unbounded<SerialRequest<T,E>>(),
+        state: std.sync.Mutex.new(SerialBatch { idle: std.sync.Shared.new(std.sync.Latch.new(0)) }),
+        started: std.sync.Atomic.new(false) }
+}
+
+pub fn SerialJobQueue.idle<T: std.Portable,E: std.Portable>(queue: SerialJobQueue<T,E>) -> bool {
+    queue.state.with { mut state => state.pending == 0 }
+}
+
+/// A non-blocking idle subscription. A later batch cannot delay an earlier
+/// subscription, even if the caller only reads it after that batch starts.
+pub struct SerialIdle {
+    priv signal: std.sync.Shared<std.sync.Latch>,
+}
+
+pub fn SerialJobQueue.on_idle<T: std.Portable,E: std.Portable>(queue: SerialJobQueue<T,E>) -> SerialIdle {
+    SerialIdle { signal: queue.state.with { mut state => state.idle.share() } }
+}
+
+pub fn SerialIdle.ready(idle: SerialIdle) -> bool {
+    idle.signal.with { gate => gate.try_wait() }
+}
+
+pub fn SerialIdle.wait(idle: SerialIdle) {
+    idle.signal.with { gate => gate.wait() }
+}
+
+pub fn SerialIdle.release(move idle: SerialIdle) {
+    let SerialIdle { signal } = move idle
+    std.sync.Shared.release(move signal)
+}
+
+pub fn SerialJobQueue.wait_for_idle<T: std.Portable,E: std.Portable>(queue: SerialJobQueue<T,E>) {
+    let idle = queue.on_idle()
+    idle.wait()
+    SerialIdle.release(move idle)
+}
+
+priv fn finish_prefix(mut state: SerialBatch) {
+    let signal = std.Option.take(mut state.prefix)
+    if move signal is .Some(gate) {
+        gate.with { latch => latch.count_down() }
+        std.sync.Shared.release(move gate)
+    }
+}
+
+/// Call from a job at its first suspension point when using eager submission.
+/// The job keeps the worker until it returns, including across this signal.
+pub fn SerialJobQueue.yield_job<T: std.Portable,E: std.Portable>(queue: SerialJobQueue<T,E>) {
+    queue.state.with { mut state => finish_prefix(mut state) }
+}
+
+/// None indicates that the owner already closed the queue. Eager submission
+/// to an idle queue waits for the job's first yield or completion. Submissions
+/// to a busy queue always return immediately, including reentrant calls.
+pub fn SerialJobQueue.run<T: std.Portable + std.Clone,E: std.Portable>(queue: SerialJobQueue<T,E>, job: T, eager: bool = false)
+    -> Option<SerialReceipt<E>>
+{
+    let prefix: Option<std.sync.Shared<std.sync.Latch>> = if eager { .Some(std.sync.Shared.new(std.sync.Latch.new(1))) } else { .None }
+    let submitted: Option<SerialReceipt<E>> = queue.state.with { mut state =>
+        if state.closed { return .None }
+        let receipt = serial_receipt<E>()
+        let request = SerialRequest { job: job.clone(), receipt: receipt.share() }
+        match queue.jobs.send(move request) {
+            .Ok(_) => {},
+            .Err(error) => {
+                let item = match move error { .Closed(value) | .Full(value) => move value }
+                let SerialRequest { receipt: unused, .. } = move item
+                SerialReceipt.release(move unused)
+                SerialReceipt.release(move receipt)
+                return .None
+            },
+        }
+        if state.pending == 0 {
+            let previous = std.mem.replace(mut state.idle, std.sync.Shared.new(std.sync.Latch.new(1)))
+            std.sync.Shared.release(move previous)
+            if prefix is .Some(gate) {
+                let old = std.mem.replace(mut state.prefix, .Some(gate.share()))
+                if move old is .Some(previous_gate) { std.sync.Shared.release(move previous_gate) }
+            }
+        } else if prefix is .Some(gate) { gate.with { latch => latch.count_down() } }
+        state.pending += 1
+        .Some(move receipt)
+    }
+    if move prefix is .Some(gate) {
+        if submitted.is_some() { gate.with { latch => latch.wait() } }
+        std.sync.Shared.release(move gate)
+    }
+    move submitted
+}
+
+priv fn process_serial_job<T: std.Portable,E: std.Portable + std.Clone + std.Storable>(move request: SerialRequest<T,E>,
+    work: |T| -> Result<(),E> from { work })
+{
+    let SerialRequest { job, receipt } = move request
+    let outcome = work(job)
+    std.sync.Shared.with_mutex(receipt.result) { mut slot => slot = outcome.clone() }
+    receipt.done.with { signal => signal.count_down() }
+    SerialReceipt.release(move receipt)
+}
+
+/// Start exactly one consumer in a scoped task. Each result belongs to its
+/// own submission. An error never stops later jobs from executing.
+pub fn SerialJobQueue.process<T: std.Portable,E: std.Portable + std.Clone + std.Storable>(queue: SerialJobQueue<T,E>,
+    work: |T| -> Result<(),E> from { work })
+{
+    let (_, first) = queue.started.compare_exchange(false, true, .AcqRel, .Acquire)
+    assert first
+    loop {
+        let received = try queue.jobs.recv()
+        let .Ok(request) = move received else { return }
+        process_serial_job(move request, work)
+        queue.state.with { mut state =>
+            finish_prefix(mut state)
+            state.pending -= 1
+            if state.pending == 0 { state.idle.with { signal => signal.count_down() } }
+        }
+    }
+}
+
+/// Close only at an idle boundary so a running job can still enqueue work.
+pub fn SerialJobQueue.close<T: std.Portable,E: std.Portable>(queue: SerialJobQueue<T,E>) {
+    loop {
+        queue.wait_for_idle()
+        let closed = queue.state.with { mut state =>
+            if state.pending != 0 { return false }
+            state.closed = true
+            std.sync.Channel.close(queue.jobs)
+            true
+        }
+        if closed { return }
+    }
+}
+
+pub fn SerialJobQueue.release<T: std.Portable,E: std.Portable>(move queue: SerialJobQueue<T,E>) {
+    let SerialJobQueue { jobs, state, .. } = move queue
+    let batch = std.sync.Mutex.into_inner(move state)
+    let SerialBatch { idle, pending, prefix, .. } = move batch
+    if move prefix is .Some(gate) { std.sync.Shared.release(move gate) }
+    std.sync.Shared.release(move idle)
+    std.sync.Channel.close_drain(move jobs) { move request =>
+        let SerialRequest { receipt, .. } = move request
+        SerialReceipt.release(move receipt)
+    }
+    assert pending == 0
+}
+
+/// Run a single worker while the caller submits jobs. Shutdown drains any
+/// outstanding jobs and their nested submissions before the scope exits.
+pub fn with_serial_jobs<T: std.Portable + std.Clone,E: std.Portable + std.Clone + std.Storable,R: ?Discard>(
+    work: |SerialJobQueue<T,E>,T| -> Result<(),E> from { work },
+    submit: |SerialJobQueue<T,E>| -> R from { submit }) -> R needs { std.tasks.Tasks }
+{
+    let queue = SerialJobQueue.new<T,E>()
+    defer SerialJobQueue.release(move queue)
+    scope {
+        let worker = fork { queue.process { job => work(queue, job) } }
+        defer std.tasks.Task.join_ok(move worker)
+        defer queue.close()
+        submit(queue)
+    }
+}

@@ -350,6 +350,7 @@ for(const factory of [ai.simulateReadableStream,mocks.simulateReadableStream]){
         await mocks.convertReadableStreamToArray(mocks.convertArrayToReadableStream(chunks))];
     });
 }
+await (await import('./serial-jobs.mjs')).testSerialJobs(compareAsync);
 await compareAsync('jobs',[[],['a'],['fail'],['a','b','fail','c','fail','d']],async jobs=>{
   const queue=new ai.SerialJobExecutor();
   const order=[];

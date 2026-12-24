@@ -1,0 +1,136 @@
+namespace genai
+
+priv fn process_test_jobs(jobs: SerialJobQueue<str,str>, count: std.sync.Atomic<u64>) {
+    jobs.process { name =>
+        let _ = count.fetch_add(1, .AcqRel)
+        if name == "one" {
+            let .Some(child) = jobs.run("two") else { return .Err("closed") }
+            SerialReceipt.release(move child)
+            return .Err("failed")
+        }
+        .Ok(())
+    }
+}
+
+test "a live serial queue isolates failures and drains nested work" {
+    let jobs = SerialJobQueue.new<str,str>()
+    defer SerialJobQueue.release(move jobs)
+    assert jobs.idle()
+    jobs.wait_for_idle()
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { process_test_jobs(jobs, count) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer jobs.close()
+            let first = jobs.run("one").get()?
+            defer SerialReceipt.release(move first)
+            assert first.wait().err() == .Some("failed")
+            assert first.ready()
+            jobs.wait_for_idle()
+            assert count.load(.Acquire) == 2
+        }
+    }
+}
+
+test "a live serial queue closes after its submission scope" {
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks } {
+        let ok = with_serial_jobs<str,str,bool>({ _jobs, _name =>
+            let _ = count.fetch_add(1, .AcqRel)
+            .Ok(())
+        }) { jobs =>
+            let .Some(receipt) = jobs.run("a") else { return false }
+            SerialReceipt.release(move receipt)
+            true
+        }
+        assert ok
+        assert count.load(.Acquire) == 1
+    }
+}
+
+test "a live serial receipt survives shutdown and supports multiple observers" {
+    provide { std.tasks.PoolTasks } {
+        let handle = with_serial_jobs<str,str,Option<SerialReceipt<str>>>({ _jobs, name =>
+            .Err(name.clone())
+        }) { jobs => jobs.run("request rejected") }
+        let receipt = std.Option.get(move handle)?
+        defer SerialReceipt.release(move receipt)
+        let other = receipt.share()
+        defer SerialReceipt.release(move other)
+        assert receipt.ready() && other.ready()
+        assert receipt.wait().err() == .Some("request rejected")
+        assert other.wait().err() == .Some("request rejected")
+        assert receipt.wait().err() == .Some("request rejected")
+    }
+}
+
+priv fn serial_submit_many(queue: SerialJobQueue<u64,u64>, base: u64) {
+    for i in 0..32 {
+        let .Some(receipt) = queue.run(base + i) else { assert false; return }
+        SerialReceipt.release(move receipt)
+    }
+}
+
+test "a live serial queue drains concurrent producers and wakes all idle observers" {
+    let count = std.sync.Atomic.new<u64>(0)
+    let started = std.sync.Latch.new(1)
+    let release = std.sync.Latch.new(1)
+    let queue = SerialJobQueue.new<u64,u64>()
+    defer SerialJobQueue.release(move queue)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                queue.process { value =>
+                    if value == 0 { started.count_down(); release.wait() }
+                    let _ = count.fetch_add(1, .AcqRel)
+                    if value == 0 { .Err(value) } else { .Ok(()) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move worker)
+            defer queue.close()
+            let initial = queue.on_idle()
+            defer SerialIdle.release(move initial)
+            let first = queue.run(0).get()?
+            defer SerialReceipt.release(move first)
+            started.wait()
+            assert !queue.idle() && !first.ready() && initial.ready()
+            let pending = queue.on_idle()
+            defer SerialIdle.release(move pending)
+            let waiting = fork { queue.wait_for_idle(); count.load(.Acquire) }
+            let more = fork { serial_submit_many(queue, 1) }
+            serial_submit_many(queue, 33)
+            std.tasks.Task.join_ok(move more)
+            release.count_down()
+            let observed = std.tasks.Task.join_ok(move waiting)
+            assert observed == 65 && pending.ready()
+            assert first.wait().err() == .Some(0)
+            queue.close()
+            if queue.run(66) is .Some(late) {
+                SerialReceipt.release(move late)
+                assert false
+            }
+        }
+    }
+}
+
+test "a live serial queue releases eager submitters on synchronous completion" {
+    provide { std.tasks.PoolTasks } {
+        let processed = std.sync.Atomic.new<u64>(0)
+        let finished = with_serial_jobs<u64,str,bool>({ _queue, job =>
+            processed.store(job, .Release)
+            if job == 1 { .Err("rejected") } else { .Ok(()) }
+        }) { queue =>
+            for i in 1..4 {
+                queue.wait_for_idle()
+                let .Some(receipt) = queue.run(i, true) else { return false }
+                let done = receipt.ready() && processed.load(.Acquire) == i
+                let failed = receipt.wait().is_err()
+                SerialReceipt.release(move receipt)
+                if !done || failed != (i == 1) { return false }
+            }
+            true
+        }
+        assert finished
+    }
+}
