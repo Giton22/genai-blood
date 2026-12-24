@@ -1,0 +1,98 @@
+namespace genai
+
+/// Bind a distinct host key to each simultaneously open model stream.
+pub shareable service ModelStreamHost {
+    fn invoke(key: str, endpoint: Endpoint, operation: str, payload: str) -> str fails { Error }
+    fn acquire(_key: str) fails { ErrorCause } {}
+    /// Surface an asynchronous failure even if transformed events are queued.
+    fn check(_key: str) fails { ErrorCause } {}
+    fn aborted(_key: str) -> bool { false }
+    fn pull(key: str, index: u64) -> StreamRead fails { ErrorCause }
+    fn cancel(_key: str, _reason: ErrorCause) fails { ErrorCause } {}
+    fn release(_key: str) {}
+}
+
+priv layer ReaderBackend(move key: str): Backend needs { ModelStreamHost } {
+    fn invoke(endpoint: Endpoint, operation: str, payload: str) -> str fails { Error } {
+        ModelStreamHost.invoke(key, endpoint, operation, payload)?
+    }
+}
+
+priv layer ReaderSource(move key: str): StreamSource needs { ModelStreamHost } {
+    fn acquire() fails { ErrorCause } { ModelStreamHost.acquire(key)? }
+    fn aborted() -> bool { ModelStreamHost.aborted(key) }
+    fn pull(index: u64) -> StreamRead fails { ErrorCause } { ModelStreamHost.pull(key, index)? }
+    fn cancel(reason: ErrorCause) fails { ErrorCause } { ModelStreamHost.cancel(key, reason)? }
+    fn release() { ModelStreamHost.release(key) }
+}
+
+pub linear struct ModelReader {
+    priv key: str,
+    priv cursor: ModelCursor,
+}
+
+pub fn WrappedModel.open_stream(model: WrappedModel, key: str, input: std.json.Value) -> ModelReader from { model }
+    needs { ModelStreamHost } fails { Error, ErrorCause }
+{
+    provide { ReaderBackend(key.clone()), ReaderSource(key.clone()) } {
+        open_model_cursor(model, key, input)?
+    }
+}
+
+pub fn ModelReader.metadata(reader: ModelReader) -> std.json.Value { reader.cursor.metadata.clone() }
+
+priv fn check_reader(mut reader: ModelReader) needs { ModelStreamHost } fails { Error, ErrorCause } {
+    if reader.cursor.failure is .Some(cause) { fail cause.clone() }
+    if reader.cursor.invalid { fail Error.InvalidResponse }
+    if !reader.cursor.acquired { return }
+    provide { ReaderSource(reader.key.clone()) } { start_model_stages(mut reader.cursor)? }
+    if (try ModelStreamHost.check(reader.key)) is .Err(cause) {
+        reader.cursor.acquired = false
+        ModelStreamHost.release(reader.key)
+        // A pipe already writing into the next transform settles that write
+        // before reporting failure. Later queued writes are discarded.
+        let count = reader.cursor.stages.len()
+        let writing = false
+        for i in 0..count {
+            let at = reader.cursor.stages[i].position
+            if i + 1 < count && at < reader.cursor.stages[i].events.len() {
+                let first = reader.cursor.stages[i].events[at].clone()
+                reader.cursor.stages[i].events = [move first]
+                reader.cursor.stages[i].position = 0
+                writing = true
+            }
+        }
+        if writing {
+            reader.cursor.upstream_error = .Some(cause.clone())
+            return
+        }
+        reader.cursor.failure = .Some(cause.clone())
+        reader.cursor.stages = []
+        fail cause.clone()
+    }
+}
+
+pub fn ModelReader.read(mut reader: ModelReader) -> StreamRead needs { ModelStreamHost } fails { Error, ErrorCause } {
+    check_reader(mut reader)?
+    provide { ReaderSource(reader.key.clone()) } { read_model_cursor(mut reader.cursor)? }
+}
+
+pub fn ModelReader.cancel(mut reader: ModelReader, reason: ErrorCause = .Absent)
+    needs { ModelStreamHost } fails { Error, ErrorCause }
+{
+    check_reader(mut reader)?
+    reader.cursor.stages = []
+    reader.cursor.flushed = 0
+    reader.cursor.upstream_error = .None
+    reader.cursor.ended = true
+    if reader.cursor.acquired {
+        reader.cursor.acquired = false
+        defer ModelStreamHost.release(reader.key)
+        ModelStreamHost.cancel(reader.key, reason)?
+    }
+}
+
+pub fn ModelReader.close(move reader: ModelReader) needs { ModelStreamHost } {
+    let ModelReader { key, cursor } = move reader
+    provide { ReaderSource(key.clone()) } { stop_model_cursor(mut cursor, .Absent) }
+}

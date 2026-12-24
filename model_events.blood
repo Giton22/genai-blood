@@ -20,6 +20,8 @@ pub struct ModelStreamOutput {
 
 priv struct ModelStage {
     priv pipeline: TextPipeline,
+    priv events: Vec<std.json.Value> = [],
+    priv position: u64 = 0,
     priv context: ModelStreamContext,
     priv transform: Option<fn(ModelStreamContext, ModelStreamEvent) -> Result<ModelStreamOutput,ErrorCause>> = .None,
 }
@@ -46,35 +48,26 @@ priv fn emit_model_events(mut stage: ModelStage, move event: ModelStreamEvent, m
     } else if event is .Part(value) { next.push(value.clone()) }
 }
 
-/// Start emissions from an inner stage flow through already started outer
-/// stages. Flush emissions flow outward before the next stage is flushed.
-priv fn model_events(mut stages: Vec<ModelStage>, move event: ModelStreamEvent) -> Vec<std.json.Value> fails { ErrorCause } {
-    let events: Vec<std.json.Value> = []
-    if event is .Part(value) { events.push(value.clone()) }
-    for i in 0..stages.len() {
-        let next: Vec<std.json.Value> = []
-        if event is .Start { emit_model_events(mut stages[i], .Start, mut next)? }
-        for part in move events {
-            let extracted = pipeline_parts(mut stages[i].pipeline, move part)
-            for item in move extracted { emit_model_events(mut stages[i], .Part(move item), mut next)? }
-        }
-        if event is .End { emit_model_events(mut stages[i], .End, mut next)? }
-        events = move next
-    }
-    events
+priv fn advance_model_stage(mut stage: ModelStage, move event: ModelStreamEvent) fails { ErrorCause } {
+    let next: Vec<std.json.Value> = []
+    if event is .Part(value) {
+        let extracted = pipeline_parts(mut stage.pipeline, value.clone())
+        for item in move extracted { emit_model_events(mut stage, .Part(move item), mut next)? }
+    } else { emit_model_events(mut stage, move event, mut next)? }
+    stage.events = move next
+    stage.position = 0
 }
 
 priv fn transform_model_events(move stage: ModelStage, value: std.json.Value) -> std.json.Value fails { Error } {
     let .Some(raw) = value.get_view("stream") else { fail .InvalidResponse }
     let .List(items) = raw else { fail .InvalidResponse }
-    let stages: Vec<ModelStage> = [move stage]
     let events: Vec<std.json.Value> = []
     for i in 0..items.len() + 2 {
         let step = ModelStreamEvent.Start
         if i == items.len() + 1 { step = .End }
         else if i > 0 { step = .Part(items.get(i - 1).clone()) }
-        let parts = model_events(mut stages, move step) catch { _ => fail .InvalidResponse }
-        for part in move parts { events.push(move part) }
+        advance_model_stage(mut stage, move step) catch { _ => fail .InvalidResponse }
+        for part in stage.events { events.push(part.clone()) }
     }
     with_field(value, "stream", .List(events.items))
 }

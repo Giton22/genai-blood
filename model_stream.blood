@@ -10,10 +10,16 @@ pub service ModelStreamSink {
 @derive(Copy, Eq)
 pub enum ModelStreamEnd { Closed, Cancelled }
 
+priv struct PendingModelStage {
+    index: u64,
+    context: ModelContext,
+    params: std.json.Value,
+}
+
 priv struct ModelInvocation {
     priv live: bool = false,
     priv pending: bool = false,
-    priv stages: Vec<ModelStage> = [],
+    priv stages: Vec<PendingModelStage> = [],
 }
 
 priv layer BufferedModelSource: StreamSource {
@@ -43,62 +49,23 @@ priv fn transform_model_output(output: OutputTransform, operation: str, value: s
     fail .Unsupported("model output transform")
 }
 
-priv layer ModelArraySource(move parts: std.json.Value): StreamSource {
-    fn pull(index: u64) -> StreamRead {
-        if parts.at_view(index) is .Some(part) { return .Chunk(part.to_owned()) }
-        .Done
-    }
+priv struct ModelCursor {
+    priv endpoint: Endpoint,
+    priv metadata: std.json.Value,
+    priv stages: Vec<ModelStage>,
+    priv buffered: Option<std.json.Value> = .None,
+    priv acquired: bool = false,
+    priv started: bool = false,
+    priv ended: bool = false,
+    priv index: u64 = 0,
+    priv flushed: u64 = 0,
+    priv upstream_error: Option<ErrorCause> = .None,
+    priv failure: Option<ErrorCause> = .None,
+    priv invalid: bool = false,
 }
 
-priv fn read_model_stream(endpoint: Endpoint, metadata: std.json.Value, mut stages: Vec<ModelStage>)
-    -> ModelStreamEnd needs { StreamSource, ModelStreamSink } fails { Error, ErrorCause }
-{
-    StreamSource.acquire()?
-    defer StreamSource.release()
-    match (try ModelStreamSink.start(metadata)) {
-        .Err(cause) => { cancel_source(cause); fail cause.clone() },
-        .Ok(false) => { cancel_source(.Absent); return .Cancelled },
-        .Ok(true) => {},
-    }
-    let index: u64 = 0
-    let emitted: u64 = 0
-    let first = true
-    loop {
-        let step = ModelStreamEvent.Start
-        let done = false
-        if !first {
-            match next_stream_chunk(index)? {
-                .Done => { done = true; step = .End },
-                .Aborted => { cancel_source(.Absent); return .Cancelled },
-                .Chunk(chunk) => {
-                    let part = endpoint.language_part(chunk) catch {
-                        _ => { cancel_source(.Absent); fail Error.InvalidResponse },
-                    }
-                    step = .Part(move part)
-                    index += 1
-                },
-            }
-        }
-        first = false
-        let events = match (try model_events(mut stages, move step)) {
-            .Ok(parts) => move parts,
-            .Err(cause) => { if !done { cancel_source(cause) }; fail cause.clone() },
-        }
-        for event in events {
-            match (try ModelStreamSink.publish(event, emitted)) {
-                .Err(cause) => { if !done { cancel_source(cause) }; fail cause.clone() },
-                .Ok(false) => { if !done { cancel_source(.Absent) }; return .Cancelled },
-                .Ok(true) => emitted += 1,
-            }
-        }
-        if done { return .Closed }
-    }
-}
-
-/// Run request hooks, then read the live source one part at a time. Cached
-/// stream arrays bypass the host reader. Each invocation gets fresh extractors.
-pub fn WrappedModel.stream(model: WrappedModel, input: std.json.Value) -> ModelStreamEnd
-    needs { Backend, StreamSource, ModelStreamSink } fails { Error, ErrorCause }
+priv fn open_model_cursor(model: WrappedModel, key: str, input: std.json.Value) -> ModelReader from { model }
+    needs { Backend, StreamSource } fails { Error, ErrorCause }
 {
     if (model.family ?? ModelFamily.Language) != .Language { fail Error.Unsupported("language stream") }
     let stack = model_stack(model, "stream")
@@ -107,15 +74,151 @@ pub fn WrappedModel.stream(model: WrappedModel, input: std.json.Value) -> ModelS
         .Ok(value) => value.clone(),
         .Err(err) => { discard_model_stream(mut run); fail err.clone() },
     }
+    let stages: Vec<ModelStage> = []
+    for plan in run.stages {
+        match (try model_stage(model.middleware[plan.index], plan.context, plan.params)) {
+            .Ok(stage) => stages.push(move stage),
+            .Err(err) => { discard_model_stream(mut run); fail err.clone() },
+        }
+    }
     if !run.pending {
         let .Some(raw) = result.get_view("stream") else { fail Error.InvalidResponse }
         let .List(_) = raw else { fail Error.InvalidResponse }
-        // Cached and simulated events already use the public V4 format.
-        let endpoint = model.endpoint.clone()
-        endpoint.specification_version = "v4"
-        provide { ModelArraySource(raw.to_owned()) } {
-            return read_model_stream(endpoint, without_fields(result, ["stream"]), mut run.stages)?
+        return ModelReader { key: key.clone(), cursor: ModelCursor { endpoint: model.endpoint.clone(), metadata: without_fields(result, ["stream"]),
+            buffered: .Some(raw.to_owned()), stages: move stages } }
+    }
+    StreamSource.acquire()?
+    ModelReader { key: key.clone(), cursor: ModelCursor { endpoint: model.endpoint.clone(), metadata: move result, stages: move stages, acquired: true } }
+}
+
+priv fn release_model_cursor(mut cursor: ModelCursor) needs { StreamSource } {
+    if cursor.acquired {
+        cursor.acquired = false
+        StreamSource.release()
+    }
+}
+
+priv fn stop_model_cursor(mut cursor: ModelCursor, cause: ErrorCause) needs { StreamSource } {
+    cursor.stages = []
+    cursor.flushed = 0
+    cursor.ended = true
+    if cursor.acquired { cancel_source(cause) }
+    release_model_cursor(mut cursor)
+}
+
+priv fn pull_model_chunk(cursor: ModelCursor) -> StreamRead needs { StreamSource } fails { ErrorCause } {
+    if cursor.buffered is .Some(parts) {
+        if parts.at_view(cursor.index) is .Some(part) { return .Chunk(part.to_owned()) }
+        return .Done
+    }
+    next_stream_chunk(cursor.index)?
+}
+
+priv fn push_model_event(mut cursor: ModelCursor, index: u64, move step: ModelStreamEvent)
+    needs { StreamSource } fails { ErrorCause }
+{
+    if (try advance_model_stage(mut cursor.stages[index], move step)) is .Err(cause) {
+        cursor.failure = .Some(cause.clone())
+        stop_model_cursor(mut cursor, cause)
+        fail cause.clone()
+    }
+}
+
+priv fn start_model_stages(mut cursor: ModelCursor) needs { StreamSource } fails { ErrorCause } {
+    if cursor.started { return }
+    cursor.started = true
+    let size = cursor.stages.len()
+    for i in 0..size { push_model_event(mut cursor, i, .Start)? }
+}
+
+/// Pull only when every transform has exhausted its local output. An inner
+/// write never overtakes an outer start event or a pending expansion.
+priv fn queued_model_event(mut cursor: ModelCursor) -> Option<std.json.Value>
+    needs { StreamSource } fails { ErrorCause }
+{
+    let size = cursor.stages.len()
+    let i = size
+    while i > 0 {
+        i -= 1
+        let position = cursor.stages[i].position
+        if position >= cursor.stages[i].events.len() { continue }
+        let item = cursor.stages[i].events[position].clone()
+        cursor.stages[i].position += 1
+        if i + 1 == size { return .Some(move item) }
+        push_model_event(mut cursor, i + 1, .Part(move item))?
+        i = size
+    }
+    .None
+}
+
+priv fn read_model_cursor(mut cursor: ModelCursor) -> StreamRead needs { StreamSource } fails { Error, ErrorCause } {
+    if cursor.failure is .Some(cause) { fail cause.clone() }
+    if cursor.invalid { fail Error.InvalidResponse }
+    start_model_stages(mut cursor)?
+    loop {
+        if queued_model_event(mut cursor)? is .Some(part) { return .Chunk(part.clone()) }
+        if cursor.upstream_error is .Some(cause) {
+            cursor.failure = .Some(cause.clone())
+            fail cause.clone()
+        }
+        if cursor.ended {
+            if cursor.flushed == cursor.stages.len() { return .Done }
+            let index = cursor.flushed
+            cursor.flushed += 1
+            push_model_event(mut cursor, index, .End)?
+            continue
+        }
+        match (try pull_model_chunk(cursor)) {
+            .Err(cause) => {
+                cursor.failure = .Some(cause.clone())
+                release_model_cursor(mut cursor)
+                fail cause.clone()
+            },
+            .Ok(.Done) => {
+                cursor.ended = true
+                release_model_cursor(mut cursor)
+            },
+            .Ok(.Aborted) => { stop_model_cursor(mut cursor, .Absent); return .Aborted },
+            .Ok(.Chunk(chunk)) => {
+                let part = chunk.clone()
+                if cursor.acquired && cursor.endpoint.specification_version != "v4" {
+                    part = cursor.endpoint.language_part(chunk) catch {
+                        _ => {
+                            cursor.invalid = true
+                            stop_model_cursor(mut cursor, .Absent)
+                            fail Error.InvalidResponse
+                        },
+                    }
+                }
+                cursor.index += 1
+                if cursor.stages.is_empty() { return .Chunk(move part) }
+                push_model_event(mut cursor, 0, .Part(move part))?
+            },
         }
     }
-    read_model_stream(model.endpoint, result, mut run.stages)?
+}
+
+/// Run request hooks, then read the live source one part at a time. Cached
+/// stream arrays bypass the host reader. Each invocation gets fresh extractors.
+pub fn WrappedModel.stream(model: WrappedModel, input: std.json.Value) -> ModelStreamEnd
+    needs { Backend, StreamSource, ModelStreamSink } fails { Error, ErrorCause }
+{
+    let ModelReader { cursor, .. } = open_model_cursor(model, "", input)?
+    match (try ModelStreamSink.start(cursor.metadata)) {
+        .Err(cause) => { stop_model_cursor(mut cursor, cause); fail cause.clone() },
+        .Ok(false) => { stop_model_cursor(mut cursor, .Absent); return .Cancelled },
+        .Ok(true) => {},
+    }
+    let emitted: u64 = 0
+    loop {
+        match read_model_cursor(mut cursor)? {
+            .Done => return .Closed,
+            .Aborted => return .Cancelled,
+            .Chunk(event) => match (try ModelStreamSink.publish(event, emitted)) {
+                .Err(cause) => { stop_model_cursor(mut cursor, cause); fail cause.clone() },
+                .Ok(false) => { stop_model_cursor(mut cursor, .Absent); return .Cancelled },
+                .Ok(true) => emitted += 1,
+            },
+        }
+    }
 }

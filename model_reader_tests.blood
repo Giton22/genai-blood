@@ -1,0 +1,130 @@
+namespace genai
+
+// Counts are small. Each decimal place tracks a different callback:
+// release, cancel, pull and acquire, from left to right.
+priv shareable service ReaderAudit {
+    fn record(value: u64)
+    fn total() -> u64
+}
+
+priv layer ReaderCount(move count: std.sync.Atomic<u64>): ReaderAudit {
+    fn record(value: u64) { let _ = count.fetch_add(value, .AcqRel) }
+    fn total() -> u64 { count.load(.Acquire) }
+}
+
+priv layer TestReaderHost: ModelStreamHost needs { ReaderAudit } {
+    fn invoke(key: str, _endpoint: Endpoint, operation: str, _payload: str) -> str {
+        assert operation == "stream"
+        if key == "buffered" { return r#"{"stream":[{"type":"raw"}]}"# }
+        with_field(.Null, "key", .Str(key.clone())).encode()
+    }
+    fn acquire(key: str) fails { ErrorCause } {
+        if key == "locked" { fail .Value(.Str("locked")) }
+        ReaderAudit.record(1)
+    }
+    fn pull(key: str, index: u64) -> StreamRead fails { ErrorCause } {
+        assert key != "buffered"
+        ReaderAudit.record(10)
+        if key == "fail" { fail .Value(.Str(key.clone())) }
+        if key == "abort" { return .Aborted }
+        if index > 0 { return .Done }
+        .Chunk(with_field(.Null, "key", .Str(key.clone())))
+    }
+    fn cancel(key: str, reason: ErrorCause) fails { ErrorCause } {
+        assert key != "fail" && key != "buffered" && key != "closed"
+        ReaderAudit.record(100)
+        if key == "reject" {
+            assert reason.text() == "manual"
+            fail .Value(.Str("rejected"))
+        }
+    }
+    fn release(key: str) {
+        assert key != "buffered" && key != "locked"
+        ReaderAudit.record(1000)
+    }
+}
+
+priv fn reader_assert(ok: bool) { assert ok }
+
+priv fn check_two_readers(model: WrappedModel, params: std.json.Value) needs { ModelStreamHost }
+    fails { Error, ErrorCause }
+{
+    let first = model.open_stream("early", params)?
+    defer ModelReader.close(move first)
+    let second = model.open_stream("closed", params)?
+    defer ModelReader.close(move second)
+    reader_assert(json_text(first.metadata(), "key") == "early")
+    reader_assert(json_text(second.metadata(), "key") == "closed")
+    let .Chunk(a) = first.read()? else { reader_assert(false); return }
+    let .Chunk(b) = second.read()? else { reader_assert(false); return }
+    reader_assert(json_text(a, "key") == "early" && json_text(b, "key") == "closed")
+    reader_assert(second.read()? is .Done)
+    reader_assert(second.read()? is .Done)
+    second.cancel()?
+}
+
+test "model readers hold separate host keys and release exactly once" {
+    let model = WrappedModel { endpoint: Endpoint { provider: "test", model: "test" } }
+    let params = std.json.object().finish()
+    provide { ReaderCount(std.sync.Atomic.new<u64>(0)), TestReaderHost } {
+        check_two_readers(model, params)?
+        reader_assert(ReaderAudit.total() == 2132)
+        let cached = model.open_stream("buffered", params)?
+        defer ModelReader.close(move cached)
+        reader_assert(cached.read()? is .Chunk(_))
+        reader_assert(cached.read()? is .Done)
+        reader_assert(ReaderAudit.total() == 2132)
+        let aborted = model.open_stream("abort", params)?
+        defer ModelReader.close(move aborted)
+        reader_assert(aborted.read()? is .Aborted)
+        reader_assert(aborted.read()? is .Done)
+        reader_assert(ReaderAudit.total() == 3243)
+    }
+}
+
+test "failed reads persist and rejected cancellation still releases its source" {
+    let model = WrappedModel { endpoint: Endpoint { provider: "test", model: "test" } }
+    let params = std.json.object().finish()
+    provide { ReaderCount(std.sync.Atomic.new<u64>(0)), TestReaderHost } {
+        let failed = model.open_stream("fail", params)?
+        defer ModelReader.close(move failed)
+        for _ in 0..2 {
+            let item = failed.read() catch {
+                ErrorCause.Value(value) => { assert value.as_str() == .Some("fail"); .Aborted },
+                _ => ?,
+            }
+            reader_assert(item is .Aborted)
+        }
+        reader_assert(ReaderAudit.total() == 1011)
+        let reader = model.open_stream("reject", params)?
+        defer ModelReader.close(move reader)
+        let rejected = false
+        reader.cancel(.Value(.Str("manual"))) catch {
+            ErrorCause.Value(value) => { rejected = value.as_str() == .Some("rejected") },
+            _ => ?,
+        }
+        reader_assert(rejected)
+        reader.cancel()?
+        reader_assert(reader.read()? is .Done)
+        reader_assert(ReaderAudit.total() == 2112)
+    }
+}
+
+priv fn open_locked(model: WrappedModel, params: std.json.Value)
+    needs { ModelStreamHost } fails { Error, ErrorCause }
+{
+    let reader = model.open_stream("locked", params)?
+    ModelReader.close(move reader)
+}
+
+test "model reader cannot release a host lock it never acquired" {
+    let model = WrappedModel { endpoint: Endpoint { provider: "test", model: "test" } }
+    provide { ReaderCount(std.sync.Atomic.new<u64>(0)), TestReaderHost } {
+        let rejected = false
+        open_locked(model, std.json.object().finish()) catch {
+            ErrorCause.Value(value) => { rejected = value.as_str() == .Some("locked") },
+            _ => ?,
+        }
+        assert rejected && ReaderAudit.total() == 0
+    }
+}

@@ -139,6 +139,25 @@ Output transforms run from the innermost layer out. This example separates reaso
 
 For a backend that only implements text generation, add `genai.ModelHook.simulate_streaming()`. A stream request calls the wrapped text model once, then publishes the request and response metadata and the simulated events. Outer transforms operate on events. Inner transforms operate on the generated result.
 
+### Independent readers
+
+For overlapping requests use `WrappedModel.open_stream` with a shareable `ModelStreamHost`. Pass a unique host key for each live call. The host uses that key to select its backend and source, independently of model IDs and event IDs. Keep the model and host binding alive until the readers close.
+
+```blood
+let first = model.open_stream("left", params)?
+defer genai.ModelReader.close(move first)
+let second = model.open_stream("right", params)?
+defer genai.ModelReader.close(move second)
+let info = first.metadata()
+let left = first.read()?
+first.cancel(.Value(.Str("stop left")))?
+let right = second.read()?
+```
+
+`read` returns `.Chunk(value)`, `.Done` or `.Aborted`. Each stream retains its own queued events and extraction state. A read failure persists on that reader. Explicit cancellation forwards its reason and reports a rejected cancellation. Closing a reader early cancels its source and releases its lock. Register the deferred close immediately after opening each linear reader.
+
+The host's `pull` supplies parts in order. Implement `check` to surface an asynchronous source failure between reads and `aborted` to signal cancellation before a pull. The [comparison host](../parity/runner/model_reader.blood) shows interleaved calls and parallel workers. Each worker builds its own wrapper because callback-bearing models cannot be shared across Blood workers.
+
 ### Custom event transforms
 
 Set `ModelHook.stream_transform` to a callback that returns `Result<ModelStreamOutput,ErrorCause>`. Each layer has its own `ModelStreamContext` with the inner model, the parameters seen by that layer and JSON state initialized to null. The callback receives `.Start`, then `.Part(value)` for each event and `.End` on normal completion. Return an empty `parts` vector to suppress a part, or return several parts to expand it. Set `state` on the output to carry a value to the next callback. Cancellation and failures skip the normal flush.

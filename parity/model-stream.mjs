@@ -24,7 +24,7 @@ function eventHook(reject) {
   };
 }
 
-const transforms = {
+export const transforms = {
   collect:()=>eventHook(false),
   reject:()=>eventHook(true),
   simulate:()=>ai.simulateStreamingMiddleware(),
