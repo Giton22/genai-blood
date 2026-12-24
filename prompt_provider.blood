@@ -7,6 +7,8 @@ pub struct ProviderPromptItem {
     priv block: std.json.Value,
     priv call_id: Option<str> = .None,
     priv name: str = "",
+    /// The call that this result of Gemini's answers.
+    priv answers: str = "",
     /// The original part. Requests rename its tool, and Responses requests without
     /// storage send its content.
     priv source: std.json.Value = .Null,
@@ -16,35 +18,82 @@ pub struct ProviderPromptItem {
     priv note: str = "",
 }
 
-priv fn google_server_part(signatures: bool, part: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+// Gemini's own IDs for a call or result it ran. Any value but null counts, as
+// text. A result also needs both texts to have content.
+priv fn google_server_ids(options: std.json.Value, call: bool) -> Option<(str,str)> {
+    let id = options.get("serverToolCallId") ?? .Null
+    let kind = options.get("serverToolType") ?? .Null
+    if id.is_null() || kind.is_null() { return .None }
+    let ids = (js_string_value(id),js_string_value(kind))
+    if !call && (ids.0.is_empty() || ids.1.is_empty()) { return .None }
+    .Some(ids)
+}
+
+priv fn google_saved_json(text: str) -> std.json.Value fails { Error } {
+    parse_json(text) catch { SDKError { .. } => fail .InvalidInput("saved tool JSON") }
+}
+
+// Puts results that Gemini made at the end of its own turn. Returns the rest.
+priv fn keep_google_results(mut turn: Message, item: std.json.Value) -> std.json.Value {
+    let rest: Vec<std.json.Value> = []
+    let content = item.get("content") ?? .Null
+    for i in 0..content.len() {
+        let part = content.at(i) ?? .Null
+        let options = content_options(part,"google")
+        if json_text(part,"type") != "tool-result" { rest.push(part); continue }
+        let .Some(ids) = google_server_ids(options,false) else { rest.push(part); continue }
+        let answers = json_text(part,"toolCallId")
+        let block = google_tool_response(part,ids)
+        turn.response_text.push(ResponseText { text: "", after_calls: turn.calls.len(),
+            provider_item: .Some(ProviderPromptItem { provider: "google.generative-ai", block, answers }) })
+    }
+    if rest.len() == content.len() { return item.clone() }
+    replace_parts(item,move rest)
+}
+
+priv fn google_server_part(signatures: bool, part: std.json.Value) -> std.json.Value fails { Error } {
     let call = json_text(part,"type") == "tool-call"
     let output = part.get("output") ?? .Null
     let json = json_text(output,"type") == "json"
     let value = output.get("value") ?? .Null
     let input = part.get("input") ?? .Null
-    if input is .Str(raw) { input = parse_json(raw)? }
     if json_text(part,"toolName") == "code_execution" {
-        if call {
+        if call && json_flag(part,"providerExecuted") {
+            if input is .Str(raw) { input = google_saved_json(raw)? }
             if !string_fields(input,["language","code"]) { fail .InvalidInput("code_execution input") }
             return with_field(.Null,"executableCode",project_fields(input,["language","code"]))
         }
-        if json {
+        if !call && json {
             if !string_fields(value,["outcome","output"]) { fail .InvalidInput("code_execution output") }
             return with_field(.Null,"codeExecutionResult",project_fields(value,["outcome","output"]))
         }
     }
     let opts = content_options(part,"google")
-    if !string_fields(opts,["serverToolCallId","serverToolType"]) { return .Null }
+    let .Some(ids) = google_server_ids(opts,call) else { return .Null }
+    if !call { return google_tool_response(part,ids) }
+    if input is .Str(raw) { input = google_saved_json(raw)? }
+    let body = google_server_body(ids)
+    body.push("args",input)
+    let item = with_field(.Null,"toolCall",body.finish())
+    if google_signature(opts) is .Some(signature) { return with_field(item,"thoughtSignature",.Str(signature)) }
+    if signatures { item = with_field(item,"thoughtSignature",.Str("skip_thought_signature_validator")) }
+    item
+}
+
+priv fn google_server_body(ids: (str,str)) -> std.json.ObjectBuilder {
     let body = std.json.object()
-    body.push("id",opts.get("serverToolCallId") ?? .Null)
-    body.push("toolType",opts.get("serverToolType") ?? .Null)
-    if call { body.push("args",input) }
-    else { body.push("response",if json { value } else { std.json.object().finish() }) }
-    let item = with_field(.Null,if call { "toolCall" } else { "toolResponse" },body.finish())
-    if google_signature(opts) is .Some(signature) { item = with_field(item,"thoughtSignature",.Str(signature.clone())) }
-    else if call && signatures {
-        item = with_field(item,"thoughtSignature",.Str("skip_thought_signature_validator"))
-    }
+    body.push("id",.Str(ids.0.clone()))
+    body.push("toolType",.Str(ids.1.clone()))
+    body
+}
+
+priv fn google_tool_response(part: std.json.Value, ids: (str,str)) -> std.json.Value {
+    let output = part.get("output") ?? .Null
+    let body = google_server_body(ids)
+    let value = output.get("value") ?? .Null
+    body.push("response",if json_text(output,"type") == "json" { value } else { std.json.object().finish() })
+    let item = with_field(.Null,"toolResponse",body.finish())
+    if google_signature(content_options(part,"google")) is .Some(signature) { item = with_field(item,"thoughtSignature",.Str(signature)) }
     item
 }
 
@@ -60,7 +109,7 @@ priv fn responses_server_part(part: std.json.Value) -> std.json.Value {
 }
 
 priv fn provider_prompt_part(mut message: Message, model: Model, config: Options, part: std.json.Value, mut mcp: Set<str>)
-    fails { Error, SDKError }
+    fails { Error }
 {
     let call = json_text(part,"type") == "tool-call"
     let known = !call && mcp.contains(json_text(part,"toolCallId"))

@@ -324,3 +324,123 @@ export async function testClaudeClientHistory(compare){
         {role:'tool',content:[{...reply,output,providerOptions:{anthropic:{status}}}]}]});
   await compareRequests(compare,rows);
 }
+
+// Every way to remove or replace one nested value.
+const change=value=>value===null||typeof value!=='object'?['x',1,null,true,[],{}]:[...(Array.isArray(value)?[null,{}]:[null,[],'x']),
+  ...Object.entries(value).flatMap(([key,item])=>{
+    const keep=next=>Array.isArray(value)?value.map((old,i)=>i==key?next:old):{...value,[key]:next};
+    return [...change(item).map(keep),...(Array.isArray(value)?[]:[Object.fromEntries(Object.entries(value).filter(([name])=>name!==key))])];
+  }),...(Array.isArray(value)?[]:[{...value,other:1}])];
+
+/** Saved results of the tools that Claude runs itself, with every field changed in turn. */
+export async function testClaudeServerHistory(compare){
+  const rows=[],files=type=>[{type,file_id:'f',other:1}],run={stdout:'a',stderr:'b',return_code:0};
+  const pdf={type:'base64',mediaType:'application/pdf',data:'JVBE'},text={type:'text',mediaType:'text/plain',data:'x'};
+  const page={type:'web_fetch_result',url:'https://a.com/',retrievedAt:'2026-01-01',content:{type:'document',title:'A',citations:{enabled:true},source:text}};
+  const hit={type:'web_search_result',url:'https://a.com/',title:'A',pageAge:'1 day',encryptedContent:'e'};
+  // [tool, declaration, inputs, valid results, error result]
+  const kinds=[
+    ['code_execution','code_execution_20250825',[{type:'programmatic-tool-call',code:'1'},{type:'bash_code_execution',command:'ls'},{type:'text_editor_code_execution',command:'view',path:'/a'},{code:'1'}],
+      [{type:'code_execution_result',...run,content:files('code_execution_output')},{type:'encrypted_code_execution_result',...run,encrypted_stdout:'c',content:files('code_execution_output')},
+        {type:'bash_code_execution_result',...run,content:files('bash_code_execution_output')},{type:'bash_code_execution_tool_result_error',error_code:'e'},{type:'text_editor_code_execution_tool_result_error',error_code:'e'},
+        {type:'text_editor_code_execution_view_result',content:'x',file_type:'text',num_lines:1,start_line:1,total_lines:1},{type:'text_editor_code_execution_create_result',is_file_update:true},
+        {type:'text_editor_code_execution_str_replace_result',lines:['a'],new_lines:1,new_start:1,old_lines:1,old_start:1}],{type:'code_execution_tool_result_error',errorCode:'e'}],
+    ['web_fetch','web_fetch_20250910',[{url:'https://a.com/'}],[page,{...page,content:{...page.content,source:pdf}}],{type:'web_fetch_tool_result_error',errorCode:'e'}],
+    ['web_search','web_search_20250305',[{query:'x'}],[[hit],[hit,{...hit,title:null}],[]],{type:'web_search_tool_result_error',errorCode:'e'}],
+    ['tool_search_tool_regex','tool_search_regex_20251119',[{pattern:'a',limit:1}],[[{type:'tool_reference',toolName:'lookup'}],[]],{type:'tool_search_tool_result_error',errorCode:'e'}],
+    ['tool_search_tool_bm25','tool_search_bm25_20251119',[{query:'a'}],[[{type:'tool_reference',toolName:'lookup'}]],{type:'tool_search_tool_result_error',errorCode:'e'}],
+    ['advisor','advisor_20260301',[{},{a:1}],[{type:'advisor_result',text:'x',stopReason:'end_turn'},{type:'advisor_redacted_result',encryptedContent:'x',stopReason:'end_turn'},
+      {type:'advisor_tool_result_error',errorCode:'e'}],{type:'advisor_tool_result_error',errorCode:'e'}],
+    ['other',undefined,[{a:1}],[{a:1}],{a:1}]];
+  for(const [wire,declared,inputs,results,failure] of kinds)for(const [name,tools] of [[wire,undefined],['mine',declared&&only('anthropic.'+declared,{},'mine')]]){
+    if(name==='mine'&&!declared)continue;
+    const options=declared==='advisor_20260301'&&tools?only('anthropic.advisor_20260301',{model:'claude-opus-4-6'},'mine'):tools;
+    const add=(input,output,provider={},ends=[{role:'user',content:'More'}])=>rows.push({provider:'anthropic',id:'claude-opus-4-6',tools:options,messages:[{role:'user',content:'Hi'},{role:'assistant',content:[
+      {type:'tool-call',toolCallId:'s',toolName:name,input,providerExecuted:true,...provider.call},...(output===undefined?[]:[{type:'tool-result',toolCallId:'s',toolName:name,output,...provider.result}]),{type:'text',text:'b'}]},...ends]});
+    const caller={providerOptions:{anthropic:{caller:{type:'code_execution_20260120',toolId:'t'}}}},cache={providerOptions:{anthropic:{cacheControl:{type:'ephemeral'}}}};
+    for(const input of [...inputs,null,'x',[],{type:1}])add(input,result('json',results[0]));
+    add(inputs[0],undefined);
+    for(const valid of results){
+      for(const provider of [{call:caller,result:caller},{call:cache,result:cache},{result:cache}])add(inputs[0],result('json',valid),provider);
+      for(const value of [valid,...change(valid)])add(inputs[0],result('json',value));
+      add(inputs[0],result('error-json',valid));add(inputs[0],result('text',JSON.stringify(valid)));
+    }
+    for(const kind of ['json','error-json'])for(const value of [failure,...change(failure),JSON.stringify(failure)])add(inputs[0],result(kind,value));
+    // The text null is left out, because it crashes the SDK.
+    for(const value of [JSON.stringify(failure),'x','','{}','5','[1]','{"errorCode":null}','{"errorCode":1}'])for(const kind of ['error-text','error-json','json'])add(inputs[0],result(kind,value));
+    for(const output of [{type:'execution-denied'},result('content',[{type:'text',text:'x'}]),result('content',[])])add(inputs[0],output);
+  }
+  // Connector calls and results of an MCP server.
+  for(const options of [{type:'mcp-tool-use',serverName:'s'},{type:'mcp-tool-use'},{type:'mcp-tool-use',serverName:1},{type:'mcp-tool-use',serverName:null},{type:'other',serverName:'s'}])
+    for(const output of [result('json',[{type:'text',text:'x'}]),result('json','x'),result('json',null),result('error-json',[{type:'text',text:'x'}]),result('text','x'),result('error-text','x'),{type:'execution-denied'}])
+      for(const both of [true,false]){
+        const call={type:'tool-call',toolCallId:'s',toolName:'echo',input:{a:1},providerExecuted:true,providerOptions:{anthropic:options}};
+        rows.push({provider:'anthropic',id:'claude-opus-4-6',messages:[{role:'user',content:'Hi'},{role:'assistant',content:[...(both?[call]:[]),
+          {type:'tool-result',toolCallId:'s',toolName:'echo',output,providerOptions:{anthropic:options}},{type:'text',text:'b'}]},{role:'user',content:'More'}]});
+      }
+  await compareRequests(compare,rows);
+}
+
+/** Saved results of the tools that OpenAI runs itself, with every field changed in turn. */
+export async function testResponsesServerHistory(compare){
+  const rows=[],settings=[{store:false},{store:true},{store:false,previousResponseId:'r'},{previousResponseId:'r'},{conversation:'c'}];
+  // [tool, arguments, input, results]
+  const search={action:{type:'search',query:'x',queries:['x','y']},sources:[{type:'url',url:'https://a.com/'},{type:'api',name:'n'}]};
+  const kinds=[['web_search',{},{},[search,{action:{type:'openPage',url:'https://a.com/'}},{action:{type:'findInPage',url:'https://a.com/',pattern:'p'}},{}]],
+    ['web_search_preview',{},{},[search]],
+    ['code_interpreter',{},{code:'1',containerId:'c'},[{outputs:[{type:'logs',logs:'1'},{type:'image',url:'https://a.com/'}]}]],
+    ['file_search',{vectorStoreIds:['v']},{},[{queries:['x'],results:[{attributes:{a:1},fileId:'f',filename:'a.txt',score:0.5,text:'x'}]}]],
+    ['image_generation',{},{},[{result:'iVBO'}]],
+    ['mcp',{serverLabel:'s',serverUrl:'https://a.com'},{a:1},[{type:'call',serverLabel:'s',name:'echo',arguments:'{}',output:'x'}]],
+    ['tool_search',{},{arguments:{paths:['a']},call_id:null},[{tools:[{type:'function',name:'a'}]}]],
+    ['programmatic_tool_calling',{},{code:'1',fingerprint:'f'},[{result:'x',status:'completed'}]],
+    ['shell',{environment:{type:'containerAuto'}},{action:{commands:['ls']}},[{output:[{stdout:'a',stderr:'',outcome:{type:'exit',exitCode:0}},{stdout:'',stderr:'',outcome:{type:'timeout'}}],maxOutputLength:5}]]];
+  for(const [kind,args,input,results] of kinds)for(const name of [kind,'mine'])for(const openai of settings)for(const itemId of [undefined,'out_1']){
+    const add=(output,{tools=only('openai.'+kind,args,name),call=true,given=input}={})=>rows.push({provider:'responses',id:'gpt-5',tools,providerOptions:{openai},messages:[{role:'user',content:'Hi'},{role:'assistant',content:[
+      ...(call?[{type:'tool-call',toolCallId:'a',toolName:name,input:given,providerExecuted:true,...(itemId&&{providerOptions:{openai:{itemId:'item_1'}}})}]:[]),{type:'text',text:'b'},
+      {type:'tool-result',toolCallId:'a',toolName:name,output,...(itemId&&{providerOptions:{openai:{itemId}}})}]},{role:'user',content:'More'}]});
+    for(const valid of results){
+      for(const value of openai.store===false&&!openai.previousResponseId?[valid,...change(valid)]:[valid,null,{},'x'])add(result('json',value));
+      add(result('error-json',valid));add(result('text',JSON.stringify(valid)));add(result('error-text','x'));add({type:'execution-denied'});add(result('json',{type:'execution-denied'}));
+      add(result('content',[{type:'text',text:'x'}]));add(result('json',valid),{call:false});add(result('json',valid),{tools:null});
+    }
+    if(openai.store===false)for(const given of change(input))add(result('json',results[0]),{given});
+  }
+  await compareRequests(compare,rows);
+}
+
+/** Saved Gemini code runs and server tools, with every field changed in turn. */
+export async function testGoogleServerHistory(compare){
+  const rows=[],run={language:'PYTHON',code:'1'},ran={outcome:'OUTCOME_OK',output:'x'};
+  const server={serverToolCallId:'g1',serverToolType:'GOOGLE_SEARCH_WEB'};
+  const metadata=[undefined,server,{...server,thoughtSignature:'s'},{thoughtSignature:'s'},{serverToolCallId:'g1'},{serverToolType:'X'},...change(server).map(value=>value&&typeof value==='object'&&!Array.isArray(value)?value:undefined).filter(Boolean),
+    {...server,serverToolCallId:''},{...server,serverToolType:''}];
+  for(const id of ['gemini-2.5-flash','gemini-3-pro-preview'])for(const toolName of ['code_execution','other'])for(const providerExecuted of [true,undefined])for(const separate of [false,true]){
+    const add=(input,output,call,answer=call)=>{
+      const reply={type:'tool-result',toolCallId:'a',toolName,output,...(answer&&{providerOptions:{google:answer}})};
+      rows.push({provider:'gemini',id,messages:[{role:'user',content:'Hi'},{role:'assistant',content:[{type:'tool-call',toolCallId:'a',toolName,input,...(providerExecuted&&{providerExecuted}),...(call&&{providerOptions:{google:call}})},
+        ...(separate?[]:[reply]),{type:'text',text:'b'}]},...(separate?[{role:'tool',content:[reply]}]:[]),{role:'user',content:'More'}]});
+    };
+    for(const input of [run,...change(run),JSON.stringify(run),'x','',{a:1}])for(const call of [undefined,server])add(input,result('json',ran),call);
+    for(const value of [ran,...change(ran),JSON.stringify(ran)])for(const call of [undefined,server])add(run,result('json',value),call);
+    for(const output of [result('text','x'),result('error-text','x'),result('error-json',{a:1}),{type:'execution-denied',reason:'No'},result('content',[{type:'text',text:'x'}])])for(const call of [undefined,server])add(run,output,call);
+    for(const call of metadata)for(const answer of [call,undefined])add(run,result('json',ran),call,answer);
+  }
+  await compareRequests(compare,rows);
+}
+
+/** Results of provider-run tools that a prompt puts in a separate tool message. */
+export async function testSeparateServerResults(compare){
+  const rows=[];
+  const outputs=[result('json',{a:1}),result('text','x'),result('error-text','x'),result('error-json',{a:1}),{type:'execution-denied'},{type:'execution-denied',reason:'No'},result('content',[{type:'text',text:'x'}])];
+  for(const [provider,id,extra,options] of [['chat','gpt-5',{}],['compatible','test',{}],['gemini','gemini-2.5-flash',{}],['gemini','gemini-3-pro-preview',{}],['anthropic','claude-opus-4-6',{}],
+    ['responses','gpt-5',{}],['responses','gpt-5',{providerOptions:{openai:{store:false}}}],['responses','gpt-5',{},{openai:{itemId:'item_1'}}],['responses','gpt-5',{providerOptions:{openai:{store:false}}},{openai:{itemId:'item_1'}}]])
+    for(const toolName of ['other','web_search','code_execution'])for(const output of outputs)for(const inline of [false,true])for(const local of [false,true])for(const text of [true,false]){
+      const metadata=options&&{providerOptions:options},reply={type:'tool-result',toolCallId:'a',toolName,output,...metadata};
+      rows.push({provider,id,...extra,messages:[{role:'user',content:'Hi'},{role:'assistant',content:[
+        {type:'tool-call',toolCallId:'a',toolName,input:{type:'bash_code_execution',language:'PYTHON',code:'1',query:'x'},providerExecuted:true,...metadata},
+        ...(inline?[reply]:[]),...(local?[{type:'tool-call',toolCallId:'b',toolName:'local',input:{}}]:[]),...(text?[{type:'text',text:'b'}]:[])]},
+        {role:'tool',content:[reply,...(local?[{type:'tool-result',toolCallId:'b',toolName:'local',output:result('text','y')}]:[])]},{role:'user',content:'More'}]});
+    }
+  await compareRequests(compare,rows);
+}

@@ -25,5 +25,48 @@ test "a remote call never satisfies a pending local exchange" {
     assert missing == .MissingToolResults
     messages.push(Message { role:.User, results:[ToolResult { id:"remote", name:"lookup", json:"true" }] })
     let .Err(extra) = try prepare(model,messages,Options.sdk()) else { fail Error.InvalidOutput }
-    assert extra == .InvalidInput("tool result")
+    assert extra == .MissingToolResults
+}
+
+priv fn saved_prompt(call: str, reply: str, separate: bool) -> std.json.Value fails { std.json.Bad } {
+    let end = if separate { "]},{\"role\":\"tool\",\"content\":[" } else { "," }
+    std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"r\",$call}$end{\"type\":\"tool-result\",\"toolCallId\":\"r\",$reply}]},{\"role\":\"user\",\"content\":\"more\"}]}")?
+}
+
+priv fn send_saved(model: Model, source: std.json.Value) -> Request fails { Error } {
+    let history = prepare_prompt(model,source) catch {
+        SDKError { .. } => fail .InvalidOutput,
+        _ => ?,
+    }
+    prepare(model,history.messages,history.options)?
+}
+
+priv fn saved_failure(model: Model, source: std.json.Value) -> Option<Error> { (try send_saved(model,source)).err() }
+
+test "Gemini puts its own results in its turn and reads saved JSON text" {
+    let model = Model { provider: .Gemini, id:"gemini-2.5-flash", api_key:"test" }
+    let ids = r#""providerOptions":{"google":{"serverToolCallId":1,"serverToolType":"MAPS"}}"#
+    let source = saved_prompt("\"toolName\":\"maps\",\"input\":\"{\\\"a\\\":1}\",$ids","\"toolName\":\"maps\",\"output\":{\"type\":\"json\",\"value\":[2]},$ids",true)?
+    let history = prepare_prompt(model,source)?
+    let turns = std.json.Value.parse(prepare(model,history.messages,history.options)?.body)?.get("contents") ?? .Null
+    let parts = (turns.at(1) ?? .Null).get("parts") ?? .Null
+    assert (parts.at(0) ?? .Null).encode() == r#"{"toolCall":{"id":"1","toolType":"MAPS","args":{"a":1}}}"#
+    assert (parts.at(1) ?? .Null).encode() == r#"{"toolResponse":{"id":"1","toolType":"MAPS","response":[2]}}"#
+    assert ((turns.at(2) ?? .Null).get("parts") ?? .Null).len() == 0
+}
+
+test "saved results of provider tools must have the provider's shape" {
+    let bad = r#""output":{"type":"json","value":{"outcome":1}}"#
+    let gemini = Model { provider: .Gemini, id:"gemini-2.5-flash", api_key:"test" }
+    let code = r#""toolName":"code_execution","input":{"language":"PYTHON","code":"1"},"providerExecuted":true"#
+    assert saved_failure(gemini,saved_prompt(code,"\"toolName\":\"code_execution\",$bad",false)?) == .Some(Error.InvalidInput("code_execution output"))
+    let text = r#""toolName":"code_execution","input":"x","providerExecuted":true"#
+    assert saved_failure(gemini,saved_prompt(text,"\"toolName\":\"code_execution\",$bad",false)?) == .Some(Error.InvalidInput("saved tool JSON"))
+    // Responses rebuilds the item only without storage.
+    let openai = Model { provider: .Responses, id:"gpt-5", api_key:"test" }
+    let program = r#""toolName":"program","input":{"code":1},"providerExecuted":true,"providerOptions":{"openai":{"itemId":"i"}}"#
+    assert saved_failure(openai,saved_prompt(program,"\"toolName\":\"program\",$bad",false)?) == .None
+    let claude = Model { provider: .Anthropic, id:"claude-opus-4-6", api_key:"test" }
+    let search = r#""toolName":"web_search","input":{"query":"x"},"providerExecuted":true"#
+    assert saved_failure(claude,saved_prompt(search,"\"toolName\":\"web_search\",$bad",false)?) == .Some(Error.InvalidInput("provider tool output"))
 }

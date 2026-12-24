@@ -35,25 +35,59 @@ priv fn anthropic_server_call(part: std.json.Value, mut mcp: Set<str>) -> std.js
     block.finish()
 }
 
-priv fn anthropic_search_rows(value: std.json.Value, tools: bool) -> std.json.Value fails { Error } {
-    let .List(items) = value else { fail .InvalidInput("search results") }
-    let rows: Vec<std.json.Value> = []
-    for i in 0..items.len() {
-        let row = items.get(i)
+// Results as the SDK validates them before a request.
+priv fn anthropic_result_shape(kind: str) -> str {
+    let run = r#""stdout":"str","stderr":"str","return_code":"num""#
+    let file = r#"{"list":{"obj":{"type":{"in":["code_execution_output"]},"file_id":"str"}}}"#
+    let bash = r#"{"list":{"obj":{"type":{"in":["bash_code_execution_output"]},"file_id":"str"}}}"#
+    let count = r#"{"or":["num","null"]}"#
+    let text = r#"{"or":["str","null"]}"#
+    let stop = r#""stopReason?":"str""#
+    match kind {
+        "code_execution_result" => "{\"obj\":{\"type\":\"str\",$run,\"content?\":$file}}",
+        "encrypted_code_execution_result" => "{\"obj\":{\"type\":\"str\",\"encrypted_stdout\":\"str\",\"stderr\":\"str\",\"return_code\":\"num\",\"content?\":$file}}",
+        "bash_code_execution_result" => "{\"obj\":{\"type\":\"str\",$run,\"content\":$bash}}",
+        "bash_code_execution_tool_result_error" | "text_editor_code_execution_tool_result_error" => r#"{"obj":{"type":"str","error_code":"str"}}"#,
+        "text_editor_code_execution_view_result" =>
+            "{\"obj\":{\"type\":\"str\",\"content\":\"str\",\"file_type\":\"str\",\"num_lines\":$count,\"start_line\":$count,\"total_lines\":$count}}",
+        "text_editor_code_execution_create_result" => r#"{"obj":{"type":"str","is_file_update":"bool"}}"#,
+        "text_editor_code_execution_str_replace_result" =>
+            "{\"obj\":{\"type\":\"str\",\"lines\":{\"or\":[{\"list\":\"str\"},\"null\"]},\"new_lines\":$count,\"new_start\":$count,\"old_lines\":$count,\"old_start\":$count}}",
+        "web_search" => "{\"list\":{\"obj\":{\"url\":\"str\",\"title\":$text,\"pageAge\":$text,\"encryptedContent\":\"str\",\"type\":{\"in\":[\"web_search_result\"]}}}}",
+        "web_fetch" => {
+            let pdf = r#"{"obj":{"type":{"in":["base64"]},"mediaType":{"in":["application/pdf"]},"data":"str"}}"#
+            let plain = r#"{"obj":{"type":{"in":["text"]},"mediaType":{"in":["text/plain"]},"data":"str"}}"#
+            let doc = "{\"obj\":{\"type\":{\"in\":[\"document\"]},\"title\":$text,\"citations?\":{\"obj\":{\"enabled\":\"bool\"}},\"source\":{\"or\":[$pdf,$plain]}}}"
+            "{\"obj\":{\"type\":{\"in\":[\"web_fetch_result\"]},\"url\":\"str\",\"retrievedAt\":$text,\"content\":$doc}}"
+        },
+        "tool_search" => r#"{"list":{"obj":{"type":{"in":["tool_reference"]},"toolName":"str"}}}"#,
+        "advisor_result" => "{\"obj\":{\"type\":\"str\",\"text\":\"str\",$stop}}",
+        "advisor_redacted_result" => "{\"obj\":{\"type\":\"str\",\"encryptedContent\":\"str\",$stop}}",
+        "advisor_tool_result_error" => r#"{"obj":{"type":"str","errorCode":"str"}}"#,
+        _ => "",
+    }
+}
+
+priv fn anthropic_checked_result(kind: str, value: std.json.Value) -> std.json.Value fails { Error } {
+    let .Some(checked) = shaped_by(value, anthropic_result_shape(kind)) else { fail .InvalidInput("provider tool output") }
+    checked
+}
+
+priv fn anthropic_search_rows(rows: std.json.Value, tools: bool) -> std.json.Value {
+    let kept: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? .Null
         if tools {
-            if !string_fields(row,["toolName"]) { fail .InvalidInput("tool reference") }
-            rows.push(compatible_block("tool_reference","tool_name",row.get("toolName") ?? .Null))
+            kept.push(compatible_block("tool_reference","tool_name",row.get("toolName") ?? .Null))
         } else {
-            if json_text(row,"type") != "web_search_result" || !string_fields(row,["url","encryptedContent"]) {
-                fail .InvalidInput("web_search result")
-            }
-            let entry = project_fields(row,["url","title","type"])
+            let entry = project_fields(row,["url","title"])
             entry = with_field(entry,"page_age",row.get("pageAge") ?? .Null)
-            rows.push(with_field(entry,"encrypted_content",row.get("encryptedContent") ?? .Null))
+            entry = with_field(entry,"encrypted_content",row.get("encryptedContent") ?? .Null)
+            kept.push(with_field(entry,"type",row.get("type") ?? .Null))
         }
     }
-    if tools { return compatible_block("tool_search_tool_search_result","tool_references",.List(rows.items)) }
-    .List(rows.items)
+    if tools { return compatible_block("tool_search_tool_search_result","tool_references",.List(kept.items)) }
+    .List(kept.items)
 }
 
 priv fn anthropic_fetch_doc(value: std.json.Value) -> std.json.Value {
@@ -64,8 +98,13 @@ priv fn anthropic_fetch_doc(value: std.json.Value) -> std.json.Value {
     let content = overlay(compatible_block("document","source",source),project_fields(doc,["title","citations"]))
     let block = compatible_block("web_fetch_result","content",content)
     mapped_field(mut block,value,"url","url")
-    if value.get_view("retrievedAt").is_some() { block = with_field(block,"retrieved_at",value.get("retrievedAt") ?? .Null) }
-    block
+    with_field(block,"retrieved_at",value.get("retrievedAt") ?? .Null)
+}
+
+// A failed result can hold its details as an object or as JSON text.
+priv fn anthropic_error_info(value: std.json.Value) -> std.json.Value {
+    if value is .Str(raw) { return std.json.Value.parse(raw) ?? .Null }
+    value.clone()
 }
 
 priv fn anthropic_server_part(part: std.json.Value, mut mcp: Set<str>) -> std.json.Value fails { Error } {
@@ -82,37 +121,41 @@ priv fn anthropic_server_part(part: std.json.Value, mut mcp: Set<str>) -> std.js
         block = with_field(block,"is_error",.Bool(kind == "error-json"))
         return with_field(block,"content",value)
     }
-    if kind != "json" && kind != "error-json" && !(name == "code_execution" && kind == "error-text") { return .Null }
+    let failed = kind == "error-json" || (name == "code_execution" && kind == "error-text")
+    if kind != "json" && !failed { return .Null }
     let tools = name == "tool_search_tool_regex" || name == "tool_search_tool_bm25"
     if tools { name = "tool_search" }
     else if name != "web_search" && name != "web_fetch" && name != "code_execution" && name != "advisor" { return .Null }
     let result_name = name.clone()
     let subtype = json_text(value,"type")
     let content = std.json.Value.Null
-    if kind != "json" || (tools && subtype == "tool_search_tool_result_error") {
-        if value is .Str(raw) { value = (try std.json.Value.parse(raw)).ok() ?? .Null }
+    if name == "advisor" {
+        let checked = anthropic_checked_result(if subtype.starts_with("advisor_") { subtype } else { "" },value)?
+        content = project_fields(checked,["type","text"])
+        mapped_field(mut content,checked,"encryptedContent","encrypted_content")
+        mapped_field(mut content,checked,"stopReason","stop_reason")
+        mapped_field(mut content,checked,"errorCode","error_code")
+    } else if failed || (tools && subtype == "tool_search_tool_result_error") {
+        let info = anthropic_error_info(value)
         let fallback = "unavailable"
         if name == "code_execution" {
-            if json_text(value,"type") != "code_execution_tool_result_error" { name = "bash_code_execution" }
+            if json_text(info,"type") != "code_execution_tool_result_error" { name = "bash_code_execution" }
             fallback = "unknown"
         }
-        let code = (value.get("errorCode") ?? .Null).as_str() ?? fallback
-        content = compatible_block("${name}_tool_result_error","error_code",.Str(code))
+        let code = info.get("errorCode") ?? .Null
+        content = compatible_block("${name}_tool_result_error","error_code",if code.is_null() { .Str(fallback) } else { code })
     } else if name == "code_execution" {
+        if subtype.is_empty() && !(value.get("type") ?? .Null).is_str() { return .Null }
+        let known = subtype.contains("code_execution_") && subtype != "code_execution_tool_result_error"
+        content = anthropic_checked_result(if known { subtype } else { "" },value)?
         if subtype == "code_execution_result" || subtype == "encrypted_code_execution_result" {
-            content = project_fields(value,["type","stdout","stderr","encrypted_stdout","return_code"])
             let empty: Vec<std.json.Value> = []
-            content = with_field(content,"content",value.get("content") ?? .List(empty.items))
-        } else if subtype.starts_with("bash_code_execution_") || subtype.starts_with("text_editor_") {
+            if content.get_view("content").is_none() { content = with_field(content,"content",.List(empty.items)) }
+        } else {
             name = if subtype.starts_with("bash_") { "bash_code_execution" } else { "text_editor_code_execution" }
-            content = value
-        } else { return .Null }
-    } else if name == "advisor" {
-        content = project_fields(value,["type","text"])
-        mapped_field(mut content,value,"encryptedContent","encrypted_content")
-        mapped_field(mut content,value,"stopReason","stop_reason")
-    } else if name == "web_fetch" { content = anthropic_fetch_doc(value) }
-    else { content = anthropic_search_rows(value,tools)? }
+        }
+    } else if name == "web_fetch" { content = anthropic_fetch_doc(anthropic_checked_result(name,value)?) }
+    else { content = anthropic_search_rows(anthropic_checked_result(name,value)?,tools) }
     let block = compatible_block("${name}_tool_result","tool_use_id",.Str(id))
     let block = with_field(block,"content",content)
     if (result_name == "web_fetch" || result_name == "web_search") {

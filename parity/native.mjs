@@ -539,6 +539,10 @@ await (await import('./provider-tools.mjs')).testClaudeToolChanges(compareAsync)
 await (await import('./provider-tools.mjs')).testLoadedCustomTools(compareAsync);
 await (await import('./provider-tools.mjs')).testOpenAIClientHistory(compareAsync);
 await (await import('./provider-tools.mjs')).testClaudeClientHistory(compareAsync);
+await (await import('./provider-tools.mjs')).testClaudeServerHistory(compareAsync);
+await (await import('./provider-tools.mjs')).testResponsesServerHistory(compareAsync);
+await (await import('./provider-tools.mjs')).testGoogleServerHistory(compareAsync);
+await (await import('./provider-tools.mjs')).testSeparateServerResults(compareAsync);
 await (await import('./source-parts.mjs')).testSources(compareAsync);
 await (await import('./anthropic-sources.mjs')).testAnthropicSources(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnthropicTools(compareAsync);
