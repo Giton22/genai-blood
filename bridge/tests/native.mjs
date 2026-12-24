@@ -85,6 +85,16 @@ const textModels = [
 ];
 const sampled = {...textInput,system:'Be helpful',maxOutputTokens:68,temperature:0.4,
   topP:0.9,topK:5,presencePenalty:0.1,frequencyPenalty:0.2,stopSequences:['abc','终'],seed:123};
+function detailedUsage(provider,reply) {
+  const res=structuredClone(reply);
+  if (provider==='google') res.usageMetadata={promptTokenCount:10,cachedContentTokenCount:2,candidatesTokenCount:5,thoughtsTokenCount:4,toolUsePromptTokenCount:1,totalTokenCount:20,unknown:1};
+  else if (provider==='gateway') res.usage={inputTokens:{total:9,noCache:6,cacheRead:2,cacheWrite:1},outputTokens:{total:5,text:4,reasoning:1},raw:{x:1}};
+  else if (provider==='cohere') res.usage={tokens:{input_tokens:10,output_tokens:5,reasoning_tokens:3},cached_tokens:2,billed_units:{input_tokens:8,output_tokens:5},unknown:1};
+  else if (provider==='anthropic') res.usage={input_tokens:10,output_tokens:5,cache_read_input_tokens:2,cache_creation_input_tokens:1,output_tokens_details:{thinking_tokens:2},unknown:1};
+  else if (provider==='xai'||provider==='openai') res.usage={input_tokens:10,input_tokens_details:{cached_tokens:2,...(provider==='openai'?{cache_write_tokens:1}:{})},output_tokens:5,output_tokens_details:{reasoning_tokens:2},total_tokens:15,unknown:1};
+  else res.usage={prompt_tokens:10,prompt_tokens_details:{cached_tokens:2},completion_tokens:5,completion_tokens_details:{reasoning_tokens:2},total_tokens:15,unknown:1};
+  return res;
+}
 const fixtures = [
   ['openai','demo','file',file,uploaded,{}],
   ['openai','demo','file',file,{id:'file-id'},{purpose:'batch',expiresAfter:7200}],
@@ -101,8 +111,15 @@ const fixtures = [
   ...textModels.flatMap(([provider,model,reply])=>[
     [provider,model,'text',textInput,reply,{}],
     [provider,model,'text',sampled,reply,{}],
+    [provider,model,'text',textInput,detailedUsage(provider,reply),{}],
+    ...(['mistral','anthropic','gateway'].includes(provider)?[]:[
+      [provider,model,'text',textInput,{...reply,usage:undefined,usageMetadata:undefined},{}],
+    ]),
     [provider,model,'text',{...textInput,temperature:0,topP:0,seed:-1,frequencyPenalty:0},reply,{}],
   ]),
+  ['xai','grok-4','text',textInput,{...response,usage:{...response.usage,input_tokens_details:{cached_tokens:7}}},{}],
+  ['mistral','mistral-large','text',textInput,{...chat,usage:{...chat.usage,num_cached_tokens:1}},{}],
+  ['cohere','command-a','text',textInput,{...cohere,usage:{billed_units:{input_tokens:6}}},{}],
   ['openai','gpt-4.1-mini','text',{system:'Be helpful',maxOutputTokens:23,messages:[
     ...textInput.messages,{role:'assistant',content:'Hello'},{role:'user',content:'Again'}]},response,{}],
   ['openai','gpt-image-1','image',{prompt:'demo'},image,{quality:'high',outputFormat:'png'}],
@@ -184,10 +201,6 @@ async function compareRequests(cwd,runner) {
       assert.equal(requests[0].body.headers['user-agent'],'ai/7.1.20');
       delete recorded[0].body.headers;
       delete requests[0].body.headers;
-    }
-    if(operation==='text') {
-      const {inputTokens,outputTokens,totalTokens} = expected.usage;
-      expected.usage = {inputTokens,outputTokens,totalTokens};
     }
     assert.deepEqual(recorded,requests,provider+' '+operation+' request');
     // Compare the worker's serialized output, which omits undefined fields.

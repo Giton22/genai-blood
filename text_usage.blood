@@ -1,0 +1,94 @@
+namespace genai
+
+// Only Groq projects the raw object to the adapter's known usage fields.
+priv fn groq_usage(raw: std.json.Value) -> std.json.Value {
+    let output = project_fields(raw, ["prompt_tokens", "completion_tokens", "total_tokens",
+                                      "prompt_tokens_details", "completion_tokens_details"])
+    for key in ["prompt_tokens_details", "completion_tokens_details"] {
+        let detail = raw.get(key) ?? .Null
+        if detail.is_object() {
+            let count = if key == "prompt_tokens_details" { "cached_tokens" } else { "reasoning_tokens" }
+            output = with_field(output, key, project_fields(detail, [count]))
+        }
+    }
+    output
+}
+
+priv fn remaining_tokens(total: Option<u64>, included: u64) -> Option<u64> {
+    let .Some(n) = total else { return .None }
+    if n < included { return .Some(0) }
+    .Some(n - included)
+}
+
+// A missing count and a measured zero carry different information in V4 usage.
+priv fn write_text_usage(mut w: std.json.Writer, provider: str, result: Generation) fails { Error } {
+    let input = result.input_tokens
+    let output = result.output_tokens
+    let read = result.cached_tokens
+    let written = result.cache_write_tokens
+    let reasoning = result.reasoning_tokens
+    let raw = std.json.Value.parse(result.raw_usage ?? "null") catch { std.json.Bad { .. } => fail .InvalidResponse }
+    let no_cache: Option<u64> = .None
+    let text: Option<u64> = .None
+    if provider == "gateway" {
+        let prompt = raw.get("inputTokens") ?? .Null
+        let completion = raw.get("outputTokens") ?? .Null
+        no_cache = (prompt.get("noCache") ?? .Null).as_u64()
+        read = (prompt.get("cacheRead") ?? .Null).as_u64()
+        written = (prompt.get("cacheWrite") ?? .Null).as_u64()
+        text = (completion.get("text") ?? .Null).as_u64()
+        reasoning = (completion.get("reasoning") ?? .Null).as_u64()
+        raw = raw.get("raw") ?? .Null
+    } else {
+        if raw.is_null() && (provider == "anthropic" || provider == "mistral") { fail .InvalidResponse }
+        if provider == "xai" && raw.is_null() {
+            input = .Some(0)
+            output = .Some(0)
+            written = .Some(0)
+        }
+        if provider == "xai" || (!raw.is_null() && (provider == "openai" || provider == "google")) {
+            read = .Some(read ?? 0)
+            reasoning = .Some(reasoning ?? 0)
+        }
+        if provider == "xai" && (read ?? 0) > (input ?? 0) {
+            input = .Some(token_sum(input ?? 0, read ?? 0)?)
+        }
+        if provider == "anthropic" {
+            read = .Some(read ?? 0)
+            written = .Some(written ?? 0)
+        }
+        if provider == "mistral" {
+            let alternate = raw.get("prompt_token_details") ?? .Null
+            let count = (raw.get("num_cached_tokens") ?? .Null).as_u64() ?? (read ?? ((alternate.get("cached_tokens") ?? .Null).as_u64() ?? 0))
+            read = if count == 0 { .None } else { .Some(count) }
+        }
+        if provider == "groq" && !raw.is_null() {
+            input = .Some(input ?? 0)
+            output = .Some(output ?? 0)
+            raw = groq_usage(raw)
+        }
+        no_cache = remaining_tokens(input, token_sum(read ?? 0, written ?? 0)?)
+        if provider != "anthropic" || reasoning.is_some() {
+            text = remaining_tokens(output, reasoning ?? 0)
+        }
+    }
+    w.begin_object()
+    w.field_opt("inputTokens", input)
+    w.key("inputTokenDetails")
+    w.begin_object()
+    w.field_opt("noCacheTokens", no_cache)
+    w.field_opt("cacheReadTokens", read)
+    w.field_opt("cacheWriteTokens", written)
+    w.end_object()
+    w.field_opt("outputTokens", output)
+    w.key("outputTokenDetails")
+    w.begin_object()
+    w.field_opt("textTokens", text)
+    w.field_opt("reasoningTokens", reasoning)
+    w.end_object()
+    if input.is_some() || output.is_some() {
+        w.field_u64("totalTokens", token_sum(input ?? 0, output ?? 0)?)
+    }
+    if !raw.is_null() { ui_json(mut w, "raw", raw.encode())? }
+    w.end_object()
+}
