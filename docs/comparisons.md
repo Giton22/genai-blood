@@ -336,3 +336,5 @@
 - **Chat Completions content** — 528 pinned comparisons cover buffered and streamed text, empty deltas, refusal ordering and finish reasons, audio transcript fallback, compatible reasoning fields, mixed text and thinking arrays, raw events and response messages.
 
 - **Chat Completions usage and metadata** — 336 buffered and streamed comparisons exercise missing and repeated usage, cache reads and writes, reasoning counts, prediction counters, raw chunks and log probabilities for content and refusals. Native tests cover signed uncached totals across agent steps.
+
+- **Chat tool streams** — 228 comparisons exercise delayed names, repeated and missing IDs, conflicting labels, indexed and mixed ordering, quoted braces, raw chunks, retry buffering, signatures, reasoning replay and tool errors. Random call IDs are checked for uniqueness and normalized consistently across events, timing keys, messages and subsequent requests. Another 80 comparisons exercise invalid input types, and 16 check compatible reasoning in supplied assistant histories.

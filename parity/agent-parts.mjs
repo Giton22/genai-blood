@@ -258,6 +258,20 @@ export async function testChatToolDeltas(compare){
   }
 }
 
+export async function testChatToolTypes(compare){
+  for(const provider of ['chat','compatible']){
+    const cases=[];
+    for(const input of [{},{city:3},{city:false},{city:[]},{city:{}},null,true,7,[], 'Rome']){
+      for(const retry of [false,true])for(const rawChunks of [false,true]){
+        const call={id:'a',args:[JSON.stringify(input)]};
+        cases.push({provider,id:ids[provider],retry,include:{rawChunks,requestBody:true,requestMessages:true},
+          first:{attempts:[stream(provider,[call])]},second:{attempts:[stream(provider,['ok'])]}});
+      }
+    }
+    await compare('agent-parts',cases,capture,projectChatTools);
+  }
+}
+
 export async function testChatContent(compare){
   const thought={type:'thinking',thinking:[{type:'text',text:'why'},null,{type:'image'},{type:'text',text:'?'}]};
   const a={type:'text',text:'a'},b={type:'text',text:'b'};

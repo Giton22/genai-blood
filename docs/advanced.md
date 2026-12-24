@@ -394,6 +394,8 @@ Implement these optional methods on your `Tools` layer. Each receives the messag
 - `on_input_preview(name, id, delta, history, context)` covers both events and supplies the validated tool context. The delta is `.None` on start and `.Some(text)` on each fragment. The same validated value is reused through input availability unless repair changes the tool name.
 - `on_input_available(call, history)` receives the validated and refined call before approval and execution. Both buffered and streaming agents call it. Failed inputs skip this callback.
 
+In SDK mode, OpenAI Chat and compatible streams correlate tool arguments by ID, index and name. Compatible streams can buffer arguments before a name arrives. Inputs close in index order when every call has an index, otherwise they close in arrival order. Ambiguous fragments are ignored. Missing or reused IDs get a local ID. Override `Observer.new_tool_call_id` or `UISink.new_tool_call_id` with `genai.generate_id()` for random IDs. The default uses deterministic local IDs and avoids generated collisions within the supplied history.
+
 For streaming starts and deltas, include `genai.ToolInputObserver` after your observer in the same `provide` block as your tool layer and stream transport. For example, use `genai.AgentUI, genai.ToolInputObserver` with a UI sink and `stream_agent_ui`. Existing observers keep their normal events. The wrapper retains the step messages while decoding and discards buffered fragments from retried attempts. When one tool input closes before the next starts, later previews wait until the preceding input is validated. The [callback tests](../tool_input_observer_tests.blood) show how to stop a stream from a callback.
 
 ### Native agent stream parts
@@ -643,6 +645,8 @@ fn repair_call(call: genai.ToolCall, _issue: genai.SDKError, _history: Vec<genai
     .Default
 }
 ```
+
+For Zod-style type diagnostics, set `Tool.zod_type_errors` to `true`. A failed agent validation or approval recheck can report the expected type, actual type and nested path, including array indices. This option only affects error reporting. It covers primitive type mismatches, objects, arrays and missing required properties. Integer-specific checks, unions, enums, constants and constraints such as minimum length still use `Tools.validation_error` when no supported type mismatch is found.
 
 The agent checks the replacement against the current tool catalog, schema and approval policy. It keeps the original call ID. `.Default` falls back to `repair` for known tools. Return `.Failed(cause)` if the repair itself fails. Use `validation_error` to supply a schema-specific error cause. Input errors can include the original arguments. UI redaction masks error text only, so keep secrets out of model arguments.
 

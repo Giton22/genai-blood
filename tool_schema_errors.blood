@@ -1,0 +1,42 @@
+namespace genai
+
+// This pass only describes an input already rejected by validate_json.
+// Preserve host diagnostics for refinements and unsupported assertions.
+priv fn collect_tool_types(schema: std.json.Value, value: std.json.Value, missing: bool, mut out: WireIssues) {
+    let expected = json_text(schema,"type")
+    if expected.is_empty() || expected == "integer" || schema.get_view("enum").is_some() ||
+        schema.get_view("const").is_some() { return }
+    let actual = wire_kind(value,missing)
+    if actual != expected {
+        let _ = wrong_type(mut out,expected,actual)
+        return
+    }
+    if expected == "array" && schema.get_view("items") is .Some(child) && value is .List(items) {
+        for i in 0..items.len() {
+            out.path.push(.Number(std.json.Number { text:"$i" }))
+            collect_tool_types(child,items[i],false,mut out)
+            assert (try out.path.pop()).is_ok()
+        }
+    }
+    if expected == "object" && schema.get_view("properties") is .Some(properties) &&
+        properties is .Object { keys, values } {
+        let required = schema.get("required") ?? .Null
+        for i in 0..keys.len() {
+            let field = value.get_view(keys[i])
+            if field.is_none() && !wire_contains(required,.Str(keys[i].clone())) { continue }
+            out.path.push(.Str(keys[i].clone()))
+            if field is .Some(item) { collect_tool_types(values[i],item,false,mut out) }
+            else { collect_tool_types(values[i],.Null,true,mut out) }
+            assert (try out.path.pop()).is_ok()
+        }
+    }
+}
+
+priv fn tool_validation_cause(tool: Tool, call: ToolCall, input: std.json.Value) -> ErrorCause needs { Tools } {
+    if tool.zod_type_errors && (try parse_schema(tool.schema)) is .Ok(schema) {
+        let out = WireIssues { collect:true }
+        collect_tool_types(schema,input,false,mut out)
+        if !out.items.is_empty() { return zod_cause(move out) }
+    }
+    Tools.validation_error(call,input)
+}
