@@ -201,3 +201,40 @@ assert.equal(final.parts.find(p=>p.type==='tool-lookup').output.weather,'sunny')
 assert.equal(final.parts.filter(p=>p.type==='text').map(p=>p.text).join(''),'Nice day');
 assert.ok(agentSnapshots.some(m=>m.parts.some(p=>p.text==='Nice ')));
 compare('reader',[agentChunks],()=>agentSnapshots);
+
+async function compareAsync(op,inputs,fn) {
+  const values = new Map();
+  for (const input of inputs) values.set(input, JSON.parse(JSON.stringify(await fn(input))));
+  compare(op,inputs,i=>values.get(i));
+}
+const defaults = {providerOptions:{a:{width:42,compress:false}},headers:{x:'default'},values:['abc']};
+for(const factory of [ai.defaultSettingsMiddleware,ai.defaultEmbeddingSettingsMiddleware]) {
+  await compareAsync('defaults',[[defaults,{}],[defaults,{providerOptions:{a:{width:2}},values:['abc','two']}],
+    [defaults,{headers:{x:'override',other:'header'},providerOptions:null}]],
+    ([settings,params])=>factory({settings}).transformParams({params}));
+}
+await compareAsync('instructions',[[{prompt:[user]},'Be clear'],[{prompt:[system,user]},'Ignore'],
+  [{prompt:[user]},[system,{...system,providerOptions:{a:{cache:true}}}]], [{prompt:[]},[]]],
+  ([params,instructions])=>ai.defaultInstructionsMiddleware({instructions}).transformParams({params}));
+const exampleTools = {tools:[{type:'function',name:'a',description:'demo',
+  inputExamples:[{input:{value:1}},{input:{value:2}}]},
+  {type:'provider',name:'b'},{type:'function',name:'c',inputExamples:[]}]};
+await compareAsync('examples',[[exampleTools,true],[exampleTools,false],[{},true]],
+  ([params,remove])=>ai.addToolInputExamplesMiddleware({remove}).transformParams({params}));
+const buffered = {content:[{type:'reasoning',text:'r'},{type:'text',text:'result'},
+  {type:'text',text:''},call],response:{id:'demo'},warnings:[],finishReason:{unified:'stop'},usage:{}};
+await compareAsync('simulate',[buffered,{...buffered,content:[{type:'text',text:'',citations:[{id:'one'}]}]}],
+  async result=>{
+    const stream = await ai.simulateStreamingMiddleware().wrapStream({doGenerate:async()=>result});
+    return Array.fromAsync(stream.stream);
+  });
+await compareAsync('extract',['plain','```json\n{}\n```','```\n[1]\n```','<think>one</think>hello',
+  '<think>a</think>x<think>b</think>y','a<think>b</think><think>c</think>d',
+  'r</think>ok','<think>unterminated'].flatMap(text=>[[text,true],[text,false]]),
+  async ([text,startWithReasoning])=>{
+    const doGenerate = async()=>({content:[{type:'text',text}]});
+    const result = await ai.extractReasoningMiddleware({tagName:'think',startWithReasoning}).wrapGenerate({doGenerate});
+    const json = await ai.extractJsonMiddleware().wrapGenerate({doGenerate});
+    return {text:result.content.at(-1).text,reasoning:result.content.find(p=>p.type==='reasoning')?.text,
+      clean:json.content.at(-1).text};
+  });

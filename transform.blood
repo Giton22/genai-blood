@@ -1,0 +1,168 @@
+namespace genai
+
+/// Recursive merge for V4 call settings. Arrays are replaced as a unit.
+pub fn default_settings(settings: std.json.Value, params: std.json.Value) -> std.json.Value {
+    merge_properties(settings, params)
+}
+
+/// Defaults only apply to prompts without a system turn.
+pub fn default_instructions(params: std.json.Value, instructions: std.json.Value) -> std.json.Value fails { Error } {
+    let .Some(prompt) = params.get_view("prompt") else { fail .InvalidInput("prompt") }
+    let .List(messages) = prompt else { fail .InvalidInput("prompt") }
+    for i in 0..messages.len() {
+        if json_text(messages.get(i), "role") == "system" { return params.clone() }
+    }
+    let system: Vec<std.json.Value> = []
+    if instructions is .List(items) {
+        for i in 0..items.len() { system.push(instruction(items.get(i))?) }
+    } else { system.push(instruction(instructions)?) }
+    for i in 0..messages.len() { system.push(messages.get(i).clone()) }
+    with_field(params, "prompt", .List(system.items))
+}
+
+priv fn instruction(value: std.json.Value) -> std.json.Value fails { Error } {
+    let message = with_field(.Null, "role", .Str("system"))
+    if value.is_str() { return with_field(message, "content", value) }
+    if value.get_view("content").is_none() { fail .InvalidInput("instruction") }
+    copy_json_field(mut message, value, "content")
+    copy_json_field(mut message, value, "providerOptions")
+    message
+}
+
+@derive(Copy)
+pub struct ExampleFormat {
+    pub remove: bool = true,
+    pub format: Option<fn(std.json.Value, u64) -> str> = .None,
+}
+
+pub fn add_tool_input_examples(params: std.json.Value, prefix: str, options: ExampleFormat) -> std.json.Value {
+    let .Some(tools) = params.get_view("tools") else { return params.clone() }
+    let .List(items) = tools else { return params.clone() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let tool = items.get(i).clone()
+        let examples = tool.get("inputExamples") ?? .Null
+        if json_text(tool, "type") == "function" && examples.is_array() && examples.len() > 0 {
+            let description = json_text(tool, "description")
+            if !description.is_empty() { description.push("\n\n") }
+            description.push(prefix)
+            for j in 0..examples.len() {
+                let item = examples.at(j) ?? .Null
+                description.push("\n")
+                if options.format is .Some(format) { description.push(format(item, j)) }
+                else { description.push((item.get("input") ?? .Null).encode()) }
+            }
+            if options.remove { tool = without_fields(tool, ["inputExamples"]) }
+            tool = with_field(tool, "description", .Str(description))
+        }
+        out.push(move tool)
+    }
+    with_field(params, "tools", .List(out.items))
+}
+
+pub fn extract_json(text: str) -> str {
+    let start: u64 = if text.starts_with("```json") { 7 } else if text.starts_with("```") { 3 } else { 0 }
+    let value = text[start..text.len()].trim()
+    if value.ends_with("```") { return value[0..value.len() - 3].trim() }
+    value
+}
+
+pub struct ReasoningTags {
+    pub opening: str = "<think>",
+    pub closing: str = "</think>",
+    pub separator: str = "\n",
+    pub start_with_reasoning: bool = false,
+}
+
+pub struct ExtractedText {
+    pub text: str,
+    pub reasoning: Option<str> = .None,
+}
+
+pub fn extract_reasoning(text: str, tags: ReasoningTags) -> ExtractedText fails { Error } {
+    if tags.opening.is_empty() || tags.closing.is_empty() { fail .InvalidInput("delimiter") }
+    let source = if tags.start_with_reasoning { "${tags.opening}$text" } else { text.clone() }
+    let sections: Vec<str> = []
+    let visible: Vec<str> = []
+    let offset: u64 = 0
+    while offset < source.len() {
+        let .Ok(start) = (try source.find_from(tags.opening, offset)) else { break }
+        let content = start + tags.opening.len()
+        let .Ok(end) = (try source.find_from(tags.closing, content)) else { break }
+        visible.push(source[offset..start].clone())
+        sections.push(source[content..end].clone())
+        offset = end + tags.closing.len()
+    }
+    if sections.is_empty() { return ExtractedText { text: text.clone() } }
+    visible.push(source[offset..source.len()].clone())
+    let end = visible.len()
+    while end > 0 && visible[end - 1].is_empty() { end -= 1 }
+    let first: u64 = if end > 0 && visible[0].is_empty() { 1 } else { 0 }
+    ExtractedText {
+        text: std.text.join(visible.slice(first, end), tags.separator),
+        reasoning: .Some(std.text.join(sections, tags.separator)),
+    }
+}
+
+pub enum OutputTransform {
+    ExtractJson,
+    ExtractReasoning { tags: ReasoningTags },
+    Custom { apply: fn(Generation) -> Result<Generation, Error> },
+}
+
+priv fn apply_transforms(mut answer: Generation, transforms: Vec<OutputTransform>) fails { Error } {
+    for transform in transforms {
+        match transform {
+            .ExtractJson => {
+                let cleaned = extract_json(answer.text)
+                answer.text = cleaned.clone()
+            },
+            .ExtractReasoning(tags) => {
+                let result = extract_reasoning(answer.text, tags)?
+                answer.text = result.text.clone()
+                if result.reasoning.is_some() { answer.reasoning = result.reasoning.clone() }
+            },
+            .Custom(apply) => match move apply(answer) {
+                .Ok(value) => { answer = value.clone() },
+                .Err(err) => fail err.clone(),
+            },
+        }
+    }
+}
+
+/// Expand a V4 buffered result into the equivalent model stream events.
+pub fn simulate_streaming(result: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    let events: Vec<std.json.Value> = []
+    let first = with_field(.Null, "type", .Str("stream-start"))
+    copy_json_field(mut first, result, "warnings")
+    events.push(move first)
+    let response = result.get("response") ?? .Null
+    events.push(with_field(response, "type", .Str("response-metadata")))
+    let .Some(content) = result.get_view("content") else { fail .InvalidInput("content") }
+    let .List(items) = content else { fail .InvalidInput("content") }
+    let index: u64 = 0
+    for i in 0..items.len() {
+        let part = items.get(i)
+        let kind = json_text(part, "type")
+        if kind != "text" && kind != "reasoning" {
+            events.push(part.clone())
+            continue
+        }
+        let text = json_text(part, "text")
+        if kind == "text" && text.is_empty() && (part.get("citations") ?? .Null).len() == 0 { continue }
+        let base = with_field(.Null, "id", .Str(std.text.show(index)))
+        let start = with_field(base, "type", .Str("$kind-start"))
+        copy_json_field(mut start, part, "providerMetadata")
+        events.push(move start)
+        let delta = with_field(base, "type", .Str("$kind-delta"))
+        events.push(with_field(delta, "delta", .Str(text)))
+        let end = with_field(base, "type", .Str("$kind-end"))
+        if kind == "text" { copy_json_field(mut end, part, "citations") }
+        events.push(move end)
+        index += 1
+    }
+    let last = with_field(.Null, "type", .Str("finish"))
+    for name in ["finishReason", "usage", "providerMetadata"] { copy_json_field(mut last, result, name) }
+    events.push(move last)
+    events
+}
