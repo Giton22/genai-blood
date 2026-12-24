@@ -1,3 +1,4 @@
+import { WorkflowChatTransport } from '@ai-sdk/workflow/client';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -21,10 +22,11 @@ async function endpoint(cwd, runner, run) {
 
 export async function testUI(cwd, runner) {
   const text = 'Hello "Blood" 🌍';
-  for (const plain of [false,true]) {
+  for (const mode of ['plain','sse','workflow']) {
+    const plain = mode === 'plain';
     await endpoint(cwd,runner,async base => {
-      const Transport = plain ? TextStreamChatTransport : DefaultChatTransport;
-      const transport = new Transport({api: base + (plain ? '/plain' : '/api/chat')});
+      const Transport = plain ? TextStreamChatTransport : mode === 'workflow' ? WorkflowChatTransport : DefaultChatTransport;
+      const transport = new Transport({api: base + (plain ? '/plain' : mode === 'workflow' ? '/workflow' : '/api/chat')});
       const stream = await transport.sendMessages({
         chatId:'demo', trigger:'submit-message',
         messages:[{role:'user',id:'u',parts:[{type:'text',text}]}]
@@ -59,5 +61,5 @@ export async function testUI(cwd, runner) {
       delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     }
   });
-  console.log('Blood HTTP → readUIMessageStream (text and SSE) and React useChat passed');
+  console.log('Blood HTTP → readUIMessageStream (text and SSE) WorkflowChatTransport reconnect and React useChat passed');
 }
