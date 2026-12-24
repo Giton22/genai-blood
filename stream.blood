@@ -44,6 +44,8 @@ pub struct Stream {
     priv events: EventDecoder,
     priv done: bool = false,
     priv emitted: bool = false,
+    priv retain_text: bool = true,
+    priv saw_text: bool = false,
     priv buffer_transform: bool = false,
     priv structured: bool = false,
     priv preview: str = "",
@@ -59,6 +61,22 @@ priv fn new_stream(format: Wire) -> Stream {
 pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Generation
     needs { StreamTransport, Observer } fails { Error }
 {
+    stream_call(model, messages, options, true)?
+}
+
+/// Deltas are consumed exactly once. Plain output has no retained text in
+/// the finish event or return value. Tools, schemas and transforms need it.
+pub fn stream_text_low_memory(model: Model, messages: Vec<Message>, options: Options) -> Generation
+    needs { StreamTransport, Observer } fails { Error }
+{
+    let collect = !options.tools.is_empty() || !options.output_schema.is_empty() ||
+        !options.transforms.is_empty() || !(options.tool_choice is .Auto)
+    stream_call(model, messages, options, collect)?
+}
+
+priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, collect: bool) -> Generation
+    needs { StreamTransport, Observer } fails { Error }
+{
     let request = prepare_stream(model, messages, options)?
     let format = wire(model.provider)?
     if Observer.cancelled() { fail .Cancelled }
@@ -66,6 +84,7 @@ pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Ge
     loop (attempt: u64 = 0) {
         if Observer.cancelled() { fail .Cancelled }
         let stream = new_stream(format)
+        stream.retain_text = collect
         stream.buffer_transform = !options.transforms.is_empty()
         stream.structured = !options.output_schema.is_empty()
         let outcome = try StreamTransport.send(request, mut stream)
@@ -81,7 +100,7 @@ pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Ge
             if pending.call.name.is_empty() || pending.call.id.is_empty() { fail .InvalidResponse }
             stream.result.calls.push(pending.call.clone())
         }
-        let result = finalize(stream.result.clone(), options.allow_empty)?
+        let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text)?
         apply_transforms(mut result, options.transforms)?
         verify_generation(mut result, options)?
         if stream.buffer_transform && !result.text.is_empty() { Observer.on_event(.Delta(result.text.clone()))? }
@@ -119,7 +138,8 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     stream.fragments.clear()
     if !delta.is_empty() {
         stream.emitted = true
-        stream.result.text.push(delta)
+        stream.saw_text = true
+        if stream.retain_text { stream.result.text.push(delta) }
         if stream.buffer_transform { return }
         Observer.on_event(.Delta(move delta))?
         if stream.structured {

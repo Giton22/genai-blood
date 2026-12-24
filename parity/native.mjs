@@ -315,3 +315,15 @@ for(const messages of [...histories,...malformed]) {
 compare('validate',validation,([messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages])=>
   ai.validateModelMessages({messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages})
     .issues.map(({message,...issue})=>issue));
+
+const delta = (text,id='a',type='text-delta')=>({type,id,text});
+const smoothInputs = [
+  [delta('he'),delta('llo  wo'),delta('rld!'),{type:'finish'}],
+  [delta('  hi\n\n'),delta('🌎\u3000yes'),delta('!','b'),{type:'finish'}],
+  [delta('reason','a','reasoning-delta'),delta('then'),{type:'ping'},delta(' now '),{type:'finish'}],
+  [delta('one'),{...delta('two three '),providerMetadata:{x:{v:true}}},delta('four'),{type:'finish'}],
+  [delta('one'),{...delta(''),providerMetadata:{x:{v:true}}},delta('end'),{type:'finish'}],
+];
+await compareAsync('smooth',smoothInputs.flatMap(parts=>[['word',parts],['line',parts]]),
+  async ([chunking,parts])=>Array.fromAsync(ReadableStream.from(parts)
+    .pipeThrough(ai.smoothStream({chunking,delayInMs:null})({tools:{}}))));

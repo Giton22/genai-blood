@@ -1,0 +1,89 @@
+namespace genai
+
+@derive(Copy)
+pub enum Chunking {
+    Word,
+    Line,
+    Detect { prefix: fn(str) -> Option<str> },
+}
+
+pub struct SmoothStream {
+    pub chunking: Chunking = .Word,
+    priv text: str = "",
+    priv id: str = "",
+    priv kind: str = "",
+    priv metadata: Option<std.json.Value> = .None,
+}
+
+pub fn SmoothStream.new(chunking: Chunking) -> SmoothStream { SmoothStream { chunking } }
+
+priv fn whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+        c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+priv fn smooth_prefix(buffer: str, mode: Chunking) -> u64 fails { Error } {
+    if mode is .Detect(prefix) {
+        let .Some(chunk) = prefix(buffer) else { return 0 }
+        if chunk.is_empty() || !buffer.starts_with(chunk) { fail .InvalidInput("chunk") }
+        return chunk.len()
+    }
+    let word = false
+    let boundary = false
+    let n: u64 = 0
+    for c in buffer.chars() {
+        let space = if mode is .Line { c == '\n' } else { whitespace(c) }
+        if !space && boundary { return n }
+        if !space { word = true }
+        if space && (word || (mode is .Line)) { boundary = true }
+        n += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+    }
+    if boundary { n } else { 0 }
+}
+
+priv fn SmoothStream.delta(s: SmoothStream, text: str) -> std.json.Value {
+    let item = std.json.object()
+    item.push("type", .Str(s.kind.clone()))
+    item.push("id", .Str(s.id.clone()))
+    item.push("text", .Str(text.clone()))
+    if s.metadata is .Some(meta) { item.push("providerMetadata", meta) }
+    item.finish()
+}
+
+pub fn SmoothStream.flush(mut s: SmoothStream) -> Vec<std.json.Value> {
+    let chunks: Vec<std.json.Value> = []
+    if !s.text.is_empty() || s.metadata.is_some() { chunks.push(s.delta(s.text)) }
+    s.text = ""
+    s.metadata = .None
+    chunks
+}
+
+/// Accept SDK text stream parts. The sink controls pacing between output chunks.
+pub fn SmoothStream.push(mut s: SmoothStream, part: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    let kind = json_text(part, "type")
+    if kind == "ping" { return [part.clone()] }
+    let text = json_text(part, "text")
+    let meta = (try part.get("providerMetadata")).ok()
+    if !(kind == "text-delta" || kind == "reasoning-delta") || (text.is_empty() && meta.is_some()) {
+        let out = s.flush()
+        out.push(part.clone())
+        return out
+    }
+    let id = json_text(part, "id")
+    let out: Vec<std.json.Value> = []
+    if kind != s.kind || id != s.id || s.metadata.is_some() || meta.is_some() { out = s.flush() }
+    s.kind = kind.clone()
+    s.id = id.clone()
+    s.metadata = meta.clone()
+    s.text.push(text)
+    let offset: u64 = 0
+    while offset < s.text.len() {
+        let n = smooth_prefix(s.text[offset..s.text.len()], s.chunking)?
+        if n == 0 { break }
+        out.push(s.delta(s.text[offset..offset + n]))
+        offset += n
+    }
+    if offset > 0 { s.text = s.text[offset..s.text.len()].clone() }
+    if s.text.is_empty() { s.metadata = .None }
+    out
+}
