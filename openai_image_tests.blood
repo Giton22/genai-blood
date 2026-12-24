@@ -1,0 +1,54 @@
+namespace genai
+
+priv layer ImageTransportFixture(move allow: bool): ParallelTransport {
+    fn post(request: Request) -> Response {
+        assert allow
+        assert request.url == "https://api.openai.com/v1/images/generations"
+        assert !request.body.contains("synthetic-key")
+        Response { status: 200, body: r#"{"data":[{"b64_json":false}]}"# }
+    }
+}
+
+priv fn rejected_image_request(endpoint: Endpoint, options: ImageOptions) -> str needs { ImageModel, std.tasks.Tasks } fails { Error } {
+    let _ = generate_image_checked(endpoint, options) catch {
+        SDKError { message, .. } => return message,
+        _ => ?,
+    }
+    ""
+}
+
+test "checked native image generation rejects provider mismatches and invalid inputs before dispatch" {
+    let endpoint = Endpoint { provider: "unrelated", model: "test" }
+    let options = ImageOptions { prompt: .Str("test") }
+    provide { std.tasks.PoolTasks, ImageTransportFixture(false), NativeOpenAIImage("synthetic-key") } {
+        assert rejected_image_request(endpoint, options)? == "Expected an OpenAI image model."
+        endpoint.provider = "openai"
+        options.provider_options = std.json.Value.parse(r#"{"openai":{"frameCount":1}}"#)?
+        assert rejected_image_request(endpoint, options)? == "invalid openai provider options"
+        options.provider_options = .Null
+        options.prompt = std.json.Value.parse(r#"{"images":["https://example.test/untrusted"]}"#)?
+        assert rejected_image_request(endpoint, options)? == "Invalid argument for parameter prompt: This backend only supports text-to-image requests."
+    }
+}
+
+test "malformed native image responses omit the authorization header from diagnostics" {
+    let endpoint = Endpoint { provider: "openai", model: "gpt-image-1" }
+    let options = ImageOptions { prompt: .Str("test"), max_retries: 0 }
+    provide { std.tasks.PoolTasks, ImageTransportFixture(true), NativeOpenAIImage("synthetic-key") } {
+        let outcome = generate_image_checked(endpoint, options) catch {
+            SDKError { kind, details, message, .. } => {
+                assert kind == .Some(.ApiCall)
+                assert message == "Invalid JSON response"
+                assert !details.encode().contains("synthetic-key")
+                return
+            },
+            _ => ?,
+        }
+        assert outcome.images.is_empty()
+    }
+}
+
+test "image timestamps preserve milliseconds" {
+    assert image_response_date(1234567890123) == "2009-02-13T23:31:30.123Z"
+    assert image_response_date(-1) == "1969-12-31T23:59:59.999Z"
+}

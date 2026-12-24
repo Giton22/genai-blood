@@ -179,12 +179,17 @@ let options = genai.ImageOptions {
     prompt: .Str("An ink drawing of a chestnut leaf"),
     n: 3.0, max_images_per_call: .Some(2.0), size: .Some("1024x1024"),
 }
-let result = genai.generate_image_checked(endpoint, options)?
-let image = result.image()?
-let bytes = image.data.bytes_checked()?
+let endpoint = genai.Endpoint { provider: "openai", model: "gpt-image-1" }
+provide { std.sys.Host, std.tasks.PoolTasks, genai.ParallelCurl, genai.NativeOpenAIImage(key) } {
+    let result = genai.generate_image_checked(endpoint, options)?
+    let image = result.image()?
+    let bytes = image.data.bytes_checked()?
+}
 ```
 
-For editing, set `prompt` to an object with `images`, optional `text` and optional `mask`. The host receives files as URLs or base64 strings with media types. Each call includes its group and attempt indices. The model returns a JSON object with `images`, `warnings`, `response` and optional `mediaTypes`, `usage`, `providerMetadata` and `isRetryable`. Supply raw bytes as byte arrays or base64.
+The [OpenAI adapter](../openai_image.blood) sends text prompts to the generations endpoint. It handles size, quality, output formats, SVG options and per-image token details. It rejects multipart edits before sending a request. The transport uses the same provider-scoped key for each batch.
+
+For a custom model supporting editing, set `prompt` to an object with `images`, optional `text` and optional `mask`. The host receives files as URLs or base64 strings with media types. Each call includes its group and attempt indices. The model returns a JSON object with `images`, `warnings`, `response` and optional `mediaTypes`, `usage`, `providerMetadata` and `isRetryable`. Supply raw bytes as byte arrays or base64.
 
 The result includes successful images, every returned call including empty attempts, responses, warnings, per-image metadata and totals. An empty call retries unless marked non-retryable. If all groups return no images, `SDKError` carries the calls and responses. Groups run in worker-sized batches and results retain request order.
 

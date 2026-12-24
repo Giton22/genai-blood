@@ -1,0 +1,202 @@
+namespace genai
+
+/// Checked OpenAI generations. File edits use a separate multipart protocol.
+pub layer NativeOpenAIImage(move key: str): ImageModel needs { ParallelTransport } {
+    fn max_images_per_call(endpoint: Endpoint) -> Option<u64> {
+        let id = endpoint.model
+        if id.starts_with("gpt-image-") || id == "chatgpt-image-latest" || id == "dall-e-2" { return .Some(10) }
+        .Some(1)
+    }
+    fn cancelled() -> bool { ParallelTransport.cancelled() }
+    fn pause(ms: u64) { ParallelTransport.pause(ms) }
+    fn wall_ms() -> i64 { ParallelTransport.wall_ms() }
+    fn offset_seconds() -> i64 { ParallelTransport.offset_seconds() }
+
+    fn do_generate(endpoint: Endpoint, call: ImageCall) -> std.json.Value fails { SDKError } {
+        if endpoint.provider != "openai" { fail SDKError { name: "Error", message: "Expected an OpenAI image model." } }
+        if key.is_empty() || !is_visible(key) { fail SDKError.load_api_key("Missing or invalid API key.") }
+        if endpoint.model.is_empty() || !is_visible(endpoint.model) {
+            fail SDKError.invalid_argument("model", .Str(endpoint.model.clone()), "Missing or invalid model ID.")
+        }
+        let params = call.params
+        if params.get_view("files").is_some() {
+            fail SDKError.invalid_argument("prompt", .Null, "This backend only supports text-to-image requests.")
+        }
+        let settings = (params.get("providerOptions") ?? .Null).get("openai") ?? .Null
+        let post = openai_image_request(endpoint.model, params, settings)?
+        let request = provider_json_request("openai", key, post, params.get("headers") ?? .Null, call.attempt)?
+        let timestamp = image_response_date(ParallelTransport.wall_ms())
+        let response = provider_json_post("openai", request)?
+        let body = parse_json(response.body) catch { _ => fail invalid_http_json(request, response) }
+        openai_image_result(body, endpoint.model, timestamp, response.headers, params, settings) catch {
+            _ => fail invalid_http_json(request, response),
+        }
+    }
+}
+
+priv fn image_response_date(ms: i64) -> str {
+    let seconds = ms / 1000
+    let fraction = ms % 1000
+    if fraction < 0 { seconds -= 1; fraction += 1000 }
+    if seconds < -9223372036 || seconds > 9223372036 { return "" }
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 })
+    let millis = std.text.show(1000 + fraction)
+    stamp.replace("Z", ".${millis[1..4]}Z")
+}
+
+priv fn image_integer(options: std.json.Value, key: str, min: u64, max: u64) -> bool {
+    let .Some(raw) = options.get_view(key) else { return true }
+    let .Some(value) = raw.as_u64() else { return false }
+    value >= min && value <= max
+}
+
+priv fn valid_image_settings(options: std.json.Value) -> bool {
+    if options.is_null() { return true }
+    if !options.is_object() || !optional_string(options,"user") || !optional_string(options,"safetyIdentifier") { return false }
+    let units: u64 = 0
+    for ch in json_text(options, "safetyIdentifier").chars() { units += if ch > 65535 { 2 } else { 1 } }
+    if units > 128 { return false }
+    if options.get_view("svg") is .Some(svg) {
+        if !svg.is_object() || (svg.get_view("model").is_some() && json_text(svg,"model").is_empty()) { return false }
+        if svg.get_view("reasoning") is .Some(reasoning) {
+            if !reasoning.is_object() || !provider_enum(reasoning, "effort", ["none","minimal","low","medium","high","xhigh","max"]) { return false }
+        }
+    }
+    provider_enum(options, "quality", ["standard","hd","low","medium","high","xhigh","max","auto"]) &&
+        provider_enum(options, "style", ["vivid","natural"]) &&
+        provider_enum(options, "background", ["transparent","opaque","auto"]) &&
+        provider_enum(options, "outputFormat", ["png","jpeg","webp","gif","svg"]) &&
+        provider_enum(options, "complexity", ["low","medium","high"]) &&
+        provider_enum(options, "moderation", ["auto","low"]) &&
+        image_integer(options, "outputCompression", 0, 100) &&
+        image_integer(options, "frameCount", 2, 64) &&
+        image_integer(options, "frameDurationMs", 20, 2000)
+}
+
+priv fn openai_image_request(model: str, params: std.json.Value, options: std.json.Value) -> JsonPost fails { SDKError } {
+    if !valid_image_settings(options) { fail provider_options_argument("invalid openai provider options") }
+    if json_text(options, "outputFormat") == "svg" && ((params.get("n") ?? .Null).as_f64() ?? 1.0) > 1.0 {
+        fail SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError",
+            message: "OpenAI SVG output only supports `n: 1` per request. Set `maxImagesPerCall: 1` in `generateImage` to generate multiple SVGs.",
+            details: with_field(.Null, "argument", .Str("n")) }
+    }
+    let body = with_field(.Null, "model", .Str(model.clone()))
+    for field in ["prompt","n","size"] { mapped_field(mut body, params, field, field) }
+    for field in ["quality","style","background","moderation","complexity","user"] { mapped_field(mut body, options, field, field) }
+    mapped_field(mut body, options, "outputFormat", "output_format")
+    mapped_field(mut body, options, "outputCompression", "output_compression")
+    mapped_field(mut body, options, "frameCount", "frame_count")
+    mapped_field(mut body, options, "frameDurationMs", "frame_duration_ms")
+    mapped_field(mut body, options, "safetyIdentifier", "safety_identifier")
+    if options.get_view("svg") is .Some(svg) {
+        let config = project_fields(svg, ["model"])
+        if svg.get_view("reasoning") is .Some(reasoning) {
+            config = with_field(config, "reasoning", project_fields(reasoning, ["effort"]))
+        }
+        body = with_field(body, "svg", config)
+    }
+    if !model.starts_with("gpt-image-") && !model.starts_with("chatgpt-image-") {
+        body = with_field(body, "response_format", .Str("b64_json"))
+    }
+    JsonPost { url: "https://api.openai.com/v1/images/generations", body: body.encode() }
+}
+
+priv fn image_token_usage(usage: std.json.Value, svg: bool) -> std.json.Value fails { Error } {
+    if !usage.is_object() { fail .InvalidResponse }
+    let output = std.json.object().finish()
+    for name in ["input","output","total","reasoning"] {
+        if name == "reasoning" && !svg { continue }
+        let key = "${name}_tokens"
+        if usage.get_view(key) is .Some(value) {
+            if value.is_null() { continue }
+            if value.as_u64().is_none() { fail .InvalidResponse }
+            output = with_field(output, "${name}Tokens", value)
+        }
+    }
+    if svg {
+        let model = usage.get("model") ?? .Null
+        if !model.is_null() && !model.is_str() { fail .InvalidResponse }
+        mapped_field(mut output, usage, "model", "model")
+    }
+    output
+}
+
+priv fn image_share(mut metadata: std.json.Value, details: std.json.Value, index: u64, total: u64) fails { Error } {
+    if details.is_null() { return }
+    if !details.is_object() { fail .InvalidResponse }
+    for name in ["image","text"] {
+        let value = details.get("${name}_tokens") ?? .Null
+        if value.is_null() { continue }
+        let .Some(n) = value.as_u64() else { fail .InvalidResponse }
+        let share = if index + 1 == total { n / total + n % total } else { n / total }
+        metadata = with_field(metadata, "${name}Tokens", .Number(std.json.Number { text: "$share" }))
+    }
+}
+
+priv fn openai_image_result(body: std.json.Value, model: str, timestamp: str, headers: std.json.Value,
+    params: std.json.Value, settings: std.json.Value) -> std.json.Value fails { Error }
+{
+    let .Some(data) = body.get_view("data") else { fail .InvalidResponse }
+    let .List(rows) = data else { fail .InvalidResponse }
+    let usage = body.get("usage") ?? .Null
+    let details = usage.get("input_tokens_details") ?? .Null
+    if !details.is_null() {
+        if !details.is_object() { fail .InvalidResponse }
+        for key in ["image_tokens","text_tokens"] {
+            let item = details.get(key) ?? .Null
+            if !item.is_null() && item.as_u64().is_none() { fail .InvalidResponse }
+        }
+    }
+    let base = std.json.object().finish()
+    for name in ["size","quality","background","output_format"] {
+        let field = body.get(name) ?? .Null
+        if !field.is_null() && !field.is_str() { fail .InvalidResponse }
+        mapped_field(mut base, body, name, if name == "output_format" { "outputFormat" } else { name.clone() })
+    }
+    let created = body.get("created") ?? .Null
+    if !created.is_null() && created.as_f64().is_none() { fail .InvalidResponse }
+    mapped_field(mut base, body, "created", "created")
+    let svg = body.get("svg_usage") ?? .Null
+    if !svg.is_null() { base = with_field(base, "svgUsage", image_token_usage(svg, true)?) }
+    let format = (body.get("output_format") ?? .Null).as_str() ?? if json_text(settings, "outputFormat") == "svg" { "svg" } else { "" }
+    let mime = match format {
+        "png" | "jpeg" | "webp" | "gif" => "image/$format",
+        "svg" => "image/svg+xml",
+        _ => "",
+    }
+    let images: Vec<std.json.Value> = []
+    let metadata: Vec<std.json.Value> = []
+    let types: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = rows.get(i)
+        let .Some(encoded) = row.get_view("b64_json") else { fail .InvalidResponse }
+        if !encoded.is_str() { fail .InvalidResponse }
+        images.push(encoded.to_owned())
+        let info = base.clone()
+        let revision = row.get("revised_prompt") ?? .Null
+        if !revision.is_null() && !revision.is_str() { fail .InvalidResponse }
+        if !json_text(row,"revised_prompt").is_empty() { info = with_field(info, "revisedPrompt", revision) }
+        image_share(mut info, details, i, rows.len())?
+        metadata.push(move info)
+        if !mime.is_empty() { types.push(.Str(mime.clone())) }
+    }
+    let warnings: Vec<std.json.Value> = []
+    if params.get_view("aspectRatio").is_some() {
+        warnings.push(std.json.Value.parse(r#"{"type":"unsupported","feature":"aspectRatio","details":"This model does not support aspect ratio. Use `size` instead."}"#) ?? .Null)
+    }
+    if params.get_view("seed").is_some() {
+        warnings.push(std.json.Value.parse(r#"{"type":"unsupported","feature":"seed"}"#) ?? .Null)
+    }
+    let response = std.json.object()
+    response.push("timestamp", .Str(timestamp.clone()))
+    response.push("modelId", .Str(model.clone()))
+    response.push("headers", if headers.is_null() { std.json.object().finish() } else { headers.clone() })
+    let result = std.json.object()
+    result.push("images", .List(images.items))
+    if !types.is_empty() { result.push("mediaTypes", .List(types.items)) }
+    result.push("warnings", .List(warnings.items))
+    if !usage.is_null() { result.push("usage", image_token_usage(usage, false)?) }
+    result.push("response", response.finish())
+    result.push("providerMetadata", with_field(.Null, "openai", with_field(.Null, "images", .List(metadata.items))))
+    result.finish()
+}
