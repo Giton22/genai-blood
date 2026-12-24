@@ -194,7 +194,10 @@ const gatewayFailure = error => {
     return { name: error.name, message: error.message, reason: error.reason,
       lastError: gatewayFailure(error.lastError), errors: error.errors.map(gatewayFailure) };
   }
-  if (!GatewayError.isInstance(error)) return { kind: error.name === 'AbortError' ? 'Cancelled' : error.message };
+  if (error.name === 'RetryableNoImageResultError') return { name: error.name, message: error.message };
+  if (!GatewayError.isInstance(error)) {
+    return { kind: error.name === 'AbortError' ? 'Cancelled' : ai.NoImageGeneratedError.isInstance(error) ? 'NoImage' : error.message };
+  }
   const { name, message, type, statusCode, isRetryable, generationId, modelId, ruleId, policyIds, removedModels, removedProviders } = error;
   return { name, message, type, statusCode, isRetryable, generationId: generationId ?? undefined,
     modelId, ruleId, policyIds, removedModels, removedProviders };
@@ -236,6 +239,10 @@ async function gatewayReference(input) {
       if (input.operation === 'embed') {
         return { trace, result: (await ai.embedMany({ ...settings,
           model: api.embeddingModel('openai/demo'), values: ['one', 'two'] })).embeddings };
+      }
+      if (input.operation === 'image') {
+        const { image } = await ai.generateImage({ ...settings, model: api.image('openai/demo'), prompt: 'Hi' });
+        return { trace, result: { data: image.base64, mediaType: image.mediaType } };
       }
       if (input.operation.startsWith('video')) {
         const model = api.video('openai/demo');
@@ -305,6 +312,31 @@ function gatewayCases() {
     add([busy, ready[operation]], { abort: 'request' });
     for (const network of ['refused', 'timeout']) add([{ status: 0 }, ready[operation]], { network });
   }
+  // The first image, its reported or detected type, and replies without images.
+  const picture = (fields, extra = {}) => cases.push({ kind: 'gateway', operation: 'image', payload: { prompt: 'Hi' },
+    replies: Array(4).fill({ status: 200, body: JSON.stringify({ warnings: [], ...fields }) }), ...extra });
+  const bytes = (...values) => Buffer.concat([Buffer.from(values), Buffer.alloc(16, 1)]).toString('base64');
+  const ascii = text => [...Buffer.from(text, 'latin1')];
+  const pictures = [bytes(137, 80, 78, 71), bytes(255, 216), bytes(255, 216, 255), bytes(...ascii('GIF87a')), bytes(...ascii('GIF89a')), bytes(...ascii('GIF8xx')),
+    bytes(...ascii('RIFF1234WEBP')), bytes(...ascii('RIFF1234WAVE')), bytes(66, 77, 1, 1, 1, 1, 0, 0, 0, 0), bytes(66, 77, 1),
+    bytes(73, 73, 42, 0), bytes(77, 77, 0, 42), bytes(0, 0, 0, 24, ...ascii('ftypavif')), bytes(0, 0, 0, 24, ...ascii('ftypheic')),
+    bytes(0, 0, 0, 24, ...ascii('ftypmp42')), bytes(...ascii('%PDF')), bytes(...ascii('<svg')), 'AQ==', bytes(...ascii('ID3'))];
+  for (const image of pictures) {
+    picture({ images: [image] });
+    for (const type of ['image/avif', '', null, 'application/octet-stream', 'text/plain', 'image/*', ' ', 'APPLICATION/OCTET-STREAM']) picture({ images: [image], mediaTypes: [type] });
+  }
+  for (const mediaTypes of [[], [null, 'image/gif'], ['image/webp', 'image/gif']]) picture({ images: [pictures[1], pictures[0]], mediaTypes });
+  for (const mediaTypes of [null, 'image/gif', [5], [{}], {}]) picture({ images: [pictures[1]], mediaTypes }, { maxRetries: 0 });
+  for (const isRetryable of [undefined, true, false]) for (const maxRetries of [undefined, 0, 1]) picture({ images: [], isRetryable }, { maxRetries });
+  const blank = { status: 200, body: JSON.stringify({ images: [] }) }, final = { status: 200, body: JSON.stringify({ images: [], isRetryable: false }) };
+  const down = failure(503, 'internal_server_error'), drawn = { status: 200, body: JSON.stringify({ images: [pictures[1]] }) };
+  for (const replies of [[blank, drawn], [blank, final], [blank, down, drawn], [down, blank, drawn], [down, blank, blank], [blank, blank, down], [blank, failure(400, 'invalid_request_error')],
+    [{ ...blank, headers: { 'retry-after': '3' } }, drawn]]) cases.push({ kind: 'gateway', operation: 'image', payload: { prompt: 'Hi' }, replies });
+  for (const fields of [{}, { images: null }, { images: [5] }, { images: [null] }, { images: [pictures[0], 5] }, { images: {} }, { images: [pictures[0]], isRetryable: null },
+    { images: [pictures[0]], isRetryable: 1 }, { images: [pictures[0]], warnings: null }, { images: [pictures[0]], warnings: [{ type: 'bad' }] },
+    { images: [pictures[0]], warnings: [{ type: 'other', message: 'w' }] }, { images: [pictures[0]], usage: null }, { images: [pictures[0]], usage: { inputTokens: null } },
+    { images: [pictures[0]], usage: { inputTokens: 'x' } }, { images: [pictures[0]], providerMetadata: null }, { images: [pictures[0]], providerMetadata: { a: 1 } },
+    { images: [pictures[0]], providerMetadata: { a: { images: 'x' } } }, { images: [pictures[0]], providerMetadata: { a: { images: [{}] } } }]) picture(fields, { maxRetries: 0 });
   // A video job reports its failure as the first event of a successful response.
   const job = (replies, fields = {}) => cases.push({ kind: 'gateway', operation: 'video', payload: { prompt: 'Hi' },
     replies: replies.map(body => ({ status: 200, headers: { 'content-type': 'text/event-stream' }, body })), ...fields });

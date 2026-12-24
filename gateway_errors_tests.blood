@@ -203,3 +203,44 @@ test "a video error event is a typed Gateway error that can be retried" {
         assert (try endpoint.call("video", r#"{"prompt":"Hi"}"#)).err() == .Some(Error.Http(429))
     }
 }
+
+priv layer ImageReplies(calls: view std.sync.Atomic<u64>, move first: str, move second: str): Transport {
+    fn post(_request: Request) -> Response {
+        Response { status: 200, body: if next_attempt(calls) == 0 { first.clone() } else { second.clone() } }
+    }
+}
+
+priv fn image_reply(first: str, second: str, retries: u64) -> str fails { Error } {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let settings = GatewaySettings { max_retries: retries }
+    provide { ImageReplies(calls, first.clone(), second.clone()) } {
+        gateway_request(settings, Endpoint { provider: "gateway", model: "openai/demo" }, "test", "image", r#"{"prompt":"Hi"}"#) catch {
+            GatewayError { name, .. } => "$name after ${next_attempt(calls)}",
+            Error.NoImage => "no image after ${next_attempt(calls)}",
+            _ => ?,
+        }
+    }
+}
+
+test "Gateway images use the reported type, then the detected type" {
+    // Bytes FF D8 01: the SDK reads them as JPEG, whatever follows.
+    let bare = r#"{"images":["/9gB"]}"#
+    assert json_text(std.json.Value.parse(image_reply(bare, "", 0)?)?, "mediaType") == "image/jpeg"
+    let generic = r#"{"images":["/9gB"],"mediaTypes":["application/octet-stream"]}"#
+    assert json_text(std.json.Value.parse(image_reply(generic, "", 0)?)?, "mediaType") == "image/jpeg"
+    let named = r#"{"images":["/9gB"],"mediaTypes":["image/avif"]}"#
+    assert json_text(std.json.Value.parse(image_reply(named, "", 0)?)?, "mediaType") == "image/avif"
+    let unknown = r#"{"images":["AQID"],"mediaTypes":[null]}"#
+    assert json_text(std.json.Value.parse(image_reply(unknown, "", 0)?)?, "mediaType") == "image/png"
+}
+
+test "Gateway asks again for a missing image only when the reply allows it" {
+    let empty = r#"{"images":[]}"#
+    let good = r#"{"images":["/9gB"]}"#
+    assert image_reply(empty, good, 2)?.contains("image/jpeg")
+    assert image_reply(empty, empty, 1)? == "no image after 2"
+    assert image_reply(r#"{"images":[],"isRetryable":false}"#, good, 2)? == "no image after 1"
+    for invalid in ["{}", r#"{"images":[5]}"#, r#"{"images":["/9gB"],"mediaTypes":"image/png"}"#, r#"{"images":["/9gB"],"warnings":null}"#, r#"{"images":["!!!!"]}"#] {
+        assert image_reply(invalid, good, 2)? == "GatewayResponseError after 1"
+    }
+}

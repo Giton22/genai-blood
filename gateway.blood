@@ -80,7 +80,7 @@ priv fn gateway_response_warnings(reply: std.json.Value, nullish: bool) -> std.j
     empty_json_list()
 }
 
-priv fn gateway_provider_metadata(reply: std.json.Value, nullish: bool, video: bool) fails { Error } {
+priv fn gateway_provider_metadata(reply: std.json.Value, nullish: bool, list: str = "") fails { Error } {
     if reply.get_view("providerMetadata") is .Some(metadata) {
         if metadata.is_null() {
             if nullish { return }
@@ -91,7 +91,7 @@ priv fn gateway_provider_metadata(reply: std.json.Value, nullish: bool, video: b
         for i in 0..values.len() {
             let entry = values.get(i)
             if !entry.is_object() { fail .InvalidResponse }
-            if video && entry.get_view("videos") is .Some(videos) && !videos.is_array() { fail .InvalidResponse }
+            if !list.is_empty() && entry.get_view(list) is .Some(rows) && !rows.is_array() { fail .InvalidResponse }
         }
     }
 }
@@ -116,6 +116,27 @@ priv fn gateway_segments_valid(items: std.json.Value) -> bool {
     true
 }
 
+priv fn validate_image_response(reply: std.json.Value) fails { Error } {
+    let .Some(images) = reply.get_view("images") else { fail .InvalidResponse }
+    if !images.is_array() { fail .InvalidResponse }
+    for i in 0..images.len() { if !(images.at(i) ?? .Null).is_str() { fail .InvalidResponse } }
+    if reply.get_view("mediaTypes") is .Some(types) {
+        if !types.is_array() { fail .InvalidResponse }
+        for i in 0..types.len() {
+            let kind = types.at(i) ?? .Null
+            if !kind.is_null() && !kind.is_str() { fail .InvalidResponse }
+        }
+    }
+    if reply.get_view("isRetryable") is .Some(flag) && flag.as_bool().is_none() { fail .InvalidResponse }
+    if !gateway_usage_valid(reply) { fail .InvalidResponse }
+    let usage = reply.get("usage") ?? .Null
+    for field in ["inputTokens","outputTokens","totalTokens"] {
+        if !optional_batch_number(usage, field) { fail .InvalidResponse }
+    }
+    gateway_response_warnings(reply, false)?
+    gateway_provider_metadata(reply, false, "images")?
+}
+
 priv fn validate_transcription_response(reply: std.json.Value) fails { Error } {
     if !reply.is_object() || !string_fields(reply, ["text"]) { fail .InvalidResponse }
     if reply.get_view("segments") is .Some(segments) && !gateway_segments_valid(segments) { fail .InvalidResponse }
@@ -125,7 +146,7 @@ priv fn validate_transcription_response(reply: std.json.Value) fails { Error } {
     }
     gateway_response_warnings(reply, false)?
     if !gateway_usage_valid(reply) { fail .InvalidResponse }
-    gateway_provider_metadata(reply, false, false)?
+    gateway_provider_metadata(reply, false)?
 }
 
 // The SDK strips the client-only image decoding switch before sending options.
@@ -297,7 +318,7 @@ priv fn gateway_reply(op: str, response: Response, input: std.json.Value, valida
         "speech" => {
             gateway_response_warnings(reply, false)?
             if !gateway_usage_valid(reply) { fail .InvalidResponse }
-            gateway_provider_metadata(reply, false, false)?
+            gateway_provider_metadata(reply, false)?
         },
         "transcribe" => validate_transcription_response(reply)?,
         _ => {},
@@ -328,10 +349,16 @@ priv fn gateway_reply(op: str, response: Response, input: std.json.Value, valida
             std.json.encode(json_text(reply, "text"))
         },
         "image" => {
-            let images = reply.get("images") ?? .Null
-            let .Some(data) = (images.at(0) ?? .Null).as_str() else { fail .NoImage }
-            let mime = if data.starts_with("/9j/") { "image/jpeg" } else if data.starts_with("UklGR") { "image/webp" }
-                else if data.starts_with("R0lGOD") { "image/gif" } else { "image/png" }
+            validate_image_response(reply)?
+            let .Some(data) = ((reply.get("images") ?? .Null).at(0) ?? .Null).as_str() else { fail .NoImage }
+            let mime = ((reply.get("mediaTypes") ?? .Null).at(0) ?? .Null).as_str() ?? ""
+            if mime.is_empty() || mime == "application/octet-stream" {
+                let found = sniff_media(data, "image") catch {
+                    Error.InvalidInput { .. } => fail .InvalidResponse,
+                    _ => ?,
+                }
+                mime = found ?? "image/png"
+            }
             image_payload(mime, data)?
         },
         "video-start" | "video-status" => {
@@ -340,7 +367,7 @@ priv fn gateway_reply(op: str, response: Response, input: std.json.Value, valida
                 let out = std.json.object()
                 out.push("operation", reply.get("operation") ?? .Null)
                 out.push("warnings", gateway_video_warnings(reply)?)
-                gateway_provider_metadata(reply, true, true)?
+                gateway_provider_metadata(reply, true, "videos")?
                 if reply.get_view("providerMetadata") is .Some(meta) && !meta.is_null() {
                     out.push("providerMetadata", meta.to_owned())
                 }
@@ -379,7 +406,7 @@ priv fn video_result(body: str) -> str fails { Error } {
     if events.is_empty() || json_text(events[0], "type") != "result" { fail .InvalidResponse }
     let event = events[0]
     gateway_response_warnings(event, false)?
-    gateway_provider_metadata(event, false, true)?
+    gateway_provider_metadata(event, false, "videos")?
     let .Some(raw_videos) = event.get_view("videos") else { fail .InvalidResponse }
     let raw_first = first_video(raw_videos, []) catch { _ => fail .InvalidResponse }
     if json_text(raw_first, "type") != "base64" { fail .Unsupported("non-inline video") }
@@ -433,7 +460,7 @@ priv fn gateway_video_list(videos: std.json.Value) -> std.json.Value fails { Err
 
 priv fn gateway_video_status(reply: std.json.Value) -> std.json.Value fails { Error } {
     if !reply.is_object() { fail .InvalidResponse }
-    gateway_provider_metadata(reply, true, true)?
+    gateway_provider_metadata(reply, true, "videos")?
     let status = json_text(reply, "status")
     let out = std.json.object()
     let metadata: Option<std.json.Value> = .None
