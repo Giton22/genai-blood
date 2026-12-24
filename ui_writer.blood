@@ -1,0 +1,144 @@
+namespace genai
+
+/// The operation result given to the end callback. Finish reasons and error
+/// chunks do not set it.
+@derive(Copy, Eq)
+pub enum UIOutcome { Unknown, Completed, Aborted, Failed }
+
+pub fn UIOutcome.label(outcome: UIOutcome) -> str {
+    match outcome {
+        .Unknown => "unknown",
+        .Completed => "completed",
+        .Aborted => "aborted",
+        .Failed => "failed",
+    }
+}
+
+pub struct UIWriterOptions {
+    /// ID for a new reply. A last assistant message keeps its own ID.
+    pub message_id: str = "",
+    pub original_messages: std.json.Value = .Null,
+    /// Keep the reply for step and end events.
+    pub track: bool = false,
+    /// Error text for the client. The default hides server details.
+    pub on_error: Option<fn(std.json.Value) -> str> = .None,
+}
+
+/// Combine application chunks and merged streams into one UI message stream.
+/// The writer starts with one open source, the application itself. Send every
+/// returned chunk in order, and stop once `is_open` is false.
+pub struct UIMessageWriter {
+    priv message_id: Option<std.json.Value>,
+    priv original: std.json.Value,
+    priv track: bool,
+    priv on_error: Option<fn(std.json.Value) -> str>,
+    priv reader: UIReader,
+    priv sources: u64 = 1,
+    priv outcome: UIOutcome = .Unknown,
+    priv error: std.json.Value = .Null,
+    priv processing: Option<SDKError> = .None,
+    priv aborted: bool = false,
+    priv finished: bool = false,
+}
+
+pub fn UIMessageWriter.new(move options: UIWriterOptions) -> UIMessageWriter fails { Error } {
+    let original = options.original_messages.clone()
+    if !original.is_null() && !original.is_array() { fail .InvalidInput("originalMessages") }
+    let last = last_original(original)
+    let message_id: Option<std.json.Value> = .Some(.Str(options.message_id.clone()))
+    let reply_id: Option<str> = .Some(options.message_id.clone())
+    if json_text(last, "role") == "assistant" {
+        message_id = (try last.get("id")).ok()
+        reply_id = .None
+    }
+    let reader = if options.track { tracked_reader(last, reply_id)? } else { UIReader.new() }
+    UIMessageWriter { message_id: move message_id, original, track: options.track, on_error: options.on_error, reader: move reader }
+}
+
+pub fn UIMessageWriter.is_open(writer: UIMessageWriter) -> bool {
+    !writer.finished && writer.processing.is_none() && writer.sources > 0
+}
+
+/// Return the chunk to send, or none after the stream closed. A tracked
+/// stream fails when a chunk refers to a part that does not exist.
+pub fn UIMessageWriter.write(mut writer: UIMessageWriter, chunk: std.json.Value) -> Option<std.json.Value> fails { SDKError } {
+    if !writer.is_open() { return .None }
+    let kind = json_text(chunk, "type")
+    let output = chunk.clone()
+    if kind == "start" && (chunk.get("messageId") ?? .Null).is_null() {
+        if writer.message_id is .Some(id) {
+            if !id.is_null() {
+                let fields = BodyFields {}
+                spread_body_keys(mut fields, chunk)
+                set_body_key(mut fields, "messageId", id)
+                output = body_value(fields)
+            }
+        }
+    }
+    if kind == "abort" { writer.aborted = true }
+    if writer.track && kind != "error" {
+        let _ = writer.reader.push_checked(output) catch { issue => {
+            writer.processing = .Some(issue.clone())
+            fail issue
+        } }
+    }
+    .Some(move output)
+}
+
+/// Register a stream whose chunks will be passed to `write`. The writer stays
+/// open until each source ends. False means the stream is closed: cancel it.
+pub fn UIMessageWriter.merge(mut writer: UIMessageWriter) -> bool {
+    if !writer.is_open() { return false }
+    writer.sources += 1
+    true
+}
+
+/// The application callback returned or a merged stream ended.
+pub fn UIMessageWriter.end_source(mut writer: UIMessageWriter) {
+    if writer.sources > 0 { writer.sources -= 1 }
+}
+
+/// The application callback or a merged stream failed. Return the error chunk
+/// and end that source. Other sources continue.
+pub fn UIMessageWriter.fail_source(mut writer: UIMessageWriter, error: std.json.Value) -> Option<std.json.Value> {
+    if !writer.is_open() { return .None }
+    writer.outcome = .Failed
+    writer.error = error.clone()
+    let text = if writer.on_error is .Some(format) { format(error).clone() } else { "An error occurred." }
+    writer.end_source()
+    .Some(with_field(with_field(.Null, "type", .Str("error")), "errorText", .Str(text)))
+}
+
+/// Declare the result once. A failed source replaces it.
+pub fn UIMessageWriter.set_outcome(mut writer: UIMessageWriter, outcome: UIOutcome, error: std.json.Value = .Null) {
+    if writer.outcome != .Unknown || outcome == .Unknown { return }
+    writer.outcome = outcome
+    writer.error = error.clone()
+}
+
+/// The step event. Read it after writing a finish-step chunk.
+pub fn UIMessageWriter.snapshot(writer: UIMessageWriter) -> Option<std.json.Value> {
+    if !writer.track { return .None }
+    .Some(ui_message_event(writer.original, writer.reader))
+}
+
+/// The end event, once. It needs every source to end, a processing failure,
+/// or a client that cancelled the stream.
+pub fn UIMessageWriter.finish(mut writer: UIMessageWriter, cancelled: bool) -> Option<std.json.Value> {
+    if writer.finished || (!cancelled && writer.is_open()) { return .None }
+    writer.finished = true
+    let .Some(event) = writer.snapshot() else { return .None }
+    let status = writer.outcome
+    let error = writer.error.clone()
+    if writer.processing is .Some(issue) {
+        status = .Failed
+        error = issue.json()
+    } else if status == .Unknown && writer.aborted { status = .Aborted }
+    let outcome = with_field(.Null, "status", .Str(status.label()))
+    if status == .Failed { outcome = with_field(outcome, "error", error) }
+    event = with_field(event, "outcome", outcome)
+    event = with_field(event, "isAborted", .Bool(writer.aborted || status == .Aborted))
+    if cancelled && status == .Unknown { event = with_field(event, "isCancelled", .Bool(true)) }
+    if writer.reader.finish_reason is .Some(reason) { event = with_field(event, "finishReason", .Str(reason.clone())) }
+    .Some(event)
+}

@@ -12,6 +12,8 @@ pub struct UIReader {
     priv active: Map<str, u64>,
     priv pending_tools: Map<str, std.json.Value>,
     priv step: u64 = 0,
+    /// A tracked reply keeps its parts when a start chunk renames it.
+    priv keep_parts: bool = false,
     pub aborted: bool = false,
     pub finish_reason: Option<str> = .None,
 }
@@ -57,6 +59,13 @@ priv fn merge_properties(before: std.json.Value, changes: std.json.Value) -> std
     obj.finish()
 }
 
+// Later metadata merges into an object or list. A list or string adds its
+// items under their positions, and other scalars add nothing.
+priv fn merge_metadata(before: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    if !before.is_object() && !before.is_array() { return changes.clone() }
+    merge_properties(spread_body(before, .Null), spread_body(changes, .Null))
+}
+
 priv fn without_fields(value: std.json.Value, fields: Vec<str>) -> std.json.Value {
     let obj = std.json.object()
     if value is .Object { keys, values } {
@@ -92,32 +101,41 @@ priv fn UIReader.text_part(mut r: UIReader, chunk: std.json.Value, kind: str) fa
         part = with_field(part, "text", .Str(text))
     } else if kind.ends_with("-end") {
         part = with_field(part, "state", .Str("done"))
-        if category == "text" { copy_json_field(mut part,chunk,"citations") }
+        if category == "text" { mapped_field(mut part, chunk, "citations", "citations") }
         let _ = r.active.remove(key)
     }
-    copy_json_field(mut part, chunk, "providerMetadata")
+    if kind.ends_with("-start") { copy_json_field(mut part, chunk, "providerMetadata") }
+    else { mapped_field(mut part, chunk, "providerMetadata", "providerMetadata") }
     r.parts[index] = move part
 }
 
+/// Apply a chunk received over the wire. Malformed and unknown chunks fail.
 pub fn UIReader.push(mut r: UIReader, chunk: std.json.Value) -> bool fails { Error } {
+    if !validate_ui_chunk(chunk) { fail .ProtocolError }
+    apply_ui_chunk(mut r, chunk)?
+}
+
+// Chunks made in this process skip the wire schema as in the SDK, which
+// ignores unknown types and treats null options as absent.
+priv fn apply_ui_chunk(mut r: UIReader, chunk: std.json.Value) -> bool fails { Error } {
     let kind = json_text(chunk, "type")
     match kind {
         "start" | "finish" | "message-metadata" => {
             let publish = false
-            if kind == "start" && chunk.get_view("messageId").is_some() {
+            if kind == "start" && !(chunk.get("messageId") ?? .Null).is_null() {
                 let id = json_text(chunk, "messageId")
-                if id != r.id { r = UIReader.new() }
+                if id != r.id && !r.keep_parts { r = UIReader.new() }
                 r.id = id.clone()
                 r.id_json = .None
                 r.id_missing = false
                 publish = true
             }
-            if kind == "finish" && chunk.get_view("finishReason").is_some() {
+            if kind == "finish" && !(chunk.get("finishReason") ?? .Null).is_null() {
                 r.finish_reason = .Some(json_text(chunk, "finishReason"))
             }
             if chunk.get_view("messageMetadata") is .Some(meta) {
                 if !meta.is_null() {
-                    r.metadata = .Some(merge_properties(r.metadata ?? .Null, meta))
+                    r.metadata = .Some(merge_metadata(r.metadata ?? .Null, meta))
                     publish = true
                 }
             }
@@ -143,18 +161,22 @@ pub fn UIReader.push(mut r: UIReader, chunk: std.json.Value) -> bool fails { Err
             return false
         },
         "steering-message" => r.parts.push(project_fields(chunk, ["type","id","parts"])),
-        "file" => r.parts.push(project_fields(chunk, ["type","mediaType","url","filename","providerMetadata"])),
-        "reasoning-file" => r.parts.push(project_fields(chunk, ["type","mediaType","url","providerMetadata"])),
+        "file" | "reasoning-file" => {
+            let part = project_fields(chunk, ["type","mediaType","url"])
+            if kind == "file" { mapped_field(mut part, chunk, "filename", "filename") }
+            mapped_field(mut part, chunk, "providerMetadata", "providerMetadata")
+            r.parts.push(move part)
+        },
         "custom" => r.parts.push(project_fields(chunk, ["type","kind","providerMetadata"])),
         "source-url" => r.parts.push(project_fields(chunk, ["type","sourceId","url","title","providerMetadata"])),
         "source-document" => r.parts.push(project_fields(chunk, ["type","sourceId","mediaType","title","filename","providerMetadata"])),
         _ => {
             if is_data_ui_part(chunk) {
-                if json_flag(chunk, "transient") { return false }
-                if chunk.get_view("id").is_some() {
+                if ui_json_truthy(chunk, "transient") { return false }
+                let id = chunk.get("id") ?? .Null
+                if !id.is_null() {
                     for i in 0..r.parts.len() {
-                        if json_text(r.parts[i], "type") == kind && r.parts[i].get_view("id").is_some() &&
-                           json_text(r.parts[i], "id") == json_text(chunk, "id") {
+                        if json_text(r.parts[i], "type") == kind && is_deep_equal_data(r.parts[i].get("id") ?? .Null, id) {
                             let part = without_fields(r.parts[i], ["data"])
                             copy_json_field(mut part, chunk, "data")
                             r.parts[i] = move part
@@ -163,7 +185,7 @@ pub fn UIReader.push(mut r: UIReader, chunk: std.json.Value) -> bool fails { Err
                     }
                 }
                 r.parts.push(chunk.clone())
-            } else if is_tool_ui_part(chunk) { ui_reader_tool_part(mut r, chunk, kind)? }
+            } else if ui_tool_chunk_kind(kind) { ui_reader_tool_part(mut r, chunk, kind)? }
             else { return false }
         },
     }

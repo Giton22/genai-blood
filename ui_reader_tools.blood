@@ -16,6 +16,17 @@ priv fn pending_ui_input(part: std.json.Value) -> std.json.Value {
     with_field(pending, "dynamic", .Bool(is_dynamic_tool_ui_part(part)))
 }
 
+priv fn ui_tool_chunk_kind(kind: str) -> bool {
+    kind == "tool-input-start" || kind == "tool-input-delta" || kind == "tool-input-available" ||
+    kind == "tool-input-error" || kind == "tool-approval-request" || kind == "tool-approval-response" ||
+    kind == "tool-output-available" || kind == "tool-output-error" || kind == "tool-output-denied"
+}
+
+// A null option leaves an existing value alone and is stored on a new part.
+priv fn tool_option(mut part: std.json.Value, chunk: std.json.Value, key: str, fresh: bool) {
+    if fresh { copy_json_field(mut part, chunk, key) } else { mapped_field(mut part, chunk, key, key) }
+}
+
 // New inputs are local to the current step. Only results and approval
 // requests can resolve a late call in a previous step.
 priv fn ui_tool_index(reader: UIReader, chunk: std.json.Value, kind: str, dynamic: bool) -> Option<u64> {
@@ -58,7 +69,7 @@ priv fn ui_reader_tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) f
         let .Some(cached) = r.pending_tools.remove(id) else { fail .ProtocolError }
         move cached
     } else { std.json.Value.Null }
-    let dynamic = if delta { json_flag(previous, "dynamic") } else { json_flag(chunk, "dynamic") }
+    let dynamic = if delta { ui_json_truthy(previous, "dynamic") } else { ui_json_truthy(chunk, "dynamic") }
     let index = ui_tool_index(r,chunk,kind,dynamic) ?? r.parts.len()
     let fresh = index == r.parts.len()
     if fresh && !input { fail .ProtocolError }
@@ -80,7 +91,8 @@ priv fn ui_reader_tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) f
         let raw = json_text(previous, "rawInput")
         raw.push(json_text(chunk, "inputTextDelta"))
         part = without_fields(part, ["input","output","preliminary","errorText","rawInput","inputEncoding"])
-        for key in ["inputEncoding","title","toolMetadata"] { copy_json_field(mut part, previous, key) }
+        mapped_field(mut part, previous, "inputEncoding", "inputEncoding")
+        for key in ["title","toolMetadata"] { copy_json_field(mut part, previous, key) }
         if !fresh || !dynamic { part = with_field(part, "rawInput", .Str(raw.clone())) }
         if json_text(previous,"inputEncoding") == "text" {
             part = with_field(part, "input", .Str(raw.clone()))
@@ -95,13 +107,13 @@ priv fn ui_reader_tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) f
             mapped_field(mut approval,chunk,"approvalDescriptor","descriptor")
             mapped_field(mut approval,chunk,"reason","requestReason")
             copy_json_field(mut approval,chunk,"inputSchemaInput")
-            copy_json_field(mut approval,chunk,"signature")
+            mapped_field(mut approval,chunk,"signature","signature")
             if json_flag(chunk,"isAutomatic") { copy_json_field(mut approval,chunk,"isAutomatic") }
         } else {
             approval = part.get("approval") ?? approval
             copy_json_field(mut approval,chunk,"approved")
-            copy_json_field(mut approval,chunk,"reason")
-            copy_json_field(mut part,chunk,"providerExecuted")
+            mapped_field(mut approval,chunk,"reason","reason")
+            mapped_field(mut part,chunk,"providerExecuted","providerExecuted")
         }
         part = with_field(part, "approval", approval)
     } else {
@@ -111,11 +123,13 @@ priv fn ui_reader_tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) f
             part = without_fields(part, ["input"])
             if kind != "tool-input-error" { copy_json_field(mut part, chunk, "title") }
             if kind == "tool-input-start" {
-                copy_json_field(mut part, chunk, "inputEncoding")
+                mapped_field(mut part, chunk, "inputEncoding", "inputEncoding")
                 r.pending_tools.insert(id.clone(), project_fields(chunk, ["toolName","dynamic","inputEncoding","toolMetadata","title"]))
             } else { copy_json_field(mut part, chunk, "input") }
         }
-        for key in ["providerExecuted", "toolMetadata"] { copy_json_field(mut part, chunk, key) }
+        tool_option(mut part, chunk, "providerExecuted", fresh)
+        if input { copy_json_field(mut part, chunk, "toolMetadata") }
+        else { mapped_field(mut part, chunk, "toolMetadata", "toolMetadata") }
         if kind == "tool-output-available" {
             copy_json_field(mut part, chunk, "output")
             copy_json_field(mut part, chunk, "preliminary")
@@ -124,9 +138,7 @@ priv fn ui_reader_tool_part(mut r: UIReader, chunk: std.json.Value, kind: str) f
     }
     if !delta && kind != "tool-approval-request" {
         let key = if state.starts_with("output-") { "resultProviderMetadata" } else { "callProviderMetadata" }
-        if chunk.get_view("providerMetadata") is .Some(meta) {
-            part = with_field(part, key, meta)
-        }
+        mapped_field(mut part, chunk, "providerMetadata", key)
     }
     if fresh { r.parts.push(move part) } else { r.parts[index] = move part }
 }

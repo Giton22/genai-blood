@@ -1,0 +1,71 @@
+namespace genai
+
+priv fn ui_parse(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn show_error(error: std.json.Value) -> str { "shown ${error.encode()}" }
+
+test "UI writer adds the reply ID and stays open until each merged stream ends" {
+    let writer = UIMessageWriter.new(UIWriterOptions { message_id: "r", track: true })?
+    let started = writer.write(ui_parse(r#"{"type":"start"}"#))? ?? .Null
+    assert json_text(started, "messageId") == "r"
+    assert writer.merge()
+    writer.end_source()
+    assert writer.is_open() && writer.finish(false).is_none()
+    assert writer.write(ui_parse(r#"{"type":"text-start","id":"t"}"#))?.is_some()
+    writer.end_source()
+    assert !writer.is_open() && !writer.merge()
+    assert writer.write(ui_parse(r#"{"type":"text-end","id":"t"}"#))?.is_none()
+    let event = writer.finish(false) ?? .Null
+    assert json_text(event.get("outcome")?, "status") == "unknown"
+    assert event.get("responseMessage")?.get("parts")?.len() == 1
+    assert writer.finish(true).is_none()
+}
+
+test "UI writer hides source errors by default and keeps them in the end event" {
+    let writer = UIMessageWriter.new(UIWriterOptions { track: true })?
+    writer.set_outcome(.Completed)
+    let masked = writer.fail_source(.Str("secret")) ?? .Null
+    assert json_text(masked, "errorText") == "An error occurred."
+    let event = writer.finish(false) ?? .Null
+    let outcome = event.get("outcome")?
+    assert json_text(outcome, "status") == "failed" && json_text(outcome, "error") == "secret"
+    let custom = UIMessageWriter.new(UIWriterOptions { on_error: .Some(show_error) })?
+    assert json_text(custom.fail_source(.Str("x")) ?? .Null, "errorText") == "shown \"x\""
+    assert custom.finish(false).is_none()
+}
+
+test "UI writer continues a saved message, renames it and reports cancellation" {
+    let history = ui_parse(r#"[{"id":"a","role":"assistant","parts":[{"type":"text","text":"old"}]}]"#)
+    let writer = UIMessageWriter.new(UIWriterOptions { original_messages: history, track: true })?
+    assert json_text(writer.write(ui_parse(r#"{"type":"start"}"#))? ?? .Null, "messageId") == "a"
+    let step = writer.snapshot() ?? .Null
+    assert step.get("isContinuation")?.as_bool() == .Some(true)
+    let _ = writer.write(ui_parse(r#"{"type":"start","messageId":"b"}"#))?
+    let event = writer.finish(true) ?? .Null
+    assert event.get("isContinuation")?.as_bool() == .Some(false)
+    assert event.get("messages")?.len() == 2
+    assert event.get("responseMessage")?.get("parts")?.len() == 1
+    assert event.get("isCancelled")?.as_bool() == .Some(true)
+}
+
+test "a tracked UI writer fails on a chunk for a missing part" {
+    let writer = UIMessageWriter.new(UIWriterOptions { track: true })?
+    let delta = ui_parse(r#"{"type":"text-delta","id":"z","delta":"x"}"#)
+    let failed = (try writer.write(delta)).err()
+    assert failed.is_some()
+    if failed is .Some(issue) { assert issue.kind == .Some(.UIMessageStream) }
+    assert !writer.is_open() && writer.fail_source(.Null).is_none()
+    let event = writer.finish(false) ?? .Null
+    assert json_text(event.get("outcome")?, "status") == "failed"
+    let plain = UIMessageWriter.new(UIWriterOptions {})?
+    assert plain.write(delta)?.is_some()
+}
+
+test "later metadata merges into lists and ignores scalars" {
+    let reader = UIReader.new()
+    for text in [r#"{"type":"message-metadata","messageMetadata":[1]}"#, r#"{"type":"message-metadata","messageMetadata":{"k":2}}"#,
+        r#"{"type":"message-metadata","messageMetadata":7}"#] {
+        assert reader.push_checked(ui_parse(text))?
+    }
+    assert reader.snapshot().get("metadata")?.encode() == r#"{"0":1,"k":2}"#
+}

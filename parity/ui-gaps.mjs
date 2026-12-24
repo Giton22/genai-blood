@@ -1,5 +1,70 @@
 import * as ai from 'ai';
-import {setImmediate as tick} from 'node:timers/promises';
+
+// Error objects as Blood reports them. JSON.stringify would drop the message.
+const plain = value => JSON.parse(JSON.stringify(value ?? null,(key,item)=>item instanceof Error
+  ? {name:item.name,message:item.message,...item} : item));
+const settle = async () => { for (let i=0;i<3;i++) await new Promise(resolve=>setImmediate(resolve)); };
+const seen = error => 'seen ' + (typeof error === 'string' ? error : JSON.stringify(error));
+
+// createUIMessageStream. Each action settles before the next one, so sources
+// interleave in the listed order. Frames compare as JSON text.
+async function sdkWriter(input) {
+  const result = {frames:[],steps:[],end:null,failure:null};
+  const returned = Promise.withResolvers(), sources = {};
+  let writer;
+  const act = action => {
+    if (action.op === 'write') writer.write(structuredClone(action.chunk));
+    else if (action.op === 'merge') writer.merge(new ReadableStream({start(c){ sources[action.id] = c; }}));
+    else if (action.op === 'push') sources[action.id].enqueue(structuredClone(action.chunk));
+    else if (action.op === 'close') sources[action.id].close();
+    else if (action.op === 'fail') sources[action.id].error(action.error);
+    else if (action.op === 'outcome') writer.setOutcome(action.outcome);
+    else if (action.op === 'return') returned.resolve();
+    else if (action.op === 'throw') returned.reject(action.error);
+    else throw Error('unknown action ' + action.op);
+  };
+  const options = {generateId:()=>input.id ?? 'reply',execute:w=>{
+    writer = w.writer;
+    if (!input.sync) return returned.promise;
+    for (const action of input.actions) {
+      if (action.op === 'return') return;
+      if (action.op === 'throw') throw action.error;
+      act(action);
+    }
+  }};
+  if ('originalMessages' in input) options.originalMessages = structuredClone(input.originalMessages);
+  if (input.custom) options.onError = seen;
+  if (input.track) {
+    options[input.legacy ? 'onStepFinish' : 'onStepEnd'] = event => { result.steps.push(plain(event)); };
+    options[input.legacy ? 'onFinish' : 'onEnd'] = event => { result.end = plain(event); };
+  }
+  const reader = ai.createUIMessageStream(options).getReader();
+  const reading = (async()=>{
+    try {
+      while (true) {
+        const {done,value} = await reader.read();
+        if (done) break;
+        result.frames.push(JSON.stringify(value));
+      }
+    } catch (error) { result.failure = plain(error); }
+  })();
+  await settle();
+  for (const action of input.sync ? [] : input.actions) {
+    if (action.op === 'cancel') await reader.cancel('gone'); else act(action);
+    await settle();
+  }
+  await reading;
+  return result;
+}
+
+// readUIMessageStream receives decoded chunks without a schema check.
+async function sdkReadChunks(input) {
+  const errors = [], snapshots = [];
+  const stream = ai.readUIMessageStream({message:structuredClone(input.message),
+    stream:ReadableStream.from(structuredClone(input.chunks)),onError:error=>errors.push(plain(error))});
+  for await (const message of stream) snapshots.push(message);
+  return {snapshots,errors};
+}
 import assert from 'node:assert/strict';
 
 async function sdkToStream(input) {
@@ -42,23 +107,6 @@ async function sdkToStream(input) {
     globalThis.AI_SDK_LOG_WARNINGS = previous;
   }
   return JSON.parse(JSON.stringify(result));
-}
-
-function projectResponseBody(value) {
-  if (!value.ok) return {ok:false};
-  const headers = typeof value.headers === 'string' ? parseHeaderText(value.headers) : value.headers;
-  const body = value.body ?? (value.frames ?? []).join('');
-  return {ok:true,headers,body};
-}
-
-function parseHeaderText(text) {
-  const out = {};
-  for (const line of text.split(/\r?\n/)) {
-    const index = line.indexOf(':');
-    if (index < 1) continue;
-    out[line.slice(0,index).trim().toLowerCase()] = line.slice(index+1).trim();
-  }
-  return out;
 }
 
 async function sdkResponseBody(input) {
@@ -229,6 +277,133 @@ function projectWsSession(value) {
   return {failed:value.failed,snapshots:value.snapshots};
 }
 
+function writerCases() {
+  const cases = [], w = chunk => ({op:'write',chunk}), push = (id,chunk) => ({op:'push',id,chunk});
+  const done = {op:'return'}, meta = {p:{a:1}};
+  const reply = [{type:'start'},{type:'start-step'},{type:'text-start',id:'t'},{type:'text-delta',id:'t',delta:'hi'},
+    {type:'text-end',id:'t'},{type:'finish-step'},{type:'finish',finishReason:'stop'}];
+  const user = {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]};
+  const saved = {id:'a',role:'assistant',metadata:{k:{x:1}},parts:[{type:'text',text:'old'}]};
+  const histories = [undefined,[],[user],[user,saved],[saved,user],[user,{...saved,id:''}],
+    [user,{role:'assistant',parts:[]}],[user,{...saved,id:null}]];
+  // IDs, history and callback payloads.
+  for (const track of [false,true]) for (const originalMessages of histories) {
+    const base = {what:'writer',track,...(originalMessages ? {originalMessages} : {})};
+    for (const start of [{type:'start'},{type:'start',messageId:null,messageMetadata:{k:{y:2}}},{type:'start',messageId:'b'},
+      {type:'start',messageId:''},{type:'start',messageId:'a',extra:1}])
+      cases.push({...base,actions:[w(start),...reply.slice(1).map(w),done]});
+    cases.push({...base,id:'',legacy:true,actions:[...reply.map(w),done]});
+    cases.push({...base,actions:[done]},{...base,sync:true,actions:[done]});
+    cases.push({...base,sync:true,actions:[...reply.map(w),done]});
+  }
+  if (cases.some(item=>item.originalMessages===null)) throw Error('null history throws inside the SDK callback');
+  // Failures of the application and of merged streams, before and after output.
+  const errors = ['bad',{code:1},['x'],null,0,''];
+  for (const track of [false,true]) for (const custom of [false,true]) {
+    const base = {what:'writer',track,custom,originalMessages:[user]};
+    for (const error of errors) {
+      for (const sync of [false,true]) for (const count of [0,4,7])
+        cases.push({...base,sync,actions:[...reply.slice(0,count).map(w),{op:'throw',error}]});
+      const merge = {op:'merge',id:'m'};
+      cases.push({...base,actions:[w(reply[0]),merge,push('m',reply[1]),{op:'fail',id:'m',error},w(reply[2]),done,w(reply[3])]});
+      cases.push({...base,actions:[merge,done,push('m',reply[0]),{op:'fail',id:'m',error},w(reply[1])]});
+      cases.push({...base,actions:[merge,{op:'throw',error},push('m',reply[0]),push('m',reply[1]),{op:'close',id:'m'}]});
+      cases.push({...base,actions:[merge,{op:'merge',id:'n'},{op:'fail',id:'m',error:'first'},push('n',reply[0]),
+        {op:'fail',id:'n',error},done]});
+    }
+  }
+  // Merges that outlive the application callback, late merges and writes.
+  const two = [{op:'merge',id:'m'},{op:'merge',id:'n'}];
+  for (const track of [false,true]) {
+    const base = {what:'writer',track,originalMessages:[user]};
+    cases.push({...base,actions:[w(reply[0]),...two,push('m',{type:'text-start',id:'1'}),push('n',{type:'text-start',id:'2'}),
+      push('m',{type:'text-delta',id:'1',delta:'a'}),w({type:'data-x',id:'d',data:1}),push('n',{type:'text-delta',id:'2',delta:'b'}),
+      done,{op:'close',id:'m'},w({type:'data-x',id:'d',data:2}),push('n',{type:'text-end',id:'2'}),{op:'close',id:'n'},w(reply[6])]});
+    cases.push({...base,actions:[{op:'merge',id:'m'},done,{op:'merge',id:'n'},{op:'close',id:'m'},push('n',reply[0]),{op:'close',id:'n'}]});
+    cases.push({...base,actions:[w(reply[0]),w({...reply[0],messageId:'x'}),w(reply[2]),w({type:'start',messageId:'y'}),...reply.slice(3).map(w),done]});
+    cases.push({...base,actions:[...reply.slice(0,5).map(w),{type:'reset-step'},reply[2],reply[6]].map(item=>item.op ? item : w(item)).concat(done)});
+    // The client cancels before, during and after output.
+    for (const count of [0,3,7]) for (const declared of [undefined,{status:'completed'},{status:'aborted'}])
+      cases.push({...base,actions:[...reply.slice(0,count).map(w),...(declared ? [{op:'outcome',outcome:declared}] : []),{op:'cancel'}]});
+    cases.push({...base,actions:[{op:'merge',id:'m'},push('m',reply[0]),{op:'cancel'}]});
+    cases.push({...base,actions:[w(reply[0]),w({type:'abort'}),{op:'cancel'}]});
+  }
+  // Declared outcomes, aborts and error chunks.
+  const outcomes = [{status:'unknown'},{status:'completed'},{status:'aborted'},{status:'failed',error:'x'},{status:'failed',error:{a:1}}];
+  for (const first of outcomes) {
+    const base = {what:'writer',track:true,custom:true}, set = outcome => ({op:'outcome',outcome});
+    for (const second of outcomes) cases.push({...base,actions:[w(reply[0]),set(first),set(second),done]});
+    for (const chunk of [{type:'abort'},{type:'abort',reason:'stopped'},{type:'error',errorText:'shown'},{type:'finish',finishReason:'error'}])
+      cases.push({...base,actions:[w(reply[0]),w(chunk),set(first),done]});
+    cases.push({...base,actions:[set(first),{op:'throw',error:'late'}]});
+  }
+  // A tracked stream fails on chunks for unknown parts. An untracked one forwards them.
+  for (const track of [false,true]) for (const chunk of [{type:'text-delta',id:'z',delta:'x'},{type:'text-end',id:'z'},
+    {type:'reasoning-delta',id:'z',delta:'x'},{type:'reasoning-end',id:'z'},{type:'tool-input-delta',toolCallId:'z',inputTextDelta:'x'},
+    {type:'tool-output-available',toolCallId:'z',output:1},{type:'tool-output-error',toolCallId:'z',errorText:'e'},
+    {type:'tool-output-denied',toolCallId:'z'},{type:'tool-approval-request',toolCallId:'z',approvalId:'p'},
+    {type:'tool-approval-response',approvalId:'p',approved:true},{type:'future',x:1},{type:'tool-future',toolCallId:'z'}]) {
+    const base = {what:'writer',track,custom:true,originalMessages:[user]};
+    cases.push({...base,actions:[w(reply[0]),w(reply[2]),w(chunk),w(reply[3]),done]});
+    cases.push({...base,actions:[w(reply[0]),{op:'outcome',outcome:{status:'completed'}},w(chunk),{op:'throw',error:'later'}]});
+  }
+  // Null options written by the application.
+  for (const chunk of nullChunks(meta)) cases.push({what:'writer',track:true,actions:[w(reply[0]),...chunk.map(w),done]});
+  return cases;
+}
+
+// Sequences where an option is null, missing or repeated.
+function nullChunks(meta) {
+  const sets = [];
+  for (const kind of ['text','reasoning']) for (const first of [undefined,null,meta]) for (const second of [undefined,null,{q:{b:2}}])
+    sets.push([{type:kind+'-start',id:'t',providerMetadata:first},{type:kind+'-delta',id:'t',delta:'x',providerMetadata:second},
+      {type:kind+'-end',id:'t',providerMetadata:second,citations:null}]);
+  sets.push([{type:'text-start',id:'t'},{type:'text-end',id:'t',citations:[]}]);
+  for (const value of [null,undefined,'f.txt']) sets.push([{type:'file',mediaType:'m',url:'u',filename:value,providerMetadata:null}],
+    [{type:'reasoning-file',mediaType:'m',url:'u',filename:value,providerMetadata:meta}],
+    [{type:'source-url',sourceId:'s',url:'u',title:value,providerMetadata:null}],
+    [{type:'source-document',sourceId:'s',mediaType:'m',title:'t',filename:value,providerMetadata:null}],
+    [{type:'custom',kind:'k',providerMetadata:value === 'f.txt' ? meta : value}]);
+  for (const id of [null,undefined,'','d']) for (const transient of [null,false,true])
+    sets.push([{type:'data-x',id,data:1,transient},{type:'data-x',id,data:2},{type:'data-y',id,data:null}]);
+  for (const finishReason of [null,undefined,'length']) sets.push([{type:'finish',finishReason:'stop'},{type:'finish',finishReason}]);
+  // The SDK crashes when an object follows a string or number, so that order is not compared.
+  for (const value of [null,{k:1},[1]]) sets.push([{type:'message-metadata',messageMetadata:value},{type:'finish',messageMetadata:{k:{z:1}}}]);
+  for (const value of [null,{k:1},'x',0,[1]]) sets.push([{type:'finish',messageMetadata:{k:{z:1}}},{type:'message-metadata',messageMetadata:value}]);
+  sets.push([{type:'start-step'},{type:'finish-step',runningToolResults:null,lateToolCallIds:null}],
+    [{type:'start-step'},{type:'finish-step',lateToolCallIds:[]}],[{type:'finish-step',lateToolCallIds:['c']}]);
+  const call = {toolCallId:'c',toolName:'run'};
+  for (const dynamic of [undefined,true]) for (const value of [null,undefined,'set']) {
+    const extra = {providerExecuted:value === 'set' ? true : value,title:value,toolMetadata:value === 'set' ? {t:1} : value,
+      providerMetadata:value === 'set' ? meta : value};
+    const start = {type:'tool-input-start',...call,dynamic,inputEncoding:value === 'set' ? 'text' : value,providerExecuted:true,title:'T',
+      toolMetadata:{s:1},providerMetadata:{old:{c:1}}};
+    const input = {type:'tool-input-available',...call,dynamic,input:{a:1}};
+    for (const setup of [[],[start,{type:'tool-input-delta',toolCallId:'c',inputTextDelta:'{"a":'}]]) {
+      sets.push([...setup,{...input,...extra}]);
+      sets.push([...setup,{type:'tool-input-error',...call,dynamic,input:null,errorText:'e',...extra}]);
+      sets.push([...setup,input,{type:'tool-output-available',toolCallId:'c',output:null,preliminary:value === 'set' ? true : value,...extra},
+        {type:'tool-output-available',toolCallId:'c',output:2}]);
+      sets.push([...setup,input,{type:'tool-output-error',toolCallId:'c',errorText:'e',...extra}]);
+      const request = {type:'tool-approval-request',toolCallId:'c',approvalId:'p',reason:value,signature:value,isAutomatic:extra.providerExecuted,
+        approvalDescriptor:value === 'set' ? {type:'x'} : value,inputSchemaInput:null};
+      for (const approved of [true,false]) sets.push([...setup,input,request,{type:'tool-approval-response',approvalId:'p',approved,reason:value,
+        providerExecuted:extra.providerExecuted,providerMetadata:extra.providerMetadata},{type:'tool-output-denied',toolCallId:'c'}]);
+    }
+  }
+  return sets;
+}
+
+function readerCases() {
+  const cases = [], message = {id:'m',role:'assistant',metadata:{a:1},parts:[{type:'text',text:'old',state:'done'},{type:'data-x',id:'d',data:0},{type:'data-x',id:null,data:9}]};
+  for (const chunks of nullChunks({p:{a:1}})) for (const start of [[],[{type:'start',messageId:null}],[{type:'start',messageId:'other'}]])
+    cases.push({what:'read',message:start.length ? message : undefined,chunks:[...start,...chunks]});
+  for (const chunk of [{type:'future'},{type:'tool-future',toolCallId:'c'},{type:'error',errorText:'e'},{type:'abort'},{type:'text-delta',id:'z',delta:'x'},
+    {type:'tool-output-denied',toolCallId:'z'},{type:'data-',data:1},{type:'data'},{type:'tool'}])
+    cases.push({what:'read',chunks:[{type:'start',messageId:'m'},chunk,{type:'text-start',id:'t'}]});
+  return cases;
+}
+
 export async function testUIGaps(compare, compareAsync) {
   // Group 1: toUIMessageStream / createUIMessageStream edges.
   const start = {type:'start'}, step = {type:'start-step'}, done = {type:'finish-step'};
@@ -277,6 +452,9 @@ export async function testUIGaps(compare, compareAsync) {
     parts:[start,step,textStart,{type:'text-delta',id:'t',text:'hi'},textEnd,done,finish]});
   await compareAsync('ui-gaps',cases,sdkToStream);
 
+  await compareAsync('ui-gaps',writerCases(),sdkWriter);
+  await compareAsync('ui-gaps',readerCases(),sdkReadChunks);
+
   // createUIMessageStreamResponse / response body.
   const responseChunks = [
     {type:'start',messageId:'m'},{type:'start-step'},
@@ -287,12 +465,12 @@ export async function testUIGaps(compare, compareAsync) {
   for (const chunks of [responseChunks,[], [{type:'data-x',data:{n:1,a:[1,2]}}], [{type:'error',errorText:'bad'}]]) {
     for (const init of [{},{status:201,statusText:'Created'},
       {status:401,headers:{'X-Test':'a','x-test':'b','Cache-Control':'no-store'}},
-      {status:200,headers:[['Set-Cookie','a=1'],['Set-Cookie','b=2']]},
+      {status:200,headers:[['X-List','a'],['x-list','b'],['Set-Cookie','a=1']]},
       {status:200,keepAliveMs:60000}]) {
       responseCases.push({what:'response-body',chunks,...init});
     }
   }
-  await compareAsync('ui-gaps',responseCases,sdkResponseBody,projectResponseBody);
+  await compareAsync('ui-gaps',responseCases,sdkResponseBody,value=>value);
 
   // Group 2: chat transport bodies, credentials, message IDs and header values.
   const baseChat = {

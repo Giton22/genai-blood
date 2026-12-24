@@ -22,7 +22,7 @@ pub struct UIChunkStream {
 pub fn UIChunkStream.new(move options: UIChunkOptions, original_messages: std.json.Value, track: bool) -> UIChunkStream fails { Error } {
     if !original_messages.is_null() && !original_messages.is_array() { fail .InvalidInput("originalMessages") }
     let stream = UIChunkStream { options: move options, reader: UIReader.new(), track, invalid: Set.new() }
-    let last: std.json.Value = if original_messages.len() > 0 { original_messages.at(original_messages.len() - 1) ?? .Null } else { .Null }
+    let last = last_original(original_messages)
     let continuing = json_text(last, "role") == "assistant"
     if continuing {
         stream.options.response_message_id = .None
@@ -34,29 +34,55 @@ pub fn UIChunkStream.new(move options: UIChunkOptions, original_messages: std.js
     }
     if track {
         stream.original = original_messages.clone()
-        let reader = if continuing { UIReader.resume(last)? } else { UIReader.new() }
-        if continuing {
-            reader.id = ""
-            reader.id_json = .None
-            reader.id_missing = false
-            if last.get_view("id") is .Some(value) {
-                if value.as_str() is .Some(id) {
-                    reader.id = id.clone()
-                } else {
-                    reader.id_json = .Some(value.to_owned())
-                }
-            } else {
-                reader.id_missing = true
-            }
-        }
-        if stream.options.response_message_id is .Some(id) {
-            reader.id = id.clone()
-            reader.id_json = .None
-            reader.id_missing = false
-        }
-        stream.reader = move reader
+        stream.reader = tracked_reader(last, stream.options.response_message_id)?
     }
     stream
+}
+
+// Continue the last assistant message under its own ID, or start a reply.
+priv fn tracked_reader(last: std.json.Value, message_id: Option<str>) -> UIReader fails { Error } {
+    let reader = UIReader.new()
+    if json_text(last, "role") == "assistant" {
+        reader = UIReader.resume(last)?
+        if last.get_view("id") is .Some(value) {
+            if value.as_str().is_none() { reader.id_json = .Some(value.to_owned()) }
+        } else { reader.id_missing = true }
+    }
+    if message_id is .Some(id) {
+        reader.id = id.clone()
+        reader.id_json = .None
+        reader.id_missing = false
+    }
+    reader.keep_parts = true
+    reader
+}
+
+priv fn last_original(original: std.json.Value) -> std.json.Value {
+    if original.len() == 0 { return .Null }
+    original.at(original.len() - 1) ?? .Null
+}
+
+priv fn same_message_id(a: std.json.Value, b: std.json.Value) -> bool {
+    let .Some(left) = a.get_view("id") else { return b.get_view("id").is_none() }
+    let .Some(right) = b.get_view("id") else { return false }
+    is_deep_equal_data(left, right)
+}
+
+// The payload shared by step and end callbacks.
+priv fn ui_message_event(original: std.json.Value, reader: UIReader) -> std.json.Value {
+    let message = reader.snapshot()
+    let count = original.len()
+    let last = last_original(original)
+    let continuing = json_text(last, "role") == "assistant" && same_message_id(last, message)
+    let history: Vec<std.json.Value> = []
+    let end = if continuing { count - 1 } else { count }
+    for i in 0..end { history.push(original.at(i) ?? .Null) }
+    history.push(message.clone())
+    let obj = std.json.object()
+    obj.push("isContinuation", .Bool(continuing))
+    obj.push("responseMessage", message)
+    obj.push("messages", .List(history.items))
+    obj.finish()
 }
 
 priv fn UIChunkStream.note_history(mut stream: UIChunkStream, part: std.json.Value, chunk: std.json.Value) {
@@ -125,7 +151,7 @@ pub fn UIChunkStream.push(mut stream: UIChunkStream, part: std.json.Value, metad
     if stream.track {
         for item in chunks {
             if json_text(item, "type") == "error" { continue }
-            let _ = stream.reader.push(item) catch { err => {
+            let _ = apply_ui_chunk(mut stream.reader, item) catch { err => {
                 stream.fail_source(chunk_issue(item).json())
                 fail err
             } }
@@ -137,19 +163,7 @@ pub fn UIChunkStream.push(mut stream: UIChunkStream, part: std.json.Value, metad
 /// Read immediately after a finish-step to get the corresponding step event.
 pub fn UIChunkStream.snapshot(stream: UIChunkStream) -> Option<std.json.Value> {
     if !stream.track { return .None }
-    let message = stream.reader.snapshot()
-    let count = stream.original.len()
-    let last: std.json.Value = if count > 0 { stream.original.at(count - 1) ?? .Null } else { .Null }
-    let continuing = json_text(last, "role") == "assistant" && json_text(last, "id") == json_text(message, "id")
-    let history: Vec<std.json.Value> = []
-    let end = if continuing { count - 1 } else { count }
-    for i in 0..end { history.push(stream.original.at(i) ?? .Null) }
-    history.push(message.clone())
-    let obj = std.json.object()
-    obj.push("isContinuation", .Bool(continuing))
-    obj.push("responseMessage", message)
-    obj.push("messages", .List(history.items))
-    .Some(obj.finish())
+    .Some(ui_message_event(stream.original, stream.reader))
 }
 
 /// Close once. The outcome records source errors independently of UI masking.
