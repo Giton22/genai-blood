@@ -168,6 +168,7 @@ for(const sdk of [ai,ui]){
 }
 
 await testSampling(compare);
+await (await import('./tool-wire.mjs')).testToolWire(compareAsync);
 
 compare('timeouts',[null,0,500,{}, {totalMs:50,stepMs:15,firstChunkMs:10,chunkMs:8,toolMs:5},
   {toolMs:200,tools:{lookupMs:0,otherMs:30}},{tools:{otherMs:2}}],value=>[

@@ -81,7 +81,9 @@ The [validator](../schema.blood) accepts typed schemas and `anyOf` branches. It 
 
 Run `blood run tool_demo.main` from the repository root for a complete [calculator example](../examples/tools/main.blood). The `Calculator` layer implements the tool. The `Offline` layer simulates the model and checks the result on its next turn. To use a hosted model, replace `Offline` in the `provide` block with `genai.Curl` and supply a tool-capable model ID and API key as in the [chat example](../examples/chat/main.blood). Hosted requests can incur charges.
 
-Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. Streaming argument deltas are previews. Always validate the completed calls before execution.
+Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. As in the pinned SDK, `.None` sends the declarations with a choice that forbids calls. To keep declarations private, omit them from `tools` or set `active_tools: .Some([])`. Set `Tool.strict` to `.Some(true)` to request provider schema enforcement. Local validation still applies.
+
+Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text` or `execution-denied`. The [provider encoder](../tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
 
 ```blood
 let lookup = genai.Tool {

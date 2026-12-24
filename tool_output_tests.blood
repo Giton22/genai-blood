@@ -1,0 +1,44 @@
+namespace genai
+
+test "tool output variants retain denial, null and text semantics" {
+    let call = ToolCall { id: "c", name: "lookup", arguments: "{}" }
+    for raw in [r#"{"type":"text","value":"hello"}"#, r#"{"type":"json","value":null}"#,
+                r#"{"type":"error-text","value":""}"#, r#"{"type":"error-json","value":false}"#,
+                r#"{"type":"execution-denied"}"#, r#"{"type":"execution-denied","reason":"no"}"#] {
+        let output = std.json.Value.parse(raw)?
+        let result = ToolResult.from_output(call, output)?
+        assert is_deep_equal_data(result.output()?, output)
+    }
+    for raw in [r#"{"type":"text","value":null}"#, r#"{"type":"json"}"#, r#"{"type":"execution-denied","reason":true}"#] {
+        assert (try ToolResult.from_output(call, std.json.Value.parse(raw)?)).is_err()
+    }
+}
+
+priv layer GoogleCalls: StreamTransport needs { Observer } {
+    fn send(_req: Request, mut stream: Stream) fails { Error } {
+        let first = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"first"},"thoughtSignature":"opaque"}]}}]}"#
+        let last = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"second","args":{}}},{"functionCall":{"name":"third","id":"gemini-2"}}]},"finishReason":"STOP"}]}"#
+        stream.feed("data: $first\n\ndata: $last\n\n")?
+    }
+}
+
+test "Gemini keeps call signatures and assigns distinct missing IDs across frames and turns" {
+    let model = Model { provider: .Gemini, id: "gemini-3-pro-preview", api_key: "test" }
+    let prior = ToolCall { id: "gemini-0", name: "lookup", arguments: "{}" }
+    let messages: Vec<Message> = [Message { role: .Assistant, calls: [prior] },
+        Message { role: .User, results: [ToolResult { id: "gemini-0", name: "lookup", json: "true" }] }]
+    provide { GoogleCalls, Silent } {
+        let result = stream_text(model, messages, Options {})?
+        assert result.calls.len() == 3
+        assert result.calls[0].thought_signature == .Some("opaque")
+        assert result.calls[0].arguments == "{}"
+        assert result.calls[0].id == "gemini-1"
+        assert result.calls[1].id == "gemini-3"
+        assert result.calls[2].id == "gemini-2"
+        let results: Vec<ToolResult> = []
+        for call in result.calls { results.push(ToolResult { id: call.id.clone(), name: call.name.clone(), json: "null" }) }
+        let req = prepare(model, [Message { role: .Assistant, calls: result.calls.clone() }, Message { role: .User, results }], Options {})?
+        assert req.body.contains("opaque")
+        assert !req.body.contains("skip_thought_signature_validator")
+    }
+}

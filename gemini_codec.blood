@@ -9,6 +9,15 @@ priv fn write_parts(mut w: std.json.Writer, text: str) {
     w.end_array()
 }
 
+priv fn google_call_signatures(model: str) -> bool {
+    let id = std.text.ascii_lower_str(model)
+    if !id.starts_with("gemini-") || id == "gemini-pro" || id == "gemini-pro-vision" { return false }
+    for old in ["gemini-1", "gemini-2", "gemini-robotics-er-1.5"] {
+        if id == old || id.starts_with("$old-") || id.starts_with("$old.") { return false }
+    }
+    true
+}
+
 priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, options: Options) fails { Error } {
     w.field_opt("continuationToken", options.continuation_token)
     if !options.system.is_empty() {
@@ -21,7 +30,7 @@ priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, op
     w.begin_array()
     for message in messages {
         if !message.calls.is_empty() || !message.results.is_empty() {
-            write_exchange(mut w, .Gemini, message)?
+            write_exchange(mut w, .Gemini, message, google_call_signatures(id))?
             continue
         }
         w.begin_object()
@@ -71,6 +80,26 @@ priv fn read_gemini(root: std.json.Cursor) -> Generation fails { std.json.Bad, E
     result
 }
 
+// Gemini may omit IDs for all calls, including repeated calls across
+// chunks and steps. Keep provider IDs intact and avoid history collisions.
+priv fn assign_google_ids(mut result: Generation, history: Vec<Message>) {
+    if result.calls.is_empty() { return }
+    let used: Set<str> = Set.new()
+    for message in history {
+        for call in message.calls { let _ = used.insert(call.id.clone()) }
+    }
+    for call in result.calls {
+        if !call.generated_id { let _ = used.insert(call.id.clone()) }
+    }
+    let index: u64 = 0
+    for call in mut result.calls {
+        if !call.generated_id { continue }
+        while used.contains("gemini-$index") { index += 1 }
+        call.id = "gemini-$index"
+        index += 1
+    }
+}
+
 priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor) fails { std.json.Bad } {
     if candidate.opt_field("content")? is .Some(content) {
         let .Some(parts) = content.opt_field("parts")? else { return }
@@ -78,9 +107,11 @@ priv fn gemini_content(mut result: Generation, candidate: std.json.Cursor) fails
             if !part.bool_or("thought", false)? {
                 if part.opt_field("functionCall")? is .Some(call) {
                     if call.opt_str("name")? is .Some(name) {
-                        let id = call.str_or("id", "gemini-${result.calls.len()}")?
-                        let args = std.text.from_utf8_lossy(call.field("args")?.raw()?)
-                        read_call(mut result, id, name, args)
+                        let raw_id = call.str_or("id", "")?
+                        let id = if raw_id.is_empty() { "gemini-${result.calls.len()}" } else { raw_id.clone() }
+                        let args = google_field(call, "args")?
+                        let json = if args.is_null() { "{}" } else { args.encode() }
+                        result.calls.push(ToolCall { id, name, generated_id: raw_id.is_empty(), arguments: json, thought_signature: part.opt_str("thoughtSignature")? })
                     }
                 }
                 if part.opt_str("text")? is .Some(text) { result.text.push(text) }

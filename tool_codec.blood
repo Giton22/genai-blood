@@ -55,7 +55,7 @@ priv fn write_contract(mut w: std.json.Writer, provider: Provider, options: Opti
         w.end_object()
         w.end_object()
     }
-    if options.tools.is_empty() || (options.tool_choice is .None) { return }
+    if options.tools.is_empty() { return }
     w.key("tools")
     w.begin_array()
     if gemini {
@@ -71,7 +71,9 @@ priv fn write_contract(mut w: std.json.Writer, provider: Provider, options: Opti
             w.begin_object()
         }
         w.field_str("name", tool.name)
-        w.field_str("description", tool.description)
+        if gemini || !tool.description.is_empty() { w.field_str("description", tool.description) }
+        if responses { w.field_bool("strict", tool.strict ?? false) }
+        else if !gemini { w.field_opt("strict", tool.strict) }
         let key = if anthropic { "input_schema" } else if gemini { "parametersJsonSchema" } else { "parameters" }
         ui_json(mut w, key, tool.schema)?
         if !tool.provider_options.is_null() {
@@ -86,13 +88,14 @@ priv fn write_contract(mut w: std.json.Writer, provider: Provider, options: Opti
         w.end_object()
     }
     w.end_array()
-    if options.tool_choice is .Auto { return }
     if gemini {
         w.key("toolConfig")
         w.begin_object()
         w.key("functionCallingConfig")
         w.begin_object()
-        w.field_str("mode", "ANY")
+        let mode = "AUTO"
+        for tool in options.tools { if tool.strict == .Some(true) { mode = "VALIDATED" } }
+        w.field_str("mode", match options.tool_choice { .Auto => mode.clone(), .None => "NONE", _ => "ANY" })
         if options.tool_choice is .Named(name) {
             w.key("allowedFunctionNames")
             w.begin_array()
@@ -115,14 +118,14 @@ priv fn write_contract(mut w: std.json.Writer, provider: Provider, options: Opti
     } else if anthropic {
         w.key("tool_choice")
         w.begin_object()
-        w.field_str("type", "any")
+        w.field_str("type", match options.tool_choice { .Auto => "auto", .None => "none", _ => "any" })
         w.end_object()
     } else {
-        w.field_str("tool_choice", "required")
+        w.field_str("tool_choice", match options.tool_choice { .Auto => "auto", .None => "none", _ => "required" })
     }
 }
 
-priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message) fails { Error } {
+priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message, google_signatures: bool = false) fails { Error } {
     let chat_api = provider is .OpenAI | .Compatible { .. }
     let responses = provider is .Responses
     let gemini = provider is .Gemini
@@ -132,6 +135,7 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message)
         w.begin_object()
         w.field_str("role", "assistant")
         if !msg.text.is_empty() { w.field_str("content", msg.text) }
+        else { w.field("content", std.json.Value.Null) }
         w.key("tool_calls")
         w.begin_array()
     } else if !chat_api && !responses {
@@ -147,6 +151,7 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message)
             w.end_object()
         }
     }
+    let signed = false
     for call in msg.calls {
         w.begin_object()
         if chat_api {
@@ -160,6 +165,7 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message)
         } else if gemini {
             w.key("functionCall")
             w.begin_object()
+            w.field_str("id", call.id)
         } else {
             w.field_str("type", "tool_use")
             w.field_str("id", call.id)
@@ -168,34 +174,17 @@ priv fn write_exchange(mut w: std.json.Writer, provider: Provider, msg: Message)
         if chat_api || responses { w.field_str("arguments", call.arguments) }
         else { ui_json(mut w, if gemini { "args" } else { "input" }, call.arguments)? }
         if chat_api || gemini { w.end_object() }
-        w.end_object()
-    }
-    for result in msg.results {
-        w.begin_object()
-        if chat_api {
-            w.field_str("role", "tool")
-            w.field_str("tool_call_id", result.id)
-            w.field_str("content", result.json)
-        } else if responses {
-            w.field_str("type", "function_call_output")
-            w.field_str("call_id", result.id)
-            w.field_str("output", result.json)
-        } else if gemini {
-            w.key("functionResponse")
-            w.begin_object()
-            w.field_str("name", result.name)
-            w.key("response")
-            w.begin_object()
-            ui_json(mut w, "result", result.json)?
-            w.end_object()
-            w.end_object()
-        } else {
-            w.field_str("type", "tool_result")
-            w.field_str("tool_use_id", result.id)
-            w.field_str("content", result.json)
+        if gemini {
+            if call.thought_signature is .Some(signature) {
+                w.field_str("thoughtSignature", signature)
+                signed = true
+            } else if google_signatures && !signed {
+                w.field_str("thoughtSignature", "skip_thought_signature_validator")
+            }
         }
         w.end_object()
     }
+    for result in msg.results { write_tool_result(mut w, provider, result)? }
     if !responses && (!chat_api || calling) {
         w.end_array()
         w.end_object()

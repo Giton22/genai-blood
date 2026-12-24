@@ -1,0 +1,95 @@
+namespace genai
+
+/// Scalar SDK tool outputs. The json field remains a JSON document even for
+/// text and denial reasons so callers can persist the same ToolResult shape.
+@derive(Copy, Eq)
+pub enum ToolOutputKind { Json, Text, ErrorJson, ErrorText, Denied }
+
+pub fn ToolResult.from_output(call: ToolCall, output: std.json.Value) -> ToolResult fails { Error } {
+    let kind: ToolOutputKind = match json_text(output, "type") {
+        "json" => .Json,
+        "text" => .Text,
+        "error-json" => .ErrorJson,
+        "error-text" => .ErrorText,
+        "execution-denied" => .Denied,
+        _ => fail .InvalidInput("tool output type"),
+    }
+    let field = if kind == .Denied { "reason" } else { "value" }
+    if kind != .Denied && output.get_view(field).is_none() { fail .InvalidInput("tool output value") }
+    let result = ToolResult { id: call.id.clone(), name: call.name.clone(), kind, json: (output.get(field) ?? .Null).encode() }
+    let _ = result.value()?
+    result
+}
+
+pub fn ToolResult.value(result: ToolResult) -> std.json.Value fails { Error } {
+    let value = std.json.Value.parse(result.json) catch { _ => fail .InvalidInput("tool result json") }
+    if result.kind == .Denied && value.is_null() { return value }
+    if (result.kind is .Text | .ErrorText | .Denied) && value.as_str().is_none() {
+        fail .InvalidInput("tool result text")
+    }
+    value
+}
+
+pub fn ToolResult.output(result: ToolResult) -> std.json.Value fails { Error } {
+    let kind = match result.kind {
+        .Json => "json", .Text => "text", .ErrorJson => "error-json",
+        .ErrorText => "error-text", .Denied => "execution-denied",
+    }
+    let out = with_field(.Null, "type", .Str(kind))
+    let value = result.value()?
+    if result.kind == .Denied && value.is_null() { return out }
+    with_field(out, if result.kind == .Denied { "reason" } else { "value" }, value)
+}
+
+priv fn google_has_ref(value: std.json.Value) -> bool {
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == "$$ref" || google_has_ref(values.get(i)) { return true }
+        }
+    }
+    if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) { if google_has_ref(item) { return true } }
+        }
+    }
+    false
+}
+
+priv fn write_tool_result(mut w: std.json.Writer, provider: Provider, result: ToolResult) fails { Error } {
+    let value = result.value()?
+    let failed = result.kind is .ErrorJson | .ErrorText
+    if result.kind == .Denied && value.is_null() { value = .Str("Tool call execution denied.") }
+    w.begin_object()
+    if provider is .Gemini {
+        w.key("functionResponse")
+        w.begin_object()
+        w.field_str("id", result.id)
+        w.field_str("name", result.name)
+        w.key("response")
+        w.begin_object()
+        w.field_str("name", result.name)
+        let key = if failed || result.kind == .Denied { "error" } else { "content" }
+        if google_has_ref(value) { w.field_str(key, value.encode()) }
+        else { w.field(key, value) }
+        w.end_object()
+        w.end_object()
+    } else {
+        let text = if result.kind is .Json | .ErrorJson { value.encode() } else { value.as_str() ?? "" }
+        if failed && (provider is .OpenAI | .Responses) { text = with_field(.Null, "error", value).encode() }
+        if provider is .Anthropic {
+            w.field_str("type", "tool_result")
+            w.field_str("tool_use_id", result.id)
+            w.field_str("content", text)
+            if failed { w.field_bool("is_error", true) }
+        } else if provider is .Responses {
+            w.field_str("type", "function_call_output")
+            w.field_str("call_id", result.id)
+            w.field_str("output", text)
+        } else {
+            w.field_str("role", "tool")
+            w.field_str("tool_call_id", result.id)
+            w.field_str("content", text)
+        }
+    }
+    w.end_object()
+}
