@@ -55,3 +55,13 @@ Bind an observer per request. It receives loading, error, controller and cumulat
 `ChatState.add_tool_approval_response(id, approved, reason)` records an answer to a pending request. It returns the matched message ID. A repeated answer or unknown approval returns `.None`. Use `add_tool_output(call_id, value)` or `add_tool_error(call_id, message)` to update the original tool part. These operations only update chat history. The host still controls authorization and execution.
 
 Once the current request settles, `state.continue_chat(fallback_id)?` prepares a follow-up on the pending approval's message. For restored history it looks for the most recent assistant message with a response to an approval. Pass the message ID returned by a tool update as the optional second argument to explicitly continue that message. Supply the returned request to `state.send` or your streaming transport.
+
+## Queued sends
+
+Wrap a chat in [ChatQueue](../chat_queue.blood) to opt into queued sends. Existing `ChatState.submit` still rejects overlap. Supply user messages with an ID, role and parts, plus a fallback assistant ID. The optional `ChatRequestOptions` carries body, headers and request metadata.
+
+1. Call `queue.submit(message, response_id, options)?`. A returned `ChatDispatch` contains the next request and its generation. A missing dispatch means the message is waiting.
+2. Pass each UI chunk to `queue.push(dispatch.generation, chunk)?`. Call `queue.finish(dispatch.generation, next_id)?` on normal EOF and send any returned dispatch. On failure call `queue.failed(dispatch.generation, error)?`.
+3. To record a local tool update, call the tool method on `queue.state` and pass its returned message ID to `queue.after_tool(matched, next_id, options)?`. Set `queue.send_automatically_when = .Some(genai.complete_with_tool_calls)` to continue completed tools before sending queued user turns. Use `genai.complete_with_approval_responses` for approval decisions.
+
+Inspect `queued_messages()`, call `remove_queued_message(id)` to drop a turn, or call `send_queued_message_now(id, next_id)?` to prioritize it. When replacing or stopping a request, cancel its HTTP operation in the host. The queue ignores late chunks, failures and finishes from the superseded generation. A stop, error or interrupted finish pauses delivery until the next user send. Edits and regeneration discard the queued history. The automatic-send predicate runs synchronously.

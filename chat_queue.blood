@@ -1,0 +1,247 @@
+namespace genai
+
+/// Request options stay attached to their queued message until dispatch.
+pub struct ChatRequestOptions {
+    pub body: std.json.Value = .Null,
+    pub headers: std.json.Value = .Null,
+    pub metadata: Option<std.json.Value> = .None,
+}
+
+/// The generation identifies one in-flight request. Pass it back to push,
+/// finish or failed so late reads cannot overwrite a replacement response.
+pub struct ChatDispatch {
+    pub generation: u64,
+    pub request: ChatRequest,
+}
+
+pub struct ChatQueue {
+    pub state: ChatState,
+    pub send_automatically_when: Option<fn(std.json.Value) -> bool> = .None,
+    priv waiting: Vec<std.json.Value> = [],
+    priv options: Map<str,ChatRequestOptions>,
+    priv active_options: ChatRequestOptions = ChatRequestOptions {},
+    priv deferred: Option<ChatRequestOptions> = .None,
+    priv paused: bool = false,
+    priv generation: u64 = 0,
+    priv interrupted: Set<str>,
+}
+
+pub fn ChatQueue.new(move state: ChatState) -> ChatQueue {
+    ChatQueue { state: move state, options: Map.new(), interrupted: Set.new() }
+}
+
+pub fn ChatQueue.queued_messages(queue: ChatQueue) -> Vec<std.json.Value> { queue.waiting.clone() }
+
+pub fn ChatQueue.active(queue: ChatQueue) -> bool {
+    queue.state.status == .Submitted || queue.state.status == .Streaming
+}
+
+pub fn ChatQueue.is_current(queue: ChatQueue, generation: u64) -> bool {
+    generation == queue.generation && queue.active()
+}
+
+priv fn ChatQueue.last_id(queue: ChatQueue) -> Option<str> {
+    let count = queue.state.messages.len()
+    if count == 0 { return .None }
+    .Some(json_text(queue.state.messages[count-1], "id"))
+}
+
+@derive(Copy, Eq)
+priv enum ChatWait { Ready, User, Answered }
+
+priv fn ChatQueue.waiting_for(queue: ChatQueue) -> ChatWait {
+    let count = queue.state.messages.len()
+    if count == 0 { return .Ready }
+    let last = queue.state.messages[count-1]
+    if json_text(last, "role") != "assistant" { return .Ready }
+    let .Some(parts) = last.get_view("parts") else { return .Ready }
+    let result = ChatWait.Ready
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { continue }
+        if !is_tool_ui_part(part) { continue }
+        match json_text(part, "state") {
+            "approval-requested" => return .User,
+            "approval-responded" => result = .Answered,
+            "input-streaming" | "input-available" => if !json_flag(part,"providerExecuted") { return .User },
+            _ => {},
+        }
+    }
+    result
+}
+
+priv fn ChatQueue.dispatch(mut queue: ChatQueue, move request: ChatRequest, options: ChatRequestOptions) -> ChatDispatch {
+    queue.generation += 1
+    queue.active_options = options.clone()
+    request.body = options.body.clone()
+    request.headers = options.headers.clone()
+    request.metadata = options.metadata.clone()
+    ChatDispatch { generation: queue.generation, request: move request }
+}
+
+pub fn ChatQueue.remove_queued_message(mut queue: ChatQueue, id: str) {
+    let _ = queue.options.remove(id)
+    let rest: Vec<std.json.Value> = []
+    let prior = move queue.waiting
+    queue.waiting = []
+    for message in move prior {
+        if json_text(message, "id") != id { rest.push(move message) }
+    }
+    queue.waiting = move rest
+}
+
+pub fn ChatQueue.stop(mut queue: ChatQueue) {
+    queue.paused = true
+    queue.deferred = .None
+    queue.state.stop()
+}
+
+priv fn ChatQueue.rewrite(mut queue: ChatQueue) {
+    queue.waiting.clear()
+    queue.options = Map.new()
+    queue.deferred = .None
+    if queue.active() { queue.stop() }
+}
+
+pub fn ChatQueue.continue_chat(mut queue: ChatQueue, response_id: str, options: ChatRequestOptions = ChatRequestOptions {},
+    message_id: Option<str> = .None) -> ChatDispatch fails { Error }
+{
+    let request = queue.state.continue_chat(response_id, message_id)?
+    queue.deferred = .None
+    queue.dispatch(move request, options)
+}
+
+priv fn ChatQueue.settle(mut queue: ChatQueue, response_id: str, skip_wait: bool) -> Option<ChatDispatch> fails { Error } {
+    if queue.active() || queue.paused { return .None }
+    let waiting = queue.waiting_for()
+    let deferred = move queue.deferred
+    queue.deferred = .None
+    if waiting == .Answered {
+        if deferred is .Some(settings) { return .Some(queue.continue_chat(response_id, settings)?) }
+    }
+    if queue.waiting.is_empty() || (!skip_wait && waiting != .Ready) { return .None }
+    let message = queue.waiting[0].clone()
+    let request = queue.state.submit(message, false, response_id)?
+    queue.waiting = queue.waiting.slice(1, queue.waiting.len())
+    let settings = queue.options.remove(json_text(message,"id")) ?? ChatRequestOptions {}
+    .Some(queue.dispatch(move request, settings))
+}
+
+priv fn ChatQueue.resume_queue(mut queue: ChatQueue, response_id: str, settings: ChatRequestOptions, skip_wait: bool)
+    -> Option<ChatDispatch> fails { Error }
+{
+    queue.paused = false
+    if queue.waiting_for() == .Answered {
+        if !queue.active() { return .Some(queue.continue_chat(response_id, settings)?) }
+        queue.deferred = .Some(settings.clone())
+    }
+    queue.settle(response_id, skip_wait)?
+}
+
+/// Return a request when one should start now. None means it was queued.
+pub fn ChatQueue.submit(mut queue: ChatQueue, message: std.json.Value, response_id: str,
+    options: ChatRequestOptions = ChatRequestOptions {}, edit: bool = false) -> Option<ChatDispatch> fails { Error }
+{
+    if edit { queue.rewrite() }
+    if !edit && (queue.active() || queue.waiting_for() != .Ready || !queue.waiting.is_empty()) {
+        let id = json_text(message, "id")
+        let one: Vec<std.json.Value> = [message.clone()]
+        if id.is_empty() || json_text(message,"role") != "user" || !validate_ui_messages(.List(one.items)) {
+            fail .InvalidInput("message")
+        }
+        queue.options.insert(id, options.clone())
+        queue.waiting.push(message.clone())
+        let paused = queue.paused
+        return queue.resume_queue(response_id, options, paused)?
+    }
+    let request = queue.state.submit(message, edit, response_id)?
+    queue.paused = false
+    .Some(queue.dispatch(move request, options))
+}
+
+pub fn ChatQueue.regenerate(mut queue: ChatQueue, message_id: Option<str>, response_id: str,
+    options: ChatRequestOptions = ChatRequestOptions {}) -> ChatDispatch fails { Error }
+{
+    queue.rewrite()
+    let request = queue.state.regenerate(message_id, response_id)?
+    queue.dispatch(move request, options)
+}
+
+/// The host should also abort its old transport when the generation changes.
+pub fn ChatQueue.send_queued_message_now(mut queue: ChatQueue, id: str, response_id: str) -> Option<ChatDispatch> fails { Error } {
+    let items: Vec<std.json.Value> = []
+    for message in queue.waiting {
+        if json_text(message,"id") == id {
+            items.push(message.clone())
+            break
+         }
+    }
+    if items.is_empty() { return .None }
+    let prior = move queue.waiting
+    queue.waiting = []
+    for message in move prior {
+        if json_text(message,"id") != id { items.push(move message) }
+    }
+    queue.waiting = move items
+    let settings = queue.options.get(id) ?? ChatRequestOptions {}
+    queue.stop()
+    queue.resume_queue(response_id, settings, true)?
+}
+
+pub fn ChatQueue.push(mut queue: ChatQueue, generation: u64, chunk: std.json.Value) -> bool fails { Error } {
+    if !queue.is_current(generation) { return false }
+    queue.state.push(chunk) catch {
+        error => {
+            queue.paused = true
+            fail error
+        },
+    }
+}
+
+pub fn ChatQueue.failed(mut queue: ChatQueue, generation: u64, error: Error, disconnected: bool = false) fails { Error } {
+    if !queue.is_current(generation) { return }
+    queue.paused = true
+    if disconnected { queue.state.disconnect(error)? }
+    else {
+        restore_chat_approval(mut queue.state)
+        queue.state.status = .Error
+        queue.state.error = .Some(error.clone())
+    }
+}
+
+priv fn ChatQueue.automatic(queue: ChatQueue, target: Option<str>) -> bool {
+    let .Some(decide) = queue.send_automatically_when else { return false }
+    if target is .Some(id) { if queue.interrupted.contains(id) { return false } }
+    if queue.last_id() is .Some(last) { if queue.interrupted.contains(last) { return false } }
+    decide(.List(queue.state.messages.items.clone()))
+}
+
+/// Pass the message ID returned by a ChatState tool update. An automatic
+/// follow-up takes precedence over waiting user messages.
+pub fn ChatQueue.after_tool(mut queue: ChatQueue, matched: Option<str>, response_id: str,
+    options: ChatRequestOptions = ChatRequestOptions {}) -> Option<ChatDispatch> fails { Error }
+{
+    if queue.active() { return .None }
+    if matched.is_some() && queue.automatic(matched) {
+        return .Some(queue.continue_chat(response_id, options, matched)?)
+    }
+    queue.settle(response_id, false)?
+}
+
+pub fn ChatQueue.finish(mut queue: ChatQueue, generation: u64, response_id: str) -> Option<ChatDispatch> fails { Error } {
+    if !queue.is_current(generation) { return .None }
+    let id = queue.state.reader.id.clone()
+    let interrupted = queue.state.reader.finish_reason == .Some("interrupted")
+    queue.state.stop()
+    if interrupted {
+        let _ = queue.interrupted.insert(id)
+        queue.paused = true
+        return .None
+    }
+    let _ = queue.interrupted.remove(id)
+    let target = queue.last_id()
+    if queue.automatic(target) {
+        let settings = queue.active_options.clone()
+        return .Some(queue.continue_chat(response_id, settings, target)?)
+    }
+    queue.settle(response_id, false)?
+}

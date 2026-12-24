@@ -1,0 +1,39 @@
+namespace genai
+
+priv fn queued_user(id: str) -> std.json.Value fails { std.json.Bad } {
+    let user = std.json.Value.parse(r#"{"role":"user","parts":[{"type":"text","text":"Hi"}]}"#)?
+    with_field(user,"id",.Str(id.clone()))
+}
+
+test "a forced queued send invalidates late events and completion from its predecessor" {
+    let queue = ChatQueue.new(ChatState.new("chat"))
+    let .Some(first) = queue.submit(queued_user("a")?,"r1")? else { fail Error.InvalidOutput }
+    assert queue.submit(queued_user("b")?,"r2")?.is_none()
+    assert queue.submit(queued_user("c")?,"r3")?.is_none()
+    let .Some(next) = queue.send_queued_message_now("c","r3")? else { fail Error.InvalidOutput }
+    assert !queue.is_current(first.generation) && queue.is_current(next.generation)
+    assert !queue.push(first.generation,std.json.Value.parse(r#"{"type":"text-start","id":"t"}"#)?)?
+    assert queue.finish(first.generation,"stale")?.is_none()
+    queue.failed(first.generation, .Timeout)?
+    assert queue.state.status == .Submitted
+    assert queue.state.messages.len() == 2
+    let .Some(last) = queue.finish(next.generation,"r2")? else { fail Error.InvalidOutput }
+    assert json_text(last.request.messages[2],"id") == "b"
+    assert queue.queued_messages().is_empty()
+}
+
+test "queued messages wait for tool results and retain their original options" {
+    let queue = ChatQueue.new(ChatState.new("chat"))
+    let .Some(first) = queue.submit(queued_user("a")?,"r1")? else { fail Error.InvalidOutput }
+    let input = std.json.Value.parse(r#"{"type":"tool-input-available","toolCallId":"c","toolName":"run","input":{}}"#)?
+    assert queue.push(first.generation,input)?
+    let settings = ChatRequestOptions { metadata: .Some(.Str("queued")) }
+    assert queue.submit(queued_user("b")?,"r2",settings)?.is_none()
+    assert queue.finish(first.generation,"unused")?.is_none()
+    assert queue.queued_messages().len() == 1
+    let update = queue.state.add_tool_output("c",.Str("done"))
+    let .Some(next) = queue.after_tool(update,"r2")? else { fail Error.InvalidOutput }
+    assert next.request.metadata == .Some(std.json.Value.Str("queued"))
+    assert next.request.message_id.is_none()
+    assert queue.state.messages.len() == 3
+}

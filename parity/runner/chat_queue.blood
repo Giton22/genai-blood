@@ -1,0 +1,57 @@
+namespace parity
+
+priv fn test_chat_queue(input: std.json.Value) -> str fails { genai.Error } {
+    let queue = genai.ChatQueue.new(genai.ChatState.new("chat"))
+    let client = genai.HttpChatTransport {}
+    match (input.get("auto") ?? .Null).as_str() ?? "" {
+        "approval" => queue.send_automatically_when = .Some(genai.complete_with_approval_responses),
+        "tool" => queue.send_automatically_when = .Some(genai.complete_with_tool_calls),
+        _ => {},
+    }
+    let generation: u64 = 0
+    let actions = input.get("actions") ?? .Null
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..actions.len() {
+        let act = actions.at(i) ?? .Null
+        let kind = (act.get("kind") ?? .Null).as_str() ?? ""
+        let id = (act.get("id") ?? .Null).as_str() ?? ""
+        let options = genai.ChatRequestOptions {
+            body: act.get("body") ?? .Null, headers: act.get("headers") ?? .Null, metadata: (try act.get("metadata")).ok(),
+        }
+        let next: Option<genai.ChatDispatch> = .None
+        match kind {
+            "send" | "edit" => next = queue.submit(act.get("message") ?? .Null, "fallback", options, kind == "edit")?,
+            "now" => next = queue.send_queued_message_now(id, "fallback")?,
+            "remove" => queue.remove_queued_message(id),
+            "regenerate" => next = .Some(queue.regenerate(.Some(id.clone()),"fallback",options)?),
+            "stop" => queue.stop(),
+            "answer" => {
+                let found = chat_action(mut queue.state, act.get("action") ?? .Null)
+                next = queue.after_tool(found,"fallback",options)?
+            },
+            "error" => queue.failed(generation, .StreamFailed)?,
+            "chunks" => {
+                let chunks = act.get("chunks") ?? .Null
+                for j in 0..chunks.len() { let _ = queue.push(generation, chunks.at(j) ?? .Null)? }
+            },
+            "close" => next = queue.finish(generation,"fallback")?,
+            _ => fail .InvalidInput("queue action"),
+        }
+        w.begin_object()
+        if next is .Some(dispatch) {
+            generation = dispatch.generation
+            let request = dispatch.request
+            let payload = client.prepare(request)?.body
+            w.field("request",std.json.Value.parse(payload) catch { _ => fail .InvalidOutput })
+            w.field("headers",request.headers)
+            w.field_opt("metadata",request.metadata)
+        }
+        w.field_str("status",match queue.state.status { .Ready => "ready", .Submitted => "submitted", .Streaming => "streaming", .Error => "error" })
+        w.field("messages",queue.state.messages)
+        w.field("queued",queue.queued_messages())
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
