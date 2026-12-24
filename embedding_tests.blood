@@ -51,3 +51,51 @@ test "pre-cancelled embedding operations skip the model" {
         fail Error.InvalidResponse
     }
 }
+
+priv layer GoogleParts: Transport {
+    fn post(request: Request) -> Response {
+        assert request.url.ends_with(":embedContent")
+        if request.body.contains("first") {
+            assert request.body.contains(r#""parts":[{"text":"first"},{"text":"caption"}]"#)
+            return Response { status: 200, body: r#"{"embedding":{"values":[1]}}"# }
+        }
+        assert request.body.contains(r#""parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="}}]"#)
+        Response { status: 200, body: r#"{"embedding":{"values":[2]}}"# }
+    }
+}
+
+test "legacy native embedding batches keep matching Google content in order" {
+    let model = Endpoint { provider: "google", model: "demo",
+        provider_options: r#"{"google":{"content":[[{"text":"caption"}],[{"inlineData":{"mimeType":"image/png","data":"AA=="}}]]}}"# }
+    provide { GoogleParts, Native("google","test") } {
+        let rows = embed_many(model, ["first",""], 1)?
+        assert rows.len() == 2 && rows[0][0] == 1.0 && rows[1][0] == 2.0
+        assert (try embed_many(model, ["first"], 1)).err() == .Some(Error.InvalidInput("content"))
+    }
+}
+
+priv layer NoEmbeddingRequest: ParallelTransport {
+    fn post(_request: Request) -> Response fails { Error } {
+        fail .ConsumerFailed
+    }
+}
+
+test "checked native embeddings validate provider credentials and content before dispatch" {
+    provide { std.sys.Host, NoEmbeddingRequest, NativeEmbedding("cohere","synthetic"), std.tasks.PoolTasks } {
+        let wrong = Endpoint { provider: "openai", model: "demo" }
+        embed_checked(wrong, "x") catch {
+            SDKError { message, .. } => {
+                assert message == "Unsupported embedding provider."
+                let model = Endpoint { provider: "cohere", model: "embed-v4.0",
+                    provider_options: r#"{"cohere":{"content":[[]]}}"# }
+                embed_checked(model, "x") catch {
+                    SDKError { name, .. } => { assert name == "AI_InvalidArgumentError"; return },
+                    _ => ?,
+                }
+                fail Error.InvalidResponse
+            },
+            _ => ?,
+        }
+        fail Error.InvalidResponse
+    }
+}

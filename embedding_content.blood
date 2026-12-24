@@ -1,0 +1,122 @@
+namespace genai
+
+priv fn embedding_limits(provider: str) -> EmbeddingLimits {
+    match provider {
+        "openai" => EmbeddingLimits { max_values: .Some(2048), max_input_bytes: .Some(300000), parallel: true },
+        "google" => EmbeddingLimits { max_values: .Some(100), parallel: true },
+        "cohere" => EmbeddingLimits { max_values: .Some(96), parallel: true },
+        "mistral" => EmbeddingLimits { max_values: .Some(32) },
+        _ => EmbeddingLimits {},
+    }
+}
+
+priv fn embedding_argument(message: str) -> SDKError {
+    SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError", message: message.clone(),
+        details: with_field(.Null, "argument", .Str("providerOptions")) }
+}
+
+// Slice options alongside values before each batch. Null entries still
+// occupy a slot in the original array and denote ordinary text.
+priv fn embedding_settings_range(provider: str, settings: std.json.Value, count: u64, start: u64, end: u64)
+    -> std.json.Value fails { SDKError }
+{
+    if provider != "google" && provider != "cohere" { return settings.clone() }
+    let .Some(content) = settings.get_view("content") else { return settings.clone() }
+    if !content.is_array() { return settings.clone() }
+    let n = content.len()
+    if n != count {
+        if provider == "cohere" {
+            fail embedding_argument("The number of providerOptions.cohere.content entries ($n) must match the number of values ($count).")
+        }
+        fail SDKError { name: "Error", message: "The number of multimodal content entries ($n) must match the number of values ($count)." }
+    }
+    let parts: Vec<std.json.Value> = []
+    for i in start..end { parts.push(content.at(i) ?? .Null) }
+    with_field(settings, "content", .List(parts.items))
+}
+
+priv fn embedding_options_range(provider: str, options: std.json.Value, count: u64, start: u64, end: u64)
+    -> std.json.Value fails { SDKError }
+{
+    let .Some(settings) = options.get_view(provider) else { return options.clone() }
+    if settings.get_view("content").is_none() { return options.clone() }
+    let sliced = embedding_settings_range(provider, settings, count, start, end)?
+    with_field(options, provider, sliced)
+}
+
+priv fn embedding_part(provider: str, raw: std.json.Value) -> std.json.Value fails { Error } {
+    if provider == "google" {
+        if string_fields(raw, ["text"]) { return project_fields(raw, ["text"]) }
+        let inline = raw.get("inlineData") ?? .Null
+        if string_fields(inline, ["mimeType","data"]) {
+            return with_field(.Null, "inlineData", project_fields(inline, ["mimeType","data"]))
+        }
+        let file = raw.get("fileData") ?? .Null
+        if string_fields(file, ["fileUri","mimeType"]) {
+            return with_field(.Null, "fileData", project_fields(file, ["fileUri","mimeType"]))
+        }
+    } else if provider == "cohere" {
+        let kind = json_text(raw, "type")
+        if kind == "text" && string_fields(raw, ["text"]) { return project_fields(raw, ["type","text"]) }
+        let image = raw.get("image_url") ?? .Null
+        if kind == "image_url" && string_fields(image, ["url"]) {
+            return with_field(project_fields(raw, ["type"]), "image_url", project_fields(image, ["url"]))
+        }
+    }
+    fail .InvalidInput("content")
+}
+
+priv fn write_embedding_parts(mut w: std.json.Writer, provider: str, text: str, parts: std.json.Value) fails { Error } {
+    w.begin_array()
+    if parts.is_null() || !text.is_empty() {
+        w.begin_object()
+        if provider == "cohere" { w.field_str("type", "text") }
+        w.field_str("text", text)
+        w.end_object()
+    }
+    if !parts.is_null() {
+        if !parts.is_array() || parts.len() == 0 { fail .InvalidInput("content") }
+        for i in 0..parts.len() {
+            let item = embedding_part(provider, parts.at(i) ?? .Null)?
+            w.value(item)
+        }
+    }
+    w.end_array()
+}
+
+priv fn embedding_enum(settings: std.json.Value, name: str, allowed: Vec<str>) -> bool {
+    if settings.get_view(name).is_none() { return true }
+    allowed.contains(json_text(settings, name))
+}
+
+priv fn valid_embedding_options(provider: str, settings: std.json.Value) -> bool {
+    if !settings.is_object() { return false }
+    if (provider == "google" || provider == "cohere") && settings.get_view("content") is .Some(content) {
+        if !content.is_array() { return false }
+    }
+    let formats: Vec<str> = ["float","int8","uint8","binary","ubinary"]
+    if provider == "cohere" {
+        if settings.get_view("outputDimension") is .Some(size) {
+            let sizes: Vec<u64> = [256,512,768,1024,1536,2048]
+            if !sizes.contains(size.as_u64() ?? 0) { return false }
+        }
+        return embedding_enum(settings, "embeddingType", formats) &&
+            embedding_enum(settings, "inputType", ["search_document","search_query","classification","clustering","image"]) &&
+            embedding_enum(settings, "truncate", ["NONE","START","END"])
+    }
+    if provider == "google" {
+        if settings.get_view("outputDimensionality") is .Some(size) && size.as_f64().is_none() { return false }
+        return embedding_enum(settings, "taskType", ["SEMANTIC_SIMILARITY","CLASSIFICATION","CLUSTERING",
+            "RETRIEVAL_DOCUMENT","RETRIEVAL_QUERY","QUESTION_ANSWERING","FACT_VERIFICATION","CODE_RETRIEVAL_QUERY"])
+    }
+    if provider == "openai" {
+        if settings.get_view("dimensions") is .Some(size) && size.as_f64().is_none() { return false }
+        if settings.get_view("user") is .Some(user) && !user.is_str() { return false }
+    }
+    if provider == "mistral" {
+        if settings.get_view("metadata") is .Some(meta) && !meta.is_object() { return false }
+        if settings.get_view("outputDimension") is .Some(size) && (size.as_u64() ?? 0) == 0 { return false }
+        return embedding_enum(settings, "outputDtype", formats)
+    }
+    true
+}

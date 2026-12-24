@@ -60,10 +60,9 @@ priv layer EmbedFixture(move input: std.json.Value): genai.EmbeddingModel needs 
     }
 }
 
-priv fn fixture_embed(input: std.json.Value) -> genai.EmbeddingResult
+priv fn fixture_embed(input: std.json.Value, model: genai.Endpoint) -> genai.EmbeddingResult
     needs { genai.EmbeddingModel, std.sys.Random, std.tasks.Tasks } fails { genai.Error, genai.SDKError }
 {
-    let model = genai.Endpoint { provider: "mock-provider", model: "mock-model-id" }
     let options = genai.EmbeddingOptions.parse(input)?
     if input.get_view("value") is .Some(value) { return genai.embed_checked(model, value.as_str() ?? "", options)? }
     let values = std.json.decode<Vec<str>>((input.get("values") ?? .Null).encode()) ?? []
@@ -75,9 +74,57 @@ priv fn test_embeddings(input: std.json.Value)
 {
     provide { EmbedFixture(input.clone()) } {
         std.sys.Stdio.write_out("[\"embed\"")?
-        let result = fixture_embed(input) catch {
+        let model = genai.Endpoint { provider: "mock-provider", model: "mock-model-id" }
+        let result = fixture_embed(input, model) catch {
             genai.SDKError { name, kind, message, details } => {
                 let issue = genai.SDKError { name, kind, message, details }
+                completion_event("error", issue.json())
+                return print_line("]")?
+            },
+            _ => ?,
+        }
+        completion_event("result", result.json())
+        print_line("]")?
+    }
+}
+
+priv layer EmbedHTTP(move input: std.json.Value): genai.ParallelTransport needs { std.sys.Stdio } {
+    fn observe_embeddings() -> bool { fixture_flag(input, "observe") }
+    fn embedding_event(name: str, event: std.json.Value) { completion_event(name, event) }
+    fn pause(ms: u64) { completion_event("wait", .Number(std.json.Number { text: "$ms" })) }
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        assert request.capture_headers
+        let sent = std.json.object()
+        let body = std.json.Value.parse(request.body) ?? .Null
+        sent.push("url", .Str(request.url.clone()))
+        sent.push("headers", .List(request.headers.map { line => std.json.Value.Str(line.clone()) }.items))
+        sent.push("body", body)
+        completion_event("post", sent.finish())
+        let replies = input.get("replies") ?? .Null
+        for i in 0..replies.len() {
+            let .Some(reply) = replies.at_view(i) else { fail .InvalidResponse }
+            if (reply.get("attempt") ?? .Null).as_u64() == .Some(request.attempt) &&
+                genai.is_deep_equal_data(reply.get("sent") ?? .Null, body) {
+                return genai.Response { status: (reply.get("status") ?? .Null).as_u64() ?? 200,
+                    status_text: (reply.get("statusText") ?? .Null).as_str() ?? "",
+                    body: (reply.get("body") ?? .Null).as_str() ?? "", headers: reply.get("headers") ?? .Null }
+            }
+        }
+        fail .InvalidResponse
+    }
+}
+
+priv fn test_native_embedding(input: std.json.Value)
+    needs { std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { genai.Error, std.sys.IoError }
+{
+    let model = genai.Endpoint { provider: (input.get("provider") ?? .Null).as_str() ?? "",
+        model: (input.get("modelId") ?? .Null).as_str() ?? "" }
+    provide { EmbedHTTP(input.clone()), genai.NativeEmbedding(model.provider.clone(), "synthetic") } {
+        std.sys.Stdio.write_out("[\"native\"")?
+        let result = fixture_embed(input, model) catch {
+            genai.SDKError { name, kind, message, details } => {
+                let issue = genai.SDKError { name, kind, message, details }
+                if kind == .Some(.Retry) { completion_event("wire", issue.fields()) }
                 completion_event("error", issue.json())
                 return print_line("]")?
             },

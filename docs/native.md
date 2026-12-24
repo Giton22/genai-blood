@@ -17,6 +17,8 @@ Use `Model` with `chat`, `stream_text` or `run_agent` when you need message hist
 
 Call `endpoint.capabilities()?` to inspect the backend's operation names. Availability depends on the selected model and provider. See the [provider fixtures](../bridge/tests/native.mjs) for exact payloads, response projections and tested options. Tests use synthetic inputs with injected responses. No hosted account, model availability or quota was tested.
 
+The [checked embedding API](advanced.md#embedding-results-and-batch-limits) adds response metadata, retry handling and provider-specific batch limits. The [adapter comparisons](../bridge/tests/embedding.mjs) cover OpenAI, Mistral, Google and Cohere, including Google and Cohere multimodal requests.
+
 ### Text generation settings
 
 Set `Endpoint.provider_options` to a JSON string keyed by provider, for example `r#"{"openai":{"store":false,"reasoningEffort":"high"}}"#`. Both `sdk_text` and `endpoint.call("text", payload)` read these options. The latter also accepts [sampling fields](advanced.md) and returns text, finish reason and token usage including available cache, reasoning and raw provider details.

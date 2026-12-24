@@ -8,6 +8,7 @@ test('Blood family calls match provider codecs and traverse the offline SDK work
   execFileSync('blood',['build','parity.main','--dev','-o',runner],{cwd,stdio:'inherit'});
   const { compareNative } = await import('./native.mjs');
   await compareNative(cwd,runner);
+  await (await import('./embedding.mjs')).compareEmbeddings(cwd,runner);
   await (await import('./gemini.mjs')).compareGemini(cwd,runner);
   const { testSocket } = await import('./socket.mjs');
   await testSocket(cwd,runner);

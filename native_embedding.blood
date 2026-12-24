@@ -1,0 +1,144 @@
+namespace genai
+
+/// HTTP service for providers that can make independent concurrent calls.
+pub shareable service ParallelTransport {
+    fn post(request: Request) -> Response fails { Error }
+    fn observe_embeddings() -> bool { false }
+    fn embedding_event(_name: str, _event: std.json.Value) {}
+    fn cancelled() -> bool { false }
+    fn pause(_ms: u64) {}
+    fn wall_ms() -> i64 { 0 }
+    fn offset_seconds() -> i64 { 0 }
+}
+
+pub layer ParallelCurl: ParallelTransport needs { std.sys.Process, std.sys.Clock } {
+    fn post(request: Request) -> Response fails { Error } {
+        curl_execute(request, curl_config(request)?)?
+    }
+    fn wall_ms() -> i64 { std.sys.Clock.wall().ns / 1000000 }
+    fn offset_seconds() -> i64 { std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0 }
+    fn pause(ms: u64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+}
+
+pub layer NativeEmbedding(move provider: str, move key: str): EmbeddingModel needs { ParallelTransport } {
+    fn provider_name(endpoint: Endpoint) -> str {
+        match endpoint.provider {
+            "cohere" => "cohere.textEmbedding",
+            "google" => "google.generative-ai",
+            _ => "${endpoint.provider}.embedding",
+        }
+    }
+    fn observe() -> bool { ParallelTransport.observe_embeddings() }
+    fn event(name: str, event: std.json.Value) { ParallelTransport.embedding_event(name, event) }
+    fn cancelled() -> bool { ParallelTransport.cancelled() }
+    fn pause(ms: u64) { ParallelTransport.pause(ms) }
+    fn wall_ms() -> i64 { ParallelTransport.wall_ms() }
+    fn offset_seconds() -> i64 { ParallelTransport.offset_seconds() }
+    fn limits(endpoint: Endpoint) -> EmbeddingLimits { embedding_limits(endpoint.provider) }
+    fn transform(endpoint: Endpoint, options: std.json.Value, values: Vec<str>, start: u64, end: u64)
+        -> std.json.Value fails { SDKError }
+    {
+        embedding_options_range(endpoint.provider, options, values.len(), start, end)?
+    }
+
+    fn do_embed(endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        if provider != endpoint.provider || embedding_limits(provider).max_values.is_none() {
+            fail SDKError { name: "Error", message: "Unsupported embedding provider." }
+        }
+        if key.is_empty() || !is_visible(key) { fail SDKError.load_api_key("Missing or invalid API key.") }
+        if endpoint.model.is_empty() || !is_visible(endpoint.model) {
+            fail SDKError.invalid_argument("model", .Str(endpoint.model.clone()), "Missing or invalid model ID.")
+        }
+        let limit = embedding_limits(provider).max_values ?? 0
+        endpoint.check_embedding_count(call.values, limit)?
+        let settings = call.provider_options.get(provider) ?? .Null
+        if settings.is_null() { settings = std.json.object().finish() }
+        if !valid_embedding_options(provider, settings) { fail embedding_argument("invalid $provider provider options") }
+        settings = embedding_settings_range(provider, settings, call.values.len(), 0, call.values.len())?
+        if call.dimensions is .Some(n) {
+            let field = match provider {
+                "openai" => "dimensions", "google" => "outputDimensionality", _ => "outputDimension",
+            }
+            if settings.get_view(field).is_none() {
+                settings = with_field(settings, field, .Number(std.json.Number { text: "$n" }))
+            }
+        }
+        let post = embedding_request(endpoint, call.values, settings) catch {
+            _ => fail embedding_argument("invalid $provider provider options"),
+        }
+        let request = provider_json_request(provider, key, post, call.headers, call.attempt)?
+        let response = provider_json_post(provider, request)?
+        let body = parse_json(response.body) catch { _ => fail invalid_http_json(request, response) }
+        let rows = embedding_rows(provider, body, settings, call.values.len(), false) catch {
+            _ => fail invalid_http_json(request, response),
+        }
+        let tokens: Option<u64> = .None
+        if provider == "cohere" {
+            let billed = (body.get("meta") ?? .Null).get("billed_units") ?? .Null
+            let text = billed.get("input_tokens") ?? .Null
+            let images = billed.get("image_tokens") ?? .Null
+            if (!text.is_null() && text.as_u64().is_none()) || (!images.is_null() && images.as_u64().is_none()) {
+                fail invalid_http_json(request, response)
+            }
+            let total = token_sum(text.as_u64() ?? 0, images.as_u64() ?? 0) catch { _ => fail invalid_http_json(request, response) }
+            tokens = .Some(total)
+        } else if provider != "google" {
+            let usage = body.get("usage") ?? .Null
+            if !usage.is_null() {
+                tokens = (usage.get("prompt_tokens") ?? .Null).as_u64()
+                if tokens.is_none() { fail invalid_http_json(request, response) }
+            }
+        }
+        let result = std.json.object()
+        result.push("headers", if response.headers.is_null() { std.json.object().finish() } else { response.headers.clone() })
+        result.push("body", body)
+        EmbeddingBatch { embeddings: move rows, tokens, response: result.finish() }
+    }
+}
+
+priv fn provider_json_request(provider: str, key: str, post: JsonPost, fields: std.json.Value, attempt: u64)
+    -> Request fails { SDKError }
+{
+    let base = if provider == "google" { with_field(.Null, "x-goog-api-key", .Str(key.clone())) }
+        else { with_field(.Null, "authorization", .Str("Bearer $key")) }
+    let agent = json_text(fields, "user-agent")
+    let changes = with_field(fields, "user-agent", .Str("$agent ai-sdk-provider-utils/5.0.99 genai-blood/0.1.0"))
+    let headers = chat_headers(base, changes, true) catch {
+        _ => fail SDKError.invalid_argument("headers", .Null, "Invalid HTTP headers."),
+    }
+    Request { url: post.url.clone(), headers, body: post.body.clone(), attempt, capture_headers: true }
+}
+
+priv fn provider_json_post(provider: str, request: Request) -> Response needs { ParallelTransport } fails { SDKError } {
+    let response = ParallelTransport.post(request) catch {
+        Error.Cancelled => fail SDKError.abort(),
+        Error.Timeout => fail SDKError { name: "TimeoutError", message: "The operation timed out." },
+        Error.Http(status) => Response { status, body: "" },
+        err => {
+            let fields = with_field(request_fields(request), "isRetryable", .Bool(retryable(err)))
+            fail SDKError.api_call("Cannot connect to API: transport failed", fields)
+        },
+    }
+    if response.status >= 200 && response.status < 300 { return response }
+    if provider == "openai" { fail http_failure(.OpenAI, request, response) }
+    if provider == "google" { fail http_failure(.Gemini, request, response) }
+    let fields = response_fields(request, response)
+    let message = response.status_text.clone()
+    let data = std.json.Value.parse(response.body) ?? .Null
+    if string_fields(data, ["message"]) {
+        if provider == "cohere" {
+            fields = with_field(fields, "data", project_fields(data, ["message"]))
+            message = json_text(data, "message")
+        } else if provider == "mistral" && json_text(data, "object") == "error" && string_fields(data, ["type"]) &&
+            nullable_embedding_field(data, "code") && nullable_embedding_field(data, "param") {
+            fields = with_field(fields, "data", project_fields(data, ["object","message","type","param","code"]))
+            message = json_text(data, "message")
+        }
+    }
+    fail SDKError.api_call(message, fields)
+}
+
+priv fn nullable_embedding_field(data: std.json.Value, field: str) -> bool {
+    let .Some(value) = data.get_view(field) else { return false }
+    value.is_null() || value.is_str()
+}

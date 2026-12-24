@@ -50,6 +50,21 @@ Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_t
 
 ## Embedding results and batch limits
 
+For OpenAI, Google, Cohere or Mistral, use `NativeEmbedding` with `ParallelCurl` or your own `ParallelTransport`. This separate HTTP service allows concurrent calls without changing existing implementations of `Transport`. The provider ID must match the one supplied with the key.
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, genai.ParallelCurl, genai.NativeEmbedding("openai", key) } {
+    let endpoint = genai.Endpoint { provider: "openai", model: "text-embedding-3-small" }
+    let options = genai.EmbeddingOptions { dimensions: .Some(512), max_parallel_calls: .Some(2) }
+    let result = genai.embed_many_checked(endpoint, ["maple", "oak"], options)?
+    assert result.embeddings.len() == 2
+}
+```
+
+Set `EmbeddingOptions.provider_options` to an SDK provider-options object or configure `Endpoint.provider_options` as JSON. Call options take precedence. Provider-specific output dimensions override the general `dimensions` setting. Google and Cohere accept a `content` array with one entry per input. Each entry is either null for text alone or an array of parts. Empty text omits the initial text part when extra parts are present. Google supports text, inline data and file references. Cohere supports text and image data URLs. The library passes references to the provider without fetching them.
+
+Custom HTTP transports can opt into native callbacks through `observe_embeddings()` and `embedding_event(name, event)`. Events may arrive concurrently. The final result preserves input order.
+
 Use `embed_checked(endpoint, value, options)?` or `embed_many_checked(endpoint, values, options)?` to keep the input, embeddings, token count, warnings, provider metadata and response for each batch. `EmbeddingResult.json()` produces the corresponding SDK shape. An unavailable token count is `.None` and serializes as JSON null. An empty batch uses zero tokens and makes no requests. The existing `embed` and `embed_many` functions continue to return vectors.
 
 Provide an [EmbeddingModel](../embedding.blood), `std.sys.Random` and `std.tasks.Tasks`. Custom providers implement `do_embed` and can declare count and UTF-8 byte limits through `limits`. A single oversized value stays intact. If the provider allows parallel requests, `max_parallel_calls` bounds each group. Calls can finish out of order. The returned rows and warnings follow input order. The provider can transform options for each range once before retries and implement cancellation, pauses and clock access.
@@ -377,7 +392,7 @@ Use `sdk_text(endpoint, prompt)` with `genai.Native` for text on `openai`, `anth
 
 `generate_image(endpoint, prompt)` handles single inline results for OpenAI, xAI and Gemini. It never follows returned URLs.
 
-Text embeddings work with `openai`, `cohere`, `mistral` and `google`. The backend splits batches above 2,048, 96, 32 and 100 values respectively. Cohere also supports text reranking. Use SDK-style nested JSON such as `{"openai":{"dimensions":512}}` for `provider_options`. Multimodal embeddings, token accounting and parallel dispatch remain outside this subset.
+Text embeddings work with `openai`, `cohere`, `mistral` and `google`. The backend splits batches above 2,048, 96, 32 and 100 values respectively. OpenAI also splits at 300,000 UTF-8 bytes. Cohere supports text reranking. Use SDK-style nested JSON such as `{"openai":{"dimensions":512}}` for `provider_options`. Both embedding APIs support Google and Cohere multimodal content. For token counts, response metadata and parallel dispatch, use the [checked embedding API](#embedding-results-and-batch-limits).
 
 ## Optional SDK worker
 

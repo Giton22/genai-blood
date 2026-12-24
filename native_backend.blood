@@ -65,30 +65,17 @@ priv fn native_embed(e: Endpoint, key: str, input: std.json.Value, settings: std
 {
     let .Some(raw) = input.get_view("values") else { fail .InvalidInput("values") }
     let texts = std.json.decode<Vec<str>>(raw.encode()) catch { std.json.Bad { .. } => fail .InvalidInput("values") }
-    if settings.get_view("content").is_some() { fail .Unsupported("multimodal embeddings") }
-    let limit: u64 = match e.provider {
-        "openai" => 2048,
-        "cohere" => 96,
-        "google" => 100,
-        _ => 32,
-    }
+    let ranges = embedding_ranges(texts, embedding_limits(e.provider)) catch { _ => fail .InvalidInput("embedding limits") }
     let vectors: Vec<Vec<f64>> = []
-    let offset: u64 = 0
-    while offset < texts.len() {
-        let end = offset
-        let size: u64 = 0
-        while end < texts.len() && end - offset < limit {
-            let bytes = texts[end].len()
-            if e.provider == "openai" && size + bytes > 300000 && end > offset { break }
-            size += bytes
-            end += 1
+    for range in ranges {
+        let batch = texts.slice(range.start, range.end)
+        let scoped = embedding_settings_range(e.provider, settings, texts.len(), range.start, range.end) catch {
+            _ => fail .InvalidInput("content"),
         }
-        let batch = texts.slice(offset, end)
-        let request = embedding_request(e, batch, settings)?
+        let request = embedding_request(e, batch, scoped)?
         let reply = post_json(request.url, key, e.provider == "google", request.body)?
         let rows = embedding_rows(e.provider, reply, settings, batch.len())?
         for row in move rows { vectors.push(move row) }
-        offset = end
     }
     std.json.encode(vectors)
 }
@@ -99,6 +86,10 @@ priv fn embedding_request(e: Endpoint, batch: Vec<str>, settings: std.json.Value
     let w = std.json.Writer.new()
     w.begin_object()
     let url = ""
+    let content = settings.get("content") ?? .Null
+    if e.provider == "google" || e.provider == "cohere" {
+        if !content.is_null() && (!content.is_array() || content.len() != batch.len()) { fail .InvalidInput("content") }
+    }
     if e.provider == "google" {
         let model = Model { provider: .Gemini, id: e.model.clone() }
         let single = batch.len() == 1
@@ -108,18 +99,14 @@ priv fn embedding_request(e: Endpoint, batch: Vec<str>, settings: std.json.Value
             w.key("requests")
             w.begin_array()
         }
-        for text in batch {
+        for i in 0..batch.len() {
             if !single { w.begin_object() }
             w.field_str("model", "models/${e.model}")
             w.key("content")
             w.begin_object()
             if !single { w.field_str("role", "user") }
             w.key("parts")
-            w.begin_array()
-            w.begin_object()
-            w.field_str("text", text)
-            w.end_object()
-            w.end_array()
+            write_embedding_parts(mut w, e.provider, batch[i], content.at(i) ?? .Null)?
             w.end_object()
             copy_setting(mut w, settings, "taskType", "taskType")?
             copy_setting(mut w, settings, "outputDimensionality", "outputDimensionality")?
@@ -129,7 +116,18 @@ priv fn embedding_request(e: Endpoint, batch: Vec<str>, settings: std.json.Value
     } else if e.provider == "cohere" {
         url = "https://api.cohere.com/v2/embed"
         w.field_str("model", e.model)
-        w.field("texts", batch)
+        if content.is_null() { w.field("texts", batch) }
+        else {
+            w.key("inputs")
+            w.begin_array()
+            for i in 0..batch.len() {
+                w.begin_object()
+                w.key("content")
+                write_embedding_parts(mut w, e.provider, batch[i], content.at(i) ?? .Null)?
+                w.end_object()
+            }
+            w.end_array()
+        }
         w.key("embedding_types")
         w.begin_array()
         w.str(setting_or(settings, "embeddingType", "float"))
@@ -162,7 +160,7 @@ priv fn setting_or(settings: std.json.Value, name: str, fallback: str) -> str {
     value
 }
 
-priv fn embedding_rows(provider: str, reply: std.json.Value, settings: std.json.Value, count: u64)
+priv fn embedding_rows(provider: str, reply: std.json.Value, settings: std.json.Value, count: u64, strict: bool = true)
     -> Vec<Vec<f64>> fails { Error }
 {
     try {
@@ -176,12 +174,12 @@ priv fn embedding_rows(provider: str, reply: std.json.Value, settings: std.json.
         } else {
             let field = if provider == "google" { "values" } else { "embedding" }
             let items = reply.get(if provider == "google" { "embeddings" } else { "data" })?
-            if !items.is_array() || items.len() != count { fail .InvalidResponse }
-            for i in 0..count {
+            if !items.is_array() || (strict && items.len() != count) { fail .InvalidResponse }
+            for i in 0..items.len() {
                 rows.push(std.json.decode<Vec<f64>>(items.at(i)?.get(field)?.encode())?)
             }
         }
-        if rows.len() != count { fail .InvalidResponse }
+        if strict && rows.len() != count { fail .InvalidResponse }
         rows
     } catch {
         NotFound | std.json.Bad { .. } => fail .InvalidResponse,
