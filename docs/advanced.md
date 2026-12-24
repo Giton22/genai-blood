@@ -415,7 +415,9 @@ With `Options.sdk()`, a successful run emits one `start`, then one or more steps
 
 A failed request emits an `error` part after retries are exhausted. If the request fails before the step starts, there is no corresponding `finish-step` or `finish`. The typed `on_stream_error` callback remains available.
 
-Treat these events as application data. They can include unredacted tool inputs, outputs, errors, approval signatures and provider response headers. A `start-step` request omits request bodies and credentials. An `error` part can include the original request body, provider URL and error response. Performance measurements, generated response IDs and fallback timestamps are outside the current comparison.
+Treat these events as application data. They can include unredacted tool inputs, outputs, errors, approval signatures and provider response headers. A `start-step` request omits request bodies and credentials. An `error` part can include the original request body, provider URL and error response.
+
+Each completed step includes a response ID, model ID and timestamp. The stream uses the provider identity when supplied. For missing values it uses `Observer.new_part_id`, the requested model ID and `StreamTransport.wall_ms()`. The default observer generates deterministic IDs local to one run. For random IDs across runs, override `new_part_id` using `IdGenerator { prefix:.Some("aitxt"), size:24 }` with `std.sys.Random`. Custom transports should supply epoch milliseconds for `wall_ms`. The built-in `StreamCurl` already does.
 
 Streaming can start the global approval policy or validate per-tool policy context before `on_input_available`. A per-tool decision sees the completed input. Execution validates context again. Keep context validators deterministic and avoid side effects in preview handlers.
 

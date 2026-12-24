@@ -7,9 +7,18 @@ import {claude,events,google,responses} from './replay-agent.mjs';
 import {withRetryClock} from './retry.mjs';
 import {completionGate,resumeSettings} from './agent-resume.mjs';
 
+const wallMs=1700000000123;
+
 async function capture(input){
-  if(input.retry)return withRetryClock(0,delays=>run(input,delays));
-  return run(input,[]);
+  const OriginalDate=globalThis.Date;
+  globalThis.Date=class extends OriginalDate {
+    constructor(...args){super(...(args.length?args:[wallMs]))}
+    static now(){return wallMs}
+  };
+  try {
+    if(input.retry)return await withRetryClock(wallMs,delays=>run(input,delays));
+    return await run(input,[]);
+  } finally {globalThis.Date=OriginalDate}
 }
 
 async function run(input,delays){
@@ -49,7 +58,7 @@ async function run(input,delays){
 }
 
 function project([,...trace]){
-  const requests=[],parts=[],approvals=new Map(),textIds=new Map();
+  const requests=[],parts=[],approvals=new Map(),textIds=new Map(),responseIds=new Set();
   for(const [kind,event] of trace){
     if(kind==='post'||kind==='wait'){requests.push(event);continue}
     if(kind==='step'){parts.push([kind,event]);continue}
@@ -65,9 +74,14 @@ function project([,...trace]){
     }
     if(event.type==='finish-step'){
       delete event.performance;
-      if(event.response){
-        if(event.response.id?.startsWith('aitxt-'))delete event.response.id;
-        delete event.response.timestamp;
+      const response=event.response;
+      assert.equal(typeof response.id,'string');
+      assert.equal(new Date(response.timestamp).toISOString(),response.timestamp);
+      if(response.id.startsWith('aitxt-')){
+        assert.match(response.id,/^aitxt-[a-zA-Z0-9]{24}$/);
+        assert.ok(!responseIds.has(response.id),'duplicate generated response ID');
+        responseIds.add(response.id);
+        response.id='generated-'+responseIds.size;
       }
     }
     if(event.type==='tool-approval-request'){
@@ -136,6 +150,42 @@ export async function testAgentPartErrors(compare){
           add([failure,failure],true);
         }
       }
+    }
+  }
+  await compare('agent-parts',cases,capture,project);
+}
+
+export async function testAgentMetadata(compare){
+  const cases=[];
+  for(const [provider,id] of Object.entries(ids)){
+    const add=frames=>cases.push({provider,id,first:{attempts:[events(frames)]},second:{attempts:[]}});
+    const stamp=1660000123;
+    if(provider==='chat'||provider==='compatible'){
+      const chat=(metadata,text,finish_reason=null)=>({...metadata,choices:[{index:0,delta:{content:text},finish_reason}]});
+      const full={id:'reply',model:'returned',created:stamp};
+      for(const first of [{},{created:0},{model:'earlier'},{id:'early'},{created:stamp-20},{created:stamp+0.125},
+          {id:'',model:'',created:0},{...full,id:'first'},{created:-2}]){
+        for(const second of [{},full])add([chat(first,'a'),chat(second,'b','stop')]);
+      }
+    }else if(provider==='responses'){
+      for(const created_at of [0,stamp,stamp+0.125,-2]){
+        const start={type:'response.created',response:{id:'reply',model:'returned',created_at}};
+        add([start,...responses(['ok'])]);
+        for(const initial of [[],[start]]){
+          const frames=responses(['ok']);
+          Object.assign(frames.at(-1).response,{id:'terminal',model:'later',created_at:stamp+30});
+          add([...initial,...frames]);
+        }
+      }
+    }else if(provider==='gemini'){
+      for(const responseId of [undefined,'first'])for(const later of [undefined,'last']){
+        const [first,second]=google([{text:'a'},{text:'b'}],'STOP',undefined,true);
+        add([{...first,responseId,modelVersion:'actual'},{...second,responseId:later,modelVersion:'updated'}]);
+      }
+    }else{
+      const frames=claude(['ok']);
+      Object.assign(frames[0].message,{model:'returned',id:'reply'});
+      add(frames);
     }
   }
   await compare('agent-parts',cases,capture,project);
