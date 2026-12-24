@@ -79,3 +79,5 @@
 - **Text usage** compares the complete serialized `totalUsage` object for the [eight native text endpoints](../text_usage.blood). Fixtures include omitted usage, detailed caches and reasoning, Gemini tool counts, xAI exclusive cache counts, Cohere billing-only data, and Gateway V4 raw metadata. Responses carries cache writes into the streaming ledger. Inconsistent negative breakdowns are clamped at zero.
 
 - **Chat provider settings** compare Groq reasoning format, effort, service tier, user and parallel tool flags, Mistral safety and document settings, Cohere thinking budgets, citations and safety modes, and Gateway options. [Validation](../text_settings.blood) rejects unrecognized keys for direct adapters before sending.
+
+- **Responses settings** compare [OpenAI and xAI endpoint options](../response_settings.blood), including continuations, service tier, storage, reasoning, log probabilities, sampling with reasoning disabled and encrypted content inclusions. The typed Responses request also requests encrypted reasoning for unpersisted reasoning models. Coverage is limited to tested catalog variants and fields.

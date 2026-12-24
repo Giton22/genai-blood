@@ -96,6 +96,16 @@ function detailedUsage(provider,reply) {
   return res;
 }
 const providerSettings = {
+  openai:[{store:false,reasoningEffort:'high',reasoningSummary:'auto',textVerbosity:'low',
+    parallelToolCalls:false,metadata:{key:'value'},previousResponseId:'resp_1',user:'test',instructions:'follow',
+    serviceTier:'default',promptCacheKey:'my-key',safetyIdentifier:'test',truncation:'auto',maxToolCalls:4,
+    include:['reasoning.encrypted_content']},
+    {store:false,reasoningEffort:'none',logprobs:4,promptCacheRetention:'24h'},
+    {store:true,conversation:'conv_123',logprobs:true,serviceTier:'flex'},
+    {reasoningMode:'standard',reasoningContext:'auto',reasoningSummary:'auto'}],
+  xai:[{store:false,reasoningEffort:'high',parallelToolCalls:false,previousResponseId:'resp_1',user:'test'},
+    {store:true,topLogprobs:4,minP:0.9,maxTurns:2,serviceTier:'priority'},
+    {store:false,include:['reasoning.encrypted_content'],reasoningSummary:'auto'}],
   groq:[{reasoningFormat:'parsed',reasoningEffort:'high',parallelToolCalls:false,user:'demo',serviceTier:'auto'},
     {reasoningFormat:'hidden',reasoningEffort:'none',serviceTier:'performance'}],
   mistral:[{safePrompt:true,parallelToolCalls:false,reasoningEffort:'high'},

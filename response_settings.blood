@@ -1,0 +1,134 @@
+namespace genai
+
+priv fn allows_sampling_without_reasoning(id: str) -> bool {
+    if id.contains("-chat") || id.contains("-pro") { return false }
+    id.starts_with("gpt-5.1") || id.starts_with("gpt-5.2") || id.starts_with("gpt-5.4") ||
+        id.starts_with("gpt-5.5") || id.starts_with("gpt-5.6") || id.starts_with("gpt-6.1-terra") ||
+        id.starts_with("gpt-6-luna") || id.starts_with("gpt-6-sol")
+}
+
+priv fn response_includes(settings: std.json.Value, xai: bool) -> Vec<str> fails { Error } {
+    let .Some(value) = settings.get_view("include") else { return [] }
+    let items = std.json.decode<Vec<str>>(value.encode()) catch { std.json.Bad { .. } => fail .InvalidInput("include") }
+    for item in items {
+        if item == "reasoning.encrypted_content" || item == "file_search_call.results" { continue }
+        if xai && (item == "web_search_call.action.sources" || item == "code_interpreter_call.outputs" || item == "no_inline_citations") { continue }
+        if !xai && (item == "web_search_call.results" || item == "message.output_text.logprobs") { continue }
+        fail .InvalidInput("include")
+    }
+    items
+}
+
+priv fn xai_settings(mut w: std.json.Writer, settings: std.json.Value) fails { Error } {
+    supported_settings(settings, ["store", "include", "previousResponseId", "reasoningEffort", "reasoningSummary",
+        "logprobs", "topLogprobs", "minP", "maxTurns", "parallelToolCalls", "promptCacheKey",
+        "safetyIdentifier", "serviceTier", "user"])?
+    choice_setting(settings, "reasoningEffort", ["none", "low", "medium", "high", "xhigh"])?
+    choice_setting(settings, "reasoningSummary", ["auto", "concise", "detailed"])?
+    choice_setting(settings, "serviceTier", ["default", "priority"])?
+    integer_setting(settings, "maxTurns")?
+    if !optional_bool(settings, "logprobs") { fail .InvalidInput("logprobs") }
+    if settings.get_view("topLogprobs") is .Some(n) {
+        if (n.as_u64() ?? 9) > 8 { fail .InvalidInput("topLogprobs") }
+    }
+    if settings.get_view("minP") is .Some(p) {
+        let n = p.as_f64() ?? 2.0
+        if n < 0.0 || n > 1.0 { fail .InvalidInput("minP") }
+    }
+    if json_flag(settings, "logprobs") || settings.get_view("topLogprobs").is_some() { w.field_bool("logprobs", true) }
+    copy_setting(mut w, settings, "topLogprobs", "top_logprobs")?
+    copy_setting(mut w, settings, "minP", "min_p")?
+    copy_setting(mut w, settings, "maxTurns", "max_turns")?
+    copy_setting(mut w, settings, "serviceTier", "service_tier")?
+}
+
+priv fn openai_settings(mut w: std.json.Writer, id: str, settings: std.json.Value, sampling: bool) -> bool fails { Error } {
+    supported_settings(settings, ["store", "include", "previousResponseId", "reasoningEffort", "reasoningSummary",
+        "parallelToolCalls", "promptCacheKey", "safetyIdentifier", "serviceTier", "user", "instructions",
+        "conversation", "maxToolCalls", "metadata", "truncation", "textVerbosity", "promptCacheRetention",
+        "reasoningMode", "reasoningContext", "logprobs"])?
+    choice_setting(settings, "serviceTier", ["auto", "flex", "priority", "fast", "ultrafast", "default"])?
+    choice_setting(settings, "textVerbosity", ["low", "medium", "high"])?
+    choice_setting(settings, "truncation", ["auto", "disabled"])?
+    choice_setting(settings, "promptCacheRetention", ["in_memory", "24h"])?
+    choice_setting(settings, "reasoningMode", ["standard", "pro"])?
+    choice_setting(settings, "reasoningContext", ["auto", "current_turn", "all_turns"])?
+    integer_setting(settings, "maxToolCalls")?
+    if !optional_string(settings, "conversation") || !optional_string(settings, "instructions") {
+        fail .InvalidInput("provider_options")
+    }
+    let tier = json_text(settings, "serviceTier")
+    let flex = id.starts_with("gpt-5") || id.starts_with("o3") || id.starts_with("o4-mini")
+    let priority = (flex || id.starts_with("gpt-4") || id.starts_with("gpt-6")) && !id.starts_with("gpt-5-nano")
+    if (tier != "flex" || flex) && ((tier != "priority" && tier != "fast") || priority) {
+        copy_setting(mut w, settings, "serviceTier", "service_tier")?
+    }
+    copy_setting(mut w, settings, "conversation", "conversation")?
+    copy_setting(mut w, settings, "maxToolCalls", "max_tool_calls")?
+    copy_setting(mut w, settings, "metadata", "metadata")?
+    copy_setting(mut w, settings, "instructions", "instructions")?
+    copy_setting(mut w, settings, "truncation", "truncation")?
+    if !id.starts_with("gpt-6") { copy_setting(mut w, settings, "promptCacheRetention", "prompt_cache_retention")? }
+    if settings.get_view("textVerbosity").is_some() {
+        w.key("text")
+        w.begin_object()
+        copy_setting(mut w, settings, "textVerbosity", "verbosity")?
+        w.end_object()
+    }
+    let .Some(logprobs) = settings.get_view("logprobs") else { return false }
+    if logprobs.is_bool() && !json_flag(settings, "logprobs") { return false }
+    let n: u64 = if logprobs.is_bool() { 20 } else { logprobs.as_u64() ?? 0 }
+    if n < 1 || n > 20 { fail .InvalidInput("logprobs") }
+    if sampling { w.field_u64("top_logprobs", n) }
+    sampling
+}
+
+priv fn response_settings(model: Model, xai: bool, options: Options, settings: std.json.Value) -> std.json.Value fails { Error } {
+    for name in ["previousResponseId", "user", "reasoningEffort", "reasoningSummary", "promptCacheKey", "safetyIdentifier"] {
+        if !optional_string(settings, name) { fail .InvalidInput(name.clone()) }
+    }
+    if !optional_bool(settings, "store") || !optional_bool(settings, "parallelToolCalls") { fail .InvalidInput("provider_options") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let reasoning = xai || openai_reasoning(model)
+    let sampling = !reasoning || (json_text(settings, "reasoningEffort") == "none" && allows_sampling_without_reasoning(model.id))
+    let include = response_includes(settings, xai)?
+    if xai {
+        w.field_opt("top_k", options.top_k)
+        w.field_opt("seed", options.seed)
+        xai_settings(mut w, settings)?
+    } else {
+        if reasoning && sampling {
+            w.field_opt("temperature", options.temperature)
+            w.field_opt("top_p", options.top_p)
+        }
+        if openai_settings(mut w, model.id, settings, sampling)? && !include.contains("message.output_text.logprobs") {
+            include.push("message.output_text.logprobs")
+        }
+    }
+    let no_store = settings.get_view("store").is_some() && !json_flag(settings, "store")
+    if !xai || no_store { copy_setting(mut w, settings, "store", "store")? }
+    if no_store && reasoning && (xai || !include.contains("reasoning.encrypted_content")) {
+        include.push("reasoning.encrypted_content")
+    }
+    if !include.is_empty() || settings.get_view("include").is_some() { w.field("include", include) }
+    if reasoning && (settings.get_view("reasoningEffort").is_some() || (!xai &&
+        (settings.get_view("reasoningSummary").is_some() || settings.get_view("reasoningMode").is_some() || settings.get_view("reasoningContext").is_some()))) {
+        w.key("reasoning")
+        w.begin_object()
+        copy_setting(mut w, settings, "reasoningEffort", "effort")?
+        if !xai {
+            copy_setting(mut w, settings, "reasoningSummary", "summary")?
+            copy_setting(mut w, settings, "reasoningMode", "mode")?
+            copy_setting(mut w, settings, "reasoningContext", "context")?
+        }
+        w.end_object()
+    }
+    copy_setting(mut w, settings, "user", "user")?
+    copy_setting(mut w, settings, "parallelToolCalls", "parallel_tool_calls")?
+    copy_setting(mut w, settings, "previousResponseId", "previous_response_id")?
+    copy_setting(mut w, settings, "promptCacheKey", "prompt_cache_key")?
+    copy_setting(mut w, settings, "safetyIdentifier", "safety_identifier")?
+    w.end_object()
+    std.json.Value.parse(w.finish()) catch { std.json.Bad { .. } => fail .InvalidInput("provider_options") }
+}
