@@ -141,10 +141,18 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
     }
     let inline: Vec<Tool> = []
     let claude: Option<ClaudeCall> = .None
+    let sent_headers = request_headers(options, streaming)?
+    let custom_betas: std.json.Value = .Null
     if uses_claude_settings(model, options) {
         inline = claude_inline_tools(system_texts(options))
         for tool in claude_inline_tools(messages) { inline.push(tool.clone()) }
-        claude = .Some(claude_call(model, options, !options.tools.is_empty() || !inline.is_empty())?)
+        let call = claude_call(model, options, !options.tools.is_empty() || !inline.is_empty())?
+        custom_betas = call.settings.get("anthropicBeta") ?? .Null
+        let pinned = pinned_betas(sent_headers, custom_betas)
+        if call.settings.get_view("thread").is_some() && pinned.len() > 0 {
+            call.settings = with_field(call.settings, "anthropicBeta", pinned)
+        }
+        claude = .Some(move call)
     }
     let json_tool: Option<str> = if claude is .Some(call) {
         if call.json_tool { .Some("json") } else { .None }
@@ -195,10 +203,11 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
         write_chat(mut w, model, messages, options, mut state)?
     }
     write_contract(mut w, model, options, mut state)?
-    if state.claude is .Some(call) {
-        let custom = call.settings.get("anthropicBeta") ?? .Null
-        for i in 0..custom.len() { tool_beta(mut state, (custom.at(i) ?? .Null).as_str() ?? "") }
+    // Betas of the request come first, then those of the caller's header, then those of the options.
+    if model.provider is .Anthropic {
+        for beta in header_betas((sent_headers.get("anthropic-beta") ?? .Null).as_str() ?? "") { tool_beta(mut state, beta) }
     }
+    for i in 0..custom_betas.len() { tool_beta(mut state, (custom_betas.at(i) ?? .Null).as_str() ?? "") }
     for warning in move std.mem.take(mut state.cache_warnings) { state.warnings.push(move warning) }
     if !state.betas.is_empty() { headers.push("anthropic-beta: ${std.text.join(state.betas, ",")}") }
     if streaming && !(model.provider is .Gemini) {
@@ -231,5 +240,6 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
             !options.output_schema.is_empty() || (options.output is .Some(spec) && spec.mode != .Text))
         request.reports_pings = (call.settings.get("includePings") ?? .Null).as_bool() == .Some(true)
     }
+    call_headers(mut request, model, sent_headers)?
     request
 }

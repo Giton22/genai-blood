@@ -1,0 +1,164 @@
+namespace parity
+
+/// Replies are taken in order, whatever the request.
+priv shareable service SettingsScript { fn next(request: genai.Request) -> genai.Response fails { genai.Error } }
+
+priv layer SettingsReplies(move input: std.json.Value, move sent: std.sync.Atomic<u64>): SettingsScript needs { std.sys.Stdio } {
+    fn next(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let index = sent.fetch_add(1,.AcqRel)
+        let headers = std.json.object()
+        for entry in request.headers {
+            let line = entry.clone()
+            let .Some(at) = (try line.find(":")).ok() else { fail .InvalidInput("header") }
+            headers.push(line[0..at].lower(),.Str(line[at + 1..line.len()].trim().clone()))
+        }
+        let seen = headers.finish()
+        if fixture_flag(input,"bodies") {
+            let post = std.json.object()
+            post.push("headers",seen)
+            post.push("body",std.json.Value.parse(request.body) catch { _ => fail .InvalidOutput })
+            seen = post.finish()
+        }
+        completion_event("post",seen)
+        let reply = (input.get("replies") ?? .Null).at(index) catch { _ => fail .InvalidInput("replies") }
+        genai.Response { status: (reply.get("status") ?? .Null).as_u64() ?? 200, headers: reply.get("headers") ?? .Null, body: gap_text(reply,"body") }
+    }
+}
+
+priv layer SettingsTransport: genai.Transport needs { SettingsScript } {
+    fn wall_ms() -> i64 { 1234 }
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } { SettingsScript.next(request)? }
+}
+
+priv layer SettingsStream: genai.StreamTransport needs { genai.Observer, SettingsScript } {
+    fn wall_ms() -> i64 { 1234 }
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let response = SettingsScript.next(request)?
+        stream.begin(response)?
+        stream.feed(response.body)?
+    }
+}
+
+priv layer SettingsTools: genai.Tools needs { std.sys.Stdio } {
+    fn validation_error(_call: genai.ToolCall, _input: std.json.Value) -> genai.ErrorCause { .Exception { name: "Error", message: "no city" } }
+    fn execute(call: genai.ToolCall) -> str {
+        completion_event("execute",.Str(call.id.clone()))
+        r#"{"weather":"sunny"}"#
+    }
+}
+
+/// The parts that the trace compares, in the order of the full stream.
+priv layer SettingsObserver(move silent: bool): genai.Observer needs { std.sys.Stdio } {
+    fn agent_parts() -> bool { !silent }
+    fn agent_clock_ns() -> Option<u64> { .Some(0) }
+    fn on_event(_event: genai.Event) {}
+    fn on_model_part(part: std.json.Value) {
+        if silent { return }
+        let kind = gap_text(part,"type")
+        match kind {
+            "error" => completion_event("stream-error",part.get("error") ?? .Null),
+            "tool-call" => completion_event("tool-call",part.get("toolCallId") ?? .Null),
+            "start-step" => completion_event("start-step",part.get("warnings") ?? .Null),
+            "finish-step" | "finish" => completion_event(kind,part.get("finishReason") ?? .Null),
+            _ => {},
+        }
+    }
+}
+
+priv layer SettingsSink: genai.UISink needs { std.sys.Stdio } {
+    fn send_partial_output() -> bool { false }
+    fn write(bytes: str) fails { genai.Error } {
+        if bytes == "data: [DONE]\n\n" { return }
+        let frame = std.json.Value.parse(bytes[6..bytes.len()]) catch { _ => fail .InvalidResponse }
+        let kind = gap_text(frame,"type")
+        if kind == "error" { completion_event(kind,frame.get("errorText") ?? .Null) }
+        if kind == "finish" { completion_event(kind,frame.get("finishReason") ?? .Null) }
+    }
+}
+
+priv fn settings_step(step: genai.Generation, model: genai.Model) -> std.json.Value fails { genai.Error } {
+    let out = std.json.object()
+    out.push("warnings",.List(step.sdk_warnings.clone().items))
+    out.push("text",.Str(step.text.clone()))
+    out.push("finishReason",.Str(step.finish_reason_label()))
+    out.push("usage",step.sdk_usage(model.provider)?)
+    let calls: Vec<std.json.Value> = []
+    for call in step.calls { calls.push(.Str(call.id.clone())) }
+    out.push("calls",.List(calls.items))
+    let results: Vec<std.json.Value> = []
+    for output in step.tool_outputs {
+        if gap_text(output,"type") == "tool-result" { results.push(output.get("toolCallId") ?? .Null) }
+    }
+    out.push("results",.List(results.items))
+    out.finish()
+}
+
+priv fn settings_steps(input: std.json.Value, move model: genai.Model, move config: genai.AgentOptions, prompt: std.json.Value) -> Vec<std.json.Value>
+    needs { std.sys.Stdio, std.tasks.Tasks, SettingsScript } fails { genai.Error, genai.SDKError }
+{
+    let mode = gap_text(input,"mode")
+    let agent = genai.Agent { model: model.clone(), options: config.clone() }
+    let steps: Vec<std.json.Value> = []
+    let silent = mode == "stream-plain" || mode == "agent-ui"
+    provide { SettingsObserver(silent), SettingsTransport, SettingsStream, SettingsTools, SettingsSink, genai.DefaultMiddleware } {
+        if mode == "text-plain" || mode == "stream-plain" {
+            let step = if mode == "text-plain" { genai.generate_text_prompt(model,prompt,config.options)? }
+                else { genai.stream_text_prompt(model,prompt,config.options)? }
+            steps.push(settings_step(step,model)?)
+            return steps
+        }
+        let run = match mode {
+            "text" => genai.generate_text_with_tools(model,prompt,config)?,
+            "agent" => agent.generate_prompt(prompt)?,
+            "stream" => genai.stream_text_with_tools(model,prompt,config)?,
+            "agent-stream" => agent.stream_prompt(prompt)?,
+            _ => genai.stream_agent_ui("r",model,genai.prepare_stream_prompt(model,prompt,config.options.clone())?.messages,config)?,
+        }
+        if mode == "agent-ui" { return steps }
+        for step in run.completed_steps()? { steps.push(settings_step(step,model)?) }
+    }
+    steps
+}
+
+priv fn gap_call_settings(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let options = genai.Options.sdk()
+    options.max_retries = (input.get("maxRetries") ?? .Null).as_u64() ?? 2
+    options.headers = input.get("callHeaders") ?? .Null
+    options.provider_settings = input.get("providerOptions") ?? .Null
+    let names = input.get("tools") ?? .Null
+    for i in 0..names.len() {
+        let tool = replay_tool()
+        tool.name = (names.at(i) ?? .Null).as_str() ?? ""
+        options.tools.push(move tool)
+    }
+    let choice = input.get("toolChoice") ?? .Null
+    options.tool_choice = match choice.as_str() ?? gap_text(choice,"type") {
+        "none" => .None,
+        "required" => .Required,
+        "tool" => .Named(gap_text(choice,"toolName")),
+        _ => .Auto,
+    }
+    let config = genai.AgentOptions.for_text(options)
+    config.max_steps = (input.get("maxSteps") ?? .Null).as_u64() ?? 1
+    let prompt = std.json.object()
+    if input.get_view("messages") is .Some(messages) { prompt.push("messages",messages.to_owned()) }
+    else { prompt.push("prompt",.Str("Hi")) }
+    std.sys.Stdio.write_out("[\"settings\"")?
+    provide { SettingsReplies(input.clone(),std.sync.Atomic.new<u64>(0)) } {
+        let failed: Option<genai.SDKError> = .None
+        let steps = settings_steps(input,fixture_model(input),move config,prompt.finish()) catch {
+            genai.SDKError { name, kind, message, details } => {
+                failed = .Some(genai.SDKError { name, kind, message, details })
+                []
+            },
+            err => {
+                // Kept as Blood's own error, so that it never matches an SDK error.
+                completion_event("blood-error",.Str("$err"))
+                return print_line("]")?
+            },
+        }
+        if failed is .Some(issue) { completion_event("failed",issue.json()) }
+        else if gap_text(input,"mode") != "agent-ui" { completion_event("steps",.List(steps.items)) }
+    }
+    print_line("]")?
+}

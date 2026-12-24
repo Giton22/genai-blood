@@ -9,30 +9,30 @@ priv fn header_betas(value: str) -> Vec<str> {
     names
 }
 
-/// Betas from a caller's header precede those from provider options, as in the SDK.
-priv fn merged_betas(own: str, extra: str, options: Options) -> str {
-    let chosen = (options.provider_settings.get("anthropic") ?? .Null).get("anthropicBeta") ?? .Null
-    let all = header_betas(own)
-    let own_count = all.len()
-    while own_count > 0 {
-        let name = all[own_count - 1]
-        let from_options = false
-        for i in 0..chosen.len() {
-            if (chosen.at(i) ?? .Null).as_str() == .Some(name.clone()) { from_options = true }
-        }
-        if !from_options { break }
-        own_count -= 1
+/// The SDK names itself in buffered calls only. Streams send the caller's headers unchanged.
+priv fn request_headers(options: Options, streaming: bool) -> std.json.Value fails { Error } {
+    if streaming || !options.sdk_defaults { return options.headers.clone() }
+    sdk_operation_headers(options.headers)?
+}
+
+/// Tag the requests of an agent, as ToolLoopAgent does. Plain options keep their own headers.
+priv fn tag_agent(mut options: Options, checked: bool = false) fails { Error } {
+    if checked || options.sdk_defaults || options.stream_retries.is_some() {
+        options.headers = sdk_operation_headers(options.headers, "ai-sdk-agent/tool-loop")?
     }
-    let names: Vec<str> = []
-    for i in 0..own_count { names.push(all[i].clone()) }
-    for name in header_betas(extra) { if !names.contains(name) { names.push(name.clone()) } }
-    for i in own_count..all.len() { if !names.contains(all[i]) { names.push(all[i].clone()) } }
-    std.text.join(names,",")
+}
+
+/// The betas a caller pins with a header, which the thread warning leaves out.
+priv fn pinned_betas(headers: std.json.Value, chosen: std.json.Value) -> std.json.Value {
+    let names: Vec<std.json.Value> = []
+    for i in 0..chosen.len() { names.push(chosen.at(i) ?? .Null) }
+    for name in header_betas((headers.get("anthropic-beta") ?? .Null).as_str() ?? "") { names.push(.Str(name.clone())) }
+    .List(names.items)
 }
 
 /// Add per-call headers to a prepared request. A later name replaces an earlier
 /// one in any case. Null removes a header only in the spelling the SDK uses.
-priv fn call_headers(mut request: Request, model: Model, options: Options, fields: std.json.Value) fails { Error } {
+priv fn call_headers(mut request: Request, model: Model, fields: std.json.Value) fails { Error } {
     if fields.is_null() { return }
     let .Object { keys, values } = fields else { fail .InvalidInput("headers") }
     let removed: Set<str> = Set.new()
@@ -41,18 +41,13 @@ priv fn call_headers(mut request: Request, model: Model, options: Options, field
         if values[i].is_null() { let _ = removed.insert(keys[i].clone()) }
         chat_header(mut extra,keys[i],values[i])?
     }
-    let betas = fields.get("anthropic-beta") ?? .Null
-    if model.provider is .Anthropic && betas.as_str() is .Some(text) {
-        let names = header_betas(text)
-        if !names.is_empty() { extra.insert("anthropic-beta",std.text.join(names,",")) }
-    }
     let lines: Vec<str> = []
     for line in request.headers {
         let .Some(at) = (try line.find(":")).ok() else { fail .InvalidInput("header") }
         let name = line[0..at].lower()
         if name == "anthropic-beta" && model.provider is .Anthropic {
-            // Only the lowercase spelling is merged with the betas of the request.
-            extra.insert(name,merged_betas(trim_header(line[at + 1..line.len()]),betas.as_str() ?? "",options))
+            // The request already holds the betas of a lowercase header. The SDK ignores other spellings.
+            extra.insert(name,trim_header(line[at + 1..line.len()]))
             continue
         }
         let spelling = if name == "content-type" { "Content-Type" } else { name.clone() }
