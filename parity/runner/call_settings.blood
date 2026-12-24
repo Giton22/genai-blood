@@ -1,9 +1,17 @@
 namespace parity
 
 /// Replies are taken in order, whatever the request.
-priv shareable service SettingsScript { fn next(request: genai.Request) -> genai.Response fails { genai.Error } }
+priv shareable service SettingsScript {
+    fn next(request: genai.Request) -> genai.Response fails { genai.Error }
+    fn note(line: str)
+    fn notes() -> Vec<str>
+}
 
 priv layer SettingsReplies(move input: std.json.Value, move sent: std.sync.Atomic<u64>): SettingsScript needs { std.sys.Stdio } {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer drop_notes(move lines)
+    fn note(line: str) { lines.with { mut seen => seen.push(line.clone()) } }
+    fn notes() -> Vec<str> { lines.with { mut seen => seen.clone() } }
     fn next(request: genai.Request) -> genai.Response fails { genai.Error } {
         let index = sent.fetch_add(1,.AcqRel)
         let headers = std.json.object()
@@ -25,6 +33,8 @@ priv layer SettingsReplies(move input: std.json.Value, move sent: std.sync.Atomi
     }
 }
 
+priv fn drop_notes(move lines: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move lines) }
+
 priv layer SettingsTransport: genai.Transport needs { SettingsScript } {
     fn wall_ms() -> i64 { 1234 }
     fn post(request: genai.Request) -> genai.Response fails { genai.Error } { SettingsScript.next(request)? }
@@ -39,17 +49,27 @@ priv layer SettingsStream: genai.StreamTransport needs { genai.Observer, Setting
     }
 }
 
-priv layer SettingsTools(move output: Option<std.json.Value>): genai.Tools needs { std.sys.Stdio } {
+priv layer SettingsTools(move output: Option<std.json.Value>, hooks: bool): genai.Tools needs { std.sys.Stdio, SettingsScript } {
     fn validation_error(_call: genai.ToolCall, _input: std.json.Value) -> genai.ErrorCause { .Exception { name: "Error", message: "no city" } }
     fn execute(call: genai.ToolCall) -> str {
         completion_event("execute",.Str(call.id.clone()))
         r#"{"weather":"sunny"}"#
     }
+    fn repair_call(call: genai.ToolCall, _issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
+        if !hooks { return .Default }
+        SettingsScript.note("repair ${call.id}")
+        if call.id == "mend" { return .Replace { name: "lookup", arguments: r#"{"city":"Oslo"}"# } }
+        .Default
+    }
+    fn refine_input(name: str, _input: std.json.Value) -> Option<std.json.Value> {
+        if hooks { SettingsScript.note("refine $name") }
+        .None
+    }
     fn to_model_output(_call: genai.ToolCall, _output: std.json.Value) -> Option<std.json.Value> { output.clone() }
 }
 
 /// The parts that the trace compares, in the order of the full stream.
-priv layer SettingsObserver(move silent: bool): genai.Observer needs { std.sys.Stdio } {
+priv layer SettingsObserver(silent: bool, untraced: bool): genai.Observer needs { std.sys.Stdio } {
     fn agent_parts() -> bool { !silent }
     fn agent_clock_ns() -> Option<u64> { .Some(0) }
     fn on_event(_event: genai.Event) {}
@@ -58,15 +78,14 @@ priv layer SettingsObserver(move silent: bool): genai.Observer needs { std.sys.S
         let kind = gap_text(part,"type")
         match kind {
             "error" => completion_event("stream-error",part.get("error") ?? .Null),
-            "tool-call" => completion_event("tool-call",part.get("toolCallId") ?? .Null),
             "start-step" => completion_event("start-step",part.get("warnings") ?? .Null),
             "finish-step" | "finish" => completion_event(kind,part.get("finishReason") ?? .Null),
-            _ => {},
+            _ => if kind.starts_with("tool-") && !(untraced && kind.starts_with("tool-input-")) { completion_event(kind,part.get("toolCallId") ?? part.get("id") ?? .Null) },
         }
     }
 }
 
-priv layer SettingsSink: genai.UISink needs { std.sys.Stdio } {
+priv layer SettingsSink(untraced: bool): genai.UISink needs { std.sys.Stdio } {
     fn send_partial_output() -> bool { false }
     fn write(bytes: str) fails { genai.Error } {
         if bytes == "data: [DONE]\n\n" { return }
@@ -74,6 +93,7 @@ priv layer SettingsSink: genai.UISink needs { std.sys.Stdio } {
         let kind = gap_text(frame,"type")
         if kind == "error" { completion_event(kind,frame.get("errorText") ?? .Null) }
         if kind == "finish" { completion_event(kind,frame.get("finishReason") ?? .Null) }
+        if kind.starts_with("tool-") && !(untraced && (kind == "tool-input-start" || kind == "tool-input-delta")) { completion_event(kind,frame.get("toolCallId") ?? .Null) }
     }
 }
 
@@ -82,6 +102,7 @@ priv fn settings_step(step: genai.Generation, model: genai.Model) -> std.json.Va
     out.push("warnings",.List(step.sdk_warnings.clone().items))
     out.push("text",.Str(step.text.clone()))
     out.push("finishReason",.Str(step.finish_reason_label()))
+    if step.finish_reason is .Some(reason) { out.push("rawFinishReason",.Str(reason.clone())) }
     out.push("usage",step.sdk_usage(model.provider)?)
     let calls: Vec<std.json.Value> = []
     for call in step.calls { calls.push(.Str(call.id.clone())) }
@@ -94,6 +115,14 @@ priv fn settings_step(step: genai.Generation, model: genai.Model) -> std.json.Va
     out.finish()
 }
 
+priv fn settings_violations(steps: Vec<genai.Generation>) needs { std.sys.Stdio } {
+    let violations: Vec<std.json.Value> = []
+    for step in steps {
+        if step.stream_error is .Some(issue) && issue.kind == .Some(.ToolChoiceViolation) { violations.push(issue.json()) }
+    }
+    completion_event("violations",.List(violations.items))
+}
+
 priv fn settings_steps(input: std.json.Value, move model: genai.Model, move config: genai.AgentOptions, prompt: std.json.Value) -> Vec<std.json.Value>
     needs { std.sys.Stdio, std.tasks.Tasks, SettingsScript } fails { genai.Error, genai.SDKError }
 {
@@ -101,10 +130,11 @@ priv fn settings_steps(input: std.json.Value, move model: genai.Model, move conf
     let agent = genai.Agent { model: model.clone(), options: config.clone() }
     let steps: Vec<std.json.Value> = []
     let silent = mode == "stream-plain" || mode == "agent-ui"
-    provide { SettingsObserver(silent), SettingsTransport, SettingsStream, SettingsTools((try input.get("modelOutput")).ok()), SettingsSink, genai.DefaultMiddleware } {
+    provide { SettingsObserver(silent,fixture_flag(input,"untracedInputs")), SettingsTransport, SettingsStream, SettingsTools((try input.get("modelOutput")).ok(),fixture_flag(input,"hooks")), SettingsSink(fixture_flag(input,"untracedInputs")), genai.DefaultMiddleware } {
         if mode == "text-plain" || mode == "stream-plain" {
             let step = if mode == "text-plain" { genai.generate_text_prompt(model,prompt,config.options)? }
                 else { genai.stream_text_prompt(model,prompt,config.options)? }
+            if mode == "stream-plain" { settings_violations([step.clone()]) }
             steps.push(settings_step(step,model)?)
             return steps
         }
@@ -113,9 +143,13 @@ priv fn settings_steps(input: std.json.Value, move model: genai.Model, move conf
             "agent" => agent.generate_prompt(prompt)?,
             "stream" => genai.stream_text_with_tools(model,prompt,config)?,
             "agent-stream" => agent.stream_prompt(prompt)?,
-            _ => genai.stream_agent_ui("r",model,genai.prepare_stream_prompt(model,prompt,config.options.clone())?.messages,config)?,
+            _ => {
+                let messages = genai.prepare_stream_prompt(model,prompt,config.options.clone())?.messages
+                provide { genai.AgentUI } { provide { SettingsStream } { genai.stream_agent_ui("r",model,messages,config)? } }
+            },
         }
         if mode == "agent-ui" { return steps }
+        if mode == "stream" || mode == "agent-stream" { settings_violations(run.steps) }
         for step in run.completed_steps()? { steps.push(settings_step(step,model)?) }
     }
     steps
@@ -123,6 +157,7 @@ priv fn settings_steps(input: std.json.Value, move model: genai.Model, move conf
 
 priv fn gap_call_settings(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let options = genai.Options.sdk()
+    options.compatible_name = "test"
     options.max_retries = (input.get("maxRetries") ?? .Null).as_u64() ?? 2
     options.headers = input.get("callHeaders") ?? .Null
     options.provider_settings = input.get("providerOptions") ?? .Null
@@ -133,6 +168,11 @@ priv fn gap_call_settings(input: std.json.Value) needs { std.sys.Stdio, std.task
         let tool = replay_tool()
         tool.name = (names.at(i) ?? .Null).as_str() ?? ""
         options.tools.push(move tool)
+    }
+    if input.get_view("activeTools") is .Some(listed) {
+        let active: Vec<str> = []
+        for i in 0..listed.len() { active.push((listed.at(i) ?? .Null).as_str() ?? "") }
+        options.active_tools = .Some(move active)
     }
     let choice = input.get("toolChoice") ?? .Null
     options.tool_choice = match choice.as_str() ?? gap_text(choice,"type") {
@@ -163,6 +203,9 @@ priv fn gap_call_settings(input: std.json.Value) needs { std.sys.Stdio, std.task
         }
         if failed is .Some(issue) { completion_event("failed",issue.json()) }
         else if gap_text(input,"mode") != "agent-ui" { completion_event("steps",.List(steps.items)) }
+        if fixture_flag(input,"hooks") {
+            completion_event("callbacks",.List(SettingsScript.notes().map { line => std.json.Value.Str(line.clone()) }.items))
+        }
     }
     print_line("]")?
 }

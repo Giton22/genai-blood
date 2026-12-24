@@ -221,7 +221,7 @@ export function claude(blocks,{input=3,usage={},output=4,delta={},stop}={}) {
     stop_reason:null,stop_sequence:null,usage:{input_tokens:input,output_tokens:1,...usage}}}];
   for (const [index,block] of blocks.entries()) {
     const text=typeof block==='string';
-    const content_block=text?{type:'text',text:''}:{type:'tool_use',id:block.id,name:'lookup',input:{}};
+    const content_block=text?{type:'text',text:''}:{type:'tool_use',id:block.id,name:block.name??'lookup',input:{}};
     frames.push({type:'content_block_start',index,content_block});
     for (const part of text?[block]:block.args) {
       const delta=text?{type:'text_delta',text:part}:{type:'input_json_delta',partial_json:part};
@@ -291,12 +291,12 @@ export function responses(blocks,{usage={input_tokens:3,output_tokens:2,total_to
     const text=typeof block==='string';
     const id=text?'msg_'+output_index:'fc_'+block.id;
     const item=text?{type:'message',id,phase}:{type:'function_call',id,call_id:block.id,
-      name:'lookup',arguments:block.initial??'',async:block.async,namespace:block.namespace,caller:block.caller};
+      name:block.name??'lookup',arguments:block.initial??'',async:block.async,namespace:block.namespace,caller:block.caller};
     frames.push({type:'response.output_item.added',output_index,item});
     for(const delta of text?[block]:block.args) {
       frames.push({type:text?'response.output_text.delta':'response.function_call_arguments.delta',output_index,item_id:id,delta});
     }
-    const done=text?item:{...item,arguments:block.final??'{"city":"Rome"}',status:'completed'};
+    const done=text?item:{...item,arguments:block.final??JSON.stringify({city:block.city??'Rome'}),status:'completed'};
     frames.push({type:'response.output_item.done',output_index,item:done});
   }
   frames.push({type:incomplete?'response.incomplete':'response.completed',
@@ -374,25 +374,25 @@ export async function testFinishGuards(compare) {
 export function buffered(provider,blocks,reason) {
   const calls=blocks.filter(block=>typeof block!=='string');
   const text=blocks.filter(block=>typeof block==='string').join('');
-  const args={city:'Rome'};
+  const args=({city='Rome'})=>({city});
   let body;
   if(provider==='responses') {
     const output=blocks.map((block,i)=>typeof block==='string'?
       {type:'message',role:'assistant',id:'msg_'+i,phase:'commentary',content:[{type:'output_text',text:block,annotations:[]}]}:
-      {type:'function_call',name:'lookup',id:'fc_'+block.id,call_id:block.id,arguments:JSON.stringify(args),status:'completed',...block.fields});
+      {type:'function_call',name:block.name??'lookup',id:'fc_'+block.id,call_id:block.id,arguments:JSON.stringify(args(block)),status:'completed',...block.fields});
     body={id:'resp',created_at:1700000000,model:ids[provider],object:'response',status:reason?'incomplete':'completed',
       output,usage:{input_tokens:3,output_tokens:1,total_tokens:4},incomplete_details:reason?{reason}:null};
   } else if (provider==='anthropic') {
     body={id:'msg',model:ids[provider],type:'message',role:'assistant',usage:{input_tokens:3,output_tokens:1},
       stop_reason:reason??(calls.length?'tool_use':'end_turn'),content:blocks.map(block=>typeof block==='string'?
-        {type:'text',text:block}:{type:'tool_use',name:'lookup',id:block.id,input:args})};
+        {type:'text',text:block}:{type:'tool_use',name:block.name??'lookup',id:block.id,input:args(block)})};
   } else if (provider==='gemini') {
     body={candidates:[{index:0,finishReason:reason??'STOP',content:{role:'model',parts:blocks.map(block=>typeof block==='string'?
-      {text:block}:{functionCall:{id:block.id,name:'lookup',args},...block.fields})}}],
+      {text:block}:{functionCall:{id:block.id,name:block.name??'lookup',args:args(block)},...block.fields})}}],
       usageMetadata:{promptTokenCount:3,candidatesTokenCount:1,totalTokenCount:4}};
   } else {
     const message={role:'assistant',content:text||null};
-    if(calls.length) message.tool_calls=calls.map(({id})=>({id,type:'function',function:{name:'lookup',arguments:JSON.stringify(args)}}));
+    if(calls.length) message.tool_calls=calls.map(call=>({id:call.id,type:'function',function:{name:call.name??'lookup',arguments:JSON.stringify(args(call))}}));
     body={choices:[{index:0,message,finish_reason:reason??(calls.length?'tool_calls':'stop')}],
       usage:{prompt_tokens:3,completion_tokens:1,total_tokens:4}};
   }

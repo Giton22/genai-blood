@@ -1,0 +1,98 @@
+namespace genai
+
+priv layer WordsAndCall: Transport {
+    fn post(_req: Request) -> Response {
+        Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":"Hm","tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"# }
+    }
+}
+
+priv layer WordsAndCallTape: StreamTransport needs { Observer } {
+    fn send(_req: Request, mut stream: Stream) fails { Error } {
+        let first = r#"{"choices":[{"index":0,"delta":{"content":"Hm","tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":null}]}"#
+        let last = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#
+        stream.feed("data: $first\n\ndata: $last\n\ndata: [DONE]\n\n")?
+    }
+}
+
+// Counts every user callback that sees a call.
+priv layer SeenCalls: Tools needs { OutputAudit } {
+    fn execute(_call: ToolCall) -> str { OutputAudit.delivered(); "{}" }
+    fn refine_input(_name: str, _input: std.json.Value) -> Option<std.json.Value> { OutputAudit.delivered(); .None }
+    fn repair_call(_call: ToolCall, _issue: SDKError, _history: Vec<Message>) -> ToolRepair { OutputAudit.delivered(); .Default }
+}
+
+priv layer ChoiceErrors: Observer needs { OutputAudit } {
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: Event) { assert false }
+    fn on_model_part(part: std.json.Value) {
+        let kind = json_text(part,"type")
+        assert kind != "tool-call" && kind != "tool-result" && kind != "tool-error"
+        if kind == "error" { OutputAudit.open() }
+        if kind == "finish" { assert json_text(part,"finishReason") == "error" }
+    }
+}
+
+priv fn choice_options(choice: ToolChoice) -> AgentOptions {
+    let config = AgentOptions.for_text(Options.sdk())
+    config.options.tools = [Tool { name: "lookup", schema: lookup_tool().schema }, Tool { name: "other", schema: lookup_tool().schema }]
+    config.options.tool_choice = choice.clone()
+    config.max_steps = 2
+    config
+}
+
+priv fn assert_violation(found: Option<SDKError>) fails { Error, std.NotFound } {
+    let .Some(issue) = found else { fail Error.InvalidOutput }
+    assert issue.kind == .Some(.ToolChoiceViolation) && issue.name == "AI_ToolChoiceViolationError"
+    assert json_text(issue.details,"finishReason") == "tool-calls"
+    assert json_text(issue.details,"provider") == "openai.chat" && json_text(issue.details,"modelId") == "demo"
+    let content = issue.details.get("content") ?? .Null
+    assert content.len() == 2 && json_text(content.at(0)?,"text") == "Hm"
+    // The input is still the text of the provider.
+    assert json_text(content.at(1)?,"input") == r#"{"city":"Rome"}"#
+}
+
+priv fn call_violation(model: Model, input: std.json.Value, choice: ToolChoice) -> Option<SDKError> needs { Transport } fails { Error } {
+    let config = choice_options(choice)
+    let _ = generate_text_prompt(model,input,config.options) catch {
+        SDKError { name, kind, message, details } => return .Some(SDKError { name, kind, message, details }),
+        _ => ?,
+    }
+    .None
+}
+
+priv fn run_violation(model: Model, input: std.json.Value, choice: ToolChoice) -> Option<SDKError>
+    needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    let _ = generate_text_with_tools(model,input,choice_options(choice)) catch {
+        SDKError { name, kind, message, details } => return .Some(SDKError { name, kind, message, details }),
+        _ => ?,
+    }
+    .None
+}
+
+test "a violated tool choice fails with the raw content before any tool callback" {
+    let input = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#)?
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { WordsAndCall, OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), SeenCalls, DefaultMiddleware, std.tasks.PoolTasks } {
+        assert_violation(call_violation(model,input,.None)?)?
+        assert_violation(call_violation(model,input,.Named("other"))?)?
+        assert_violation(run_violation(model,input,.None)?)?
+        assert OutputAudit.count() == 0
+        // A repair could still satisfy a named choice, so the call is checked first. It never runs.
+        assert_violation(run_violation(model,input,.Named("other"))?)?
+        assert OutputAudit.count() == 1
+        assert call_violation(model,input,.Named("lookup"))?.is_none()
+    }
+}
+
+test "a streamed violation ends its step with one error and runs no tool" {
+    let input = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#)?
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), ChoiceErrors, WordsAndCallTape, SeenCalls, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(model,input,choice_options(.None))?
+        assert run.steps.len() == 1 && run.steps[0].text == "Hm" && run.steps[0].calls.is_empty()
+        assert run.steps[0].finish_reason_label() == "error"
+        assert_violation(run.steps[0].stream_error)?
+        assert OutputAudit.live() == 1 && OutputAudit.count() == 0
+    }
+}

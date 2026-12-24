@@ -179,6 +179,8 @@ priv service AgentDriver {
     fn result(_output: ToolResult, _redact: bool, _calls: Vec<ToolCall>) fails { Error } {}
     fn finish_tools(_delivery: StepDelivery, _step: Generation, _model: Model) fails { Error } {}
     fn finish_run(mut _run: AgentRun, _model: Model) fails { Error } {}
+    /// Ends a step whose repaired calls break a named choice. False if the run ends without the step.
+    fn violated(mut _step: Generation, _issue: SDKError) -> bool fails { Error } { false }
     fn cancelled() -> bool { false }
 }
 
@@ -197,6 +199,7 @@ priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentD
     }
     // Only the last step holds the answer. Text of earlier steps need not parse.
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
+        if run.start_error.is_some() { fail .InvalidOutput }
         if !timed || run.steps.is_empty() { return }
         let last = run.steps.len() - 1
         resolve_output(mut run.steps[last], model, Options { output: output.clone() }) catch {
@@ -210,11 +213,12 @@ priv fn buffered_step(model: Model, history: Vec<Message>, options: Options, out
     -> Generation needs { Transport } fails { Error }
 {
     if !options.sdk_defaults { return chat(model,history,options)? }
-    let request = prepare(model,history,options)?
-    add_prompt_warnings(mut request,history)
     // An output that Middleware.prepare adds applies to its own step.
-    let step = run_checked_request(model,history,options,move request,output.is_some()) catch {
-        SDKError { name, details, .. } => fail generation_error_code(name,details),
+    let step = choice_checked(model,history,options,output.is_some(),true) catch {
+        SDKError { name, message, kind, details } => {
+            if kind != .Some(.ToolChoiceViolation) { fail generation_error_code(name,details) }
+            return violated_start(SDKError { name, message, kind, details })
+        },
         _ => ?,
     }
     if !(model.provider is .Custom { .. }) {
@@ -417,7 +421,12 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
         let local_calls = calls.filter { call => !call.provider_executed }
         step.approvals = batch.approvals.clone()
         run.pending = batch.pending.clone()
+        let violation = named_violation(step, calls, options, model)
         step.calls = calls.clone()
+        if violation is .Some(issue) && !AgentDriver.violated(mut step, issue)? {
+            run.start_error = .Some(issue.clone())
+            return run
+        }
         let streaming = AgentDriver.operation() == "streamText"
         let snapshot = options.sdk_defaults || !step.request_metadata.is_null()
         let assistant = Message { role: .Assistant, text: step.text.clone(),

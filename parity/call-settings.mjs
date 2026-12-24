@@ -33,15 +33,25 @@ export async function callSettings(input) {
     const lookup = tool({ inputSchema: jsonSchema(lookupSchema, { validate: value => typeof value?.city === 'string'
       ? { success: true, value } : { success: false, error: new Error('no city') } }),
     ...(input.modelOutput ? { toModelOutput: () => input.modelOutput } : {}),
-    execute: (_, { toolCallId }) => { trace.push(['execute', toolCallId]); return { weather: 'sunny' }; } });
+    execute: input.mode.endsWith('plain') ? undefined : (_, { toolCallId }) => { trace.push(['execute', toolCallId]); return { weather: 'sunny' }; } });
     const tools = input.tools ? Object.fromEntries(input.tools.map(name => [name, lookup])) : undefined;
-    const settings = { model, tools, toolChoice: input.toolChoice, headers: input.callHeaders, maxRetries: input.maxRetries, topK: input.topK, frequencyPenalty: input.frequencyPenalty,
+    const settings = { model, tools, toolChoice: input.toolChoice, activeTools: input.activeTools, headers: input.callHeaders, maxRetries: input.maxRetries, topK: input.topK, frequencyPenalty: input.frequencyPenalty,
       providerOptions: input.providerOptions, stopWhen: ai.stepCountIs(input.maxSteps ?? 1) };
+    // The SDK runs these as soon as a chunk arrives, ahead of the reader, so only their own order counts.
+    const callbacks = [];
+    const onError = () => {};
+    if (input.hooks) Object.assign(settings, {
+      repairToolCall: async ({ toolCall }) => {
+        callbacks.push(`repair ${toolCall.toolCallId}`);
+        return toolCall.toolCallId === 'mend' ? { ...toolCall, toolName: 'lookup', input: '{"city":"Oslo"}' } : null;
+      },
+      experimental_refineToolInput: Object.fromEntries(input.tools.map(name => [name, value => { callbacks.push(`refine ${name}`); return value; }])),
+    });
     const prompt = input.messages ? { messages: input.messages } : { prompt: 'Hi' };
     const step = step => ({ warnings: step.warnings, text: step.text, finishReason: step.finishReason, usage: step.usage,
-      calls: step.toolCalls.map(call => call.toolCallId), results: step.toolResults.map(result => result.toolCallId) });
+      calls: step.toolCalls.map(call => call.toolCallId), rawFinishReason: step.rawFinishReason, results: step.toolResults.map(result => result.toolCallId) });
     try {
-      const agent = new ai.ToolLoopAgent({ ...settings, onError: () => {} });
+      const agent = new ai.ToolLoopAgent({ ...settings, onError });
       if (input.mode === 'text' || input.mode === 'text-plain') {
         trace.push(['steps', (await ai.generateText({ ...settings, ...prompt })).steps.map(step)]);
       } else if (input.mode === 'agent') {
@@ -49,21 +59,32 @@ export async function callSettings(input) {
       } else if (input.mode === 'agent-ui') {
         for await (const chunk of await ai.createAgentUIStream({ agent, uiMessages: [{ id: 'u', role: 'user', parts: [{ type: 'text', text: 'Hi' }] }] })) {
           if (chunk.type === 'error' || chunk.type === 'finish') trace.push([chunk.type, chunk.errorText ?? chunk.finishReason]);
+          if (chunk.type.startsWith('tool-') && !(input.untracedInputs && /^tool-input-(start|delta)$/.test(chunk.type))) trace.push([chunk.type, chunk.toolCallId]);
         }
       } else {
-        const result = input.mode.startsWith('stream') ? ai.streamText({ ...settings, ...prompt, onError: () => {} }) : await agent.stream(prompt);
+        const result = input.mode.startsWith('stream') ? ai.streamText({ ...settings, ...prompt, onError }) : await agent.stream(prompt);
+        // Blood's step keeps its first error.
+        let first = true;
+        const violations = [];
         for await (const part of result.fullStream) {
+          if (part.type === 'start-step') first = true;
+          if (part.type === 'error' && first) {
+            first = false;
+            if (ai.ToolChoiceViolationError.isInstance(part.error)) violations.push(failure(part.error));
+          }
           if (input.mode === 'stream-plain') continue;
-          if (part.type === 'error') trace.push(['stream-error', failure(part.error)]);
-          if (part.type === 'tool-call') trace.push(['tool-call', part.toolCallId]);
+          if (part.type === 'error') trace.push(['stream-error', part.error]);
+          if (part.type.startsWith('tool-') && !(input.untracedInputs && part.type.startsWith('tool-input-'))) trace.push([part.type, part.toolCallId ?? part.id]);
           if (part.type === 'start-step') trace.push(['start-step', part.warnings]);
           if (part.type === 'finish-step' || part.type === 'finish') trace.push([part.type, part.finishReason]);
         }
-        trace.push(['steps', (await result.steps).map(step)]);
+        const steps = (await result.steps).map(step);
+        trace.push(['violations', violations], ['steps', steps]);
       }
     } catch (error) {
       trace.push(['failed', failure(error)]);
     }
+    if (input.hooks) trace.push(['callbacks', callbacks]);
     return trace;
   });
 }
@@ -74,15 +95,15 @@ const streamed = {
   responses: blocks => events(responses(blocks.map(streamBlock))),
   anthropic: (blocks, stop) => events(claude(blocks.map(streamBlock), stop ? { stop } : {})),
   gemini: blocks => events(google(blocks.map(block => typeof block === 'string' ? { text: block }
-    : { functionCall: { id: block.id, name: 'lookup', args: { city: 'Rome' } } }))),
+    : { functionCall: { id: block.id, name: block.name ?? 'lookup', args: { city: block.city ?? 'Rome' } } }))),
 };
-const streamBlock = block => typeof block === 'string' ? block : { id: block.id, args: ['{"city":"Rome"}'] };
+const streamBlock = block => typeof block === 'string' ? block : { ...block, args: [JSON.stringify({ city: block.city ?? 'Rome' })] };
 
 function chatFrames(blocks, reason) {
   const chunk = (delta, finish_reason = null) => ({ choices: [{ index: 0, delta, finish_reason }] });
   const calls = blocks.filter(block => typeof block !== 'string');
   return events([...blocks.filter(block => typeof block === 'string').map(content => chunk({ content })),
-    ...calls.map(({ id }, index) => chunk({ tool_calls: [{ index, id, type: 'function', function: { name: 'lookup', arguments: '{"city":"Rome"}' } }] })),
+    ...calls.map(({ id, name = 'lookup', city = 'Rome' }, index) => chunk({ tool_calls: [{ index, id, type: 'function', function: { name, arguments: JSON.stringify({ city }) } }] })),
     { ...chunk({}, reason ?? (calls.length ? 'tool_calls' : 'stop')), usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } }]);
 }
 
@@ -176,11 +197,80 @@ function warningCases() {
   return cases;
 }
 
+const streamErrors = {
+  chat: { error: { message: 'busy', type: 'server_error', code: 'x', param: null } },
+  compatible: { error: { message: 'busy', type: 'server_error', code: 'x', param: null } },
+  responses: { type: 'error', code: 'x', message: 'busy', param: null, sequence_number: 9 },
+  anthropic: { type: 'error', error: { type: 'invalid_request_error', message: 'busy' } },
+  gemini: { error: { code: 400, message: 'busy', status: 'INVALID_ARGUMENT' } },
+};
+
+// An answer that breaks the tool choice is an error with the raw content. None of its tools run.
+function choiceCases() {
+  const cases = [];
+  const call = { id: 'a' }, other = { id: 'b', name: 'other' }, bad = { id: 'c', city: 3 };
+  const named = toolName => ({ type: 'tool', toolName });
+  const history = [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'h', toolName: 'lookup', input: { city: 'Rome' } }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'h', toolName: 'lookup', output: { type: 'text', value: 'sunny' } }] }];
+  for (const [provider, id] of Object.entries(ids)) for (const mode of modes) {
+    // Blood's stream still shows live tool inputs that choice none forbids, so those cases compare everything else.
+    const add = (blocks, toolChoice, extra = {}) => cases.push({ op: 'call-settings', provider, id, mode, tools: ['lookup', 'other'], toolChoice, maxSteps: mode.endsWith('plain') ? 1 : 2,
+      ...(toolChoice === 'none' && isStream(mode) ? { untracedInputs: true } : {}),
+      replies: [answer(provider, mode, blocks), answer(provider, mode, ['later'])], ...extra });
+    for (const toolChoice of ['none', 'required', named('lookup'), named('other')]) {
+      for (const blocks of [['words'], ['words', call], [call], [other], ...(toolChoice === 'none' ? [[call, other], ['words', call, other]] : [])]) {
+        // Gemini sends the text and the call in one frame, where the SDK's promise order runs the tool before it streams the call.
+        if (provider === 'gemini' && (mode === 'stream' || mode === 'agent-ui') && blocks.length === 2 && ['required', 'lookup'].includes(toolChoice.toolName ?? toolChoice)) continue;
+        add(blocks, toolChoice);
+      }
+      add([bad], toolChoice);
+      add(['words'], toolChoice, { replies: [refusal(429), answer(provider, mode, ['words'])] });
+    }
+    for (const toolChoice of ['none', 'required']) {
+      add(['words'], toolChoice, { providerOptions: { anthropic: { disableParallelToolUse: true } } });
+      // The violation comes at the second step.
+      add([], toolChoice, { replies: [answer(provider, mode, [call]), answer(provider, mode, ['words'])] });
+    }
+    // Without active tools, the choice becomes none once the history has tool calls.
+    if (mode !== 'agent-ui' && !mode.endsWith('plain')) for (const messages of [undefined, history]) for (const blocks of [['words'], [call]]) add(blocks, undefined, { activeTools: [], messages });
+    // User callbacks never see a call that choice none forbids. A repair can satisfy a named choice.
+    if (!mode.endsWith('plain')) for (const [toolChoice, activeTools] of [['none'], [undefined, []], [named('lookup')], ['required'], ['none', []]]) {
+      for (const block of [call, bad, { ...bad, id: 'mend' }, { id: 'a', name: 'ghost' }, { id: 'mend', name: 'ghost' }, { ...bad, name: 'ghost' }, { id: 'mend', name: 'other', city: 3 }]) {
+        add([block], toolChoice, { activeTools, hooks: true });
+      }
+    }
+    if (provider === 'chat' || provider === 'compatible') {
+      for (const reason of ['length', 'content_filter', 'stop']) for (const toolChoice of ['none', 'required']) add([call], toolChoice,
+        { replies: [answer(provider, mode, [call], reason), answer(provider, mode, ['later'])] });
+      add(['words'], 'required', { replies: [answer(provider, mode, ['words'], 'length')] });
+    }
+    // A single call drops the unfinished calls of a cut stream.
+    if (!isStream(mode) || mode === 'stream-plain') continue;
+    // A cut stream is interrupted, which only choice none still rejects.
+    const cut = (blocks, drop) => { const reply = answer(provider, mode, blocks); return { ...reply, body: reply.body.split('\n\n').filter(Boolean).slice(0, -drop).join('\n\n') + '\n\n' }; };
+    for (const toolChoice of ['none', 'required', named('other')]) for (const drop of [1, 2]) for (const blocks of [['words'], ['words', call]]) {
+      // Blood's UI stream reports a missing finish before the call it closes, with every tool choice.
+      if (provider === 'compatible' && mode === 'agent-ui' && drop === 1 && blocks.length > 1 && toolChoice !== 'none') continue;
+      add(blocks, toolChoice, { replies: [cut(blocks, drop)] });
+    }
+    // A provider error after some output.
+    for (const toolChoice of ['none', 'required', named('other')]) for (const blocks of [['words'], ['words', call]]) for (const drop of [0, 1]) {
+      // After the last frame of these three providers, Blood reads no error frame. Its stream reader decides that, not the tool choice.
+      if (!drop && ['responses', 'anthropic', 'gemini'].includes(provider)) continue;
+      const reply = answer(provider, mode, blocks);
+      const frames = reply.body.split('\n\n').filter(Boolean);
+      frames.splice(frames.length - drop, 0, `data: ${JSON.stringify(streamErrors[provider])}`);
+      add(blocks, toolChoice, { replies: [{ ...reply, body: frames.join('\n\n') + '\n\n' }, answer(provider, mode, ['later'])] });
+    }
+  }
+  return cases;
+}
+
 export async function testCallSettings(compareAsync) {
   const old = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;
   try {
-    for (const cases of [headerCases(), warningCases()]) {
+    for (const cases of [headerCases(), warningCases(), choiceCases()]) {
       for (let i = 0; i < cases.length; i += 80) await compareAsync('model-gaps', cases.slice(i, i + 80), callSettings);
     }
   } finally {

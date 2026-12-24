@@ -1,0 +1,215 @@
+namespace genai
+
+// Request the caller's tool choice, but read the answer without it. An SDK
+// answer that breaks the choice is an error with the raw model content.
+priv fn reads_choice(options: Options) -> bool { options.sdk_tool_choice && !(options.tool_choice is .Auto) }
+
+// A repair can still rename the calls of an agent, so a named choice waits for it.
+priv fn choice_violation(step: Generation, choice: ToolChoice, provider: str, model_id: str, agent: bool) -> Option<SDKError> {
+    // An error ends a response of Claude without a finish to check. The others still finish.
+    if !step.step_started || (provider == "anthropic.messages" && step.stream_error.is_some() && !step.stream_recovered) { return .None }
+    if agent && choice is .Named(_) && !step.calls.is_empty() { return .None }
+    let names = step.calls.map { call => call.name.clone() }
+    if choice_matches(choice,names,step.interrupted) { return .None }
+    .Some(SDKError.tool_choice_violation(choice,raw_content(step),step.finish_reason_label(),provider,model_id))
+}
+
+priv fn named_violation(step: Generation, calls: Vec<ToolCall>, options: Options, model: Model) -> Option<SDKError> {
+    if !options.sdk_tool_choice || !(options.tool_choice is .Named(_)) || step.calls.is_empty() { return .None }
+    let names = calls.map { call => call.name.clone() }
+    if choice_matches(options.tool_choice,names,step.interrupted) { return .None }
+    .Some(SDKError.tool_choice_violation(options.tool_choice,raw_content(step),step.finish_reason_label(),object_provider(model,options),model.id))
+}
+
+/// The answer as the provider returned it, before tools are parsed.
+priv fn raw_content(step: Generation) -> Vec<std.json.Value> {
+    let content = step.custom_content.map { part => with_metadata(part) }
+    let has_text = step.response_text.any { item => item.reasoning_provider.is_none() && item.custom_kind.is_none() }
+    if !has_text && !step.text.is_empty() { content.push(extracted_part("text",step.text)) }
+    for slot in content_order(step.calls.len(),step.provider_results,step.response_text) {
+        match slot {
+            .Result(i) => content.push(raw_provider_result(step.provider_results[i])),
+            .Item(i) => {
+                let item = step.response_text[i]
+                if item.file is .Some(file) { content.push(raw_file(generated_file_part(item,file))); continue }
+                content.push(with_metadata(assistant_content(item)))
+            },
+            .Call(i) => {
+                content.push(raw_call(step.calls[i]))
+                for request in step.provider_approval_requests {
+                    if request.after_calls == i+1 { content.push(responses_approval_request_part(request)) }
+                }
+            },
+        }
+    }
+    for source in step.sources { content.push(source.clone()) }
+    content
+}
+
+// Message parts keep provider metadata as options.
+priv fn with_metadata(part: std.json.Value) -> std.json.Value {
+    if part.get_view("providerOptions") is .Some(metadata) {
+        return with_field(without_fields(part,["providerOptions"]),"providerMetadata",metadata.to_owned())
+    }
+    part.clone()
+}
+
+priv fn raw_provider_result(result: ProviderResult) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type",.Str("tool-result"))
+    part.push("toolCallId",.Str(result.id.clone()))
+    part.push("toolName",.Str(result.name.clone()))
+    part.push("result",result.value)
+    if result.is_error { part.push("isError",.Bool(true)) }
+    if result.dynamic { part.push("dynamic",.Bool(true)) }
+    if !result.provider_metadata.is_null() { part.push("providerMetadata",result.provider_metadata) }
+    part.finish()
+}
+
+/// Send a request and fail with the SDK error if the answer breaks the
+/// tool choice, before its output is parsed or a tool runs.
+priv fn choice_checked(model: Model, history: Vec<Message>, options: Options, defer_output: bool, agent: bool)
+    -> Generation needs { Transport } fails { Error, SDKError }
+{
+    let request = prepare(model,history,options)?
+    add_prompt_warnings(mut request,history)
+    if !reads_choice(options) { return run_checked_request(model,history,options,move request,defer_output)? }
+    let reading = options.clone()
+    reading.tool_choice = .Auto
+    let step = run_checked_request(model,history,reading,move request,true)?
+    if choice_violation(step,options.tool_choice,object_provider(model,options),model.id,agent) is .Some(issue) { fail issue.clone() }
+    if !defer_output { resolve_output(mut step,model,options)? }
+    step
+}
+
+// The step stays readable. It ends with an error, and none of its calls run.
+priv fn end_violated(mut step: Generation, choice: ToolChoice, issue: SDKError) {
+    step.finish = .Error
+    if step.stream_error.is_none() { step.stream_error = .Some(issue.clone()) }
+    step.stream_recovered = false
+    step.interrupted = false
+    if choice is .None {
+        step.calls.clear()
+        step.provider_results.clear()
+        step.provider_approval_requests.clear()
+        step.following_inputs = step.following_inputs.filter { item => !withheld_part(item.part) }
+    }
+    if !step.calls.is_empty() {
+        step.following_inputs.push(AfterInput { count: step.calls.len(), part: compatible_block("error","error",issue.fields()) })
+    }
+}
+
+priv fn withheld_part(part: std.json.Value) -> bool { json_text(part,"type").starts_with("tool-") }
+
+// After a proposed call, observers that keep the order of parts get the error with the inputs.
+priv fn report_violation(mut step: Generation, issue: SDKError) needs { Observer } fails { Error } {
+    // Parts that waited for a call that is now hidden come first.
+    if step.calls.is_empty() {
+        for item in std.mem.take(mut step.following_inputs) { Observer.on_model_part(item.part)? }
+    }
+    if step.calls.is_empty() || !Observer.ordered_errors() { Observer.on_stream_error(issue)? }
+    if step.calls.is_empty() && Observer.agent_parts() { emit_agent_part(compatible_block("error","error",issue.fields()))? }
+}
+
+/// Reports a broken tool choice before the finish of its step, and hides
+/// the calls that choice none forbids.
+priv layer ChoiceView(move choice: ToolChoice, move provider: str, move model_id: str, agent: bool): Observer needs { Observer } {
+    fn on_event(event: Event) fails { Error } {
+        if event is .Finish(step) {
+            let ended = step.clone()
+            if choice_violation(ended,choice,provider,model_id,agent) is .Some(issue) {
+                end_violated(mut ended,choice,issue)
+                report_violation(mut ended,issue)?
+            }
+            Observer.on_event(.Finish(move ended))?
+            return
+        }
+        Observer.on_event(event)?
+    }
+    fn on_model_part(part: std.json.Value) fails { Error } {
+        if choice is .None && withheld_part(part) { return }
+        Observer.on_model_part(part)?
+    }
+    fn on_model_finish(step: Generation, started_step: bool) fails { Error } {
+        let ended = step.clone()
+        if choice_violation(ended,choice,provider,model_id,agent) is .Some(issue) {
+            end_violated(mut ended,choice,issue)
+            report_violation(mut ended,issue)?
+        }
+        Observer.on_model_finish(ended,started_step)?
+    }
+    fn on_element(element: std.json.Value) fails { Error } { Observer.on_element(element)? }
+    fn object_clock_ms() -> Option<u64> { Observer.object_clock_ms() }
+    fn on_element_error(issue: SDKError) fails { Error } { Observer.on_element_error(issue)? }
+    fn model_parts() -> bool { Observer.model_parts() }
+    fn agent_parts() -> bool { Observer.agent_parts() }
+    fn agent_clock_ns() -> Option<u64> { Observer.agent_clock_ns() }
+    fn ordered_inputs() -> bool { Observer.ordered_inputs() }
+    fn ordered_errors() -> bool { Observer.ordered_errors() }
+    fn input_previews() -> bool { Observer.input_previews() }
+    fn bind_input_context(tool: Tool, raw: Option<std.json.Value>) -> Option<std.json.Value> fails { Error } {
+        Observer.bind_input_context(tool,raw)?
+    }
+    fn on_context_preview(name: str, id: str, delta: str, start: bool, history: Vec<Message>,
+        context: Option<std.json.Value>) fails { Error } {
+        Observer.on_context_preview(name,id,delta,start,history,context)?
+    }
+    fn on_input_preview(name: str, id: str, delta: str, start: bool, history: Vec<Message>) fails { Error } {
+        Observer.on_input_preview(name,id,delta,start,history)?
+    }
+    fn new_part_id(serial: u64) -> str fails { Error } { Observer.new_part_id(serial)? }
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { Observer.new_tool_call_id(serial)? }
+    fn new_source_id(serial: u64) -> Option<str> fails { Error } { Observer.new_source_id(serial)? }
+    fn on_preliminary_tool_result(part: std.json.Value) fails { Error } { Observer.on_preliminary_tool_result(part)? }
+    fn on_model_start() fails { Error } { Observer.on_model_start()? }
+    fn on_text_start() fails { Error } { Observer.on_text_start()? }
+    fn on_text_end() fails { Error } { Observer.on_text_end()? }
+    fn on_reasoning(part: std.json.Value) fails { Error } { Observer.on_reasoning(part)? }
+    fn on_source(source: std.json.Value) fails { Error } { Observer.on_source(source)? }
+    fn retry_stream(error: SDKError) -> bool { Observer.retry_stream(error) }
+    fn on_stream_error(error: SDKError) fails { Error } { Observer.on_stream_error(error)? }
+    fn cancelled() -> bool { Observer.cancelled() }
+}
+
+priv fn stream_choice(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, mut previews: InputPreviews,
+    steering: Vec<SteeringMessage> = []) -> Generation needs { StreamTransport, Observer } fails { Error }
+{
+    let request = prepare_stream(model,history,options)?
+    add_prompt_warnings(mut request,history)
+    if !reads_choice(options) { return prepared_stream(model,history,options,true,mut ids,mut previews,steering,move request,false)? }
+    let provider = object_provider(model,options)
+    let reading = options.clone()
+    reading.tool_choice = .Auto
+    let step = provide { ChoiceView(options.tool_choice.clone(),provider.clone(),model.id.clone(),previews.agent) } {
+        prepared_stream(model,history,reading,true,mut ids,mut previews,steering,move request,false)?
+    }
+    if !step.step_started { return step }
+    if choice_violation(step,options.tool_choice,provider,model.id,previews.agent) is .Some(issue) {
+        end_violated(mut step,options.tool_choice,issue)
+        // Agent parts have no finish of their own here.
+        if previews.agent_parts { report_violation(mut step,issue)? }
+        if step.calls.is_empty() { step.following_inputs.clear() }
+    }
+    step
+}
+
+priv fn report_named(mut step: Generation, issue: SDKError) -> bool needs { Observer } fails { Error } {
+    end_violated(mut step,.Auto,issue)
+    report_violation(mut step,issue)?
+    true
+}
+
+priv fn violated_start(move issue: SDKError) -> Generation {
+    Generation { text: "", step_started: false, stream_error: .Some(issue) }
+}
+
+/// Text generation fails with the SDK error instead of InvalidOutput.
+priv layer TextDriver: AgentDriver needs { AgentDriver } {
+    fn clock_ns() -> Option<u64> { AgentDriver.clock_ns() }
+    fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
+        AgentDriver.generate(model,history,options,mut ids,steering,mut previews)?
+    }
+    fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
+        if run.start_error.is_none() { AgentDriver.finish_run(mut run,model)? }
+    }
+}
