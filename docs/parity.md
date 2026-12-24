@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 57 verified, 103 partial, 26 delegated and 73 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 57 verified, 105 partial, 25 delegated and 72 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Native comparisons
 
@@ -72,6 +72,8 @@ The 259 entries currently include 57 verified, 103 partial, 26 delegated and 73 
 - [WebSocket chat](../websocket.blood) supports per-request framing, sequence checks, duplicate suppression and replay. The [loopback test](../bridge/tests/socket.mjs) uses JS for the socket and the official client, with Blood producing the reply frames. The [validators](../ui_validate.blood) compare boolean results for UI messages, chunks and requests. Schema-specific validation of data, citations, metadata and tool contents, object sanitization and socket lifecycle management remain host responsibilities.
 
 - [History validation](../validate.blood) compares 115 combinations of malformed messages, tool and approval pairing, system policy, trailing calls and history rewrites. Issue codes, message and part indices, call and approval IDs are checked. English diagnostics and full JS schemas are outside this comparison. Native `prepare` and `prepare_stream` reject unmatched local calls or results before transport.
+
+- [Image codecs](../native_image.blood) compare text-to-image requests and inline binary response fields for OpenAI, xAI and Gemini using opaque test bytes. The native API returns the first image. Hosted URL downloads, editing and multi-image results are unsupported.
 
 ## Version matrix
 

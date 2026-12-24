@@ -1,0 +1,103 @@
+namespace genai
+
+priv fn native_image(e: Endpoint, key: str, input: std.json.Value, settings: std.json.Value)
+    -> str needs { Transport } fails { Error }
+{
+    if !string_fields(input, ["prompt"]) { fail .InvalidInput("prompt") }
+    let prompt = json_text(input, "prompt")
+    if e.provider == "google" { return google_image(e.model, key, prompt, settings)? }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", e.model)
+    w.field_str("prompt", prompt)
+    w.field_u64("n", 1)
+    let openai = e.provider == "openai"
+    if openai {
+        if !e.model.starts_with("gpt-image-") && e.model != "chatgpt-image-latest" {
+            w.field_str("response_format", "b64_json")
+        }
+        for field in ["style", "background", "moderation", "complexity", "svg"] {
+            copy_setting(mut w, settings, field, field)?
+        }
+        copy_setting(mut w, settings, "outputFormat", "output_format")?
+        copy_setting(mut w, settings, "outputCompression", "output_compression")?
+        copy_setting(mut w, settings, "frameCount", "frame_count")?
+        copy_setting(mut w, settings, "frameDurationMs", "frame_duration_ms")?
+        copy_setting(mut w, settings, "safetyIdentifier", "safety_identifier")?
+    } else {
+        if setting_or(settings, "responseFormat", "b64_json") != "b64_json" { fail .Unsupported("image url") }
+        w.field_str("response_format", "b64_json")
+        for field in ["output_format", "sync_mode", "aspect_ratio", "resolution"] {
+            copy_setting(mut w, settings, field, field)?
+        }
+    }
+    for field in ["quality", "user"] { copy_setting(mut w, settings, field, field)? }
+    w.end_object()
+    let url = if openai { "https://api.openai.com/v1/images/generations" } else { "https://api.x.ai/v1/images/generations" }
+    let reply = post_json(url, key, false, w.finish())?
+    let .Some(data) = reply.get_view("data") else { fail .InvalidResponse }
+    let .Some(row) = data.at_view(0) else { fail .NoImage }
+    let encoded = json_text(row, "b64_json")
+    let format = json_text(reply, "output_format")
+    let mime = match format {
+        "jpeg" | "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        _ => {
+            if encoded.starts_with("/9j/") { "image/jpeg" }
+            else if encoded.starts_with("UklGR") { "image/webp" }
+            else if encoded.starts_with("R0lGOD") { "image/gif" }
+            else { "image/png" }
+        },
+    }
+    image_payload(mime, encoded)?
+}
+
+priv fn google_image(id: str, key: str, prompt: str, settings: std.json.Value) -> str needs { Transport } fails { Error } {
+    if !id.starts_with("gemini-") { fail .Unsupported("image model") }
+    let url = endpoint(Model { provider: .Gemini, id: id.clone() })?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("generationConfig")
+    w.begin_object()
+    w.key("responseModalities")
+    w.begin_array()
+    w.str("IMAGE")
+    w.end_array()
+    copy_setting(mut w, settings, "imageConfig", "imageConfig")?
+    w.end_object()
+    w.key("contents")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("role", "user")
+    write_parts(mut w, prompt)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let reply = post_json(url, key, true, w.finish())?
+    let .Some(candidates) = reply.get_view("candidates") else { fail .InvalidResponse }
+    let .Some(candidate) = candidates.at_view(0) else { fail .NoImage }
+    let .Some(content) = candidate.get_view("content") else { fail .NoImage }
+    let .Some(parts) = content.get_view("parts") else { fail .NoImage }
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { fail .InvalidResponse }
+        if json_flag(part, "thought") { continue }
+        if part.get_view("inlineData") is .Some(data) {
+            let mime = json_text(data, "mimeType")
+            if mime.starts_with("image/") { return image_payload(mime, json_text(data, "data"))? }
+        }
+    }
+    fail .NoImage
+}
+
+priv fn image_payload(mime: str, data: str) -> str fails { Error } {
+    if data.is_empty() { fail .NoImage }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mediaType", mime)
+    w.field_str("data", data)
+    w.end_object()
+    w.finish()
+}

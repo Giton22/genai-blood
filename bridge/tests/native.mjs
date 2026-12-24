@@ -6,13 +6,23 @@ import { createMistral } from '@ai-sdk/mistral';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { execute } from '../sdk.mjs';
 
-const factories = {openai:createOpenAI, cohere:createCohere, mistral:createMistral,
+import { createXai } from '@ai-sdk/xai';
+
+const factories = {xai:createXai,openai:createOpenAI, cohere:createCohere, mistral:createMistral,
   google:createGoogleGenerativeAI};
 const values = ['one','二'];
 const rows = [[1,-0.5],[0.12,3]];
 const embeddings = rows.map(values=>({values}));
 const data = rows.map(embedding=>({embedding}));
+const pngHeader = 'iVBORw0KGgo=';
+const image = {created:123,data:[{b64_json:pngHeader}],output_format:'png'};
 const fixtures = [
+  ['openai','gpt-image-1','image',{prompt:'demo'},image,{quality:'high',outputFormat:'png'}],
+  ['openai','dall-e-3','image',{prompt:'demo'},image,{}],
+  ['xai','grok-imagine-image','image',{prompt:'demo'},image,{}],
+  ['google','gemini-2.5-flash-image','image',{prompt:'demo'},
+    {candidates:[{index:0,finishReason:'STOP',content:{role:'model',
+      parts:[{inlineData:{mimeType:'image/png',data:pngHeader}}]}}]},{}],
   ['openai','text-embedding-3-small','embed',{values},{data},{dimensions:2,user:'demo'}],
   ['mistral','mistral-embed','embed',{values},{data},{}],
   ['google','gemini-embedding-001','embed',{values},{embeddings},
