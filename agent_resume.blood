@@ -44,6 +44,27 @@ priv fn collect_answers(pending: Vec<ToolApproval>, calls: Vec<ToolCall>, answer
     resolved
 }
 
+// An approval authorizes exactly the saved input. Reapply the current
+// validator and refiner to the original schema input without attempting repair.
+priv fn revalidate_approval(call: ToolCall, tool: Tool, request: ToolApproval, approved: std.json.Value)
+    needs { Tools } fails { SDKError }
+{
+    let source = request.input_schema_input.clone() ?? approved
+    let validated = validate_json(tool.schema, source.encode()) catch {
+        _ => {
+            let cause = SDKError.wrap_validation(source, Tools.validation_error(call, source))
+            fail SDKError.invalid_tool_input(call.name, approved.encode(), .Sdk(cause))
+        },
+    }
+    let refined = Tools.refine_input(call.name, validated) catch {
+        issue => fail SDKError.invalid_tool_input(call.name, approved.encode(), .Sdk(issue)),
+    }
+    if !is_deep_equal_data(refined ?? validated, approved) {
+        let cause = ErrorCause.Exception { name: "Error", message: "Approved tool input does not match the validated schema output." }
+        fail SDKError.invalid_tool_input(call.name, approved.encode(), cause)
+    }
+}
+
 priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAnswer>, config: AgentOptions)
     needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error, SDKError }
 {
@@ -73,6 +94,7 @@ priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAns
         }
         if !item.answer.approved { denied.push(denied_result(item.call, item.answer.reason)) }
     }
+    let invalid: Vec<ToolResult> = []
     let execute: Vec<ToolCall> = []
     for call in calls {
         for item in resolved {
@@ -80,19 +102,21 @@ priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAns
             if policy.secret is .Some(key) {
                 let _ = item.request.verify(key.view_of(), calls)?
             } else if item.request.signature.is_some() { fail .InvalidInput("approval secret") }
-            let current: Option<ToolCall> = .None
+            let trusted: Option<Tool> = .None
             for tool in tools.authorized {
-                if tool.name == call.name {
-                    let approved = tool_input(call)?
-                    let source = item.request.input_schema_input.clone() ?? approved
-                    let validated = validate_json(tool.schema, source.encode()) catch { _ => fail .InvalidTool(call.name.clone()) }
-                    let refined = Tools.refine_input(call.name, validated) catch { _ => fail .InvalidTool(call.name.clone()) }
-                    if is_deep_equal_data(refined ?? validated, approved) { current = .Some(decorated_call(call, tool)) }
-                    break
-                }
+                if tool.name == call.name { trusted = .Some(tool.clone()); break }
             }
-            // Do not repair or replace the input the user approved.
-            let .Some(checked) = current else { fail .InvalidTool(call.name.clone()) }
+            let .Some(tool) = trusted else { fail .InvalidTool(call.name.clone()) }
+            let checked = decorated_call(call, tool)
+            let approved = tool_input(checked)?
+            if (try revalidate_approval(checked, tool, item.request, approved)) is .Err(issue) {
+                if !config.recover_invalid_tools { fail .InvalidTool(call.name.clone()) }
+                let output = invalid_result(checked, issue)
+                output.dynamic = checked.dynamic
+                output.tool_metadata = checked.tool_metadata.clone()
+                invalid.push(move output)
+                continue
+            }
             let decision = Tools.decision(checked, previous.history)
             if decision.status == .Denied {
                 let reason = if decision.reason.is_some() { decision.reason.clone() } else { item.answer.reason.clone() }
@@ -104,8 +128,10 @@ priv fn resolve_agent_approvals(mut previous: AgentRun, answers: Vec<ApprovalAns
     // Reserve all decisions before dispatch, including on execution failure.
     previous.pending.clear()
     for output in denied { AgentDriver.result(output, config.redact_tool_errors)? }
+    for output in invalid { AgentDriver.result(output, config.redact_tool_errors)? }
     let results = execute_batch(execute, tools, config, options.descriptions)?
-    for result in denied { results.push(result.clone()) }
+    for result in move invalid { results.push(move result) }
+    for result in move denied { results.push(move result) }
     previous.history.push(Message { role: .User, results })
 }
 

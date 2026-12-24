@@ -9,6 +9,19 @@ priv layer ResumeTape: genai.Transport {
 }
 
 priv layer ResumePolicy(move veto: bool): genai.Tools {
+    fn refine_input(_name: str, input: std.json.Value) -> Option<std.json.Value> fails { genai.SDKError } {
+        let mode = (input.get("operation") ?? .Null).as_str() ?? ""
+        if mode == "reject" { fail genai.SDKError { name: "Error", message: "refinement failed" } }
+        if mode == "normalize" { return .Some(std.json.object().finish()) }
+        .None
+    }
+    fn validation_error(_call: genai.ToolCall, _input: std.json.Value) -> genai.ErrorCause {
+        .Exception { name: "Error", message: "object expected" }
+    }
+    fn repair_call(_call: genai.ToolCall, _issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
+        assert false
+        .Default
+    }
     fn decision(call: genai.ToolCall, _history: Vec<genai.Message>) -> genai.ApprovalDecision {
         if veto && call.id == "b" { return genai.ApprovalDecision { status: .Denied, reason: .Some("changed") } }
         genai.ApprovalDecision { status: .UserApproval }
@@ -25,15 +38,18 @@ priv fn saved_run(input: std.json.Value) -> genai.AgentRun {
     let omit = (input.get("omit") ?? .Null).as_str() ?? ""
     for id in ["a","b","c"] {
         if omit != id { calls.push(genai.ToolCall { id: id.clone(), name: "work", arguments: "{}" }) }
-        pending.push(genai.ToolApproval { id: "request-$id", call_id: id.clone() })
+        let sources = input.get("sources") ?? .Null
+        pending.push(genai.ToolApproval { id: "request-$id", call_id: id.clone(), input_schema_input: (try sources.get(id)).ok() })
     }
     let history: Vec<genai.Message> = [genai.Message { role: .User, text: "hello" }, genai.Message { role: .Assistant, calls }]
     genai.AgentRun { pending, history }
 }
 
-priv fn resume_config() -> genai.AgentOptions {
+priv fn resume_config(input: std.json.Value) -> genai.AgentOptions {
     let tool = genai.Tool { name: "work", approval: true, schema: r#"{"type":"object"}"# }
-    genai.AgentOptions { approvals: .Some(genai.AgentApprovals {}), options: genai.Options { tools: [tool] } }
+    if fixture_flag(input, "dynamic") { tool.dynamic = true; tool.title = .Some("Review"); tool.metadata = input.get("metadata") ?? .Null }
+    genai.AgentOptions { recover_invalid_tools: input.get_view("sources").is_some(), redact_tool_errors: fixture_flag(input,"redact"),
+        approvals: .Some(genai.AgentApprovals {}), options: genai.Options { tools: [tool] } }
 }
 
 priv fn resume_inputs(input: std.json.Value) -> Vec<genai.ApprovalAnswer> {
@@ -52,7 +68,7 @@ priv fn test_resume_agent(input: std.json.Value) -> str needs { std.tasks.Tasks 
     let model = genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
     let veto = (input.get("veto") ?? .Null).as_bool() ?? false
     provide { ResumeTape, ResumePolicy(veto), genai.DefaultMiddleware } {
-        let result = genai.resume_agent(model, mut prior, resume_inputs(input), resume_config())?
+        let result = genai.resume_agent(model, mut prior, resume_inputs(input), resume_config(input))?
         assert prior.pending.is_empty()
         result.steps[0].text.clone()
     }

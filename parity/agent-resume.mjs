@@ -1,20 +1,32 @@
 import * as ai from 'ai';
-import { ToolLoopAgent, tool, jsonSchema } from 'ai';
+import { ToolLoopAgent, tool, dynamicTool, jsonSchema } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 
 const ids = ['a','b','c'];
 const answer = (id,approved,reason) => ({type:'tool-approval-response', approvalId:'request-'+id, approved, reason});
 
-function messages({omit,answers}) {
+function messages({omit,answers,sources}) {
   const calls = ids.filter(id=>id!==omit).map(toolCallId=>({ type:'tool-call',toolName:'work',toolCallId,input:{} }));
-  const requests = ids.map(toolCallId=>({ type:'tool-approval-request',toolCallId,approvalId:'request-'+toolCallId }));
+  const requests = ids.map(toolCallId=>({ type:'tool-approval-request',toolCallId,approvalId:'request-'+toolCallId,
+    ...(sources && Object.hasOwn(sources,toolCallId)?{inputSchemaInput:sources[toolCallId]}:{}) }));
   return [{ role:'user', content:'hello' }, { role:'assistant', content:[...calls,...requests] }, {role:'tool',content:answers}];
 }
 
-function resumeAgent(model,veto) {
+function resumeAgent(model,{veto,dynamic,metadata}) {
+  const factory=dynamic?dynamicTool:tool;
   return new ToolLoopAgent({
     model, maxOutputTokens:1024, maxRetries:0,
-    tools:{ work:tool({inputSchema:jsonSchema({type:'object'}), execute:async (_input,{toolCallId})=>toolCallId}) },
+    tools:{work:factory({
+      title:dynamic?'Review':undefined,metadata,
+      inputSchema:jsonSchema({type:'object'},{validate:value=>
+        value && typeof value==='object' && !Array.isArray(value)
+          ? {success:true,value} : {success:false,error:new Error('object expected')}}),
+      execute:async (_input,{toolCallId})=>toolCallId,
+    })},
+    experimental_refineToolInput:{work:async input=>{
+      if(input.operation==='reject')throw new Error('refinement failed');
+      return input.operation==='normalize'?{}:input;
+    }},
     toolApproval:({toolCall})=>veto && toolCall.toolCallId==='b' ? {type:'denied',reason:'changed'} : 'user-approval',
   });
 }
@@ -26,13 +38,26 @@ async function capture(input) {
     return Response.json({choices:[{index:0,message:{role:'assistant',content:'Done'},finish_reason:'stop'}]});
   }});
   try {
-    await resumeAgent(api.chat('gpt-4.1-mini'),input.veto).generate({messages:messages(input)});
+    await resumeAgent(api.chat('gpt-4.1-mini'),input).generate({messages:messages(input)});
     return request;
   } catch (e) {
     if (!['AI_InvalidToolApprovalError','AI_ToolCallNotFoundForApprovalError','AI_MissingToolResultsError'].includes(e.name)) throw e;
     const {name,message,approvalId,toolCallId,toolCallIds} = e;
     return {name,message,approvalId,toolCallId,toolCallIds};
   }
+}
+
+function revalidationCases(){
+  const changed={operation:'changed'},reject={operation:'reject'},ok={operation:'normalize'};
+  const list=[];
+  for(const sources of [{a:changed,b:ok,c:reject},{a:ok,b:reject,c:null},{a:[],b:1,c:ok},
+      {a:reject,b:changed,c:false},{a:ok,b:{},c:ok},{a:changed},{b:reject},{c:'bad'}]){
+    for(const dynamic of [true,false])for(const veto of [true,false])for(const mask of [1,3,5,6,7]){
+      const answers=[...ids].reverse().map((id,i)=>answer(id,!!(mask&(1<<i)),'user'));
+      list.push({sources,answers,dynamic,veto,...(dynamic?{metadata:{origin:'host'}}:{})});
+    }
+  }
+  return list;
 }
 
 export async function testAgentResume(compareAsync) {
@@ -47,14 +72,19 @@ export async function testAgentResume(compareAsync) {
   for (const id of ['absent','constructor','__proto__']) cases.push({answers:[answer(id,true)]});
   for (const omit of ids) cases.push({omit,answers:ids.map(id=>answer(id,true))});
   await compareAsync('agent-resume',cases,capture);
+  await compareAsync('agent-resume',revalidationCases(),capture);
 }
 
 export async function testResumeUI(cwd,runner) {
   const { MockLanguageModelV4 } = await import('ai/test');
   const { execFileSync } = await import('node:child_process');
   const assert = (await import('node:assert/strict')).default;
+  const cases=[];
   for (let mask=0;mask<8;mask++) for (const veto of [false,true]) {
-    const input={ veto, answers:[...ids].reverse().map((id,i)=>answer(id,!!(mask & (1<<i)),'user')) };
+    cases.push({veto,answers:[...ids].reverse().map((id,i)=>answer(id,!!(mask & (1<<i)),'user'))});
+  }
+  for(const entry of revalidationCases()) for(const redact of [true,false]) cases.push({...entry,redact});
+  for(const input of cases){
     const frames = execFileSync(runner,['resume-ui',JSON.stringify(input)],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);
     assert.equal(frames.pop(),'data: [DONE]');
     const actual = frames.map(frame=>JSON.parse(frame.slice(6)));
@@ -62,12 +92,12 @@ export async function testResumeUI(cwd,runner) {
       {type:'text-start',id:'t0'}, {type:'text-delta',id:'t0',delta:'Done'}, {type:'text-end',id:'t0'},
       {type:'finish',finishReason:{ unified:'stop',raw:'stop' },usage:{inputTokens:{},outputTokens:{}}},
     ])}) });
-    const result = await resumeAgent(model,veto).stream({messages:messages(input)});
+    const result = await resumeAgent(model,input).stream({messages:messages(input)});
     const expected = [];
-    for await (const chunk of result.toUIMessageStream({generateMessageId:()=> 'msg'})) expected.push(chunk);
+    for await (const chunk of result.toUIMessageStream({generateMessageId:()=> 'msg',redactToolErrors:input.redact})) expected.push(chunk);
     assert.deepEqual(actual,JSON.parse(JSON.stringify(expected)),JSON.stringify(input));
   }
-  console.log('Resumed agent UI 16 matched');
+  console.log('Resumed agent UI',cases.length,'matched');
 }
 
 export function testApprovalErrors(compare) {
