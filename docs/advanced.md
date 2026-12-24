@@ -36,6 +36,12 @@ By default, `stream_retries` is `.None`. With `.Some(1)`, a stream error can res
 
 When `stream_retries` is set, the observer's `fn retry_stream(issue: genai.SDKError) -> bool` receives stream errors before the replay decision. Returning true permits one extra replay after automatic retries are exhausted. Set `.Some(0)` for callback-only replay. `on_stream_error` reports terminal errors. The retry decision is synchronous and separate from the terminal notification. HTTP startup failures use `max_retries` alone.
 
+### Agent UI during retries
+
+With `Options.sdk()`, `AgentUI` streams tool input starts and argument deltas. A retry can leave partial text on screen, so each text part needs a unique ID across attempts and agent steps. The first occurrence keeps the provider ID. Blood gives collisions a stream-local serial ID by default. To use random IDs like the SDK, implement `UISink.new_part_id` with `std.sys.Random` as shown in the [agent test sink](../parity/runner/replay_agent.blood).
+
+Custom observers can opt into `model_parts()` and implement `on_model_part(part: std.json.Value)` to receive SDK text and tool input parts in place of text callbacks and `Delta` / `Arguments` events. Existing observers retain their original callbacks by default.
+
 ## UI streams
 
 For a chat POST, decode the body with `genai.ui_messages(body)?`. It accepts a nonempty array under `messages`, requires IDs and joins text parts in each user or assistant message. It skips reasoning, step markers and custom data, rejects unsupported parts including tool history, and rejects system messages. Supply system instructions on the server. Keep authoritative tool history in the application.

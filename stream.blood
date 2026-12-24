@@ -13,6 +13,11 @@ pub enum Event {
 
 pub service Observer {
     fn on_event(event: Event) fails { Error }
+    /// In SDK mode opt in to text and tool input parts with provider IDs
+    /// in place of text callbacks and Delta / Arguments events.
+    fn model_parts() -> bool { false }
+    fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
+    fn on_model_part(_part: std.json.Value) fails { Error } {}
     fn on_text_start() fails { Error } {}
     fn on_text_end() fails { Error } {}
     /// V4 reasoning parts from an explicitly configured extraction transform.
@@ -51,6 +56,10 @@ priv fn wire(provider: Provider) -> Wire fails { Error } {
 
 pub struct Stream {
     priv format: Wire,
+    priv parts: bool = false,
+    priv used_ids: Set<str>,
+    priv provider_id: str = "0",
+    priv text_id: str = "",
     priv source_keys: Set<str>,
     priv result: Generation = Generation { text: "" },
     priv events: EventDecoder,
@@ -79,13 +88,14 @@ pub struct Stream {
 }
 
 priv fn new_stream(format: Wire) -> Stream {
-    Stream { format, source_keys: Set.new(), events: EventDecoder.new() }
+    Stream { format, used_ids: Set.new(), source_keys: Set.new(), events: EventDecoder.new() }
 }
 
 pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Generation
     needs { StreamTransport, Observer } fails { Error }
 {
-    stream_call(model, messages, options, true)?
+    let ids: Set<str> = Set.new()
+    stream_call(model, messages, options, true, mut ids)?
 }
 
 /// Deltas are consumed exactly once. Plain output has no retained text in
@@ -95,10 +105,11 @@ pub fn stream_text_low_memory(model: Model, messages: Vec<Message>, options: Opt
 {
     let collect = !options.tools.is_empty() || !options.output_schema.is_empty() ||
         !options.transforms.is_empty() || !(options.tool_choice is .Auto)
-    stream_call(model, messages, options, collect)?
+    let ids: Set<str> = Set.new()
+    stream_call(model, messages, options, collect, mut ids)?
 }
 
-priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, collect: bool) -> Generation
+priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, collect: bool, mut ids: Set<str>) -> Generation
     needs { StreamTransport, Observer } fails { Error }
 {
     let request = prepare_stream(model, messages, options)?
@@ -112,6 +123,12 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         let stream = new_stream(format)
         stream.retain_text = collect
         stream.sdk = request.capture_headers
+        stream.parts = stream.sdk && Observer.model_parts()
+        if stream.parts {
+            stream.used_ids = move ids
+            ids = Set.new()
+            if model.provider is .Compatible { .. } { stream.provider_id = "txt-0" }
+        }
         stream.replayable = options.stream_retries.is_some()
         stream.report_errors = options.report_stream_errors || stream.sdk
         request.attempt = attempt
@@ -140,6 +157,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             if stream.sdk {
                 if next_stream_delay(mut retry, mut terminal, stream, options) is .Some(ms) {
                     stream.close_text()?
+                    if stream.parts { ids = move stream.used_ids }
                     if Observer.cancelled() { fail .Cancelled }
                     Observer.on_event(.Retry(attempt + 1))?
                     StreamTransport.pause(ms)
@@ -183,10 +201,11 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         if stream.buffer_transform { apply_transforms(mut result, options.transforms)? }
         if !incomplete { verify_generation(mut result, options)? }
         if stream.buffer_transform && !result.text.is_empty() {
-            Observer.on_text_start()?
-            Observer.on_event(.Delta(result.text.clone()))?
-            Observer.on_text_end()?
+            stream.start_output()?
+            stream.output_delta(result.text.clone())?
+            stream.end_output()?
         } else if close && stream.pipeline.stages.is_empty() { stream.close_text()? }
+        if stream.parts { ids = move stream.used_ids }
         Observer.on_event(.Finish(result.clone()))?
         return result
     }
@@ -211,6 +230,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         return
     }
     let first_source = stream.result.sources.len()
+    let already_buffering = stream.replayable && !stream.pending.is_empty()
     stream.boundary = .None
     let delta: str = try { decode_event(mut stream, data)? } catch {
         Error.StreamFailed => {
@@ -243,6 +263,14 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         },
         _ => ?,
     }
+    // Chat adapters emit text before tool input within a single frame.
+    // Earlier buffered tool calls still hold back all subsequent text.
+    if stream.sdk && stream.format == .Chat && !delta.is_empty() {
+        stream.emitted = true
+        if already_buffering { stream.deferred.push(.Text(move delta)) }
+        else { stream.accept_text(move delta)? }
+        delta = ""
+    }
     if stream.sdk && !stream.pending.is_empty() { stream.emitted = true }
     let defer_parts = stream.replayable && !stream.pending.is_empty()
     if stream.sdk && stream.boundary != .None {
@@ -257,7 +285,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     for fragment in stream.fragments {
         stream.emitted = true
         if defer_parts { stream.deferred.push(.Arguments(fragment.clone())) }
-        else { Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })? }
+        else { stream.output_arguments(fragment)? }
     }
     stream.fragments.clear()
     if !delta.is_empty() {
@@ -285,7 +313,7 @@ priv fn Stream.flush_deferred(mut stream: Stream) needs { Observer } fails { Err
         match move part {
             .Boundary(boundary) => stream.text_boundary(boundary)?,
             .Source(index) => Observer.on_source(stream.result.sources[index])?,
-            .Arguments(fragment) => Observer.on_event(.Arguments { index: fragment.index, delta: move fragment.delta })?,
+            .Arguments(fragment) => stream.output_arguments(fragment)?,
             .Text(delta) => stream.accept_text(move delta)?,
         }
     }
@@ -295,14 +323,14 @@ priv fn Stream.text_boundary(mut stream: Stream, boundary: TextBoundary) needs {
     if boundary == .End { return stream.close_text()? }
     if stream.text_open || stream.buffer_transform { return }
     stream.text_open = true
-    if stream.pipeline.stages.is_empty() { Observer.on_text_start()? }
+    if stream.pipeline.stages.is_empty() { stream.start_output()? }
     else { stream.transformed(v4_boundary("text-start", "t0"))? }
 }
 
 priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error } {
     if !stream.text_open { return }
     stream.text_open = false
-    if stream.pipeline.stages.is_empty() { Observer.on_text_end()? }
+    if stream.pipeline.stages.is_empty() { stream.end_output()? }
     else { stream.transformed(v4_boundary("text-end", "t0"))? }
 }
 
@@ -320,7 +348,7 @@ priv fn Stream.accept_text(mut stream: Stream, move delta: str) needs { Observer
 
 priv fn Stream.publish_delta(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {
     if stream.retain_text { stream.result.text.push(delta) }
-    Observer.on_event(.Delta(move delta))?
+    stream.output_delta(move delta)?
     if stream.structured {
         if partial_json(stream.result.text) is .Some(json) {
             if json != stream.preview {
@@ -336,9 +364,9 @@ priv fn Stream.transformed(mut stream: Stream, move part: std.json.Value) needs 
     for event in events {
         if Observer.cancelled() { fail .Cancelled }
         match json_text(event, "type") {
-            "text-start" => Observer.on_text_start()?,
+            "text-start" => stream.start_output()?,
             "text-delta" => stream.publish_delta(json_text(event, "delta"))?,
-            "text-end" => Observer.on_text_end()?,
+            "text-end" => stream.end_output()?,
             "reasoning-start" | "reasoning-end" => Observer.on_reasoning(event)?,
             "reasoning-delta" => {
                 stream.extracted_reasoning.push(json_text(event, "delta"))
@@ -347,4 +375,54 @@ priv fn Stream.transformed(mut stream: Stream, move part: std.json.Value) needs 
             _ => {},
         }
     }
+}
+
+// Provider IDs are scoped to a model call. Keep the first use, then reserve
+// a fresh ID for each collision across both retries and subsequent steps.
+priv fn Stream.start_output(mut stream: Stream) needs { Observer } fails { Error } {
+    if !stream.parts { return Observer.on_text_start()? }
+    let id = stream.provider_id.clone()
+    if stream.used_ids.contains(id) {
+        let base = Observer.new_part_id(stream.used_ids.len())?
+        id = base.clone()
+        let suffix: u64 = 0
+        while stream.used_ids.contains(id) {
+            suffix += 1
+            id = "$base-$suffix"
+        }
+    }
+    stream.used_ids.insert(id.clone())
+    stream.text_id = move id
+    Observer.on_model_part(v4_boundary("text-start", stream.text_id))?
+}
+
+priv fn Stream.output_delta(stream: Stream, move delta: str) needs { Observer } fails { Error } {
+    if !stream.parts { return Observer.on_event(.Delta(move delta))? }
+    let part = v4_boundary("text-delta", stream.text_id)
+    Observer.on_model_part(with_field(part, "text", .Str(move delta)))?
+}
+
+priv fn Stream.end_output(stream: Stream) needs { Observer } fails { Error } {
+    if !stream.parts { return Observer.on_text_end()? }
+    Observer.on_model_part(v4_boundary("text-end", stream.text_id))?
+}
+
+priv fn Stream.output_arguments(stream: Stream, fragment: Fragment) needs { Observer } fails { Error } {
+    if !stream.parts { return Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })? }
+    if !fragment.name.is_empty() {
+        let part = v4_boundary("tool-input-start", fragment.id)
+        Observer.on_model_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
+    }
+    if !fragment.delta.is_empty() {
+        Observer.on_model_part(v4_delta("tool-input-delta", fragment.id, fragment.delta))?
+    }
+}
+
+// No additional host capability is required by existing observers. A sink
+// with access to Random can override new_part_id using IdGenerator.next.
+priv fn local_part_id(serial: u64) -> str {
+    let digits = "$serial"
+    let prefix = "aitxt-"
+    for _ in digits.len()..24 { prefix.push("0") }
+    "$prefix$digits"
 }

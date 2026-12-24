@@ -1,0 +1,48 @@
+namespace parity
+
+priv layer AgentReplayTape(move input: std.json.Value): genai.StreamTransport needs { genai.Observer, std.sys.Stdio } {
+    fn pause(ms: u64) { completion_event("wait", .Number(std.json.Number { text: "$ms" })) }
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let step = if request.body.contains("tool_call_id") { "second" } else { "first" }
+        let response = fixture_response(input.get(step) ?? .Null, request)?
+        stream.begin(response)?
+        stream.feed(response.body)?
+    }
+}
+
+priv layer AgentReplayTools: genai.Tools needs { std.sys.Stdio } {
+    fn execute(call: genai.ToolCall) -> str {
+        completion_event("execute", .Str(call.id.clone()))
+        r#"{"weather":"sunny"}"#
+    }
+}
+
+priv layer AgentReplaySink: genai.UISink needs { std.sys.Stdio, std.sys.Random } {
+    fn new_part_id(_serial: u64) -> str fails { genai.Error } {
+        let generator = genai.IdGenerator { prefix: .Some("aitxt"), size: 24 }
+        generator.next()?
+    }
+    fn write(bytes: str) fails { genai.Error } {
+        if bytes == "data: [DONE]\n\n" { completion_event("done", .Null); return }
+        let frame = std.json.Value.parse(bytes[6..bytes.len()]) catch { _ => fail .InvalidResponse }
+        completion_event("ui", frame)
+    }
+}
+
+priv fn test_replay_agent(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Random } fails { genai.Error, std.sys.IoError } {
+    let options = genai.Options.sdk()
+    options.stream_retries = .Some(1)
+    options.tools = [genai.Tool { name: "lookup", schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"# }]
+    let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
+    provide { AgentReplayTape(input.clone()), AgentReplayTools, AgentReplaySink, genai.AgentUI, genai.DefaultMiddleware } {
+        std.sys.Stdio.write_out("[\"agent\"")?
+        let run = genai.stream_agent_ui("r", fixture_model(input), messages, genai.AgentOptions { options })?
+        for step in run.steps {
+            completion_event("text", .Str(step.text.clone()))
+            completion_event("finish", .Str(step.finish_reason_label()))
+        }
+        completion_event("input", .Number(std.json.Number { text: "${run.input_tokens}" }))
+        completion_event("output", .Number(std.json.Number { text: "${run.output_tokens}" }))
+        print_line("]")?
+    }
+}
