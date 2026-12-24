@@ -11,7 +11,10 @@ function agent(model,fixture) {
     metadata,title,inputSchema:fixture.repair ? jsonSchema({type:'object',properties:{x:{type:'integer',const:42}},required:['x']},{
       validate:input=>input?.x===42 ? {success:true,value:input} : {success:false,error:new Error('expected 42')},
     }) : jsonSchema({type:'object'}),
-    execute:async (_input,{toolCallId})=>{
+    execute:fixture.yields ? async function* (_input,{toolCallId}) {
+      yield* fixture.yields;
+      if(toolCallId!=='success') throw error;
+    } : async (_input,{toolCallId})=>{
       if (fixture.repair) return 42;
       if (toolCallId!=='success') throw error;
       return value;
@@ -61,6 +64,11 @@ const outputs = [{value:'hello'},{value:null},{value:[1,2]},
     {type:'file',mediaType:'image/png',data:{type:'data',data:'iVBORw=='}}]}}];
 const errors = ['unavailable',false,null,42,{code:'missing',retry:false}];
 
+const generators=[[],[null],[false],['a','b'],[1,{answer:42}],['',0,[1,2],null]].map(yields=>({
+  yields,value:yields.at(-1),error:'interrupted',
+  ...(yields.length>=2?{mapped:{type:'text',value:'final only'}}:{}),
+}));
+
 export async function testExecution(compareAsync,cwd,runner) {
   const cases = [];
   for (const style of styles) for (const output of outputs) {
@@ -69,6 +77,11 @@ export async function testExecution(compareAsync,cwd,runner) {
     }
   }
   await compareAsync('execution',cases,capture);
+  const iterable=[];
+  for(const style of styles) for(const output of generators) for(const parallel of [false,true]) {
+    for(const id of ['success','fail']) iterable.push({...style,...output,parallel,first:reply([id])});
+  }
+  await compareAsync('execution',iterable,capture);
   const invalidCases = [];
   for (const style of styles) for (const repair of ['none','unknown','bad','replace','failed']) {
     for (const [name,args] of [['work','{}'],['work','{"x":'],['work','{oops'],['work',' '],['work','42'],
@@ -87,8 +100,12 @@ export async function testExecution(compareAsync,cwd,runner) {
       streamed.push({id:'invalid',toolName,input,repair});
     }
   }
-  for (const style of styles) for (const redact of [false,true]) for (const {id,toolName,input,repair} of streamed) {
-    const fixture = repair ? {...style,redact,repair} : {...style,redact,...outputs[3],error:errors.at(-1)};
+  for (const output of generators) for (const id of ['success','fail']) {
+    streamed.push({id,toolName:'work',input:'{"x":42}',output});
+  }
+  for (const style of styles) for (const redact of [false,true]) for (const {id,toolName,input,repair,output} of streamed) {
+    const source=output??{...outputs[3],error:errors.at(-1)};
+    const fixture = repair ? {...style,redact,repair} : {...style,redact,...source};
     const delta = {index:0,...call(id),function:{name:toolName,arguments:input}};
     const first = {choices:[{delta:{tool_calls:[delta]},finish_reason:'tool_calls'}]};
     const frames = execFileSync(runner,['execution-ui',JSON.stringify({...fixture,first})],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);

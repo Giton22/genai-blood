@@ -1,0 +1,54 @@
+namespace genai
+
+priv service ToolProgress {
+    fn check() fails { Error } {}
+    fn emit(_part: std.json.Value) fails { Error } {}
+}
+
+priv layer IgnoreProgress: ToolProgress {}
+
+priv layer LiveProgress: ToolProgress needs { Middleware, AgentDriver } {
+    fn check() fails { Error } { check_cancel()? }
+    fn emit(part: std.json.Value) fails { Error } { AgentDriver.progress(part)? }
+}
+
+priv fn buffered_tool(call: ToolCall, bindings: Vec<BoundCaller>) -> ToolResult needs { Tools } fails { Error } {
+    provide { IgnoreProgress } { invoke_bound(call, bindings)? }
+}
+
+priv fn invoke_bound(call: ToolCall, bindings: Vec<BoundCaller>) -> ToolResult needs { Tools, ToolProgress } fails { Error } {
+    let targets: Option<Vec<Tool>> = .None
+    for binding in bindings {
+        if binding.name == call.name { targets = .Some(binding.targets.clone()); break }
+    }
+    let handle = Tools.open_output(call, targets) catch { err => return tool_failure(call, err)? }
+    if handle is .Some(key) {
+        defer Tools.close_output(call, key)
+        return consume_output(call, key)?
+    }
+    if targets is .Some(tools) {
+        let json = Tools.execute_bound(call, tools) catch { err => return tool_failure(call, err)? }
+        return local_tool_result(call, json)?
+    }
+    let json = Tools.execute(call) catch { err => return tool_failure(call, err)? }
+    local_tool_result(call, json)?
+}
+
+priv fn consume_output(call: ToolCall, key: str) -> ToolResult needs { Tools, ToolProgress } fails { Error } {
+    let index: u64 = 0
+    let last = std.json.Value.Null
+    loop {
+        ToolProgress.check()?
+        let item = Tools.read_output(call, key, index) catch { err => return tool_failure(call, err)? }
+        let .Some(value) = item else { break }
+        let part = with_field(call.part()?, "type", .Str("tool-result"))
+        part = with_field(part, "output", value)
+        part = with_field(part, "preliminary", .Bool(true))
+        ToolProgress.emit(part)?
+        last = value.clone()
+        index += 1
+    }
+    let result = local_tool_result(call, last.encode())?
+    result.output_absent = index == 0
+    result
+}
