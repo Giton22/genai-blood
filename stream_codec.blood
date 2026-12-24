@@ -41,16 +41,39 @@ priv fn Stream.responses_delta(mut stream: Stream, root: std.json.Cursor) -> str
             if stream.sdk { stream.emitted = true }
             if item.str_or("type", "")? == "message" {
                 stream.boundary = .Start
-                if stream.parts { stream.provider_id = item.str_or("id", "0")? }
+                if stream.sdk {
+                    stream.provider_id = item.str_or("id", "0")?
+                    stream.response_phase = item.opt_str("phase")?
+                }
             }
             if item.str_or("type", "")? == "function_call" {
-                fragment(mut stream, root.field("output_index")?.as_u64()?, item.field("call_id")?.as_str()?,
-                    item.field("name")?.as_str()?, item.str_or("arguments", "")?)
+                let index = root.field("output_index")?.as_u64()?
+                fragment(mut stream, index, item.field("call_id")?.as_str()?, item.field("name")?.as_str()?,
+                    if stream.sdk { "" } else { item.str_or("arguments", "")? })
+                if stream.sdk && item.opt_field("async")? is .Some(flag) {
+                    for entry in mut stream.pending {
+                        if entry.index == index { entry.async_call = .Some(flag.as_bool()?) }
+                    }
+                }
             }
             ""
         },
         "response.output_item.done" => {
-            if stream.sdk && root.field("item")?.str_or("type", "")? == "message" { stream.boundary = .End }
+            if stream.sdk {
+                let item = root.field("item")?
+                if item.str_or("type", "")? == "message" {
+                    stream.boundary = .End
+                    if item.opt_str("phase")? is .Some(s) { stream.response_phase = .Some(s) }
+                } else if item.str_or("type", "")? == "function_call" {
+                    let index = root.field("output_index")?.as_u64()?
+                    let fallback: Option<bool> = .None
+                    for entry in stream.pending {
+                        if entry.index == index { fallback = entry.async_call }
+                    }
+                    stream.result.calls.push(response_function_call(item, fallback)?)
+                    stream.input_closed = true
+                }
+            }
             ""
         },
         "response.function_call_arguments.delta" => {
@@ -198,7 +221,7 @@ priv fn Stream.gemini_delta(mut stream: Stream, root: std.json.Cursor) -> str fa
     chunk.text.clone()
 }
 
-priv struct PendingCall { index: u64, call: ToolCall, resumed: bool = false }
+priv struct PendingCall { index: u64, call: ToolCall, resumed: bool = false, async_call: Option<bool> = .None }
 priv struct Fragment { index: u64, delta: str, complete: bool = false, id: str = "", name: str = "" }
 
 priv fn fragment(mut stream: Stream, index: u64, id: str, name: str, args: str) {

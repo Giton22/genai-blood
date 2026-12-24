@@ -66,6 +66,8 @@ pub struct Stream {
     priv closed_inputs: u64 = 0,
     priv used_ids: Set<str>,
     priv provider_id: str = "0",
+    priv response_phase: Option<str> = .None,
+    priv text_offset: u64 = 0,
     priv text_id: str = "",
     priv source_keys: Set<str>,
     priv result: Generation = Generation { text: "" },
@@ -204,6 +206,11 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         let incomplete = stream.result.interrupted || stream.result.stream_error.is_some()
         // Never dispatch tool fragments from an incomplete or invalid stream.
         if incomplete { stream.pending.clear() }
+        if stream.sdk && format == .Responses {
+            // Only output_item.done authorizes a completed client function.
+            stream.pending.clear()
+            if incomplete { stream.result.calls.clear() }
+        }
         for pending in stream.pending {
             if pending.call.name.is_empty() || pending.call.id.is_empty() { fail .InvalidResponse }
             stream.result.calls.push(pending.call.clone())
@@ -218,6 +225,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             stream.extracted_reasoning = ""
         }
         let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text || incomplete)?
+        if stream.sdk && !incomplete { result = sdk_finish(model.provider, move result) }
         result.sdk_warnings = request.sdk_warnings.clone()
         if stream.buffer_transform { apply_transforms(mut result, options.transforms)? }
         if !incomplete { verify_generation(mut result, options)? }
@@ -315,7 +323,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         else { stream.closed_inputs += 1 }
     }
     if stream.sdk && stream.boundary != .None {
-        if defer_parts { stream.deferred.push(.Boundary { boundary: stream.boundary, id: stream.provider_id.clone() }) }
+        if defer_parts { stream.deferred.push(.Boundary { boundary: stream.boundary, id: stream.provider_id.clone(), phase: stream.response_phase.clone() }) }
         else { stream.text_boundary(stream.boundary)? }
     }
     for i in first_source..stream.result.sources.len() {
@@ -346,7 +354,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
 priv enum TextBoundary { None, Start, End }
 
 priv enum DeferredPart {
-    InputEnd, Boundary { boundary: TextBoundary, id: str }, Source { index: u64 },
+    InputEnd, Boundary { boundary: TextBoundary, id: str, phase: Option<str> }, Source { index: u64 },
     Arguments { fragment: Fragment }, Text { delta: str },
 }
 
@@ -357,8 +365,9 @@ priv fn Stream.flush_deferred(mut stream: Stream) needs { Observer } fails { Err
         if Observer.cancelled() { fail .Cancelled }
         match move part {
             .InputEnd => stream.closed_inputs += 1,
-            .Boundary { boundary, id } => {
+            .Boundary { boundary, id, phase } => {
                 stream.provider_id = move id
+                stream.response_phase = move phase
                 stream.text_boundary(boundary)?
             },
             .Source(index) => Observer.on_source(stream.result.sources[index])?,
@@ -372,6 +381,7 @@ priv fn Stream.text_boundary(mut stream: Stream, boundary: TextBoundary) needs {
     if boundary == .End { return stream.close_text()? }
     if stream.text_open || stream.buffer_transform { return }
     stream.text_open = true
+    stream.text_offset = stream.result.text.len()
     if stream.pipeline.stages.is_empty() { stream.start_output()? }
     else { stream.transformed(v4_boundary("text-start", "t0"))? }
 }
@@ -379,6 +389,12 @@ priv fn Stream.text_boundary(mut stream: Stream, boundary: TextBoundary) needs {
 priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error } {
     if !stream.text_open { return }
     stream.text_open = false
+    if stream.sdk && stream.format == .Responses && stream.retain_text &&
+        stream.pipeline.stages.is_empty() && stream.text_offset < stream.result.text.len() {
+        stream.result.response_text.push(ResponseText { item_id: stream.provider_id.clone(),
+            phase: stream.response_phase.clone(), after_calls: stream.closed_inputs,
+            text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
+    }
     if stream.sdk && stream.format == .Anthropic && stream.retain_text && stream.pipeline.stages.is_empty() {
         let size = stream.result.text.len()
         let ends = stream.result.text_block_ends.len()
@@ -449,7 +465,15 @@ priv fn Stream.start_output(mut stream: Stream) needs { Observer } fails { Error
     }
     stream.used_ids.insert(id.clone())
     stream.text_id = move id
-    stream.emit_part(v4_boundary("text-start", stream.text_id))?
+    stream.emit_part(text_edge(stream, "text-start"))?
+}
+
+priv fn text_edge(stream: Stream, kind: str) -> std.json.Value {
+    let edge = v4_boundary(kind, stream.text_id)
+    if stream.format != .Responses { return edge }
+    let metadata = with_field(.Null, "itemId", .Str(stream.provider_id.clone()))
+    if stream.response_phase is .Some(phase) { metadata = with_field(metadata, "phase", .Str(phase.clone())) }
+    with_field(edge, "providerMetadata", with_field(.Null, "openai", metadata))
 }
 
 // The agent must validate or repair the completed input before its UI event.
@@ -469,7 +493,7 @@ priv fn Stream.output_delta(mut stream: Stream, move delta: str) needs { Observe
 
 priv fn Stream.end_output(mut stream: Stream) needs { Observer } fails { Error } {
     if !stream.parts { return Observer.on_text_end()? }
-    stream.emit_part(v4_boundary("text-end", stream.text_id))?
+    stream.emit_part(text_edge(stream, "text-end"))?
 }
 
 priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { Observer } fails { Error } {

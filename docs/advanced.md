@@ -48,6 +48,12 @@ With `Options.sdk()`, streamed Anthropic tools request eager input by default. S
 
 The UI receives an `anthropic.message_start` custom event with the provider's ID, model and initial usage. Tool inputs from resumed messages go through the same validation and approval rules as new calls. The UI holds later parts until it can present the validated calls in order. Agent history preserves separate assistant text blocks using UTF-8 byte offsets in `text_block_ends`. Clear or recompute those offsets if middleware edits the text. An interrupted Anthropic step keeps provisional counts on the native generation. SDK usage is published only on completion.
 
+### OpenAI Responses and terminal tool calls
+
+SDK streaming uses the function arguments from the completed Responses item. A fragment without a completed item cannot trigger execution. The original OpenAI item ID stays in `providerMetadata` even if an ID collision causes the UI to use a fresh text ID. The next request pairs a client function and its output with `call_id`. With storage enabled, non-reasoning models can reuse the original text item by reference. With `options.provider_options = .OpenAI(false)`, Blood sends the text and phase inline. Edited history falls back to the current text.
+
+Across providers, SDK mode executes tools only when the model finishes with `stop` or `tool-calls`. A truncated or filtered step can expose proposed inputs without producing results. Check the step finish reason before reusing such history.
+
 ### Agent results on startup failure
 
 If the SDK stream fails before a step starts, `run.start_error` holds the failure. No assistant message or step is added for that request. Check for an empty `run.steps` before indexing it. Like awaiting the SDK steps promise, `run.completed_steps()?` returns earlier steps or raises `AI_NoOutputGeneratedError` when none were recorded.

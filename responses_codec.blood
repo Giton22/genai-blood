@@ -19,7 +19,11 @@ priv fn write_responses(mut w: std.json.Writer, model: Model, messages: Vec<Mess
         let settings = tool.provider_options.get("openai") ?? .Null
         if (settings.get("outputSchema") ?? .Null).is_object() { state.output_schemas.push(tool.name.clone()) }
     }
+    let stored = !(options.provider_options is .OpenAI(false)) && !openai_reasoning(model)
     for message in messages {
+        if !message.response_text.is_empty() && message.role == .Assistant && message.parts.is_empty() && message.results.is_empty() {
+            if write_response_items(mut w, message, stored)? { continue }
+        }
         if !message.calls.is_empty() || !message.results.is_empty() {
             write_exchange(mut w, .Responses, message, mut state)?
             continue
@@ -78,4 +82,88 @@ priv fn read_responses(root: std.json.Cursor, xai: bool) -> Generation fails { s
     responses_metadata(mut result, root)?
     if xai && result.finish_reason.is_none() { result.finish_reason = root.opt_str("status")? }
     result
+}
+
+priv fn response_function_call(item: std.json.Cursor, fallback: Option<bool>) -> ToolCall fails { std.json.Bad } {
+    let detail = std.json.object()
+    detail.push("itemId", .Str(item.field("id")?.as_str()?))
+    if item.opt_field("async")? is .Some(flag) { detail.push("async", .Bool(flag.as_bool()?)) }
+    else if fallback is .Some(value) { detail.push("async", .Bool(value)) }
+    if item.opt_str("namespace")? is .Some(group) { detail.push("namespace", .Str(group)) }
+    if item.opt_field("caller")? is .Some(caller) {
+        let kind = caller.field("type")?.as_str()?
+        let data = with_field(.Null, "type", .Str(kind.clone()))
+        if kind == "program" { data = with_field(data, "callerId", .Str(caller.field("caller_id")?.as_str()?)) }
+        detail.push("caller", data)
+    }
+    ToolCall { id: item.field("call_id")?.as_str()?, name: item.field("name")?.as_str()?,
+        arguments: item.field("arguments")?.as_str()?, provider_metadata: with_field(.Null, "openai", detail.finish()) }
+}
+
+// A stored message may be referenced by its original ID, but client tool
+// results always need a complete function call paired by call_id.
+priv fn write_response_function(mut w: std.json.Writer, call: ToolCall) fails { Error } {
+    w.begin_object()
+    w.field_str("type", "function_call")
+    w.field_str("call_id", call.id)
+    w.field_str("name", call.name)
+    let settings = call.provider_metadata.get("openai") ?? .Null
+    if settings.is_object() {
+        let input = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidInput("arguments") }
+        w.field_str("arguments", input.encode())
+        if (settings.get("async") ?? .Null).as_bool() is .Some(flag) { w.field_bool("async", flag) }
+        if (settings.get("namespace") ?? .Null).as_str() is .Some(group) { w.field_str("namespace", group) }
+        write_response_caller(mut w, call.provider_metadata)
+    } else { w.field_str("arguments", call.arguments) }
+    w.end_object()
+}
+
+priv fn write_response_caller(mut w: std.json.Writer, metadata: std.json.Value) {
+    let settings = metadata.get("openai") ?? .Null
+    if settings.get_view("caller") is .Some(caller) {
+        w.key("caller")
+        w.begin_object()
+        let kind = json_text(caller, "type")
+        w.field_str("type", kind)
+        if kind == "program" { w.field_str("caller_id", json_text(caller, "callerId")) }
+        w.end_object()
+    }
+}
+
+priv fn write_response_items(mut w: std.json.Writer, message: Message, stored: bool) -> bool fails { Error } {
+    // Middleware can edit the history. Fall back to the current text if
+    // old item references would discard an edit.
+    let joined = ""
+    let previous: u64 = 0
+    for item in message.response_text {
+        if item.after_calls < previous || item.after_calls > message.calls.len() { return false }
+        joined.push(item.text)
+        previous = item.after_calls
+    }
+    if joined != message.text { return false }
+    let used: Set<str> = Set.new()
+    let count: u64 = 0
+    for item in message.response_text {
+        while count < item.after_calls {
+            write_response_function(mut w, message.calls[count])?
+            count += 1
+        }
+        if stored && !item.item_id.is_empty() {
+            if !used.insert(item.item_id.clone()) { continue }
+            w.begin_object()
+            w.field_str("type", "item_reference")
+            w.field_str("id", item.item_id)
+        } else {
+            w.begin_object()
+            w.field_str("role", "assistant")
+            w.field_str("content", item.text)
+            if item.phase is .Some(phase) { w.field_str("phase", phase) }
+        }
+        w.end_object()
+    }
+    while count < message.calls.len() {
+        write_response_function(mut w, message.calls[count])?
+        count += 1
+    }
+    true
 }

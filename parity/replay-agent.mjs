@@ -19,7 +19,7 @@ async function run(input) {
       return new Response(row.body,row);
     });
     const agent = new ToolLoopAgent({model,streamRetries:input.noReplay?undefined:1,onError(){},
-      providerOptions:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}},
+      providerOptions:input.store!=null?{openai:{store:input.store}}:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}},
       tools:{lookup:tool({inputSchema:z.object({city:z.string()}),
         providerOptions:input.eager==null?undefined:{anthropic:{eagerInputStreaming:input.eager}},
         execute:async ({city},{toolCallId})=>{
@@ -228,6 +228,92 @@ export async function testProviderAgents(compare) {
     add([failure,success]);
     add([failure,events(claude([b]))],[success]);
     add([events(claude([b]))],[failure,success]);
+  }
+  await compare('replay-agent',cases,run,project);
+}
+
+function responses(blocks,{usage={input_tokens:3,output_tokens:2,total_tokens:5},incomplete,phase}={}) {
+  const frames=[];
+  for(const [output_index,block] of blocks.entries()) {
+    const text=typeof block==='string';
+    const id=text?'msg_'+output_index:'fc_'+block.id;
+    const item=text?{type:'message',id,phase}:{type:'function_call',id,call_id:block.id,
+      name:'lookup',arguments:block.initial??'',async:block.async,namespace:block.namespace,caller:block.caller};
+    frames.push({type:'response.output_item.added',output_index,item});
+    for(const delta of text?[block]:block.args) {
+      frames.push({type:text?'response.output_text.delta':'response.function_call_arguments.delta',output_index,item_id:id,delta});
+    }
+    const done=text?item:{...item,arguments:block.final??'{"city":"Rome"}',status:'completed'};
+    frames.push({type:'response.output_item.done',output_index,item:done});
+  }
+  frames.push({type:incomplete?'response.incomplete':'response.completed',
+    response:{usage,incomplete_details:incomplete?{reason:incomplete}:null}});
+  return frames;
+}
+
+export async function testResponsesAgents(compare) {
+  const cases=[];
+  const provider='responses';
+  const a={id:'a',args:['{"city":"Rome"}']};
+  const b={id:'b',args:['{"city":','"Rome"}']};
+  const add=(first,second=[])=>cases.push({provider,id:ids[provider],first:{attempts:first},second:{attempts:second}});
+  const success=events(responses(['ok']));
+  add([success]);
+  for(const store of [false,true]) {
+    const call={...a,async:true};
+    add([events(responses(['foo',call,'bar'],{phase:'commentary'}))],[success]);
+    cases.at(-1).store=store;
+  }
+  for(const blocks of [['first',a],[a],[b],['one','two',b],[a,b],[a,'after'],['first',a,'next',b,'end']]) {
+    add([events(responses(blocks))],[success]);
+  }
+  for(const opts of [{usage:null},{incomplete:'max_output_tokens'},{incomplete:'content_filter'},{incomplete:'other'},
+    {usage:{input_tokens:9,input_tokens_details:{cached_tokens:2},output_tokens:5,output_tokens_details:{reasoning_tokens:1},total_tokens:14}},
+    {phase:'final_answer'},{phase:'commentary'}]) {
+    add([events(responses(['ok'],opts))]);
+    add([events(responses(['hello',b],opts))],[success]);
+  }
+  for(const block of [{...a,async:false},{...b,caller:{type:'direct'}},{...b,namespace:'local'},
+    {...a,caller:{type:'program',caller_id:'runner'}},{...a,args:[]},{...a,args:[],initial:'{"city":"Rome"}'},
+    {...a,args:['{"city":"Paris"}']},{...a,final:'{ "city": "Rome" }'}]) {
+    add([events(responses([block]))],[success]);
+    add([events(responses(['x',block,'y']))],[success]);
+    cases.at(-1).noReplay=true;
+  }
+  const orphan=responses([a]);
+  orphan.splice(2,1);
+  add([events(orphan)]);
+  const fail={type:'error',sequence_number:10,code:'invalid_request_error',message:'bad',param:null};
+  const busy={...fail,code:'server_is_overloaded'};
+  const rejected=[events([busy]),events([fail]),...[[a],['seen'],['seen',a],[a,'hidden']].map(blocks=>
+    events([...responses(blocks).slice(0,-1),fail]))];
+  for(const failure of rejected) {
+    add([failure,success]);
+    add([failure,events(responses([b]))],[success]);
+    add([events(responses([b]))],[failure,success]);
+  }
+  await compare('replay-agent',cases,run,project);
+}
+
+export async function testFinishGuards(compare) {
+  const cases=[];
+  function add(provider,first,second) {
+    for(const noReplay of [false,true]) cases.push({provider,id:ids[provider],noReplay,
+      first:{attempts:[events(first)]},second:{attempts:[events(second)]}});
+  }
+  for(const provider of ['chat','compatible']) {
+    const chunk=(delta,finish_reason=null)=>({choices:[{index:0,delta,finish_reason}]});
+    const call={index:0,id:'a',type:'function',function:{name:'lookup',arguments:'{"city":"Rome"}'}};
+    for (const reason of ['stop','length','content_filter','tool_calls','function_call','unknown']) {
+      add(provider,[chunk({tool_calls:[call]}),chunk({},reason)],[chunk({content:'ok'}),chunk({},'stop')]);
+    }
+  }
+  const a={id:'a',args:['{"city":"Rome"}']};
+  for (const stop of ['tool_use','end_turn','refusal','max_tokens','model_context_window_exceeded','pause_turn','compaction']) {
+    add('anthropic',claude([a],{stop}),claude(['ok']));
+  }
+  for (const incomplete of ['max_output_tokens','content_filter','other',undefined]) {
+    add('responses',responses([a],{incomplete}),responses(['ok']));
   }
   await compare('replay-agent',cases,run,project);
 }
