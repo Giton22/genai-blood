@@ -514,6 +514,9 @@ await (await import('./openai-options.mjs')).testOpenAIChatOptions(compareAsync)
 await (await import('./openai-options.mjs')).testOpenAIResponsesModels(compareAsync);
 await (await import('./openai-options.mjs')).testOpenAIResponsesOptions(compareAsync);
 await (await import('./openai-options.mjs')).testOpenAIStoredHistory(compareAsync);
+await (await import('./openai-options.mjs')).testOpenAILogprobs(compareAsync);
+await (await import('./compatible-options.mjs')).testCompatibleOptions(compareAsync);
+await (await import('./compatible-options.mjs')).testCompatibleMetadata(compareAsync);
 await (await import('./source-parts.mjs')).testSources(compareAsync);
 await (await import('./anthropic-sources.mjs')).testAnthropicSources(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnthropicTools(compareAsync);

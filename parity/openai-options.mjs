@@ -1,5 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {compareRequests} from './provider-options.mjs';
+import {project,run} from './replay-agent.mjs';
 
 const source=readFileSync(new URL('./node_modules/@ai-sdk/openai/src/openai-model-catalog.ts',import.meta.url),'utf8');
 const listed=[...source.slice(source.indexOf('export const openaiModelDefinitions'),source.indexOf('const openaiLanguageModelRows'))
@@ -140,4 +141,35 @@ export async function testOpenAIStoredHistory(compare){
     for(const data of ['YQ==',...(mediaType==='text/csv'?[]:[new URL('https://example.com/a')])])for(const filename of ['a.csv',undefined])rows.push({provider:'responses',providerOptions:{openai:{passThroughUnsupportedFiles}},
       messages:[user([{type:'file',mediaType,data,filename}])]});
   await compareRequests(compare,rows);
+}
+
+/** Token scores reach the step's provider metadata only when the call asked for them. */
+export async function testOpenAILogprobs(compare){
+  const cases=[],usage={input_tokens:3,output_tokens:1,total_tokens:4};
+  const scores=token=>[{token,logprob:-.5,bytes:[1],top_logprobs:[{token,logprob:-.5,bytes:[1]},{token:'x',logprob:-2}]}];
+  const sse=(...frames)=>({status:200,headers:{'content-type':'text/event-stream'},body:frames.map(frame=>'data: '+JSON.stringify(frame)+'\n\n').join('')});
+  const json=body=>({status:200,headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  const part=(text,logprobs)=>({type:'output_text',text,annotations:[],...(logprobs!==undefined&&{logprobs})});
+  const response=content=>({id:'resp',created_at:1700000000,model:'gpt-4.1-mini',status:'completed',service_tier:'default',usage,output:[
+    {type:'message',role:'assistant',id:'msg',content}]});
+  for(const logprobs of [undefined,true,false,3])for(const lists of [[undefined],[null],[[]],[scores('a')],[scores('a'),scores('b')],[undefined,scores('b')]]){
+    const texts=['a','b'].slice(0,lists.length),providerOptions={openai:{logprobs}};
+    const done=response(texts.map((text,i)=>part(text,lists[i])));
+    for(const terminal of ['response.completed','response.incomplete','response.failed']){
+      const reply=sse({type:'response.created',response:{id:'resp',created_at:1700000000,model:'gpt-4.1-mini'}},
+        {type:'response.output_item.added',output_index:0,item:{type:'message',id:'msg'}},
+        ...texts.map((delta,i)=>({type:'response.output_text.delta',item_id:'msg',output_index:0,content_index:0,delta,...(lists[i]!==undefined&&{logprobs:lists[i]})})),
+        {type:'response.output_item.done',output_index:0,item:done.output[0]},
+        {type:terminal,response:{...done,...(terminal==='response.failed'&&{error:{code:'server_error',message:'failed'}})}});
+      // A failed response is requested again.
+      cases.push({provider:'responses',id:'gpt-4.1-mini',providerOptions,first:{attempts:[reply,reply]},second:{attempts:[]}});
+    }
+    cases.push({provider:'responses',id:'gpt-4.1-mini',providerOptions,buffered:true,first:{attempts:[json(done)]},second:{attempts:[]}});
+    const wrap=list=>list===undefined?{}:{logprobs:list&&{content:list,refusal:null}};
+    cases.push({provider:'chat',id:'gpt-4.1-mini',providerOptions,buffered:true,second:{attempts:[]},first:{attempts:[json({id:'r',created:1700000000,model:'m',
+      choices:[{index:0,message:{role:'assistant',content:'a'},finish_reason:'stop',...wrap(lists.at(-1))}],usage:{prompt_tokens:3,completion_tokens:1,total_tokens:4}})]}});
+    cases.push({provider:'chat',id:'gpt-4.1-mini',providerOptions,second:{attempts:[]},first:{attempts:[sse(
+      ...texts.map((content,i)=>({id:'r',choices:[{index:0,delta:{content},...wrap(lists[i])}]})),{choices:[{index:0,delta:{},finish_reason:'stop'}]})]}});
+  }
+  await compare('replay-agent',cases,run,project);
 }

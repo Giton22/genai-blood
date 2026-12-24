@@ -10,7 +10,7 @@ priv fn finish_chat(move result: Generation, model: Model, messages: Vec<Message
     defer_output: bool = false) -> Generation needs { Transport } fails { Error, SDKError }
 {
     if options.sdk_defaults && (model.provider is .OpenAI | .Compatible { .. }) && !result.calls.is_empty() {
-        complete_chat_calls(mut result,messages,options.compatible_name)?
+        complete_chat_calls(mut result,messages,compatible_metadata_name(options))?
     }
     let from_tool = unwrap_output_tool(mut result, model.provider, request.output_tool)
     if options.sdk_defaults { result = sdk_finish(model.provider, move result) }
@@ -67,7 +67,9 @@ priv fn run_checked_request(model: Model, messages: Vec<Message>, config: Option
     defer_output: bool) -> Generation needs { Transport } fails { Error, SDKError }
 {
     request.capture_headers = true
-    if config.include.response_body { request.capture_body = true }
+    // Two adapters read provider metadata from the raw body.
+    let keep = config.include.response_body || request.capture_body
+    request.capture_body = keep || model.provider is .Responses | .Anthropic
     let documents: Vec<AnthropicDocument> = if model.provider is .Anthropic {
         anthropic_citation_documents(messages)
     } else { [] }
@@ -77,7 +79,12 @@ priv fn run_checked_request(model: Model, messages: Vec<Message>, config: Option
         let outcome = checked_attempt(model.provider, request, config.allow_empty, documents)?
         if Transport.cancelled() { fail SDKError.abort() }
         let delay = match move outcome {
-            .Ok(result) => return finish_chat(move result, model, messages, request, config, defer_output)?,
+            .Ok(result) => {
+                let done = finish_chat(move result, model, messages, request, config, defer_output)?
+                generation_metadata(mut done, model.provider, config, false)
+                if !keep { done.response_body = .Null }
+                return done
+            },
             .Err(issue) => retry.failed_at(issue, Transport.wall_ms(), Transport.offset_seconds())?,
         }
         // The reference Node timer clamps overlarge delays to a millisecond.

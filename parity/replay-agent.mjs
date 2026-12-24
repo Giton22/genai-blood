@@ -19,7 +19,7 @@ export async function run(input) {
       const row = input[step].attempts[counters[step]++];
       assert.ok(row,'extra attempt in '+step);
       return new Response(row.body,row);
-    });
+    },input.compatible);
     const wait=completionGate(input.releaseAfter);
     const agent = new ToolLoopAgent({model,output:input.output?outputFixture(input.output):undefined,toolCallConcurrency:wait?2:undefined,streamRetries:input.noReplay?undefined:1,onError(){},
       providerOptions:input.providerOptions??(input.store!=null?{openai:{store:input.store}}:input.toolStreaming==null?undefined:{anthropic:{toolStreaming:input.toolStreaming}}),
@@ -71,7 +71,7 @@ function recordStep(trace,step,input) {
   if(input.inspectSources)trace.push(['sources',step.sources]);
   if(input.inspectCitations)trace.push(['citations',
     step.content.filter(part=>part.type==='text'&&part.citations!=null).map(part=>part.citations)]);
-  trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage]);
+  trace.push(['text',step.text],['finish',step.finishReason],['usage',step.usage],['metadata',step.providerMetadata]);
   if(input.releaseAfter)for(const part of step.content){
     if(part.type==='tool-result'||part.type==='tool-error')trace.push(['output',part]);
   }

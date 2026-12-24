@@ -6,11 +6,11 @@ import {createGoogleGenerativeAI} from '@ai-sdk/google';
 import {withRetryClock, diagnostic} from './retry.mjs';
 import fixtures from './fixtures.json' with {type:'json'};
 
-export function fixtureModel(provider, id, fetch) {
+export function fixtureModel(provider, id, fetch, compatible) {
   const options = {apiKey:'synthetic',fetch};
   switch (provider) {
     case 'chat': return createOpenAI(options).chat(id);
-    case 'compatible': return createOpenAICompatible({...options,name:'test',baseURL:'https://example.invalid/v1'})(id);
+    case 'compatible': return createOpenAICompatible({...options,name:'test',baseURL:'https://example.invalid/v1',...compatible})(id);
     case 'responses': return createOpenAI(options)(id);
     case 'anthropic': return createAnthropic(options)(id);
     case 'gemini': return createGoogleGenerativeAI(options)(id);

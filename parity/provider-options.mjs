@@ -19,9 +19,11 @@ export async function request(input){
   let sent,warnings=[];
   const model=wrapLanguageModel({model:fixtureModel(input.provider,input.id,async(url,init)=>{
     sent={url:String(url),body:JSON.parse(init.body),betas:new Headers(init.headers).get('anthropic-beta')??''};
+    // The compatible adapter shows callers its body as text, so key order counts.
+    if(input.provider==='compatible')sent.keys=Object.keys(sent.body);
     if(input.stream)return new Response('',{status:200,headers:{'content-type':'text/event-stream'}});
     return Response.json(replies[input.provider]);
-  }),middleware:{specificationVersion:'v4',
+  },input.compatible),middleware:{specificationVersion:'v4',
     async wrapGenerate({doGenerate}){const result=await doGenerate();warnings=result.warnings;return result},
     async wrapStream({doStream}){
       const {stream,...rest}=await doStream();

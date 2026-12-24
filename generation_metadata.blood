@@ -11,9 +11,7 @@ priv fn generation_request(req: Request, provider: Provider, include_body: bool 
         if provider is .Responses { body = without_fields(body,["stream"]) }
         if provider is .Compatible { .. } && !json_flag(body,"stream") {
             // The buffered compatible adapter exposes its request as a serialized string.
-            let sorted = project_fields(body,["model","user","max_tokens","temperature","top_p","frequency_penalty",
-                "presence_penalty","response_format","stop","seed","reasoning_effort","verbosity","messages","tools","tool_choice","stream","stream_options"])
-            record.push("body",.Str(sorted.encode()))
+            record.push("body",.Str(body.encode()))
         } else { record.push("body",body) }
     }
     record.finish()
@@ -31,10 +29,11 @@ priv fn response_transformations(data: std.json.Value) -> std.json.Value {
     .List(result.items)
 }
 
-priv fn responses_provider_metadata(generation: Generation, body: std.json.Value, streamed: bool, failed: bool) -> std.json.Value {
+priv fn responses_provider_metadata(generation: Generation, body: std.json.Value, logprobs: Vec<std.json.Value>, streamed: bool, failed: bool) -> std.json.Value {
     let openai = std.json.object()
     if generation.response_id is .Some(id) { openai.push("responseId",.Str(id.clone())) }
     else if streamed { openai.push("responseId",.Null) }
+    if !logprobs.is_empty() { openai.push("logprobs",.List(logprobs.clone().items)) }
     if !failed && (body.get("service_tier") ?? .Null).as_str() is .Some(tier) { openai.push("serviceTier",.Str(tier.clone())) }
     if (body.get("reasoning") ?? .Null).get_view("context") is .Some(value) && !value.is_null() {
         openai.push("reasoningContext",value)
@@ -48,17 +47,75 @@ priv fn responses_provider_metadata(generation: Generation, body: std.json.Value
     with_field(.Null,"openai",openai.finish())
 }
 
-priv fn generation_metadata(mut generation: Generation, provider: Provider, compatible_name: str, streamed: bool = true) {
+priv fn wants_logprobs(options: Options) -> bool {
+    let value = request_settings(options,"openai").get("logprobs") ?? .Null
+    value.as_bool() == .Some(true) || value.as_f64().is_some()
+}
+
+// The declared fields of a Responses logprobs array.
+priv fn token_scores(list: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        let item = list.at(i) ?? .Null
+        let score = project_fields(item,["token","logprob"])
+        if item.get_view("top_logprobs") is .Some(top) { score = with_field(score,"top_logprobs",token_scores(top)) }
+        out.push(move score)
+    }
+    .List(out.items)
+}
+
+priv fn body_logprobs(body: std.json.Value) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    let output = body.get("output") ?? .Null
+    for i in 0..output.len() {
+        let content = (output.at(i) ?? .Null).get("content") ?? .Null
+        for j in 0..content.len() {
+            let part = content.at(j) ?? .Null
+            if json_text(part,"type") == "output_text" && part.get_view("logprobs") is .Some(list) && list.is_array() { found.push(token_scores(list)) }
+        }
+    }
+    found
+}
+
+priv fn usage_iterations(list: std.json.Value) -> std.json.Value {
+    if !list.is_array() { return .Null }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        let row = list.at(i) ?? .Null
+        let item = project_fields(row,["type"])
+        mapped_field(mut item,row,"model","model")
+        mapped_field(mut item,row,"input_tokens","inputTokens")
+        mapped_field(mut item,row,"output_tokens","outputTokens")
+        for (from,to) in [("cache_creation_input_tokens","cacheCreationInputTokens"),("cache_read_input_tokens","cacheReadInputTokens")] {
+            if ((row.get(from) ?? .Null).as_u64() ?? 0) > 0 { mapped_field(mut item,row,from,to) }
+        }
+        let cache = row.get("cache_creation") ?? .Null
+        let short = cache.get("ephemeral_5m_input_tokens") ?? .Null
+        let long = cache.get("ephemeral_1h_input_tokens") ?? .Null
+        let valid = (short.is_null() || short.as_u64().is_some()) && (long.is_null() || long.as_u64().is_some())
+        if valid && (short.as_u64() ?? 0) + (long.as_u64() ?? 0) > 0 {
+            let split = std.json.object().finish()
+            mapped_field(mut split,cache,"ephemeral_5m_input_tokens","ephemeral5mInputTokens")
+            mapped_field(mut split,cache,"ephemeral_1h_input_tokens","ephemeral1hInputTokens")
+            item = with_field(item,"cacheCreation",split)
+        }
+        out.push(move item)
+    }
+    .List(out.items)
+}
+
+priv fn generation_metadata(mut generation: Generation, provider: Provider, options: Options, streamed: bool = true) {
     if provider is .Compatible { .. } && generation.provider_metadata.is_null() {
         let usage = std.json.Value.parse(generation.raw_usage ?? "null") ?? .Null
         let fields = chat_predictions(std.json.object().finish(),usage)
-        generation.provider_metadata = with_field(.Null,compatible_name,fields)
+        generation.provider_metadata = with_field(.Null,compatible_metadata_name(options),fields)
     }
     if provider is .OpenAI && generation.provider_metadata.is_null() {
         generation.provider_metadata = with_field(.Null,"openai",std.json.object().finish())
     }
     if provider is .Responses && generation.provider_metadata.is_null() {
-        generation.provider_metadata = responses_provider_metadata(generation,generation.response_body,streamed,false)
+        generation.provider_metadata = responses_provider_metadata(generation,generation.response_body,
+            if wants_logprobs(options) { body_logprobs(generation.response_body) } else { [] },streamed,false)
     }
     if provider is .Anthropic && generation.provider_metadata.is_null() {
         let body = generation.response_body
@@ -66,7 +123,7 @@ priv fn generation_metadata(mut generation: Generation, provider: Provider, comp
         let data = std.json.object()
         data.push("usage",usage)
         data.push("stopSequence",body.get("stop_sequence") ?? .Null)
-        data.push("iterations",usage.get("iterations") ?? .Null)
+        data.push("iterations",usage_iterations(usage.get("iterations") ?? .Null))
         data.push("container",body.get("container") ?? .Null)
         data.push("contextManagement",body.get("context_management") ?? .Null)
         generation.provider_metadata = with_field(.Null,"anthropic",data.finish())

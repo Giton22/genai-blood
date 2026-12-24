@@ -141,7 +141,7 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
     if claude is .Some(call) && call.settings.get_view("toolStreaming") is .Some(value) { streams_tools = value.as_bool() }
     let state = ToolEncoding {
         output_tool: json_tool,
-        compatible: options.compatible_name.clone(), multipart: options.multipart_tool_content,
+        compatible: compatible_name(options), metadata_name: compatible_metadata_name(options), multipart: options.multipart_tool_content,
         eager_input: streaming && (streams_tools ?? (options.sdk_defaults || options.stream_retries.is_some())),
     }
     if claude is .Some(call) {
@@ -153,7 +153,11 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
     }
     state.claude = move claude
     if uses_openai_settings(model, options) {
-        let call = if model.provider is .Responses { openai_responses_call(model, options)? } else { openai_chat_call(model, options)? }
+        let call = match model.provider {
+            .Responses => openai_responses_call(model, options)?,
+            .Compatible { .. } => compatible_call(model.id, options, streaming)?,
+            _ => openai_chat_call(model, options)?,
+        }
         state.warnings = call.before.clone()
         state.openai = .Some(move call)
     }
@@ -174,7 +178,7 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
     if !state.betas.is_empty() { headers.push("anthropic-beta: ${std.text.join(state.betas, ",")}") }
     if streaming && !(model.provider is .Gemini) {
         w.field_bool("stream", true)
-        if model.provider is .OpenAI {
+        if model.provider is .OpenAI || (model.provider is .Compatible { .. } && options.compatible_include_usage) {
             w.key("stream_options")
             w.begin_object()
             w.field_bool("include_usage", true)
@@ -182,7 +186,15 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
         }
     }
     w.end_object()
-    let request = Request { url, headers, body: w.finish(), timeouts: t, sdk_warnings: state.warnings, output_tool: state.output_tool }
+    let body = w.finish()
+    if state.openai is .Some(call) && !call.order.is_empty() {
+        let fields = BodyFields {}
+        let written = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail .InvalidInput("providerOptions") }
+        hold_body_keys(mut fields, call.order)
+        spread_body_keys(mut fields, written)
+        body = body_value(fields).encode()
+    }
+    let request = Request { url, headers, body, timeouts: t, sdk_warnings: state.warnings, output_tool: state.output_tool }
     if streaming && state.claude is .Some(call) {
         request.holds_tool_calls = call.model.strict_schemas && (has_strict_tool(options.tools) ||
             !options.output_schema.is_empty() || (options.output is .Some(spec) && spec.mode != .Text))

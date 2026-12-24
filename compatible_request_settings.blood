@@ -1,0 +1,103 @@
+namespace genai
+
+// The part of the provider name that keys its options and file references.
+priv fn compatible_name(options: Options) -> str { options.compatible_name.split(".")[0].trim().clone() }
+
+// "my-provider" becomes "myProvider".
+priv fn camel_name(name: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 1..name.len() {
+        let mark = name.byte(i-1)
+        if i <= start || (mark != 45 && mark != 95) || name.byte(i) > 122 { continue }
+        let place: Option<u64> = try "abcdefghijklmnopqrstuvwxyz".find(name[i..i+1])
+        let .Some(letter) = place else { continue }
+        out.push(name[start..i-1])
+        out.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ"[letter..letter+1])
+        start = i+1
+    }
+    out.push(name[start..name.len()])
+    out
+}
+
+/// The key of a compatible provider's metadata, spelled as in the call's options.
+priv fn compatible_metadata_name(options: Options) -> str {
+    let name = compatible_name(options)
+    let camel = camel_name(name)
+    if request_settings(options, camel).is_null() { name } else { camel }
+}
+
+priv fn renamed_key_warning(old: str, new: str) -> std.json.Value {
+    let warning = std.json.object()
+    warning.push("type", .Str("deprecated"))
+    warning.push("setting", .Str("providerOptions key '$old'"))
+    warning.push("message", .Str("Use '$new' instead."))
+    warning.finish()
+}
+
+priv fn compatible_call(id: str, options: Options, streaming: bool) -> OpenAICall fails { Error } {
+    let name = compatible_name(options)
+    let camel = camel_name(name)
+    let before: Vec<std.json.Value> = []
+    let settings = std.json.object().finish()
+    let shape = r#"{"obj":{"user?":"str","reasoningEffort??":"str","textVerbosity?":"str","strictJsonSchema?":"bool"}}"#
+    for key in ["openai-compatible", "openaiCompatible", name.clone(), camel.clone()] {
+        settings = overlay(settings, checked_settings(options, key, shape)?)
+    }
+    if !request_settings(options, "openai-compatible").is_null() { before.push(renamed_key_warning("openai-compatible", "openaiCompatible")) }
+    if camel != name && !request_settings(options, name).is_null() { before.push(renamed_key_warning(name, camel)) }
+    if options.top_k.is_some() { before.push(sdk_warning("unsupported", "topK", "")) }
+
+    // Keys keep the order of the SDK's object literal, which the request metadata shows.
+    let body = BodyFields {}
+    hold_body_keys(mut body, ["model", "user", "max_tokens", "temperature", "top_p", "frequency_penalty", "presence_penalty", "response_format", "stop", "seed"])
+    set_body_key(mut body, "model", .Str(id.clone()))
+    if settings.get_view("user") is .Some(user) { set_body_key(mut body, "user", user) }
+    if options.max_tokens > 0 { set_body_key(mut body, "max_tokens", json_number(options.max_tokens.to_f64())) }
+    for (value, field) in [(options.temperature, "temperature"), (options.top_p, "top_p"),
+        (options.frequency_penalty, "frequency_penalty"), (options.presence_penalty, "presence_penalty")] {
+        if value is .Some(number) { set_body_key(mut body, field, json_number(number)) }
+    }
+    let format = compatible_answer_format(options, settings, mut before)?
+    if !format.is_null() { set_body_key(mut body, "response_format", format) }
+    if !options.stop_sequences.is_empty() {
+        let stops: Vec<std.json.Value> = []
+        for text in options.stop_sequences { stops.push(.Str(text.clone())) }
+        set_body_key(mut body, "stop", .List(stops.items))
+    }
+    if options.seed is .Some(seed) { set_body_key(mut body, "seed", json_number(seed.to_f64())) }
+    if options.provider_options is .OpenAI(store) { set_body_key(mut body, "store", .Bool(store)) }
+
+    // Options the SDK does not know go to the server unchanged.
+    let known: Vec<str> = ["user", "reasoningEffort", "textVerbosity", "strictJsonSchema"]
+    let extra = spread_body(request_settings(options, name), request_settings(options, camel))
+    spread_body_keys(mut body, without_fields(extra, known))
+    if settings.get_view("reasoningEffort") is .Some(effort) { set_body_key(mut body, "reasoning_effort", effort) }
+    else if custom_reasoning(options) is .Some(level) { set_body_key(mut body, "reasoning_effort", .Str(level)) }
+    if settings.get_view("textVerbosity") is .Some(verbosity) { set_body_key(mut body, "verbosity", verbosity) }
+    let own: Vec<str> = ["messages", "tools", "tool_choice"]
+    if streaming { own.push("stream"); own.push("stream_options") }
+    let order: Vec<str> = []
+    if body.keys.any({ key => own.contains(key) }) { hold_body_keys(mut body, own); order = body.keys.clone() }
+    OpenAICall { settings, body: without_fields(body_value(body), own), before, order }
+}
+
+priv fn compatible_answer_format(options: Options, settings: std.json.Value, mut warnings: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let schema: std.json.Value = .Null
+    let config = with_field(.Null, "name", .Str("result"))
+    if options.output is .Some(spec) {
+        if spec.mode == .Text { return .Null }
+        schema = spec.response_format().get("schema") ?? .Null
+        if !schema.is_null() && !options.compatible_structured_outputs {
+            warnings.push(sdk_warning("unsupported", "responseFormat", "JSON response format schema is only supported with structuredOutputs"))
+            schema = .Null
+        }
+        config = with_field(.Null, "name", .Str(spec.name.clone() ?? "response"))
+        if spec.description is .Some(text) { config = with_field(config, "description", .Str(text.clone())) }
+    } else if options.output_schema.is_empty() { return .Null }
+    else { schema = parse_schema(options.output_schema)? }
+    if schema.is_null() { return with_field(.Null, "type", .Str("json_object")) }
+    config = with_field(config, "schema", schema)
+    config = with_field(config, "strict", .Bool((settings.get("strictJsonSchema") ?? .Null).as_bool() ?? options.strict_json_schema))
+    with_field(with_field(.Null, "type", .Str("json_schema")), "json_schema", config)
+}
