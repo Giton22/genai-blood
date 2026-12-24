@@ -212,8 +212,33 @@ export async function testHistoryGaps(compare){
   await compareRequests(compare,histories.flatMap(messages=>['chat','responses','anthropic','gemini','compatible'].map(provider=>({provider,messages,trusted:true}))));
 }
 
+/** URL query parameters of an OpenAI-compatible provider. */
+export async function testCompatibleQuery(compare){
+  const all=Array.from({length:127},(_,i)=>String.fromCharCode(i+1)).join('');
+  const queries=[{},{'api-version':'2024-06-01'},{b:'2',a:'1'},{a:''},{'':''},{'':'x'},{a:'x y+z&b=c#d?e/f'},{'a b':'%20'},{[all]:all},{a:'é😀\u0000'},{a:'https://example.invalid/?x=1'}];
+  const rows=queries.flatMap(queryParams=>[undefined,'other'].flatMap(name=>[false,true].map(tools=>({provider:'compatible',tools,compatible:{queryParams,...(name&&{name})}}))));
+  await compareRequests(compare,rows);
+  const call={status:200,headers:{'content-type':'application/json'},body:JSON.stringify({id:'r',created:1,model:'m',choices:[{index:0,message:{role:'assistant',content:null,tool_calls:[{id:'a',type:'function',function:{name:'lookup',arguments:'{"city":"Rome"}'}}]},finish_reason:'tool_calls'}]})};
+  const busy={status:500,headers:{'content-type':'application/json'},body:'{"error":{"message":"busy"}}'};
+  const done={...call,body:JSON.stringify({id:'r',created:1,model:'m',choices:[{index:0,message:{role:'assistant',content:'ok'},finish_reason:'stop'}]})};
+  await inPages(compare,'replay-agent',queries.map(queryParams=>({provider:'compatible',id:'test',buffered:true,compatible:{queryParams,name:'test'},first:{attempts:[busy,call]},second:{attempts:[done]}})));
+}
+
+/** Nesting inside Blood's limits: 128 JSON levels in a reply and 64 schema levels. The SDK has no limit of its own. */
+export async function testNesting(compare){
+  const nest=n=>'['.repeat(n)+']'.repeat(n);
+  const reply=(message,finish_reason,extra)=>({status:200,headers:{'content-type':'application/json'},body:JSON.stringify({id:'r',created:1,model:'m',choices:[{index:0,message:{role:'assistant',...message},finish_reason}]}).replace(/}$/,`,"extra":${extra}}`)});
+  const calls=args=>({content:null,tool_calls:[{id:'a',type:'function',function:{name:'lookup',arguments:args}}]});
+  const rows=[1,50,120].flatMap(n=>[[nest(n),'{"city":"Rome"}'],['1',`{"city":"Rome","deep":${nest(n)}}`]].map(([extra,args])=>({provider:'chat',id:'gpt-4.1-mini',buffered:true,wide:true,first:{attempts:[reply(calls(args),'tool_calls',extra)]},second:{attempts:[reply({content:'ok'},'stop','1')]}})));
+  await inPages(compare,'replay-agent',rows);
+  const schema=n=>n?{type:'object',properties:{a:schema(n-1)},required:['a'],additionalProperties:false}:{type:'string'};
+  await compareRequests(compare,[1,20,50].flatMap(n=>['chat','responses','anthropic','gemini','compatible'].map(provider=>({provider,output:{kind:'object',schema:schema(n)}}))));
+}
+
 export async function testWireGaps(compare){
   await testResponsesGaps(compare);
   await testClaudeGaps(compare);
   await testHistoryGaps(compare);
+  await testCompatibleQuery(compare);
+  await testNesting(compare);
 }
