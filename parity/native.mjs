@@ -354,3 +354,11 @@ await compareAsync('jobs',[[],['a'],['fail'],['a','b','fail','c','fail','d']],as
   assert.deepEqual(order,jobs);
   return Promise.all(results);
 });
+const samples = [[],[0],[1],[-1],[1.5,-1.5],[-0.001,0.1,0.8,0.25,-0.5],[-1,0,1]];
+compare('pcm',samples.flatMap(values=>[[1,1],[2,1],[1,2],[44100,24000],[8000,44100],[48000,16000]]
+  .map(([from,to])=>[values,from,to])),([values,from,to])=>{
+    const input=Float32Array.from(values);
+    const encoded=ai.experimental_encodeRealtimeAudio(input);
+    return [encoded,Array.from(ai.experimental_decodeRealtimeAudio(encoded)),
+      Array.from(ai.experimental_resampleAudio(input,from,to))];
+  });
