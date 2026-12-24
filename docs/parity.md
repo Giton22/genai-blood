@@ -57,6 +57,8 @@ The 259 entries currently include 40 verified, 57 partial, 26 delegated and 136 
 
 - [UIReader](../ui_reader.blood) is a native consumer of decoded UI chunks. [EventDecoder](../events.blood) handles split UTF-8 SSE for both provider and UI streams. Tests compare all snapshots for nine sequences with both JS entry points, including approval, denial, errors, preliminary outputs, reset and metadata. The reader assumes valid chunk shapes and stops on errors. [Partial JSON](../partial.blood) supports incremental strings, literals, numbers and nested containers. Invalid prefixes, lone surrogate escapes, callbacks and reconnection state still have gaps.
 
+- [Sampling comparisons](../parity/sampling.mjs) check 426 buffered request bodies across Chat Completions, Responses, Messages and Gemini using two parameter sets, model names from pinned package catalogs and an unknown ID. This includes omitted settings, limits, and system vs developer roles. No live model or warning parity is implied.
+
 ## Version matrix
 
 The [harness lockfile](../parity/package-lock.json) and [worker lockfile](../bridge/package-lock.json) pin transitive dependencies. The [factory matrix](../bridge/catalog.json) records the operations each adapter can construct locally with model ID `demo`. Use `Endpoint.capabilities()` to repeat the probe for a specific model. A server may still reject a model, account or operation.

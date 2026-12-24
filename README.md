@@ -20,7 +20,7 @@ pub fn main() fails { genai.Error, std.sys.IoError } {
 }
 ```
 
-Native Blood also supports structured output, tools, agent loops, MCP tool sessions and UI streams. An optional Node worker adds embeddings, reranking, media, uploads, Gateway and preview APIs. See the [usage guide](docs/advanced.md) and [tested coverage](docs/parity.md).
+Native Blood also supports structured output, tools, agent loops, MCP tool sessions and UI streams. Native adapters handle text embeddings and Cohere reranking. An optional Node worker adds media, uploads, Gateway and preview APIs. See the [usage guide](docs/advanced.md) and [tested coverage](docs/parity.md).
 
 ## Try the example
 
@@ -72,7 +72,7 @@ let answer = genai.chat(model, history, genai.Options {
 })?
 ```
 
-The default output limit is 1,024 tokens. Temperature is omitted unless you set it, for example `temperature: .Some(0.5)`. Individual models can restrict these settings.
+The default output limit is 1,024 tokens. Temperature is omitted unless you set it, for example `temperature: .Some(0.5)`. You can also set `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`, `seed` and `stop_sequences`. The [provider settings](sampling.blood) omit unsupported fields for known model families. Reasoning models may use a developer message in place of a system message.
 
 `Generation.text` contains the first candidate's visible text. `finish_reason` preserves the provider's label. `input_tokens` and `output_tokens` are optional provider counts. Missing counts remain `.None`. The normalized `finish` is one of `.Stop`, `.Length`, `.ContentFilter`, `.ToolCalls`, `.Error` or `.Other`. When available, results also carry `response_id`, `model_id`, `cached_tokens`, `reasoning_tokens`, `raw_usage` and `warnings`. A tool-only response can have empty text and a populated `Generation.calls`. Use a [tool session](docs/advanced.md#tools-and-agents) to validate and execute calls.
 
