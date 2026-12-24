@@ -35,6 +35,44 @@ export async function testConversion(compareAsync) {
     {state:'output-available',output:42,approval:grant},{state:'output-available',output:'test'},
     {state:'output-available',output:false,preliminary:true},
   ]) histories.push([assistant([step,text,{...part,...state,providerExecuted},step,text])]);
+  const withAck=(acks)=>assistant([{...step,runningToolResults:acks},final]);
+  const extraHistories=[
+    [{role:'assistant',id:'m',parts:[{type:'reasoning',text:'r',providerMetadata:null}]}],
+    [{role:'assistant',id:'m',parts:[{type:'reasoning-file',url:'https://example.com',mediaType:'text/plain',providerMetadata:null}]}],
+    [{role:'user',id:'m',parts:[{type:'file',url:'https://example.com',mediaType:'text/plain',providerMetadata:null}]}],
+    [{role:'assistant',id:'m',parts:[{type:'file',url:'https://example.com/a/../b',mediaType:'text/plain',filename:null}]}],
+    [{role:'user',id:'m',parts:[{type:'file',url:'https://example.com',mediaType:'text/plain',providerReference:null}]}],
+    [{role:'assistant',id:'m',parts:[{type:'file',url:'HTTPS://EXAMPLE.COM:443/a b',mediaType:'text/plain'}]}],
+    [assistant([{...part,state:'approval-requested',approval:{id:null,isAutomatic:null,requestReason:null,signature:null,inputSchemaInput:null}}])],
+    [assistant([{...part,state:'approval-requested',approval:{id:'a',isAutomatic:true,requestReason:'why',signature:'sig',inputSchemaInput:{x:1}}}])],
+    [assistant([{...part,state:'approval-responded',approval:{id:null,approved:true,reason:null}}])],
+    [assistant([{...part,state:'approval-responded',approval:{id:'a',approved:null}}])],
+    [assistant([{...part,state:'output-error',errorText:null}])],
+    [assistant([{...part,state:'output-error',errorText:5}])],
+    [assistant([{...part,state:'output-error',errorText:{a:1}}])],
+    [assistant([{...part,state:'output-error'}])],
+    [assistant([{...part,state:'output-error',input:null,rawInput:null}])],
+    [assistant([{...part,state:'output-error',input:null,rawInput:'raw'}])],
+    [assistant([{...part,state:'output-denied',approval:{id:'a',approved:false,reason:null}}])],
+    [withAck([ack])],
+    [withAck([{...ack,output:{type:'text',value:'first'}},{...ack,output:{type:'text',value:'last'}}])],
+    [withAck([{...ack,output:{type:'text',value:'first'}},{...ack,toolName:'other',output:{type:'text',value:'other'}}])],
+    [withAck([{...ack,toolName:'other'},{...ack,output:{type:'text',value:'last'}}])],
+    [assistant([{...step,runningToolResults:[{...ack,output:{type:'text',value:'first'}},{...ack,output:{type:'text',value:'last'}}]},final,{...step,lateToolCallIds:['c']}])],
+    [assistant([{...step,runningToolResults:[{...ack,toolName:'other'},ack]},final,{...step,lateToolCallIds:['c']}])],
+    [assistant([{...step,runningToolResults:[{...ack,output:{type:'text',value:'first'}},{...ack,output:{type:'text',value:'last'}}]},final])],
+    [assistant([{...step,runningToolResults:[ack]},final,{...step,lateToolCallIds:['c']}])],
+    [assistant([{...step,runningToolResults:[ack]},final,{...step}, {...step,runningToolResults:[ack]},{...final,output:2},{...step,lateToolCallIds:['c']}])],
+    ...['true',1,'x',{},[]].map((preliminary,index)=>[assistant([{...step,runningToolResults:[ack]},final,{...final,state:'output-available',output:index+10,preliminary}])]),
+    [{role:'system',id:'m',parts:[{type:'text',text:'Hi',providerMetadata:'xy'},{type:'text',text:' there',providerMetadata:['a','b']}]}],
+    [{role:'system',id:'m',parts:[{type:'text',text:null},{type:'text'}]}],
+    [{role:'system',id:'m',parts:[{type:'text',text:5}]}],
+    [assistant([final,{type:'steering-message',id:'s',parts:[{type:'file',url:'https://example.com',mediaType:'text/plain',filename:null,providerReference:null}]},text])],
+    [assistant([{type:'steering-message',id:'s',parts:[{type:'file',url:'https://example.com/a/../b',mediaType:'text/plain'}]}])],
+    [{role:'assistant',id:'m',parts:[{type:'file',url:'https://example.com',mediaType:'text/plain','providerReference':{openai:'f'}}]}],
+    [{role:null,id:'m',parts:[]}],[{id:'m',parts:[]}],[{role:1,id:'m',parts:[]}],
+  ];
+  histories.push(...extraHistories);
   const cases=histories.flatMap(messages=>[true,false].flatMap(ignore=>[true,false].map(format=>[messages,ignore,format])));
   await compareAsync('convert-ui',cases,async ([messages,ignoreIncompleteToolCalls,format])=>{
     const options={ignoreIncompleteToolCalls};

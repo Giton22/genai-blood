@@ -14,41 +14,95 @@ priv fn model_message(role: str, parts: Vec<std.json.Value>) -> std.json.Value {
     with_field(message,"content",.List(parts.clone().items))
 }
 
-priv fn model_part(part: std.json.Value, config: UIConversion) -> Option<std.json.Value> {
+priv fn model_url(text: str) -> str fails { SDKError } {
+    match (try ui_normalize_url(text)) {
+        .Ok(href) => href,
+        .Err(_) => {
+            let details = with_field(.Null, "code", .Str("ERR_INVALID_URL"))
+            details = with_field(details, "input", .Str(text.clone()))
+            fail SDKError { name: "TypeError", message: "Invalid URL", details }
+        },
+    }
+}
+
+priv fn model_part(part: std.json.Value, config: UIConversion) -> Option<std.json.Value> fails { SDKError } {
     let kind = json_text(part,"type")
     if is_data_ui_part(part) {
         if config.data_part is .Some(convert) { return convert(part).clone() }
         return .None
     }
     let item = match kind {
-        "text" | "reasoning" => project_fields(part,["type","text"]),
-        "custom" => project_fields(part,["type","kind"]),
+        "text" | "reasoning" => {
+            let out = project_fields(part,["type","text"])
+            if kind == "reasoning" { copy_json_as(mut out,part,"providerMetadata","providerOptions") }
+            else { mapped_field(mut out,part,"providerMetadata","providerOptions") }
+            out
+        },
+        "custom" => {
+            let out = project_fields(part,["type","kind"])
+            mapped_field(mut out,part,"providerMetadata","providerOptions")
+            out
+        },
         "file" | "reasoning-file" => {
             let file = project_fields(part,["type","mediaType"])
             if kind == "file" { copy_json_field(mut file,part,"filename") }
             let data = with_field(.Null,"type",.Str("url"))
-            copy_json_field(mut data,part,"url")
-            if kind == "file" && part.get_view("providerReference").is_some() {
+            if kind == "file" && part.get_view("providerReference") is .Some(reference) && !reference.is_null() {
                 data = with_field(.Null,"type",.Str("reference"))
-                mapped_field(mut data,part,"providerReference","reference")
+                copy_json_as(mut data,part,"providerReference","reference")
+            } else {
+                let target = if part.get_view("url") is .Some(raw) {
+                    if raw.as_str() is .Some(value) { value.clone() } else { ui_js_string(raw.to_owned()) }
+                } else { "undefined" }
+                data = with_field(data,"url",.Str(model_url(target)?))
             }
-            with_field(file,"data",data)
+            let out = with_field(file,"data",data)
+            if kind == "reasoning-file" { copy_json_as(mut out,part,"providerMetadata","providerOptions") }
+            else { mapped_field(mut out,part,"providerMetadata","providerOptions") }
+            out
         },
         _ => return .None,
     }
-    mapped_field(mut item,part,"providerMetadata","providerOptions")
     .Some(item)
 }
 
-priv fn model_user(parts: std.json.Value, config: UIConversion) -> std.json.Value {
+priv fn model_user(parts: std.json.Value, config: UIConversion) -> std.json.Value fails { SDKError } {
     let content: Vec<std.json.Value> = []
     for i in 0..parts.len() {
         let .Some(part) = parts.at_view(i) else { continue }
         if is_file_ui_part(part) || is_text_ui_part(part) || is_data_ui_part(part) {
-            if model_part(part,config) is .Some(item) { content.push(item.clone()) }
+            if model_part(part,config)? is .Some(item) { content.push(item.clone()) }
         }
     }
     model_message("user",content)
+}
+
+priv fn overlay_metadata(target: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    if changes.is_null() { return target.clone() }
+    let output = target.clone()
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != "__proto__" {
+                output = with_field(output, keys.get(i), values.get(i))
+            }
+        }
+        return output
+    }
+    if changes is .List(items) {
+        for i in 0..items.len() {
+            output = with_field(output, "$i", items.get(i))
+        }
+        return output
+    }
+    if changes is .Str(text) {
+        let index: u64 = 0
+        for c in text.chars() {
+            output = with_field(output, "$index", .Str(std.text.from_scalar(c)))
+            index += 1
+        }
+        return output
+    }
+    output
 }
 
 priv fn model_system(parts: std.json.Value) -> std.json.Value {
@@ -57,8 +111,13 @@ priv fn model_system(parts: std.json.Value) -> std.json.Value {
     for i in 0..parts.len() {
         let .Some(part) = parts.at_view(i) else { continue }
         if !is_text_ui_part(part) { continue }
-        content.push(json_text(part,"text"))
-        if part.get_view("providerMetadata") is .Some(fields) { metadata = overlay(metadata,fields) }
+        let text = if part.get_view("text") is .Some(value) && !value.is_null() {
+            ui_js_string(value.to_owned())
+        } else { "" }
+        content.push(text)
+        if part.get_view("providerMetadata") is .Some(fields) {
+            metadata = overlay_metadata(metadata, fields.to_owned())
+        }
     }
     let message = with_field(.Null,"role",.Str("system"))
     message = with_field(message,"content",.Str(content))
@@ -69,7 +128,12 @@ priv fn model_system(parts: std.json.Value) -> std.json.Value {
 priv fn model_tool_base(part: std.json.Value, kind: str) -> std.json.Value {
     let result = with_field(.Null,"type",.Str(kind.clone()))
     copy_json_field(mut result,part,"toolCallId")
-    with_field(result,"toolName",.Str(get_tool_name(part)))
+    if json_text(part,"type") == "dynamic-tool" {
+        copy_json_field(mut result,part,"toolName")
+    } else {
+        result = with_field(result,"toolName",.Str(get_static_tool_name(part)))
+    }
+    result
 }
 
 priv fn result_value(kind: str, value: std.json.Value) -> std.json.Value {
@@ -85,12 +149,19 @@ priv fn tool_model_output(part: std.json.Value, config: UIConversion) -> std.jso
         return output
     }
     if state == "output-denied" {
-        let reason = approval.get("reason") ?? .Str("Tool call execution denied.")
+        let reason: std.json.Value = .Str("Tool call execution denied.")
+        if approval.is_object() {
+            if approval.get_view("reason") is .Some(value) && !value.is_null() {
+                reason = value.to_owned()
+            }
+        }
         return result_value("error-text",reason)
     }
     if state == "output-error" {
-        let kind = if json_flag(part,"providerExecuted") { "error-json" } else { "error-text" }
-        return result_value(kind,part.get("errorText") ?? .Null)
+        if json_flag(part,"providerExecuted") {
+            return result_value("error-json", ui_json_roundtrip(part.get("errorText") ?? .Null))
+        }
+        return result_value("error-text", .Str(ui_error_message_text(part.get("errorText") ?? .Null)))
     }
     if config.tool_output is .Some(convert) {
         if convert(part) is .Some(output) { return output.clone() }
@@ -99,7 +170,8 @@ priv fn tool_model_output(part: std.json.Value, config: UIConversion) -> std.jso
         return result_value("text",.Str("Tool output omitted because the tool is no longer available."))
     }
     let output = part.get("output") ?? .Null
-    result_value(if output.is_str() { "text" } else { "json" },output)
+    if output.is_str() { return result_value("text", output) }
+    result_value("json", ui_json_roundtrip(output))
 }
 
 priv fn model_tool_result(part: std.json.Value, config: UIConversion) -> std.json.Value {
@@ -116,7 +188,7 @@ priv fn model_call(part: std.json.Value, config: UIConversion, mut content: Vec<
     if state == "input-streaming" { return }
     let call = model_tool_base(part,"tool-call")
     if state == "output-error" && (part.get("input") ?? .Null).is_null() {
-        mapped_field(mut call,part,"rawInput","input")
+        copy_json_as(mut call,part,"rawInput","input")
     } else { copy_json_field(mut call,part,"input") }
     copy_json_field(mut call,part,"providerExecuted")
     if state == "output-error" { mapped_field(mut call,part,"resultProviderMetadata","providerOptions") }
@@ -125,10 +197,11 @@ priv fn model_call(part: std.json.Value, config: UIConversion, mut content: Vec<
     if part.get_view("approval") is .Some(approval) {
         let request = with_field(.Null,"type",.Str("tool-approval-request"))
         copy_json_field(mut request,part,"toolCallId")
-        mapped_field(mut request,approval,"id","approvalId")
+        copy_json_as(mut request,approval,"id","approvalId")
+        copy_json_field(mut request,approval,"isAutomatic")
         mapped_field(mut request,approval,"requestReason","reason")
         copy_json_field(mut request,approval,"inputSchemaInput")
-        copy_json_field(mut request,approval,"signature")
+        mapped_field(mut request,approval,"signature","signature")
         content.push(move request)
     }
     if json_flag(part,"providerExecuted") && (state == "output-available" || state == "output-error") {
@@ -140,7 +213,7 @@ priv struct ModelTurn {
     step: std.json.Value = .Null,
     content: Vec<std.json.Value> = [],
     calls: Vec<std.json.Value> = [],
-    pending: Vec<std.json.Value> = [],
+    pending: Map<str,std.json.Value> = Map.new(),
 }
 
 priv fn flush_turn(mut turn: ModelTurn, mut messages: Vec<std.json.Value>, config: UIConversion, last: bool) {
@@ -148,48 +221,61 @@ priv fn flush_turn(mut turn: ModelTurn, mut messages: Vec<std.json.Value>, confi
     turn.content.clear()
     let tools: Vec<std.json.Value> = []
     let running = turn.step.get("runningToolResults") ?? .Null
-    let acknowledged: Set<str> = Set.new()
+    let acknowledgements: Map<str,std.json.Value> = Map.new()
+    if running.is_array() {
+        for i in 0..running.len() {
+            let .Some(ack) = running.at_view(i) else { continue }
+            acknowledgements.insert(json_text(ack,"toolCallId").clone(), ack.to_owned())
+        }
+    }
     for part in turn.calls {
         let state = json_text(part,"state")
         let id = json_text(part,"toolCallId")
         let approval = part.get("approval") ?? .Null
-        if approval.get_view("approved").is_some() {
+        if approval.get_view("approved") is .Some(value) && !value.is_null() {
             let response = with_field(.Null,"type",.Str("tool-approval-response"))
-            mapped_field(mut response,approval,"id","approvalId")
+            copy_json_as(mut response,approval,"id","approvalId")
             copy_json_field(mut response,approval,"approved")
             copy_json_field(mut response,approval,"reason")
             copy_json_field(mut response,part,"providerExecuted")
             tools.push(move response)
-            if state == "approval-responded" && !json_flag(approval,"approved") { tools.push(model_tool_result(part,config)) }
+            if state == "approval-responded" && value.as_bool() == .Some(false) {
+                tools.push(model_tool_result(part,config))
+            }
         }
         if json_flag(part,"providerExecuted") { continue }
-        let completed = state == "output-error" || (state == "output-available" && !json_flag(part,"preliminary"))
+        let completed = state == "output-error" ||
+            (state == "output-available" && !ui_json_truthy(part,"preliminary"))
         let queued = false
-        for i in 0..running.len() {
-            let .Some(ack) = running.at_view(i) else { continue }
-            if json_text(ack,"toolCallId") != id || json_text(ack,"toolName") != get_tool_name(part) { continue }
-            if acknowledged.insert(id.clone()) && (!last || !completed) {
-                tools.push(ack.to_owned())
-                if completed { turn.pending.push(part.clone()) }
-                queued = true
+        if acknowledgements.lookup(id.clone()) is .Some(ack) {
+            if json_text(ack,"toolName") == get_tool_name(part) {
+                let _ = acknowledgements.shift_remove(id.clone())
+                if !last || !completed {
+                    tools.push(ack.clone())
+                    if completed { let _ = turn.pending.insert(id.clone(), part.clone()) }
+                    queued = true
+                }
             }
-            break
         }
-        if !queued && state.starts_with("output-") { tools.push(model_tool_result(part,config)) }
+        if !queued && (state == "output-denied" || state == "output-error" || state == "output-available") {
+            tools.push(model_tool_result(part,config))
+        }
     }
     let late = turn.step.get("lateToolCallIds") ?? .Null
-    for i in 0..late.len() {
-        let id = (late.at(i) ?? .Null).as_str() ?? ""
-        for j in 0..turn.pending.len() {
-            if json_text(turn.pending[j],"toolCallId") == id {
-                tools.push(model_tool_result(turn.pending[j],config))
-                turn.pending[j] = .Null
-                break
+    if late.is_array() {
+        for i in 0..late.len() {
+            let .Some(raw_id) = late.at_view(i) else { continue }
+            if raw_id.as_str() is .Some(id) {
+                if turn.pending.shift_remove(id.clone()) is .Some(part) {
+                    tools.push(model_tool_result(part,config))
+                }
             }
         }
     }
     if last {
-        for part in turn.pending { if !part.is_null() { tools.push(model_tool_result(part,config)) } }
+        for part in turn.pending.values_view() {
+            tools.push(model_tool_result(part,config))
+        }
     }
     if !tools.is_empty() { messages.push(model_message("tool",tools)) }
     turn.step = .Null
@@ -207,9 +293,10 @@ pub fn convert_to_model_messages(messages: std.json.Value, config: UIConversion)
         let role = json_text(message,"role")
         let parts = message.get("parts") ?? .Null
         if role == "system" { output.push(model_system(parts)); continue }
-        if role == "user" { output.push(model_user(parts,config)); continue }
+        if role == "user" { output.push(model_user(parts,config)?); continue }
         if role != "assistant" {
-            fail SDKError { kind: .Some(.MessageConversion), name: "AI_MessageConversionError", message: "Unsupported role: $role",
+            let role_text = if message.get_view("role") is .Some(value) { ui_js_string(value.to_owned()) } else { "undefined" }
+            fail SDKError { kind: .Some(.MessageConversion), name: "AI_MessageConversionError", message: "Unsupported role: $role_text",
                 details: with_field(.Null,"originalMessage",message) }
         }
         let turn = ModelTurn {}
@@ -218,7 +305,7 @@ pub fn convert_to_model_messages(messages: std.json.Value, config: UIConversion)
             let kind = json_text(part,"type")
             if kind == "steering-message" || kind == "step-start" {
                 flush_turn(mut turn,mut output,config,false)
-                if kind == "steering-message" { output.push(model_user(part.get("parts") ?? .Null,config)) }
+                if kind == "steering-message" { output.push(model_user(part.get("parts") ?? .Null,config)?) }
                 else { turn.step = part.to_owned() }
             } else if is_tool_ui_part(part) {
                 let state = json_text(part,"state")
@@ -227,7 +314,7 @@ pub fn convert_to_model_messages(messages: std.json.Value, config: UIConversion)
                    (state != "output-available" || json_flag(part,"preliminary")) { continue }
                 model_call(part,config,mut turn.content)
                 turn.calls.push(part.to_owned())
-            } else if model_part(part,config) is .Some(item) { turn.content.push(item.clone()) }
+            } else if model_part(part,config)? is .Some(item) { turn.content.push(item.clone()) }
         }
         flush_turn(mut turn,mut output,config,true)
     }

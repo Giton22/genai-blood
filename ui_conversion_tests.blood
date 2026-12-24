@@ -1,0 +1,74 @@
+namespace genai
+
+test "model conversion keeps reasoning provider options and normalizes file URLs" {
+    let raw = r#"[{"role":"assistant","id":"m","parts":[{"type":"reasoning","text":"r","providerMetadata":null},{"type":"reasoning-file","url":"https://example.com","mediaType":"text/plain","providerMetadata":null},{"type":"file","url":"https://example.com/a/../b","mediaType":"text/plain","filename":null,"providerReference":null}]}]"#
+    let messages = convert_to_model_messages(std.json.Value.parse(raw)?, UIConversion {})?
+    assert messages.len() == 1
+    let content = messages[0].get("content") ?? .Null
+    let reasoning = content.at(0) ?? .Null
+    assert reasoning.get_view("providerOptions").is_some()
+    assert (reasoning.get("providerOptions") ?? .Bool(true)).is_null()
+    let reasoning_file = content.at(1) ?? .Null
+    assert (reasoning_file.get("providerOptions") ?? .Bool(true)).is_null()
+    assert json_text(reasoning_file.get("data") ?? .Null, "url") == "https://example.com/"
+    let file = content.at(2) ?? .Null
+    assert json_text(file.get("data") ?? .Null, "type") == "url"
+    assert json_text(file.get("data") ?? .Null, "url") == "https://example.com/b"
+    assert file.get_view("filename").is_some()
+}
+
+test "model conversion copies approval fields and applies output error semantics" {
+    let raw = r#"[{"role":"assistant","id":"m","parts":[{"type":"tool-run","toolCallId":"c","state":"approval-requested","input":{},"approval":{"id":null,"isAutomatic":null,"requestReason":"why","signature":null,"inputSchemaInput":null}},{"type":"tool-run","toolCallId":"d","state":"approval-responded","input":{},"approval":{"id":"a","approved":null}},{"type":"tool-run","toolCallId":"e","state":"output-error","errorText":null},{"type":"tool-run","toolCallId":"f","state":"output-error","errorText":5},{"type":"tool-run","toolCallId":"g","state":"output-denied","approval":{"id":"a","approved":false,"reason":null}}]}]"#
+    let messages = convert_to_model_messages(std.json.Value.parse(raw)?, UIConversion {})?
+    assert messages.len() == 2
+    let content = messages[0].get("content") ?? .Null
+    let call = content.at(0) ?? .Null
+    assert json_text(call, "type") == "tool-call"
+    let approval = content.at(1) ?? .Null
+    assert json_text(approval, "type") == "tool-approval-request"
+    assert approval.get_view("approvalId").is_some()
+    assert (approval.get("approvalId") ?? .Bool(true)).is_null()
+    assert approval.get_view("isAutomatic").is_some()
+    assert (approval.get("isAutomatic") ?? .Bool(true)).is_null()
+    assert json_text(approval, "reason") == "why"
+    assert approval.get_view("signature").is_none()
+    assert approval.get_view("inputSchemaInput").is_some()
+    let tools = messages[1].get("content") ?? .Null
+    let first = tools.at(0) ?? .Null
+    assert json_text(first, "type") == "tool-result"
+    assert json_text(first.get("output") ?? .Null, "value") == "unknown error"
+    let second = tools.at(1) ?? .Null
+    assert json_text(second.get("output") ?? .Null, "value") == "5"
+    let response = tools.at(2) ?? .Null
+    assert json_text(response, "type") == "tool-approval-response"
+    let denied = tools.at(3) ?? .Null
+    assert json_text(denied.get("output") ?? .Null, "value") == "Tool call execution denied."
+}
+
+test "model conversion uses the last running acknowledgement and keeps pending outputs once" {
+    let raw = r#"[{"role":"assistant","id":"m","parts":[{"type":"step-start","runningToolResults":[{"type":"tool-result","toolCallId":"c","toolName":"run","output":{"type":"text","value":"first"}},{"type":"tool-result","toolCallId":"c","toolName":"run","output":{"type":"text","value":"last"}}]},{"type":"tool-run","toolCallId":"c","input":{},"state":"output-available","output":1},{"type":"step-start","lateToolCallIds":["c"]}]}]"#
+    let messages = convert_to_model_messages(std.json.Value.parse(raw)?, UIConversion {})?
+    assert messages.len() == 3
+    let ack = ((messages[1].get("content") ?? .Null).at(0) ?? .Null)
+    assert json_text(ack.get("output") ?? .Null, "value") == "last"
+    let late = ((messages[2].get("content") ?? .Null).at(0) ?? .Null)
+    let late_output = late.get("output") ?? .Null
+    assert json_text(late_output, "type") == "json"
+    assert ((late_output.get("value") ?? .Null).as_f64()) == .Some(1.0)
+}
+
+test "model conversion matches system metadata overlay and unsupported role text" {
+    let system = r#"[{"role":"system","id":"m","parts":[{"type":"text","text":"Hi","providerMetadata":"xy"},{"type":"text","text":" there","providerMetadata":["a","b"]},{"type":"text","text":5}]}]"#
+    let messages = convert_to_model_messages(std.json.Value.parse(system)?, UIConversion {})?
+    assert messages.len() == 1
+    assert json_text(messages[0], "content") == "Hi there5"
+    let options = messages[0].get("providerOptions") ?? .Null
+    assert json_text(options, "0") == "a"
+    assert json_text(options, "1") == "b"
+    let missing_role = r#"[{"id":"m","parts":[]}]"#
+    let .Some(issue) = (try convert_to_model_messages(std.json.Value.parse(missing_role)?, UIConversion {})).err() else { assert false; return }
+    assert issue.message == "Unsupported role: undefined"
+    let null_role = r#"[{"role":null,"id":"m","parts":[]}]"#
+    let .Some(null_issue) = (try convert_to_model_messages(std.json.Value.parse(null_role)?, UIConversion {})).err() else { assert false; return }
+    assert null_issue.message == "Unsupported role: null"
+}
