@@ -1,0 +1,111 @@
+namespace parity
+
+// Runner side of parity/ui-history-audit.mjs.
+
+priv fn uih_shape(name: str) -> genai.Shape fails { genai.Error } {
+    let named = genai.Shape.object()
+    named.field("name", genai.Shape.scalar("string"))?
+    match name {
+        "name" => named,
+        "name?" => genai.Shape.optional_field(named),
+        "list" => genai.Shape.array(named),
+        "boolean?" => genai.Shape.optional_field(genai.Shape.scalar("boolean")),
+        _ => genai.Shape.scalar(name),
+    }
+}
+
+priv fn uih_schema(input: std.json.Value) -> genai.UIMessageSchema fails { genai.Error } {
+    let schema = genai.UIMessageSchema {}
+    if (input.get("metadata") ?? .Null).as_str() is .Some(name) { schema.metadata = .Some(uih_shape(name)?) }
+    if (input.get("data") ?? .Null) is .Object { keys, values } {
+        let data: Vec<genai.UIDataSchema> = []
+        for i in 0..keys.len() {
+            data.push(genai.UIDataSchema { name: keys.get(i).clone(), shape: uih_shape(values.get(i).as_str() ?? "")? })
+        }
+        schema.data = .Some(data)
+    }
+    let listed = input.get("tools") ?? .Null
+    if listed.is_array() {
+        let tools: Vec<genai.UIToolSchema> = []
+        for i in 0..listed.len() {
+            let item = listed.at(i) ?? .Null
+            let tool = genai.UIToolSchema { name: uig_text(item, "name"), input: uih_shape(uig_text(item, "input"))? }
+            if (item.get("output") ?? .Null).as_str() is .Some(name) { tool.output = .Some(uih_shape(name)?) }
+            match uig_text(item, "refine") {
+                "same" => tool.refine = .Some(uis_same),
+                "rename" => tool.refine = .Some(uis_rename),
+                "fail" => tool.refine = .Some(uis_fail),
+                _ => {},
+            }
+            tools.push(tool)
+        }
+        schema.tools = .Some(tools)
+    }
+    schema
+}
+
+priv fn uih_output(part: std.json.Value) -> Option<std.json.Value> {
+    if genai.get_tool_name(part) == "plain" { return .None }
+    let call = std.json.object()
+    for key in ["toolCallId", "input", "output"] {
+        if part.get_view(key) is .Some(value) { call.push(key, value.to_owned()) }
+    }
+    let out = std.json.object()
+    out.push("type", .Str("json"))
+    out.push("value", call.finish())
+    .Some(out.finish())
+}
+
+priv fn uih_data(part: std.json.Value) -> Option<std.json.Value> {
+    if uig_text(part, "type") == "data-skip" { return .None }
+    let out = std.json.object()
+    out.push("type", .Str("text"))
+    out.push("text", .Str("data"))
+    out.push("part", part)
+    .Some(out.finish())
+}
+
+priv fn uih_refusal(issue: genai.SDKError) -> std.json.Value {
+    let head = issue.message.clone()
+    let reason = ""
+    if (try issue.message.find("\nError message: ")).ok() is .Some(at) {
+        head = issue.message[0..at].clone()
+        reason = issue.message[at + 16..issue.message.len()].clone()
+    }
+    // Refusals by a schema carry fixed text here and Zod's text in the SDK.
+    for text in ["Invalid UI messages.", "Invalid metadata.", "Invalid data.", "Invalid tool input.", "Invalid tool output."] {
+        if text == reason { reason = "schema"; break }
+    }
+    let out = std.json.object()
+    out.push("ok", .Bool(false))
+    out.push("name", .Str(issue.name.clone()))
+    out.push("head", .Str(head))
+    out.push("reason", .Str(reason))
+    for key in ["value", "context"] {
+        if issue.details.get_view(key) is .Some(value) { out.push(key, value.to_owned()) }
+    }
+    out.finish()
+}
+
+priv fn test_ui_history(input: std.json.Value) -> str {
+    let messages = input.get("messages") ?? .Null
+    let schema = uih_schema(input) catch { err => return uig_failed(err) }
+    let data = schema.parse(messages) catch {
+        genai.SDKError { name, message, details, kind } => return uih_refusal(genai.SDKError { name, message, details, kind }).encode(),
+    }
+    let known = input.get("known") ?? .Null
+    let tools: Vec<genai.Tool> = []
+    for i in 0..known.len() { tools.push(genai.Tool { name: (known.at(i) ?? .Null).as_str() ?? "", schema: "{}" }) }
+    let options = genai.UIConversion { ignore_incomplete: (input.get("ignore") ?? .Null).as_bool() == .Some(true) }
+    if (input.get("convertData") ?? .Null).as_bool() == .Some(true) { options.data_part = .Some(uih_data) }
+    if (input.get("format") ?? .Null).as_bool() == .Some(true) && !tools.is_empty() { options.tool_output = .Some(uih_output) }
+    let source = if (input.get("raw") ?? .Null).as_bool() == .Some(true) { messages } else { data.clone() }
+    let out = std.json.object()
+    out.push("ok", .Bool(true))
+    out.push("data", data)
+    match (try genai.convert_ui_messages_for_tools(source, tools, options)) {
+        .Ok(model) => out.push("model", .List(model.items)),
+        .Err(issue) => out.push("failed", issue.json()),
+    }
+    out.finish().encode()
+}
