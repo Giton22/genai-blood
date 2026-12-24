@@ -401,6 +401,7 @@ await (await import('./output.mjs')).testOutput(compareAsync);
 await (await import('./output-wire.mjs')).testOutputWire(compareAsync);
 await (await import('./output-results.mjs')).testOutputResults(compareAsync);
 await (await import('./output-stream.mjs')).testOutputStream(compareAsync);
+await (await import('./objects.mjs')).testObjects(compareAsync);
 await (await import('./realtime.mjs')).testRealtime(compare,compareAsync);
 await (await import('./errors.mjs')).testErrors(compareAsync);
 await (await import('./caller.mjs')).testCaller(compareAsync);

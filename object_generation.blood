@@ -1,0 +1,267 @@
+namespace genai
+
+/// Object APIs have a distinct validation and repair contract from generateText.
+/// A returned repair is tried exactly once. Returning None preserves the error.
+pub service ObjectHooks {
+    fn repair_text(_text: str, _cause: SDKError) -> Option<str> fails { SDKError } { .None }
+    fn event(_name: str, _data: std.json.Value) fails { Error } {}
+    fn on_notification_error(_name: str, _issue: Error) {}
+    fn generate_id() -> Option<str> { .None }
+}
+
+pub layer DefaultObjectHooks: ObjectHooks {}
+
+pub struct ObjectResult {
+    pub generation: Generation,
+    pub request: std.json.Value,
+    pub response: std.json.Value,
+    pub usage: std.json.Value,
+    pub reasoning: Option<str> = .None,
+}
+
+pub fn ObjectResult.object(result: ObjectResult) -> std.json.Value fails { SDKError } {
+    result.generation.checked_output()?
+}
+
+pub fn ObjectResult.json_response(result: ObjectResult, status: u64 = 200, headers: std.json.Value = .Null)
+    -> Response fails { Error, SDKError }
+{
+    let init = StreamResponse { protocol: .Text, status, headers: headers.clone() }
+    let fields = validated_response_headers(init,"application/json; charset=utf-8")?
+    Response { status, headers: fields, body: result.object()?.encode() }
+}
+
+priv fn object_mode(spec: Output) -> str {
+    match spec.mode {
+        .Choice => "enum", .Json => "no-schema", _ => spec.mode_name(),
+    }
+}
+
+priv fn object_config(spec: Output, mut config: Options) fails { Error, SDKError } {
+    if spec.mode == .Text { fail SDKError.invalid_argument("output",.Str("text"),"Unsupported output: text") }
+    if config.output.is_some() || !config.output_schema.is_empty() { fail .InvalidInput("duplicate output") }
+    if spec.mode == .Json || spec.mode == .Choice {
+        let kind = object_mode(spec)
+        if spec.description is .Some(desc) {
+            fail SDKError.invalid_argument("schemaDescription",.Str(desc.clone()),"Schema description is not supported for $kind output.")
+        }
+        if spec.name is .Some(name) {
+            fail SDKError.invalid_argument("schemaName",.Str(name.clone()),"Schema name is not supported for $kind output.")
+        }
+    }
+    config.sdk_defaults = true
+    config.allow_empty = true
+    config.tools = []
+    config.tool_choice = .Auto
+    config.output = .Some(spec.clone())
+}
+
+priv fn object_cause(spec: Output, text: str) -> std.json.Value fails { SDKError } {
+    let value = parse_json(text)?
+    if spec.mode == .Choice {
+        let .Some(choice) = (value.get("result") ?? .Null).as_str() else {
+            fail output_issue(value, "value must be an object that contains a string in the \"result\" property.")
+        }
+        if !spec.choices.contains(choice) { fail output_issue(value,"value must be a string in the enum") }
+        return .Str(choice.clone())
+    }
+    if spec.mode == .Array && !(value.get("elements") ?? .Null).is_array() {
+        fail output_issue(value,"value must be an object that contains an array of elements")
+    }
+    decode_output(spec,value)?
+}
+
+priv fn object_failure(text: str, cause: SDKError, context: std.json.Value) -> SDKError {
+    let message = if cause.kind == .Some(.TypeValidation) { "No object generated: response did not match schema." }
+        else { "No object generated: could not parse the response." }
+    SDKError.no_object_generated(with_field(context,"text",.Str(text.clone())),.Some(message),.Sdk(cause.clone()))
+}
+
+pub fn Output.parse_object(spec: Output, text: str, context: std.json.Value = .Null)
+    -> std.json.Value needs { ObjectHooks } fails { SDKError }
+{
+    let cause = match move (try object_cause(spec,text)) {
+        .Ok(value) => return move value,
+        .Err(issue) => move issue,
+    }
+    let .Some(repaired) = ObjectHooks.repair_text(text,cause)? else { fail object_failure(text,cause,context) }
+    object_cause(spec,repaired) catch { issue => fail object_failure(repaired,issue,context) }
+}
+
+priv fn object_id() -> str needs { ObjectHooks, std.sys.Random } fails { Error } {
+    if ObjectHooks.generate_id() is .Some(id) { return id.clone() }
+    IdGenerator { prefix: .Some("aiobj"), size: 24 }.next()?
+}
+
+priv fn object_notice(name: str, event: std.json.Value) needs { ObjectHooks } {
+    ObjectHooks.event(name,event) catch { err => ObjectHooks.on_notification_error(name,err) }
+}
+
+priv fn object_provider(model: Model, options: Options) -> str {
+    match model.provider {
+        .OpenAI => "openai.chat", .Responses => "openai.responses", .Gemini => "google.generative-ai",
+        .Anthropic => "anthropic.messages", .Compatible { .. } => "${options.compatible_name}.chat", .Custom { .. } => "custom",
+    }
+}
+
+priv fn object_start(model: Model, prompt: str, spec: Output, config: Options, streamed: bool)
+    -> std.json.Value needs { ObjectHooks, std.sys.Random } fails { Error }
+{
+    let base = std.json.object()
+    base.push("callId",.Str(object_id()?))
+    base.push("provider",.Str(object_provider(model,config)))
+    base.push("modelId",.Str(model.id.clone()))
+    if !streamed { base.push("headers",with_field(.Null,"user-agent",.Str("ai/7.1.20"))) }
+    let identity = base.finish()
+    let event = std.json.object()
+    event.push("operationId",.Str(if streamed { "ai.streamObject" } else { "ai.generateObject" }))
+    event.push("prompt",.Str(prompt.clone()))
+    if !config.system.is_empty() { event.push("system",.Str(config.system.clone())) }
+    event.push("maxRetries",item_bound(.Some(config.max_retries)))
+    if config.max_tokens > 0 { event.push("maxOutputTokens",item_bound(.Some(config.max_tokens))) }
+    if config.temperature is .Some(t) { event.push("temperature",std.json.Value.parse(std.json.encode(t)) ?? .Null) }
+    if config.top_p is .Some(p) { event.push("topP",std.json.Value.parse(std.json.encode(p)) ?? .Null) }
+    if config.top_k is .Some(k) { event.push("topK",item_bound(.Some(k))) }
+    if config.presence_penalty is .Some(p) { event.push("presencePenalty",std.json.Value.parse(std.json.encode(p)) ?? .Null) }
+    if config.frequency_penalty is .Some(p) { event.push("frequencyPenalty",std.json.Value.parse(std.json.encode(p)) ?? .Null) }
+    if config.seed is .Some(seed) { event.push("seed",.Number(std.json.Number { text: "$seed" })) }
+    event.push("output",.Str(object_mode(spec)))
+    if spec.name is .Some(name) { event.push("schemaName",.Str(name.clone())) }
+    if spec.description is .Some(desc) { event.push("schemaDescription",.Str(desc.clone())) }
+    if spec.response_format().get_view("schema") is .Some(schema) { event.push("schema",schema) }
+    object_notice("onStart",overlay(identity,event.finish()))
+    let step = with_field(identity,"stepNumber",item_bound(.Some(0)))
+    let messages: Vec<std.json.Value> = []
+    if !config.system.is_empty() {
+        messages.push(with_field(with_field(.Null,"role",.Str("system")),"content",.Str(config.system.clone())))
+    }
+    let parts: Vec<std.json.Value> = [with_field(with_field(.Null,"type",.Str("text")),"text",.Str(prompt.clone()))]
+    messages.push(with_field(with_field(.Null,"role",.Str("user")),"content",.List(parts.items)))
+    object_notice("onStepStart",with_field(step,"promptMessages",.List(messages.items)))
+    without_fields(step,["headers"])
+}
+
+priv fn object_request(req: Request, provider: Provider) -> std.json.Value {
+    let parts = req.url.split("/")
+    let record = std.json.object()
+    if provider is .OpenAI && parts.len() >= 3 && (parts[0] == "https:" || parts[0] == "http:") && !parts[2].contains("@") {
+        record.push("url",.Str("${parts[0]}//${parts[2]}"))
+    }
+    if !req.body.is_empty() && !(provider is .Custom { .. }) {
+        let body = std.json.Value.parse(req.body) ?? .Str(req.body.clone())
+        if provider is .Compatible { .. } {
+            // The compatible adapter exposes its request as a serialized string.
+            let sorted = project_fields(body,["model","user","max_tokens","temperature","top_p","frequency_penalty",
+                "presence_penalty","response_format","stop","seed","reasoning_effort","verbosity","messages","stream","stream_options"])
+            record.push("body",.Str(sorted.encode()))
+        } else { record.push("body",body) }
+    }
+    record.finish()
+}
+
+priv fn object_result(model: Model, move generation: Generation, metadata: std.json.Value, now: i64, streamed: bool)
+    -> ObjectResult needs { ObjectHooks, std.sys.Random } fails { Error }
+{
+    let response = std.json.object()
+    if generation.response_id is .Some(id) { response.push("id",.Str(id.clone())) }
+    else { response.push("id",.Str(object_id()?)) }
+    response.push("timestamp",.Str(generation.response_timestamp.clone() ?? image_response_date(now)))
+    response.push("modelId",.Str(generation.model_id.clone() ?? model.id.clone()))
+    if !generation.response_headers.is_null() { response.push("headers",generation.response_headers) }
+    if !generation.response_body.is_null() { response.push("body",generation.response_body) }
+    let reasoning: Option<str> = .None
+    if !streamed {
+        let parts = generation.sdk_reasoning()
+        if !parts.is_empty() { reasoning = .Some(std.text.join(parts.map { part => json_text(part,"text") },"\n")) }
+        else { reasoning = generation.reasoning.clone() }
+    }
+    if model.provider is .OpenAI && generation.provider_metadata.is_null() {
+        generation.provider_metadata = with_field(.Null,"openai",std.json.object().finish())
+    }
+    if model.provider is .Responses {
+        let openai = std.json.object()
+        if generation.response_id is .Some(id) { openai.push("responseId",.Str(id.clone())) }
+        let body = generation.response_body
+        if (body.get("service_tier") ?? .Null).as_str() is .Some(tier) { openai.push("serviceTier",.Str(tier.clone())) }
+        if (body.get("reasoning") ?? .Null).get_view("context") is .Some(value) { openai.push("reasoningContext",value) }
+        if body.get_view("prompt_cache_diagnostics") is .Some(value) { openai.push("promptCacheDiagnostics",value) }
+        generation.provider_metadata = with_field(.Null,"openai",openai.finish())
+    }
+    if model.provider is .Anthropic && generation.provider_metadata.is_null() {
+        let body = generation.response_body
+        let usage = std.json.Value.parse(generation.raw_usage ?? "null") ?? .Null
+        let data = std.json.object()
+        data.push("usage",usage)
+        data.push("stopSequence",body.get("stop_sequence") ?? .Null)
+        data.push("iterations",usage.get("iterations") ?? .Null)
+        data.push("container",body.get("container") ?? .Null)
+        data.push("contextManagement",body.get("context_management") ?? .Null)
+        generation.provider_metadata = with_field(.Null,"anthropic",data.finish())
+    }
+    let usage = generation.sdk_usage(model.provider)?
+    ObjectResult { generation: move generation, usage, reasoning, request: metadata.clone(), response: response.finish() }
+}
+
+priv fn object_fields(result: ObjectResult) -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("finishReason",.Str(result.generation.finish_reason_label()))
+    fields.push("usage",result.usage)
+    fields.push("warnings",.List(result.generation.sdk_warnings.clone().items))
+    fields.push("request",result.request)
+    fields.push("response",result.response)
+    if result.reasoning is .Some(text) { fields.push("reasoning",.Str(text.clone())) }
+    if !result.generation.provider_metadata.is_null() { fields.push("providerMetadata",result.generation.provider_metadata) }
+    fields.finish()
+}
+
+pub fn ObjectResult.json(result: ObjectResult) -> std.json.Value fails { SDKError } {
+    with_field(object_fields(result),"object",result.object()?)
+}
+
+priv fn object_context(result: ObjectResult, streamed: bool) -> std.json.Value {
+    let context = std.json.object()
+    context.push("usage",result.usage)
+    let response = if streamed { project_fields(result.response,["id","modelId","timestamp"]) } else { result.response.clone() }
+    context.push("response",response)
+    context.push("finishReason",.Str(result.generation.finish_reason_label()))
+    context.finish()
+}
+
+priv fn object_step_end(step: std.json.Value, result: ObjectResult) needs { ObjectHooks } {
+    let event = with_field(overlay(step,object_fields(result)),"objectText",.Str(result.generation.text.clone()))
+    object_notice("onStepEnd",event)
+}
+
+priv fn object_finish(step: std.json.Value, result: ObjectResult) needs { ObjectHooks } {
+    let event = overlay(project_fields(step,["callId"]),object_fields(result))
+    if result.generation.output is .Some(value) { event = with_field(event,"object",value) }
+    if result.generation.output_error is .Some(issue) { event = with_field(event,"error",issue.fields()) }
+    object_notice("onFinish",event)
+}
+
+/// Buffered generateObject. Repair and validation are outside the HTTP retry loop.
+pub fn generate_object(model: Model, prompt: str, spec: Output, options: Options = Options.sdk())
+    -> ObjectResult needs { Transport, ObjectHooks, std.sys.Random } fails { Error, SDKError }
+{
+    let config = options.clone()
+    object_config(spec,mut config)?
+    let step = object_start(model,prompt,spec,config,false)?
+    let messages: Vec<Message> = [Message { role: .User, text: prompt.clone() }]
+    let req = prepare(model,messages,config)?
+    req.capture_body = true
+    let metadata = object_request(req,model.provider)
+    let generation = run_checked_request(model,messages,config,move req,true)?
+    if model.provider is .Compatible { .. } && generation.provider_metadata.is_null() {
+        generation.provider_metadata = with_field(.Null,config.compatible_name,std.json.object().finish())
+    }
+    let result = object_result(model,move generation,metadata,Transport.wall_ms(),false)?
+    let context = object_context(result,false)
+    if result.generation.text.is_empty() {
+        fail SDKError.no_object_generated(context,.Some("No object generated: the model did not return a response."))
+    }
+    object_step_end(step,result)
+    let text = result.generation.structured_output_text ?? result.generation.text
+    result.generation.output = .Some(spec.parse_object(text,context)?)
+    object_finish(step,result)
+    result
+}

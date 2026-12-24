@@ -1,0 +1,48 @@
+namespace genai
+
+priv layer RepairOnce: ObjectHooks needs { OutputAudit } {
+    fn repair_text(text: str, cause: SDKError) -> Option<str> {
+        assert text == "{" && cause.kind == .Some(.JsonParse)
+        assert OutputAudit.count() == 0
+        OutputAudit.delivered()
+        .Some(r#"{"result":"unknown"}"#)
+    }
+}
+
+test "object generation repairs once and reports the second failure with the repaired text" {
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),RepairOnce } {
+        let .Err(issue) = try Output.choice(["ok"]).parse_object("{") else { fail Error.InvalidOutput }
+        assert OutputAudit.count() == 1
+        assert issue.kind == .Some(.NoObjectGenerated)
+        assert json_text(issue.details,"text") == r#"{"result":"unknown"}"#
+        assert json_text(issue.details.get("cause") ?? .Null,"name") == "AI_TypeValidationError"
+    }
+}
+
+priv layer ObjectAnswer: Transport {
+    fn post(request: Request) -> Response {
+        assert request.body.contains("json_schema")
+        Response { status: 200, body: r#"{"id":"r","model":"test","created_at":123,"output":[{"type":"message","phase":"commentary","content":[{"type":"output_text","text":"Earlier."}]},{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"{\"result\":\"wrong\"}"}]},{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"{\"result\":"},{"type":"output_text","text":"\"ok\"}"}]}]}"# }
+    }
+}
+
+test "Responses select the last final answer and keep all messages available" {
+    provide { std.sys.Host, ObjectAnswer, DefaultObjectHooks } {
+        let model = Model { provider: .Responses, id: "test", api_key: "secret" }
+        let spec = Output.choice(["ok"])
+        let reply = generate_object(model,"hello",spec)?
+        assert reply.object()? == .Str("ok")
+        assert reply.generation.text.starts_with("Earlier.")
+        assert !reply.json()?.encode().contains("secret")
+        let http = reply.json_response()?
+        assert http.status == 200 && http.body == "\"ok\""
+        assert json_text(http.headers,"content-type") == "application/json; charset=utf-8"
+        let invalid: Option<Response> = try reply.json_response(204)
+        assert invalid.is_none()
+        let opts = Options.sdk()
+        opts.output = .Some(spec)
+        let text = generate_text_checked(model,"hello",opts)?
+        assert text.checked_output()? == .Str("ok") && text.text == reply.generation.text
+        assert text.response_body.is_null()
+    }
+}
