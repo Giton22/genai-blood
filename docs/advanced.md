@@ -1,0 +1,125 @@
+# UI, tools and additional models
+
+Start with the [native text example](../README.md). Code fragments below use its `model` and the [chat history](../README.md#chat-with-history). The [compatibility matrix](parity.md) lists the versions and test evidence. Features are experimental.
+
+## UI streams
+
+For a chat POST, decode the body with `genai.ui_messages(body)?`. It accepts a nonempty array under `messages`, requires IDs and joins text parts in each user or assistant message. It skips reasoning, step markers and custom data, rejects unsupported parts including tool history, and rejects system messages. Supply system instructions on the server. Keep authoritative tool history in the application.
+
+Use [UIStream](../ui.blood) to build [UI message events](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) and replay them from an event offset.
+
+```blood
+let stream = genai.UIStream.new("reply-1", false)
+let headers = stream.headers()
+stream.push(.Metadata(r#"{"model":"demo"}"#))?
+stream.push(.Text("Hello"))?
+let first_body = stream.resume(0)?
+let cursor = stream.position()
+stream.push(.Data { name: "progress", json: "100" })?
+stream.push(.Finish(.Stop))?
+let remaining_body = stream.resume(cursor)?
+```
+
+Send the headers once, then write the two body segments in order. Use `true` for plain text. For SSE, the opening frames are automatic. A terminal `.Finish`, `.Error` or `.Abort` closes the stream. Emit `.ToolInput`, `.Approval` and `.ToolOutput` explicitly when managing tool state. Keep error messages safe to display.
+
+For live model output, implement `genai.UISink.write(bytes: str) fails { genai.Error }` on a layer such as `HttpBody`. Write through to the response and implement `cancelled()` for disconnects. Send the matching headers before streaming.
+
+```blood
+provide { std.sys.Host, HttpBody, genai.UIObserver("reply-1", false), genai.StreamCurl } {
+    let _ = genai.stream_text(model, history, genai.Options {})?
+}
+```
+
+The observer sends deltas, partial JSON data, completed tool inputs and the final reason. The caller handles failures. The live sink owns persistence. For manual replay, `UIStream` keeps chunks in memory and `workflow_headers(run_id)?` includes the workflow run ID. Use the client's `startIndex` as a chunk offset. Authenticate the owner, bound storage and expire logs in your server. The [loopback test](../parity/runner/ui.blood) serves one conversation and demonstrates a reconnect after six events.
+
+## Structured output
+
+```blood
+let schema = r#"{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"],"additionalProperties":false}"#
+let reply = genai.chat(model, [
+    genai.Message { role: .User, text: "What is six times seven?" },
+], genai.Options { output_schema: schema })?
+let output = reply.output
+```
+
+Provide the same transport as for ordinary chat. On a final text turn, `Generation.output` contains the validated JSON value. A tool-only turn can defer the final output. Use `genai.validate_json(schema, text)?` for standalone validation. Use `.Partial(json)` and `partial_json(prefix)` only for display. A preview may contain just the complete top-level members of an unfinished object or array.
+
+The [validator](../schema.blood) requires a single JSON `type` at each schema node. It supports `properties`, `required`, boolean `additionalProperties`, `items`, item and string length bounds, `minimum`, `maximum`, `enum`, `title` and `description`. Unsupported keywords and nesting deeper than 32 levels fail validation. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
+
+## Tools and agents
+
+Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. Streaming argument deltas are previews. Always validate the completed calls before execution.
+
+```blood
+let lookup = genai.Tool {
+    name: "lookup", approval: true,
+    schema: r#"{"type":"object","properties":{"city":{"type":"string","minLength":1}},"required":["city"],"additionalProperties":false}"#,
+}
+let options = genai.Options { tools: [lookup] }
+let reply = genai.chat(model, history, options)?
+let session = genai.ToolSession.new()
+let results = session.run(options.tools, reply.calls)?
+```
+
+Supply a [Tools layer](../tools_tests.blood) alongside the transport. Implement `execute(call)` to return valid JSON. Approval defaults to false for tools marked `approval: true`. Implement `approve(call)` using your local policy. Optional `repair(call)` can return replacement argument JSON. The session validates repairs before approval, checks the entire batch before dispatch and reserves IDs before invoking user code. Keep one session across turns. Use durable idempotency checks for external side effects that may outlive the session.
+
+For a manual follow-up, append an assistant `Message` containing the calls and a user `Message` containing the results. For automatic execution, provide your tool layer (here named `Lookup`) and a task runner.
+
+```blood
+provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.PoolTasks } {
+    let run = genai.run_agent(model, history, genai.AgentOptions {
+        options: options, max_steps: 4, parallel: true,
+    })?
+    let steps = run.steps
+}
+```
+
+The [agent](../agent.blood) uses buffered chat. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. Denied approval fails with `.Denied(id)`, which differs from the SDK's continuation behavior.
+
+Replace `DefaultMiddleware` to prepare each step, observe usage and finish reasons, request cancellation between operations or stop after a tool batch. The host chooses how to export telemetry. Cancellation cannot undo side effects or interrupt an already running synchronous tool.
+
+### MCP tool sessions
+
+Implement [MCPTransport](../mcp.blood) with `exchange(payload)` for a single JSON-RPC response and `notify(payload)` for one-way delivery. The host supplies the connection, authentication and framing. The client uses Blood's official `jsonrpc` package and negotiates protocol version `2025-11-25`.
+
+```blood
+let client = genai.MCPClient.connect()?
+let page = client.discover(.None)?
+let session = genai.ToolSession.new()
+let result = client.dispatch(mut session, page.tools, call)?
+```
+
+Pass `page.next` to subsequent discovery calls while a cursor is present. Discovered tools require local approval. Dispatch a completed model call through the same session and approval layer. Low-level `list` and `call` return raw result JSON and bypass local policy. See the [MCP tests](../mcp_tests.blood).
+
+## Optional SDK worker
+
+Install from the repository root with `npm ci --prefix bridge --ignore-scripts`. Use a trusted worker path and Node on PATH. The worker inherits the environment. Configure credentials for the chosen [adapter](../bridge/providers.mjs). Only allow trusted endpoints and provider settings. Hosted requests may incur charges.
+
+```blood
+provide { std.sys.Host, genai.SDK("bridge/worker.mjs") } {
+    let endpoint = genai.Endpoint { provider: "openai", model: "text-embedding-3-small" }
+    let vectors = genai.embed_many(endpoint, ["maple", "oak"], 2)?
+}
+```
+
+The [backend](../backend.blood) launches one worker per invocation and exchanges JSON over stdin and stdout. Each embedding batch is a separate invocation. The Blood input payload limit is 32 MiB and the process deadline is 180 seconds. To run without Node, supply your own `genai.Backend.invoke(endpoint, operation, payload)` returning JSON. See [offline examples](../families_tests.blood).
+
+- Use `endpoint.capabilities()?` to probe local factories. Check the [factory matrix](../bridge/catalog.json) and select a suitable model for each operation. Set `Endpoint.provider_options` to serialized SDK provider options.
+- For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.
+- [Embedding and ranking](../families.blood) calls include `embed`, `embed_many` and `rerank(endpoint, query, documents, top)`. Batches preserve input order and check row counts and dimensions. Ranked rows contain the original index and score.
+- `generate_image`, `generate_speech` and `generate_video` return `Media` with a MIME type and bytes. `transcribe` and `translate_speech` return buffered text. Media input is limited to 24,000,000 bytes and crosses the worker boundary as base64. `upload_file` and `upload_skill` return provider result JSON.
+
+### Preview operations
+
+Pass an endpoint, a [Preview variant](../preview.blood) and a JSON object string to `genai.preview`. The result is a parsed JSON value. Preserve returned job references for the next request. The [worker](../bridge/sdk.mjs) and [fixture tests](../bridge/tests/preview.test.mjs) define the pinned shapes.
+
+| Operation | Input fields |
+| --- | --- |
+| `.Decision`, `.Evaluation` | `state`, `questions` |
+| `.Extraction` | `state`, `fields`, optional `referenceDate` |
+| `.BatchStart`, `.BatchList` | `requests` for start, optional `limit` and `cursor` for list |
+| `.BatchStatus`, `.BatchResults`, `.BatchCancel` | `batch` reference. Results buffer up to 10,000 rows. |
+| `.VideoStart`, `.VideoStatus` | `prompt` and optional `duration` for start, `operation` for status |
+| `.Realtime` | `events` to send and terminal event type `until`, optional `sessionConfig` and `intent`. The exchange closes after the terminal event or fails after 1,024 events. |
+
+For a persistent WebSocket, the JS module also exports `openRealtime`. The Blood worker only supports a bounded exchange. All provider and media tests use synthetic fixtures or local servers.

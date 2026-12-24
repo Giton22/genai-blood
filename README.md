@@ -20,9 +20,11 @@ pub fn main() fails { genai.Error, std.sys.IoError } {
 }
 ```
 
+Native Blood also supports structured output, tools, agent loops, MCP tool sessions and UI streams. An optional Node worker adds embeddings, reranking, media, uploads, Gateway and preview APIs. See the [usage guide](docs/advanced.md) and [tested coverage](docs/parity.md).
+
 ## Try the example
 
-Use Blood 0.0.19 with its native build tools and `curl` on PATH. The default transport runs one curl process per request. There are no external Blood dependencies.
+Use Blood 0.0.19 with its native build tools and `curl` on PATH. The default transport runs one curl process per request. Run `blood pkg fetch` from the repository root to install the official Blood packages `jsonrpc` and `schedule` pinned in [package.lock](package.lock).
 
 From the repository root, set the relevant API key in the environment. Replace `MODEL_ID` in the commands with an ID available to your account or local server. Hosted requests may incur charges.
 
@@ -42,7 +44,7 @@ blood run chat.main -- compatible MODEL_ID "Explain rainbows in one sentence."
 | `.Gemini` | `GEMINI_API_KEY` | [generateContent](https://ai.google.dev/api/generate-content) with a bare model ID, without the `models/` prefix |
 | `.Compatible(base_url)` | `COMPATIBLE_BASE_URL` and optional `COMPATIBLE_API_KEY` | Chat Completions using `max_tokens` |
 
-The compatible example defaults to `http://127.0.0.1:11434/v1`. The library appends `/chat/completions`. Use a trusted HTTPS API root, or HTTP on `localhost` or `127.0.0.1`. Keep credentials separate for each server. The library takes the key directly on `Model`. Only the example reads environment variables.
+The compatible example defaults to `http://127.0.0.1:11434/v1`. The library appends `/chat/completions`. Use a trusted HTTPS API root, or HTTP on `localhost` or `127.0.0.1`. Keep credentials separate for each server. The library takes the key directly on `Model`. For native text generation, only the example reads environment variables.
 
 On Windows, if the installer hasn't updated your current shell, run this in PowerShell first.
 
@@ -72,7 +74,7 @@ let answer = genai.chat(model, history, genai.Options {
 
 The default output limit is 1,024 tokens. Temperature is omitted unless you set it, for example `temperature: .Some(0.5)`. Individual models can restrict these settings.
 
-`Generation.text` contains the first candidate's visible text. `finish_reason` preserves the provider's label. `input_tokens` and `output_tokens` are optional provider counts. Missing counts remain `.None`. The normalized `finish` is one of `.Stop`, `.Length`, `.ContentFilter`, `.ToolCalls`, `.Error` or `.Other`. When available, results also carry `response_id`, `model_id`, `cached_tokens`, `reasoning_tokens`, `raw_usage` and `warnings`. Tool execution is outside the current scope.
+`Generation.text` contains the first candidate's visible text. `finish_reason` preserves the provider's label. `input_tokens` and `output_tokens` are optional provider counts. Missing counts remain `.None`. The normalized `finish` is one of `.Stop`, `.Length`, `.ContentFilter`, `.ToolCalls`, `.Error` or `.Other`. When available, results also carry `response_id`, `model_id`, `cached_tokens`, `reasoning_tokens`, `raw_usage` and `warnings`. A tool-only response can have empty text and a populated `Generation.calls`. Use a [tool session](docs/advanced.md#tools-and-agents) to validate and execute calls.
 
 ## Streaming
 
@@ -102,7 +104,7 @@ provide { std.sys.Host, Print, genai.StreamCurl } {
 }
 ```
 
-The observer receives `.Start`, optional `.Retry(attempt)`, `.Delta(text)` and a successful `.Finish(generation)`. Each callback finishes before the next delta. The return value also contains the assembled text. Fail with `.Cancelled` to stop, or implement `fn cancelled() -> bool` on your observer to request cancellation between reads. Errors propagate to the caller. A custom `StreamTransport` should check HTTP status, call `stream.feed(bytes)?` on each body chunk and release its resources on every exit.
+The observer receives `.Start`, optional `.Retry(attempt)`, `.Delta(text)` and a successful `.Finish(generation)`. Structured output and tools can also emit `.Partial(json)` and `.Arguments { index, delta }`. Each callback finishes before the next delta. The return value also contains the assembled text. Fail with `.Cancelled` to stop, or implement `fn cancelled() -> bool` on your observer to request cancellation between reads. Errors propagate to the caller. A custom `StreamTransport` should check HTTP status, call `stream.feed(bytes)?` on each body chunk and release its resources on every exit.
 
 ## Images and provider options
 
@@ -150,21 +152,29 @@ Avoid logging models, request headers, or prompt bodies. The example CLI takes t
 | `Timeout` | A streaming deadline elapsed. Buffered curl timeouts report exit code 28. |
 | `Cancelled` / `ConsumerFailed` | The stream was cancelled or its consumer failed. |
 | `StreamFailed` | The provider sent a stream error. |
+| `InvalidOutput` | Output failed validation or a required tool call was missing. |
+| `InvalidTool(name)` | Unknown or disallowed tool, or invalid arguments. |
+| `Denied(id)` | The host declined an approval request. |
+| `ProtocolError` | MCP protocol failure. |
+| `Unsupported(feature)` | Backend operation is unavailable. |
 
 ## Development
 
-See the [AI SDK parity plan](docs/parity.md) and [runtime API inventory](docs/ai-sdk-7.1.20.csv) for the proposed milestones and current gaps.
+See the [AI SDK parity plan](docs/parity.md) and [runtime API inventory](docs/ai-sdk-7.1.20.csv) for the tested scenarios and current gaps.
 
 ```sh
 blood test
 blood check
 blood lint
-blood build chat.main -o chat
+blood test --engine native
+blood build chat.main --release -o chat.exe
 ```
 
-The Blood tests need no credentials. The optional [cross-SDK tests](docs/parity.md) use Node, pinned reference packages and a temporary loopback HTTP server. Run them from the repository root.
+The Blood tests need no credentials. The optional [cross-SDK tests](docs/parity.md) use Node (tested with 24.19.0), pinned reference packages and temporary loopback servers. Both suites build the same runner. Run them sequentially from the repository root.
 
 ```sh
 npm ci --prefix parity --ignore-scripts
 npm test --prefix parity
+npm ci --prefix bridge --ignore-scripts
+npm test --prefix bridge
 ```

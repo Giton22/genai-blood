@@ -1,3 +1,4 @@
+import './inventory.mjs';
 import { validateJSONRPCMessage } from '@ai-sdk/mcp';
 import { testAgent } from './agent.mjs';
 import { testUI } from './ui.mjs';
