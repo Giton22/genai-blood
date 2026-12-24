@@ -9,10 +9,12 @@ pub struct PartialJson {
 pub fn parse_partial_json(input: Option<str>) -> PartialJson {
     let .Some(s) = input else { return PartialJson { state: "undefined-input" } }
     if (try std.json.Value.parse(s)) is .Ok(v) {
+        if !safe_payload(v) { return PartialJson { state: "failed-parse" } }
         return PartialJson { state: "successful-parse", value: .Some(v.clone()) }
     }
     let repaired = repair_prefix(s)
     if (try std.json.Value.parse(repaired)) is .Ok(v) {
+        if !safe_payload(v) { return PartialJson { state: "failed-parse" } }
         return PartialJson { state: "repaired-parse", value: .Some(v.clone()) }
     }
     PartialJson { state: "failed-parse" }
@@ -27,24 +29,26 @@ priv fn repair_prefix(s: str) -> str {
     let i: u64 = 0
     let state = PrefixState.Value
     let suffix = ""
+    let at_start = false
     while i < s.len() {
         let c = s.byte(i)
         i += 1
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
         if state == .After && closers.is_empty() { break }
-        if c == '}' || c == ']' {
-            if closers.is_empty() { break }
-            let last = closers[closers.len() - 1]
-            if last.byte(0) != c { break }
-            if state != .After && (end == 0 || (s.byte(end - 1) != '{' && s.byte(end - 1) != '[')) { break }
+        let array = !closers.is_empty() && closers[closers.len() - 1] == "]"
+        if ((array && c == ']') || (!array && c == '}')) && (state == .After || at_start) {
             let _ = closers.pop() ?? ""
             end = i
             state = .After
+            at_start = false
         } else if state == .After && c == ',' {
             state = if closers[closers.len() - 1] == "}" { .Key } else { .Value }
+            at_start = false
+        } else if state == .After {
+            if array { end = i }
         } else if state == .Colon && c == ':' {
             state = .Value
         } else if (state == .Key || state == .Value) && c == '"' {
+            at_start = false
             let key = state == .Key
             if !key {
                 end = i
@@ -59,42 +63,62 @@ priv fn repair_prefix(s: str) -> str {
                     if !key { end = i }
                     break
                 }
-                if b == '\\' {
+                if !key && b == '\\' {
                     if i == s.len() { break }
-                    let size: u64 = if s.byte(i) == 'u' { 5 } else { 1 }
-                    if i + size > s.len() {
-                        i = s.len()
-                        break
+                    let unicode = s.byte(i) == 'u'
+                    i += 1
+                    if unicode {
+                        let digits: u64 = 0
+                        while digits < 4 && i < s.len() {
+                            let h = s.byte(i)
+                            if (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F') { digits += 1 }
+                            i += 1
+                        }
+                        if digits < 4 { break }
                     }
-                    i += size
                 }
                 if !key { end = i }
             }
         } else if state == .Value && (c == '{' || c == '[') {
             if closers.len() >= 512 { return "" }
+            at_start = true
             closers.push(if c == '{' { "}" } else { "]" })
             state = if c == '{' { .Key } else { .Value }
             end = i
         } else if state == .Value && (c == 't' || c == 'f' || c == 'n') {
+            at_start = false
             let literal = if c == 't' { "true" } else if c == 'f' { "false" } else { "null" }
             let start = i - 1
             while i < s.len() && i - start < literal.len() && s.byte(i) == literal.byte(i - start) { i += 1 }
             end = i
             if i - start != literal.len() {
-                if i == s.len() { suffix = literal[i - start..literal.len()].clone() }
-                break
+                if i == s.len() { suffix = literal[i - start..literal.len()].clone(); break }
+            }
+            if i < s.len() {
+                let b = s.byte(i)
+                if b != ',' && b != (if array { ']' } else { '}' }) {
+                    i += 1
+                    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+                }
             }
             state = .After
         } else if state == .Value && (c == '-' || (c >= '0' && c <= '9')) {
+            at_start = false
             if c != '-' { end = i }
             while i < s.len() {
                 let b = s.byte(i)
                 if b >= '0' && b <= '9' { end = i + 1 }
-                else if !(b == '.' || b == '-' || b == 'e' || b == 'E') { break }
+                else if !(b == '.' || b == '-' || b == 'e' || b == 'E') {
+                    if b != ',' && b != (if array { ']' } else { '}' }) {
+                        i += 1
+                        while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+                    }
+                    break
+                }
                 i += 1
             }
             state = .After
-        } else { break }
+        }
     }
     let out = s[0..s.floor_char_boundary(end)].clone()
     out.push(suffix)

@@ -379,3 +379,4 @@ await (await import('./errors.mjs')).testErrors(compareAsync);
 await (await import('./caller.mjs')).testCaller(compareAsync);
 await (await import('./mock-contracts.mjs')).testMocks(compareAsync,mockCases);
 await (await import('./responses.mjs')).testResponses(compareAsync);
+await (await import('./partial.mjs')).testPrefixes(compare);
