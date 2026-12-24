@@ -1,5 +1,472 @@
 namespace genai
 
-priv fn anthropic_request_settings(mut _request: Request, _model: Model, options: Options, _streaming: bool) fails { Error } {
-    no_provider_settings(options, "anthropic")?
+priv fn claude_option_shape() -> str { r#"{"obj":{
+  "thread?":{"or":[{"obj":{"type":{"in":["create"]}}},{"obj":{"type":{"in":["continue"]},"previousMessageId":{"text":1}}}]},
+  "sendReasoning?":"bool","structuredOutputMode?":{"in":["outputFormat","jsonTool","auto"]},"includePings?":"bool",
+  "midConversationSystemMessages?":"bool",
+  "thinking?":{"or":[
+    {"obj":{"type":{"in":["adaptive"]},"display?":{"in":["omitted","summarized","updates","titles"]},
+      "blockBinding?":{"obj":{"prefixMismatchBehavior":{"in":["error","drop_block"]}}}}},
+    {"obj":{"type":{"in":["enabled"]},"budgetTokens?":"num"}},{"obj":{"type":{"in":["disabled"]}}},
+    {"obj":{"type":{"in":["between_tools"]}}},
+    {"obj":{"type!":"any","blockBinding":{"obj":{"prefixMismatchBehavior":{"in":["error","drop_block"]}}}}}]},
+  "disableParallelToolUse?":"bool","cacheControl?":{"obj":{"type":{"in":["ephemeral"]},"ttl?":{"in":["5m","1h"]}}},
+  "metadata?":{"obj":{"userId?":"str"}},
+  "mcpServers?":{"list":{"obj":{"type":{"in":["url"]},"name":"str","url":"str","authorizationToken??":"str",
+    "toolConfiguration??":{"obj":{"enabled??":"bool","allowedTools??":{"list":"str"}}}}}},
+  "container?":{"obj":{"id?":"str","skills?":{"list":{"or":[
+    {"obj":{"type":{"in":["anthropic"]},"skillId":"str","version?":"str"}},
+    {"obj":{"type":{"in":["custom"]},"providerReference":{"map":"str"},"version?":"str"}}]}}}},
+  "toolStreaming?":"bool","effort?":{"in":["low","medium","high","xhigh","max"]},
+  "taskBudget?":{"obj":{"type":{"in":["tokens"]},"total":{"min":20000},"remaining?":{"min":0}}},
+  "speed?":{"in":["fast","standard"]},"serviceTier?":{"in":["auto","standard_only","standard","priority"]},
+  "inferenceGeo?":{"in":["us","global"]},
+  "fallbacks?":{"or":[{"in":["default"]},{"list":{"obj":{"model":"str","max_tokens?":"int","thinking?":"record",
+    "output_config?":"record","speed?":{"in":["fast","standard"]}}}}]},
+  "anthropicBeta?":{"list":"str"},
+  "safeguards?":{"list":{"obj":{"type":{"in":["dangerous_tool_use"]},"classifierContext?":"record"}}},
+  "compaction?":{"obj":{"type":{"in":["summarize"]},"instructions?":"str"}},
+  "contextManagement?":{"obj":{"edits":{"list":{"or":[
+    {"obj":{"type":{"in":["clear_tool_uses_20250919"]},
+      "trigger?":{"obj":{"type":{"in":["input_tokens","tool_uses"]},"value":"num"}},
+      "keep?":{"obj":{"type":{"in":["tool_uses"]},"value":"num"}},
+      "clearAtLeast?":{"obj":{"type":{"in":["input_tokens"]},"value":"num"}},
+      "clearToolInputs?":"bool","excludeTools?":{"list":"str"}}},
+    {"obj":{"type":{"in":["clear_thinking_20251015"]},
+      "keep?":{"or":[{"in":["all"]},{"obj":{"type":{"in":["thinking_turns"]},"value":"num"}}]}}},
+    {"obj":{"type":{"in":["compact_20260112"]},"trigger?":{"obj":{"type":{"in":["input_tokens"]},"value":"num"}},
+      "pauseAfterCompaction?":"bool","instructions?":"str"}}]}}}}
+}}"# }
+
+// One Claude request after the SDK's option, model and reasoning rules.
+priv struct ClaudeCall {
+    model: ClaudeModel,
+    settings: std.json.Value,
+    /// Body fields other than the prompt, tools and stream flag.
+    body: std.json.Value = .Null,
+    /// Warnings in SDK order: before the prompt, then between prompt and tools.
+    before: Vec<std.json.Value> = [],
+    after: Vec<std.json.Value> = [],
+    betas: Vec<str> = [],
+    json_tool: bool = false,
+    forced_tools: bool = true,
+    parallel_off: Option<bool> = .None,
+    continues: bool = false,
+    drops_reasoning: bool = false,
+}
+
+priv fn uses_claude_settings(model: Model, options: Options) -> bool {
+    model.provider is .Anthropic && (options.sdk_defaults || options.reasoning.is_some() || !options.provider_settings.is_null())
+}
+
+priv fn claude_output_schema(options: Options) -> std.json.Value {
+    let .Some(spec) = options.output else { return .Null }
+    spec.response_format().get("schema") ?? .Null
+}
+
+// The SDK answers through a `json` tool when native output cannot be used.
+priv fn claude_json_tool(model: ClaudeModel, mode: str, schema: std.json.Value) -> bool {
+    if schema.is_null() || mode == "outputFormat" { return false }
+    let fits = claude_native_schema(schema)
+    if mode != "jsonTool" && model.native_output && fits { return false }
+    !(!model.forced_tools && model.native_output && fits)
+}
+
+priv fn claude_native_schema(schema: std.json.Value) -> bool {
+    let stats: Map<str, u64> = Map.new()
+    optional_properties(schema, schema, mut stats, 0) <= 10
+}
+
+priv fn js_fixed(value: f64) -> str { ui_js_number_string(value) }
+
+priv fn claude_call(model: Model, options: Options) -> ClaudeCall fails { Error } {
+    let id = model.id.clone()
+    let rules = claude_model(id)
+    let settings = checked_settings(options, "anthropic", claude_option_shape())?
+    let before: Vec<std.json.Value> = []
+    let after: Vec<std.json.Value> = []
+    let betas: Vec<str> = []
+    for (given, feature) in [(options.frequency_penalty.is_some(), "frequencyPenalty"),
+        (options.presence_penalty.is_some(), "presencePenalty"), (options.seed.is_some(), "seed")] {
+        if given { before.push(sdk_warning("unsupported", feature, "")) }
+    }
+    let temperature = options.temperature
+    if temperature is .Some(value) {
+        let shown = js_fixed(value)
+        if value > 1.0 {
+            before.push(sdk_warning("unsupported", "temperature", "$shown exceeds anthropic maximum of 1.0. clamped to 1.0"))
+            temperature = .Some(1.0)
+        } else if value < 0.0 {
+            before.push(sdk_warning("unsupported", "temperature", "$shown is below anthropic minimum of 0. clamped to 0"))
+            temperature = .Some(0.0)
+        }
+    }
+    let schema = claude_output_schema(options)
+    if options.output is .Some(spec) && spec.mode != .Text && schema.is_null() {
+        before.push(sdk_warning("unsupported", "responseFormat",
+            "JSON response format requires a schema. The response format is ignored."))
+    }
+    let tier = json_text(settings, "serviceTier")
+    if tier == "standard" || tier == "priority" {
+        before.push(sdk_warning("unsupported", "serviceTier",
+            "serviceTier \"$tier\" is not supported by anthropic. Use \"auto\" or \"standard_only\"."))
+        settings = without_fields(settings, ["serviceTier"])
+    }
+    if !rules.known && options.max_tokens == 0 {
+        before.push(sdk_warning("compatibility", "maxOutputTokens",
+            "The model \"$id\" is unknown. The max output tokens have been limited to ${rules.limit}. Set maxOutputTokens explicitly to override this limit."))
+    }
+    let top_k = options.top_k
+    let top_p = options.top_p
+    if !rules.sampling {
+        for (given, feature) in [(temperature.is_some(), "temperature"), (top_k.is_some(), "topK"), (top_p.is_some(), "topP")] {
+            if given { before.push(sdk_warning("unsupported", feature, "$feature is not supported by $id and will be ignored")) }
+        }
+        temperature = .None
+        top_k = .None
+        top_p = .None
+    }
+    let mode = json_text(settings, "structuredOutputMode")
+    let json_tool = claude_json_tool(rules, mode, schema)
+    let native = mode == "outputFormat" || (mode != "jsonTool" && rules.native_output && claude_native_schema(schema))
+    if !schema.is_null() && !json_tool && !native {
+        before.push(sdk_warning("unsupported", "providerOptions.anthropic.structuredOutputMode",
+            "structuredOutputMode 'jsonTool' is not supported by $id because it rejects forced tool use. Using 'outputFormat' instead."))
+    }
+    let parallel_off = (settings.get("disableParallelToolUse") ?? .Null).as_bool()
+    if json_tool && parallel_off == .Some(false) {
+        before.push(sdk_warning("unsupported", "providerOptions.anthropic.disableParallelToolUse",
+            "`disableParallelToolUse: false` is ignored when using the JSON response tool. Parallel tool use is disabled to ensure a single coherent JSON tool call."))
+    }
+    check_claude_context(settings)?
+    let continues = json_text(settings.get("thread") ?? .Null, "type") == "continue"
+    if continues && (!options.system.is_empty() || !options.system_blocks.is_empty() || !options.tools.is_empty()) {
+        after.push(sdk_warning("compatibility", "providerOptions.anthropic.thread",
+            "Continuation uses the system prompt and tool definitions stored by the create request; supplied definitions are omitted from the wire request. Supply identical tools for local tool handling and fixed request settings. To change system instructions or tools, start a new thread."))
+    }
+
+    let thinking = claude_thinking(id, rules, options, mut settings, mut after)
+    let kind = json_text(thinking, "type")
+    let binding = json_text(thinking.get("blockBinding") ?? .Null, "prefixMismatchBehavior")
+    if binding.is_empty() && rules.drops_blocks { binding = "drop_block" }
+    let active = kind == "enabled" || kind == "adaptive" || kind == "between_tools"
+    let budget = if kind == "enabled" { thinking.get("budgetTokens") ?? .Null } else { std.json.Value.Null }
+    let display = if kind == "adaptive" { json_text(thinking, "display") } else { "" }
+    let body = std.json.object().finish()
+    let sent = std.json.object().finish()
+    if !kind.is_empty() { sent = with_field(sent, "type", .Str(kind.clone())) }
+    if !budget.is_null() { sent = with_field(sent, "budget_tokens", budget) }
+    if !display.is_empty() { sent = with_field(sent, "display", .Str(display.clone())) }
+    if !binding.is_empty() { sent = with_field(sent, "block_binding", with_field(.Null, "prefix_mismatch_behavior", .Str(binding.clone()))) }
+    let total = if options.max_tokens > 0 { options.max_tokens.to_f64() } else { rules.limit.to_f64() }
+    if active {
+        if kind == "enabled" && budget.is_null() {
+            after.push(sdk_warning("compatibility", "extended thinking",
+                "thinking budget is required when thinking is enabled. using default budget of 1024 tokens."))
+            budget = json_number(1024.0)
+            sent = with_field(with_field(.Null, "type", .Str("enabled")), "budget_tokens", budget)
+        }
+        for (given, feature) in [(temperature.is_some(), "temperature"), (top_k.is_some(), "topK"), (top_p.is_some(), "topP")] {
+            if given { after.push(sdk_warning("unsupported", feature, "$feature is not supported when thinking is enabled")) }
+        }
+        temperature = .None
+        top_k = .None
+        top_p = .None
+        total += budget.as_f64() ?? 0.0
+    } else if (rules.known || id.contains("claude-")) && top_p.is_some() && temperature.is_some() {
+        after.push(sdk_warning("unsupported", "topP", "topP is not supported when temperature is set. topP is ignored."))
+        top_p = .None
+    }
+    if active || kind == "disabled" || !binding.is_empty() { body = with_field(body, "thinking", sent) }
+    if rules.known && total > rules.limit.to_f64() {
+        if options.max_tokens > 0 {
+            after.push(sdk_warning("unsupported", "maxOutputTokens",
+                "${js_fixed(total)} (maxOutputTokens + thinkingBudget) is greater than $id ${rules.limit} max output tokens. The max output tokens have been limited to ${rules.limit}."))
+        }
+        total = rules.limit.to_f64()
+    }
+    body = with_field(body, "max_tokens", json_number(total))
+    if temperature is .Some(value) { body = with_field(body, "temperature", json_number(value)) }
+    if top_k is .Some(value) { body = with_field(body, "top_k", json_number(value.to_f64())) }
+    if top_p is .Some(value) { body = with_field(body, "top_p", json_number(value)) }
+
+    let output = std.json.object().finish()
+    if !json_text(settings, "effort").is_empty() { mapped_field(mut output, settings, "effort", "effort") }
+    mapped_field(mut output, settings, "taskBudget", "task_budget")
+    if !schema.is_null() && !json_tool {
+        let format = with_field(.Null, "type", .Str("json_schema"))
+        output = with_field(output, "format", with_field(format, "schema", provider_output_schema(schema, true)?))
+    } else if options.output.is_none() && !options.output_schema.is_empty() {
+        let format = with_field(.Null, "type", .Str("json_schema"))
+        output = with_field(output, "format", with_field(format, "schema", parse_schema(options.output_schema)?))
+    }
+    if output.len() > 0 { body = with_field(body, "output_config", output) }
+    for (from, to) in [("speed", "speed"), ("serviceTier", "service_tier"), ("inferenceGeo", "inference_geo"), ("cacheControl", "cache_control")] {
+        mapped_field(mut body, settings, from, to)
+    }
+    let fallbacks = settings.get("fallbacks") ?? .Null
+    if fallbacks.is_str() || fallbacks.len() > 0 { body = with_field(body, "fallbacks", fallbacks) }
+    let user = (settings.get("metadata") ?? .Null).get("userId") ?? .Null
+    if options.provider_options is .Anthropic(user_id) && user.is_null() { user = .Str(user_id.clone()) }
+    if !user.is_null() { body = with_field(body, "metadata", with_field(.Null, "user_id", user)) }
+    let forced = rules.forced_tools && kind != "enabled"
+    claude_services(mut body, settings, options, json_tool, forced, mut betas, mut after)?
+
+    if settings.get_view("taskBudget").is_some() { betas.push("task-budgets-2026-03-13") }
+    if json_text(settings, "speed") == "fast" { betas.push("fast-mode-2026-02-01") }
+    if display == "updates" { betas.push("thinking-display-updates-2026-08-18") }
+    if display == "titles" {
+        betas.push("thinking-display-titles-2026-12-01")
+        betas.push("thinking-token-count-2026-05-13")
+    }
+    if !binding.is_empty() { betas.push("thinking-binding-controls-2026-08-01") }
+    if fallbacks.is_str() { betas.push("server-side-fallback-2026-07-01") }
+    else if fallbacks.len() > 0 { betas.push("server-side-fallback-2026-06-01") }
+    ClaudeCall { model: rules, settings, body, before, after, betas, json_tool, forced_tools: forced, parallel_off, continues,
+        drops_reasoning: (settings.get("sendReasoning") ?? .Null).as_bool() == .Some(false) }
+}
+
+priv fn check_claude_context(settings: std.json.Value) fails { Error } {
+    let context = settings.get("contextManagement") ?? .Null
+    let compaction = settings.get("compaction") ?? .Null
+    if !context.is_null() && !compaction.is_null() { fail .InvalidInput("providerOptions") }
+    if settings.get_view("thread").is_none() { return }
+    if !compaction.is_null() { fail .InvalidInput("providerOptions.anthropic.thread") }
+    let edits = context.get("edits") ?? .Null
+    for i in 0..edits.len() {
+        let edit = edits.at(i) ?? .Null
+        if json_text(edit, "type") != "clear_thinking_20251015" || json_text(edit, "keep") != "all" {
+            fail .InvalidInput("providerOptions.anthropic.thread")
+        }
+    }
+}
+
+priv fn claude_effort(settings: std.json.Value) -> str { json_text(settings, "effort") }
+
+// Turns the reasoning level and thinking options into settings the model accepts.
+priv fn claude_thinking(id: str, rules: ClaudeModel, options: Options, mut settings: std.json.Value,
+    mut after: Vec<std.json.Value>) -> std.json.Value
+{
+    let thinking = settings.get("thinking") ?? .Null
+    if custom_reasoning(options) is .Some(level) && settings.get_view("effort").is_none() {
+        let chosen = std.json.Value.Null
+        let effort = ""
+        if level == "none" {
+            if rules.between_tools {
+                after.push(sdk_warning("compatibility", "reasoning",
+                    "reasoning 'none' is not supported by $id; thinking cannot be disabled. Using 'between_tools' thinking, the lowest thinking setting, instead."))
+                chosen = with_field(.Null, "type", .Str("between_tools"))
+            } else if rules.thinking_off is .Never {
+                after.push(sdk_warning("compatibility", "reasoning",
+                    "reasoning 'none' is not supported by $id; it always uses adaptive thinking. Using effort 'low' to minimize thinking instead."))
+                effort = "low"
+            } else { chosen = with_field(.Null, "type", .Str("disabled")) }
+        } else if rules.adaptive {
+            let supported: Vec<str> = ["low", "medium", "high", "max"]
+            if rules.xhigh { supported.push("xhigh") }
+            let choice = reasoning_effort(level, supported)
+            if choice.warning is .Some(warning) { after.push(warning.clone()) }
+            effort = choice.effort.clone()
+            chosen = with_field(with_field(.Null, "type", .Str("adaptive")), "display", .Str("summarized"))
+        } else {
+            let tokens = reasoning_budget(level, rules.limit, rules.limit)
+            chosen = with_field(with_field(.Null, "type", .Str("enabled")), "budgetTokens", json_number(tokens.to_f64()))
+        }
+        if thinking.is_null() { thinking = move chosen }
+        if !effort.is_empty() && json_text(thinking, "type") != "disabled" { settings = with_field(settings, "effort", .Str(effort)) }
+    }
+    let kind = json_text(thinking, "type")
+    let feature = "providerOptions.anthropic.thinking"
+    if rules.thinking_off is .Never {
+        if kind == "disabled" && rules.between_tools {
+            after.push(sdk_warning("unsupported", feature,
+                "thinking cannot be disabled for $id. Using 'between_tools' thinking, the lowest thinking setting, instead."))
+            thinking = with_field(.Null, "type", .Str("between_tools"))
+        } else if kind == "between_tools" && !rules.between_tools {
+            after.push(sdk_warning("unsupported", feature,
+                "'between_tools' thinking is not supported by $id. Using adaptive thinking instead."))
+            thinking = with_field(.Null, "type", .Str("adaptive"))
+        } else if kind == "disabled" {
+            after.push(sdk_warning("unsupported", feature,
+                "thinking cannot be disabled for $id; it always uses adaptive thinking. The thinking setting has been removed. Lower 'effort' to reduce thinking."))
+            thinking = .Null
+        }
+    }
+    if !rules.budget && json_text(thinking, "type") == "enabled" {
+        let always = if rules.thinking_off is .Never { "; it always uses adaptive thinking" } else { "" }
+        after.push(sdk_warning("unsupported", feature,
+            "budget-based thinking is not supported by $id$always. Using adaptive thinking instead. Use 'effort' to control how much the model thinks."))
+        thinking = with_field(.Null, "type", .Str("adaptive"))
+    }
+    let effort = claude_effort(settings)
+    if effort == "xhigh" || effort == "max" {
+        let sent = json_text(thinking, "type")
+        let reason = if sent == "disabled" && !(rules.thinking_off is .Always) { "by $id when thinking is disabled" }
+            else if sent == "between_tools" { "with 'between_tools' thinking" } else { "" }
+        if !reason.is_empty() {
+            after.push(sdk_warning("unsupported", "providerOptions.anthropic.effort",
+                "effort '$effort' is not supported $reason. The effort has been lowered to 'high'."))
+            settings = with_field(settings, "effort", .Str("high"))
+        }
+    }
+    if thinking.is_null() && rules.drops_blocks { return with_field(.Null, "type", .Str("adaptive")) }
+    thinking
+}
+
+// MCP servers, containers, threads, safeguards, compaction and context edits.
+priv fn claude_services(mut body: std.json.Value, settings: std.json.Value, options: Options, json_tool: bool, forced: bool,
+    mut betas: Vec<str>, mut after: Vec<std.json.Value>) fails { Error }
+{
+    let servers = settings.get("mcpServers") ?? .Null
+    if servers.len() > 0 {
+        let has_tools = !options.tools.is_empty()
+        let limited = has_tools && ((options.tool_choice is .Named { .. } && (json_tool || !forced)) ||
+            (options.tool_choice is .None && json_tool))
+        let sent: Vec<std.json.Value> = []
+        for i in 0..servers.len() {
+            let server = servers.at(i) ?? .Null
+            let out = project_fields(server, ["type", "name", "url"])
+            if server.get_view("authorizationToken") is .Some(token) { out = with_field(out, "authorization_token", token) }
+            let tools = server.get("toolConfiguration") ?? .Null
+            let config = std.json.object().finish()
+            if tools.get_view("allowedTools") is .Some(names) { config = with_field(config, "allowed_tools", names) }
+            if limited { config = with_field(config, "enabled", .Bool(false)) }
+            else if tools.get_view("enabled") is .Some(enabled) { config = with_field(config, "enabled", enabled) }
+            if limited || !tools.is_null() { out = with_field(out, "tool_configuration", config) }
+            sent.push(out)
+        }
+        body = with_field(body, "mcp_servers", .List(sent.items))
+        betas.push("mcp-client-2025-04-04")
+    }
+    let guards = settings.get("safeguards") ?? .Null
+    if guards.len() > 0 {
+        let sent: Vec<std.json.Value> = []
+        for i in 0..guards.len() {
+            let guard = guards.at(i) ?? .Null
+            let out = project_fields(guard, ["type"])
+            mapped_field(mut out, guard, "classifierContext", "classifier_context")
+            sent.push(out)
+        }
+        body = with_field(body, "safeguards", .List(sent.items))
+        betas.push("dangerous-tool-use-2026-09-03")
+    }
+    if settings.get_view("compaction") is .Some(value) {
+        body = with_field(body, "compaction", value)
+        betas.push("compact-2026-09-04")
+    }
+    if settings.get_view("contextManagement") is .Some(context) {
+        let edits = context.get("edits") ?? .Null
+        let sent: Vec<std.json.Value> = []
+        let compacts = false
+        for i in 0..edits.len() {
+            let edit = edits.at(i) ?? .Null
+            let out = project_fields(edit, ["type", "trigger", "keep", "instructions"])
+            for (from, to) in [("clearAtLeast", "clear_at_least"), ("clearToolInputs", "clear_tool_inputs"),
+                ("excludeTools", "exclude_tools"), ("pauseAfterCompaction", "pause_after_compaction")] {
+                mapped_field(mut out, edit, from, to)
+            }
+            if json_text(edit, "type") == "compact_20260112" { compacts = true }
+            sent.push(out)
+        }
+        body = with_field(body, "context_management", with_field(.Null, "edits", .List(sent.items)))
+        betas.push("context-management-2025-06-27")
+        if compacts { betas.push("compact-2026-01-12") }
+    }
+    if settings.get_view("container") is .Some(container) {
+        let skills = container.get("skills") ?? .Null
+        if skills.len() == 0 { mapped_field(mut body, container, "id", "container") }
+        else {
+            let sent: Vec<std.json.Value> = []
+            for i in 0..skills.len() {
+                let skill = skills.at(i) ?? .Null
+                let out = project_fields(skill, ["type", "version"])
+                let id = skill.get("skillId") ?? .Null
+                if json_text(skill, "type") == "custom" {
+                    id = (skill.get("providerReference") ?? .Null).get("anthropic") ?? .Null
+                    if id.is_null() { fail .InvalidInput("provider reference") }
+                }
+                sent.push(with_field(out, "skill_id", id))
+            }
+            body = with_field(body, "container", with_field(project_fields(container, ["id"]), "skills", .List(sent.items)))
+            for beta in ["code-execution-2025-08-25", "skills-2025-10-02", "files-api-2025-04-14"] { betas.push(beta.clone()) }
+            after.push(compatible_block("other", "message", .Str("code execution tool is required when using skills")))
+        }
+    }
+    if settings.get_view("thread") is .Some(thread) {
+        let out = project_fields(thread, ["type"])
+        mapped_field(mut out, thread, "previousMessageId", "previous_message_id")
+        body = with_field(body, "thread", out)
+    }
+}
+
+// Adds what the SDK reports between the prompt and the tools.
+priv fn finish_claude_prompt(mut state: ToolEncoding) {
+    let .Some(call) = state.claude else { return }
+    let custom = call.settings.get("anthropicBeta") ?? .Null
+    if call.settings.get_view("thread").is_some() {
+        let loose: Vec<str> = []
+        for beta in state.betas {
+            if beta != "message-threads-2026-08-12" && !includes_text(custom, beta) { loose.push(beta.clone()) }
+        }
+        if !loose.is_empty() {
+            state.warnings.push(sdk_warning("compatibility", "providerOptions.anthropic.thread",
+                "Message content enabled beta headers: ${std.text.join(loose, ", ")}. Thread requests require the same beta set on every turn. Pin these values with anthropicBeta on every request, or start a new thread when the set changes."))
+        }
+    }
+    let after = call.after.clone()
+    let betas = call.betas.clone()
+    for warning in move after { state.warnings.push(move warning) }
+    for beta in betas { tool_beta(mut state, beta) }
+}
+
+priv fn write_claude_tool_choice(mut w: std.json.Writer, options: Options, mut state: ToolEncoding) {
+    let .Some(call) = state.claude else { return }
+    let forced = call.forced_tools
+    let parallel_off: Option<bool> = if call.json_tool { .Some(true) } else { call.parallel_off }
+    let kind = "auto"
+    let name: Option<str> = .None
+    if call.json_tool || options.tool_choice is .Required {
+        if forced { kind = "any" }
+        else {
+            state.warnings.push(sdk_warning("unsupported", "toolChoice",
+                "toolChoice 'required' is not supported with this model or thinking configuration. Using 'auto' instead. Instruct the model to use a tool in the prompt and verify that a tool call was made."))
+        }
+    } else if options.tool_choice is .None {
+        kind = "none"
+        parallel_off = .None
+    } else if options.tool_choice is .Named(tool) {
+        if forced { kind = "tool"; name = .Some(tool.clone()) }
+        else {
+            let waits = false
+            for item in options.tools { if item.anthropic_wait.is_some() && item.name != tool { waits = true } }
+            let sent = if waits { "The '$tool' and wait tools are sent with 'auto' tool choice. " }
+                else { "Only the '$tool' tool is sent with 'auto' tool choice. " }
+            state.warnings.push(sdk_warning("unsupported", "toolChoice",
+                "toolChoice 'tool' is not supported with this model or thinking configuration. ${sent}Instruct the model to use the tool in the prompt and verify that a tool call was made."))
+        }
+    }
+    w.key("tool_choice")
+    w.begin_object()
+    w.field_str("type", kind)
+    if name is .Some(tool) { w.field_str("name", tool) }
+    if parallel_off is .Some(off) { w.field_bool("disable_parallel_tool_use", off) }
+    w.end_object()
+}
+
+priv fn has_reasoning(message: Message) -> bool {
+    for item in message.response_text { if item.reasoning_provider.is_some() { return true } }
+    false
+}
+
+priv fn without_reasoning(message: Message) -> Message {
+    let kept = message.clone()
+    kept.response_text.clear()
+    for item in message.response_text { if item.reasoning_provider.is_none() { kept.response_text.push(item.clone()) } }
+    kept
+}
+
+// Reasoning was all this turn held.
+priv fn empty_turn(message: Message) -> bool {
+    message.role == .Assistant && message.text.is_empty() && message.response_text.is_empty() && message.calls.is_empty() &&
+        message.results.is_empty() && message.provider_results.is_empty()
 }

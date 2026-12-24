@@ -110,6 +110,18 @@ OpenAI Responses uses stored item references by default. With `options.provider_
 
 The UI sends reasoning events by default. Implement `fn send_reasoning() -> bool { false }` in your `UISink` to omit them while retaining the model history. A custom observer can receive the incremental V4 events via `on_reasoning`. An observer with `model_parts()` enabled receives them via `on_model_part`. The plain low-memory stream forwards the events without collecting the summaries.
 
+### Claude request settings
+
+Set `Options.provider_settings` to the SDK's `providerOptions` object, and `Options.reasoning` to one of its reasoning levels. Settings for other providers in the object are ignored.
+
+```blood
+let options = Options.sdk()
+options.reasoning = .Some("high")
+options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"serviceTier":"standard_only"}}"#)?
+```
+
+Blood applies the SDK's rules for the chosen Claude model. It checks option values before sending, picks the thinking mode, effort and token limit, and adds the beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
+
 ### Anthropic streaming tools
 
 With `Options.sdk()`, streamed Anthropic tools request eager input by default. Set `options.anthropic_tool_streaming = .Some(false)` to disable it. The individual tool's `provider_options.anthropic.eagerInputStreaming` overrides that setting. The original `Options {}` defaults remain unchanged.

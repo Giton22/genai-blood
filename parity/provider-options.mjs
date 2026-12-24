@@ -1,4 +1,4 @@
-import {generateText,streamText,tool} from 'ai';
+import {generateText,streamText,tool,wrapLanguageModel} from 'ai';
 import {z} from 'zod';
 import {fixtureModel,ids} from './provider-http.mjs';
 import {outputFixture} from './output.mjs';
@@ -16,29 +16,30 @@ const replies={
 
 /** One request as the SDK sends it: URL, body, Claude betas and call warnings, or the error it throws first. */
 export async function request(input){
-  let sent;
-  const model=fixtureModel(input.provider,input.id,async(url,init)=>{
+  let sent,warnings=[];
+  const model=wrapLanguageModel({model:fixtureModel(input.provider,input.id,async(url,init)=>{
     sent={url:String(url),body:JSON.parse(init.body),betas:new Headers(init.headers).get('anthropic-beta')??''};
     if(input.stream)return new Response('',{status:200,headers:{'content-type':'text/event-stream'}});
     return Response.json(replies[input.provider]);
-  });
-  const config={model,prompt:'Hi',maxRetries:0,...input.settings,instructions:input.instructions,
+  }),middleware:{specificationVersion:'v4',
+    async wrapGenerate({doGenerate}){const result=await doGenerate();warnings=result.warnings;return result},
+    async wrapStream({doStream}){
+      const {stream,...rest}=await doStream();
+      return {...rest,stream:stream.pipeThrough(new TransformStream({transform(part,controller){
+        if(part.type==='stream-start')warnings=part.warnings;
+        controller.enqueue(part);
+      }}))};
+    }}});
+  const config={model,...(input.messages?{messages:input.messages}:{prompt:'Hi'}),maxRetries:0,...input.settings,instructions:input.instructions,
     providerOptions:input.providerOptions,output:input.output?outputFixture(input.output):undefined,toolChoice:input.toolChoice,
     tools:input.tools?{lookup:tool({inputSchema:z.object({city:z.string()}),strict:input.strict})}:undefined};
+  let failure;
   try {
-    if(!input.stream){
-      const result=await generateText(config);
-      return ['provider-options',{...sent,warnings:result.warnings??[]}];
-    }
-    let warnings=[],failure;
-    const result=streamText({...config,onError({error}){failure=error}});
-    for await(const part of result.fullStream)if(part.type==='start-step')warnings=part.warnings??[];
-    if(!sent)throw failure;
-    return ['provider-options',{...sent,warnings}];
-  } catch(error) {
-    if(sent)throw error;
-    return ['provider-options',{error:error.name}];
-  }
+    if(!input.stream)await generateText(config);
+    else await streamText({...config,onError({error}){failure??=error}}).consumeStream();
+  } catch(error) {failure=error}
+  // The replies are empty, so only a failure before the request counts.
+  return ['provider-options',sent?{...sent,warnings}:{error:failure.name}];
 }
 
 export async function compareRequests(compare,inputs){

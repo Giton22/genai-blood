@@ -1,0 +1,134 @@
+namespace genai
+
+// Provider option schemas, written as JSON. Unknown object keys are dropped,
+// as Zod objects do. None means that the SDK rejects the value.
+//   "bool" "str" "num" "int" "record" "any"
+//   {"in":[..]} one of these strings       {"min":n} an integer of at least n
+//   {"text":n} at least n characters       {"list":S} {"map":S}
+//   {"or":[S,..]} the first match          {"obj":{"key":S}} an object
+// An object key can end in ? (optional), ?? (optional or null) or ! (absent).
+priv fn shaped(value: std.json.Value, shape: std.json.Value) -> Option<std.json.Value> {
+    if shape.as_str() is .Some(kind) {
+        let valid = match kind {
+            "bool" => value.as_bool().is_some(),
+            "str" => value.is_str(),
+            "num" => value.as_f64().is_some(),
+            "int" => whole_number(value),
+            "record" => value.is_object(),
+            _ => true,
+        }
+        return if valid { .Some(value.clone()) } else { .None }
+    }
+    let .Object { keys, values } = shape else { return .None }
+    if keys.len() == 0 { return .None }
+    let rule = values[0].clone()
+    match keys[0].clone() {
+        "in" => {
+            let .Some(text) = value.as_str() else { return .None }
+            if includes_text(rule, text) { .Some(value.clone()) } else { .None }
+        },
+        "min" => {
+            let .Some(number) = value.as_f64() else { return .None }
+            if whole_number(value) && number >= (rule.as_f64() ?? 0.0) { .Some(value.clone()) } else { .None }
+        },
+        "text" => {
+            let .Some(text) = value.as_str() else { return .None }
+            if text.len() >= (rule.as_u64() ?? 0) { .Some(value.clone()) } else { .None }
+        },
+        "list" => {
+            let .List(items) = value else { return .None }
+            let kept: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let .Some(item) = shaped(items[i], rule) else { return .None }
+                kept.push(item)
+            }
+            .Some(.List(kept.items))
+        },
+        "map" => {
+            let .Object { keys: names, values: entries } = value else { return .None }
+            let kept = std.json.object()
+            for i in 0..names.len() {
+                let .Some(item) = shaped(entries[i], rule) else { return .None }
+                kept.push(names[i], item)
+            }
+            .Some(kept.finish())
+        },
+        "or" => {
+            for i in 0..rule.len() {
+                if shaped(value, rule.at(i) ?? .Null) is .Some(kept) { return .Some(kept) }
+            }
+            .None
+        },
+        "obj" => shaped_object(value, rule),
+        _ => .None,
+    }
+}
+
+priv fn shaped_object(value: std.json.Value, fields: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let .Object { keys, values } = fields else { return .None }
+    let kept = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let name = key.replace("?", "").replace("!", "")
+        let .Some(item) = value.get_view(name) else {
+            if key == name { return .None }
+            continue
+        }
+        if key.ends_with("!") { return .None }
+        if item.is_null() && key.ends_with("??") { kept.push(name, .Null); continue }
+        let .Some(checked) = shaped(item, values[i]) else { return .None }
+        kept.push(name, checked)
+    }
+    .Some(kept.finish())
+}
+
+priv fn whole_number(value: std.json.Value) -> bool {
+    let .Some(number) = value.as_f64() else { return false }
+    number.floor() == number && number.abs() <= 9007199254740991.0
+}
+
+// Reads one provider's options. Missing and null options are empty.
+priv fn checked_settings(options: Options, name: str, shape: str) -> std.json.Value fails { Error } {
+    let given = request_settings(options, name)
+    if given.is_null() { return std.json.object().finish() }
+    let rules = std.json.Value.parse(shape) catch { std.json.Bad { .. } => fail .InvalidInput("option schema") }
+    let .Some(kept) = shaped(given, rules) else { fail .InvalidInput("providerOptions.$name") }
+    kept
+}
+
+priv fn sdk_warning(kind: str, feature: str, details: str) -> std.json.Value {
+    let warning = std.json.object()
+    warning.push("type", .Str(kind.clone()))
+    warning.push("feature", .Str(feature.clone()))
+    if !details.is_empty() { warning.push("details", .Str(details.clone())) }
+    warning.finish()
+}
+
+priv fn json_number(value: f64) -> std.json.Value { .Number(std.json.Number { text: ui_js_number_string(value) }) }
+
+priv struct EffortChoice { effort: str, warning: Option<std.json.Value> = .None }
+
+// Uses the requested level, then the next lower one, then the next higher one.
+priv fn reasoning_effort(level: str, supported: Vec<str>) -> EffortChoice {
+    let order: Vec<str> = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    let place: Option<u64> = .None
+    for i in 0..order.len() { if order[i] == level { place = .Some(i) } }
+    let candidates: Vec<str> = [level.clone()]
+    if place is .Some(at) { for i in 0..at { candidates.push(order[at - 1 - i].clone()) } }
+    for i in (if place is .Some(at) { at + 1 } else { 0 })..order.len() { candidates.push(order[i].clone()) }
+    for candidate in candidates {
+        if !supported.contains(candidate) { continue }
+        if candidate == level { return EffortChoice { effort: candidate.clone() } }
+        return EffortChoice { effort: candidate.clone(), warning: .Some(sdk_warning("compatibility", "reasoning",
+            "reasoning \"$level\" is not directly supported by this model. mapped to effort \"$candidate\".")) }
+    }
+    EffortChoice { effort: "", warning: .Some(sdk_warning("unsupported", "reasoning",
+        "reasoning \"$level\" is not supported by this model.")) }
+}
+
+priv fn reasoning_budget(level: str, limit: u64, highest: u64, lowest: u64 = 1024) -> u64 {
+    let share: f64 = match level { "minimal" => 0.02, "low" => 0.1, "medium" => 0.3, "high" => 0.6, "xhigh" => 0.9, _ => 0.95 }
+    let tokens = (limit.to_f64() * share + 0.5).floor().to_u64()
+    std.num.min(highest, std.num.max(lowest, tokens))
+}

@@ -83,7 +83,7 @@ priv fn build_request(model: Model, messages: Vec<Message>, options: Options, st
         }
     }
     validate_exchanges(messages, model.provider is .Anthropic)?
-    validate_sampling(options, model.provider is .Anthropic)?
+    if !uses_claude_settings(model, options) { validate_sampling(options, model.provider is .Anthropic)? }
     let resolve = !options.descriptions.callbacks.is_empty() || !options.descriptions.contexts.is_null() ||
         (options.sdk_defaults && has_numbered_tools(options.tools))
     if !resolve && options.active_tools.is_none() && options.tool_order.is_none() { return encode_request(model, messages, options, streaming)? }
@@ -133,11 +133,25 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
             if !model.api_key.is_empty() { headers.push("Authorization: Bearer ${model.api_key}") }
         },
     }
+    let claude: Option<ClaudeCall> = if uses_claude_settings(model, options) { .Some(claude_call(model, options)?) } else { .None }
+    let json_tool: Option<str> = if claude is .Some(call) {
+        if call.json_tool { .Some("json") } else { .None }
+    } else { output_tool_name(model, options) }
+    let streams_tools = options.anthropic_tool_streaming
+    if claude is .Some(call) && call.settings.get_view("toolStreaming") is .Some(value) { streams_tools = value.as_bool() }
     let state = ToolEncoding {
-        output_tool: output_tool_name(model, options),
+        output_tool: json_tool,
         compatible: options.compatible_name.clone(), multipart: options.multipart_tool_content,
-        eager_input: streaming && (options.anthropic_tool_streaming ?? (options.sdk_defaults || options.stream_retries.is_some())),
+        eager_input: streaming && (streams_tools ?? (options.sdk_defaults || options.stream_retries.is_some())),
     }
+    if claude is .Some(call) {
+        if call.settings.get_view("thread").is_some() {
+            tool_beta(mut state, "message-threads-2026-08-12")
+            if call.settings.get_view("cacheControl").is_some() { state.cache_count = 1 }
+        }
+        state.warnings = call.before.clone()
+    }
+    state.claude = move claude
     let w = std.json.Writer.new()
     w.begin_object()
     if model.provider is .Responses {
@@ -148,6 +162,10 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
         write_chat(mut w, model, messages, options, mut state)?
     }
     write_contract(mut w, model, options, mut state)?
+    if state.claude is .Some(call) {
+        let custom = call.settings.get("anthropicBeta") ?? .Null
+        for i in 0..custom.len() { tool_beta(mut state, (custom.at(i) ?? .Null).as_str() ?? "") }
+    }
     if !state.betas.is_empty() { headers.push("anthropic-beta: ${std.text.join(state.betas, ",")}") }
     if streaming && !(model.provider is .Gemini) {
         w.field_bool("stream", true)

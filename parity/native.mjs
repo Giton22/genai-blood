@@ -507,6 +507,8 @@ await (await import('./agent-parts.mjs')).testBufferedChatTools(compareAsync);
 await (await import('./agent-parts.mjs')).testChatToolTypes(compareAsync);
 await (await import('./agent-parts.mjs')).testChatUsage(compareAsync);
 await (await import('./provider-options.mjs')).testProviderOptions(compareAsync);
+await (await import('./anthropic-options.mjs')).testAnthropicModels(compareAsync);
+await (await import('./anthropic-options.mjs')).testAnthropicOptions(compareAsync);
 await (await import('./source-parts.mjs')).testSources(compareAsync);
 await (await import('./anthropic-sources.mjs')).testAnthropicSources(compareAsync);
 await (await import('./anthropic-tools.mjs')).testAnthropicTools(compareAsync);

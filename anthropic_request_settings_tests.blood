@@ -1,0 +1,63 @@
+namespace genai
+
+priv fn claude_request(id: str, settings: str, options: Options = Options.sdk()) -> Request fails { Error, std.json.Bad } {
+    let config = options.clone()
+    config.provider_settings = std.json.Value.parse(settings)?
+    prepare(Model { provider: .Anthropic, id: id.clone(), api_key: "test" }, [Message { role: .User, text: "Hi" }], config)?
+}
+
+priv fn claude_body(id: str, settings: str, options: Options = Options.sdk()) -> std.json.Value fails { Error, std.json.Bad } {
+    std.json.Value.parse(claude_request(id, settings, options)?.body)?
+}
+
+test "Claude settings reach the request body" {
+    let body = claude_body("claude-sonnet-4-5", r#"{"anthropic":{"metadata":{"userId":"u"},"effort":"low","serviceTier":"standard_only"}}"#)?
+    assert (body.get("metadata") ?? .Null).encode() == r#"{"user_id":"u"}"#
+    assert (body.get("output_config") ?? .Null).encode() == r#"{"effort":"low"}"#
+    assert (body.get("service_tier") ?? .Null).as_str() == .Some("standard_only")
+}
+
+test "Claude settings keep the typed user ID" {
+    let options = Options.sdk()
+    options.provider_options = .Anthropic("typed")
+    let body = claude_body("claude-sonnet-4-5", "{}", options)?
+    assert (body.get("metadata") ?? .Null).encode() == r#"{"user_id":"typed"}"#
+}
+
+test "Claude numbers are written without a fraction" {
+    let request = claude_request("claude-sonnet-4-5", r#"{"anthropic":{"thinking":{"type":"enabled","budgetTokens":2000}}}"#)?
+    assert request.body.contains(r#""budget_tokens":2000}"#)
+    assert !request.body.contains(".0")
+}
+
+test "invalid Claude settings fail before the request" {
+    for settings in [r#"{"anthropic":{"effort":"most"}}"#, r#"{"anthropic":{"thinking":{"type":"x"}}}"#, r#"{"anthropic":{"metadata":1}}"#] {
+        let sent: Option<Request> = try claude_request("claude-sonnet-4-5", settings)
+        assert sent.is_none()
+    }
+}
+
+test "a continued Claude thread sends no tools or instructions" {
+    let options = Options.sdk()
+    options.system = "Be brief"
+    options.tools = [lookup_tool()]
+    let request = claude_request("claude-sonnet-4-5", r#"{"anthropic":{"thread":{"type":"continue","previousMessageId":"msg"}}}"#, options)?
+    let body = std.json.Value.parse(request.body)?
+    assert body.get_view("tools").is_none()
+    assert body.get_view("system").is_none()
+    assert (body.get("thread") ?? .Null).encode() == r#"{"type":"continue","previous_message_id":"msg"}"#
+    assert request.sdk_warnings.len() == 1
+}
+
+test "reasoning is left out of Claude history on request" {
+    let source = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"reasoning","text":"plan","providerOptions":{"anthropic":{"signature":"s"}}},{"type":"text","text":"Hello"}]},{"role":"user","content":"Again"}]}"#)?
+    let model = Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" }
+    for (settings, sent) in [("{}", true), (r#"{"anthropic":{"sendReasoning":false}}"#, false)] {
+        let options = Options.sdk()
+        options.provider_settings = std.json.Value.parse(settings)?
+        let ready = prepare_prompt(model, source, move options)?
+        let request = prepare(model, ready.messages, ready.options)?
+        assert request.body.contains(r#""type":"thinking""#) == sent
+        assert request.sdk_warnings.is_empty() == sent
+    }
+}
