@@ -5,6 +5,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogle } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGateway, GatewayError } from '@ai-sdk/gateway';
+import { MockEmbeddingModelV4, MockRerankingModelV4, MockSpeechModelV4, MockTranscriptionModelV4 } from 'ai/test';
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
 
@@ -20,9 +21,93 @@ const telemetryModels = {
   })('demo'),
 };
 
+async function recordSpans(run) {
+  const events = [];
+  const diagnostics = tracingChannel(ai.AI_SDK_TELEMETRY_TRACING_CHANNEL);
+  const record = (context, phase) => {
+    const { stepNumber, callId, operationId, provider, modelId, toolCall } = context.event;
+    events.push(['trace', context.type, phase, opt(stepNumber), opt(callId), opt(operationId),
+      opt(provider), opt(modelId), phase === 'finish' && context.error !== undefined,
+      opt(toolCall?.toolCallId), opt(toolCall?.toolName)]);
+  };
+  const hooks = {
+    start: context => record(context, 'start'),
+    asyncEnd: context => record(context, 'finish'),
+  };
+  diagnostics.subscribe(hooks);
+  let failed = false;
+  try {
+    await run(events);
+  } catch {
+    failed = true;
+  } finally {
+    // Stream spans end when their completion promises settle.
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+    diagnostics.unsubscribe(hooks);
+  }
+  return { events, failed };
+}
+
+// Parallel tools start and end in any order. Their rows are compared as a set per phase.
+const projectTelemetry = value => ({ ...value, events: value.events.reduce((rows, row) => {
+  const last = rows.at(-1);
+  if (row[1] === 'executeTool' && last?.[0]?.[1] === 'executeTool' && last[0][2] === row[2]) {
+    last.push(row);
+    last.sort((a, b) => a[9] < b[9] ? -1 : 1);
+  } else rows.push(row[1] === 'executeTool' ? [row] : row);
+  return rows;
+}, []) });
+
+// The operations without steps have one span for all their attempts.
+async function spanReference(input) {
+  const fail = () => { throw new ai.APICallError({ message: 'busy', url: 'mock', requestBodyValues: {},
+    statusCode: 500, isRetryable: true }); };
+  let attempts = 0;
+  const attempt = reply => { if (attempts++ < input.failures) fail(); return reply; };
+  const common = { maxRetries: input.maxRetries, _internal: { generateCallId: () => 'call_fixed' } };
+  const ids = { provider: 'mock', modelId: 'demo' };
+  const run = {
+    embed: () => ai.embed({ ...common, value: 'a', model: new MockEmbeddingModelV4({ ...ids,
+      doEmbed: async () => attempt({ embeddings: input.empty ? [] : [[0.5]], warnings: [] }) }) }),
+    embedMany: () => ai.embedMany({ ...common, values: input.values, model: new MockEmbeddingModelV4({ ...ids,
+      maxEmbeddingsPerCall: 2, supportsParallelCalls: false,
+      doEmbed: async ({ values }) => attempt({ embeddings: input.empty ? [] : values.map(() => [0.5]), warnings: [] }) }) }),
+    rerank: () => ai.rerank({ ...common, query: 'q', documents: input.values, model: new MockRerankingModelV4({ ...ids,
+      doRerank: async () => attempt({ ranking: [{ index: input.empty ? 9 : 0, relevanceScore: 0.5 }], warnings: [] }) }) }),
+    generateSpeech: () => ai.generateSpeech({ ...common, text: 'hi', model: new MockSpeechModelV4({ ...ids,
+      doGenerate: async () => attempt({ audio: new Uint8Array(input.empty ? [] : [1, 2, 3]), warnings: [],
+        response: { timestamp: new Date(0), modelId: 'demo', headers: {} } }) }) }),
+    transcribe: () => ai.transcribe({ ...common, audio: new Uint8Array([1, 2, 3]), model: new MockTranscriptionModelV4({ ...ids,
+      doGenerate: async () => attempt({ text: input.empty ? '' : 'hi', segments: [], language: 'en', durationInSeconds: 1,
+        warnings: [], response: { timestamp: new Date(0), modelId: 'demo', headers: {} } }) }) }),
+  };
+  let value;
+  await withRetryClock(0, async () => { value = await recordSpans(run[input.operation]); });
+  return value;
+}
+
+function spanCases() {
+  const cases = [];
+  for (const operation of ['embed', 'embedMany', 'rerank']) {
+    for (const [failures, maxRetries] of [[0, 0], [0, 2], [1, 1], [2, 2], [1, 0], [3, 2]]) {
+      for (const empty of [false, true]) {
+        for (const values of operation === 'embed' ? [['a']] : [[], ['a'], ['a', 'b', 'c']]) {
+          cases.push({ kind: 'span', operation, failures, maxRetries, empty, values });
+        }
+      }
+    }
+  }
+  // The Backend host retries by itself. The span surrounds the complete operation.
+  for (const operation of ['generateSpeech', 'transcribe']) {
+    for (const failures of [0, 1]) {
+      for (const empty of [false, true]) cases.push({ kind: 'span', operation, failures, maxRetries: 0, empty, values: [] });
+    }
+  }
+  return cases;
+}
+
 // Both sides receive the same HTTP replies. Aborting happens inside the named callback.
 async function telemetryReference(input) {
-  const events = [];
   const abort = new AbortController();
   if (input.abort === 'start') abort.abort();
   let replies = 0;
@@ -33,23 +118,13 @@ async function telemetryReference(input) {
     return new Response(reply.body, { status: reply.status, headers: {
       'content-type': input.stream && reply.status === 200 ? 'text/event-stream' : 'application/json' } });
   };
-  let failed = false;
+  let value;
   await withRetryClock(Date.parse('2026-01-01T00:00:00Z'), async () => {
-    const diagnostics = tracingChannel(ai.AI_SDK_TELEMETRY_TRACING_CHANNEL);
-    const record = (context, phase) => {
-      const { stepNumber, callId, operationId, provider, modelId } = context.event;
-      events.push(['trace', context.type, phase, opt(stepNumber), opt(callId), opt(operationId),
-        opt(provider), opt(modelId), phase === 'finish' && context.error !== undefined]);
-    };
-    const hooks = {
-      start: context => record(context, 'start'),
-      asyncEnd: context => record(context, 'finish'),
-    };
-    diagnostics.subscribe(hooks);
-    try {
+    value = await recordSpans(async events => {
       const settings = {
-        model: telemetryModels[input.provider](fetch), prompt: 'hi', maxRetries: input.maxRetries ?? 0,
-        stopWhen: ai.isStepCount(input.limit ?? 20), abortSignal: abort.signal, toolCallConcurrency: 1,
+        model: telemetryModels[input.provider](fetch), ...(input.messages ? { messages: input.messages } : { prompt: 'hi' }),
+        maxRetries: input.maxRetries ?? 0,
+        stopWhen: ai.isStepCount(input.limit ?? 20), abortSignal: abort.signal, toolCallConcurrency: input.concurrency ?? 1,
         _internal: { generateCallId: () => 'call_fixed' },
         ...(input.streamRetries && { streamRetries: input.streamRetries }),
         tools: { t: ai.tool({
@@ -68,15 +143,9 @@ async function telemetryReference(input) {
         await result.consumeStream({ onError: () => {} });
         await result.finishReason;
       } else await ai.generateText(settings);
-    } catch {
-      failed = true;
-    } finally {
-      // Stream spans end when their completion promises settle.
-      for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
-      diagnostics.unsubscribe(hooks);
-    }
+    });
   });
-  return { events, failed };
+  return value;
 }
 
 const telemetryUsage = { prompt_tokens: 2, completion_tokens: 1 };
@@ -129,6 +198,16 @@ const providerReplies = {
   compatible: [chatReply({ content: 'done' }), chatStream({ content: 'done' }, 'stop')],
 };
 
+// Tool calls with approval answers in the prompt run before the first step.
+function approvedMessages(ids, denied = [], missing = []) {
+  return [{ role: 'user', content: 'hi' },
+    { role: 'assistant', content: [...ids, ...denied, ...missing].flatMap(id => [
+      { type: 'tool-call', toolCallId: id, toolName: 't', input: {} },
+      ...(missing.includes(id) ? [] : [{ type: 'tool-approval-request', approvalId: `ask-${id}`, toolCallId: id }])]) },
+    { role: 'tool', content: [...ids, ...denied].map(id => (
+      { type: 'tool-approval-response', approvalId: `ask-${id}`, approved: !denied.includes(id) })) }];
+}
+
 function telemetryCases() {
   const cases = [];
   for (const stream of [false, true]) {
@@ -150,6 +229,23 @@ function telemetryCases() {
     add([overload, overload, text], { maxRetries: 2 });
     add([once, overload, text], { maxRetries: 2 });
     add([overload, once, overload, text], { maxRetries: 1 });
+    add([calls(chatCall('a'), chatCall('b')), text], { concurrency: 2 });
+    add([calls(chatCall('a'), chatCall('b'), chatCall('c')), text], { concurrency: 3, toolError: true });
+    for (const concurrency of [1, 2]) {
+      const messages = approvedMessages(['a', 'b']);
+      add([text], { messages, concurrency });
+      add([text], { messages, concurrency, toolError: true });
+      add([calls(chatCall('c')), text], { messages, concurrency });
+      add([overload, text], { messages, concurrency, maxRetries: 1 });
+    }
+    add([text], { messages: approvedMessages(['a'], ['b']) });
+    add([text], { messages: approvedMessages([], ['b']) });
+    if (!stream) {
+      add([refusal], { messages: approvedMessages(['a']) });
+      add([text], { messages: approvedMessages(['a']), abort: 'start' });
+      add([text], { messages: approvedMessages(['a']), abort: 'tool' });
+      add([text], { messages: approvedMessages(['a'], [], ['b']) });
+    }
     for (const [provider, replies] of Object.entries(providerReplies)) {
       add([replies[stream ? 1 : 0]], { provider });
       add([overload, replies[stream ? 1 : 0]], { provider, maxRetries: 1 });
@@ -745,7 +841,8 @@ export async function testServiceGaps(compare, compareAsync) {
   const logging = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;
   try {
-    await compareAsync('service-gap', telemetryCases(), telemetryReference);
+    await compareAsync('service-gap', telemetryCases(), telemetryReference, projectTelemetry);
+    await compareAsync('service-gap', spanCases(), spanReference);
     await compareAsync('service-gap', gatewayCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', steeringCases(), steeringReference);
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);

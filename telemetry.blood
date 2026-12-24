@@ -15,6 +15,9 @@ pub struct TraceEvent {
     pub operation_id: Option<str> = .None,
     pub provider: Option<str> = .None,
     pub model: Option<str> = .None,
+    /// Set on executeTool events only.
+    pub tool_call_id: Option<str> = .None,
+    pub tool_name: Option<str> = .None,
     /// Set on the Finish of a run, step or model attempt that ended with an error.
     pub failed: bool = false,
 }
@@ -22,6 +25,12 @@ pub struct TraceEvent {
 priv fn trace_event(kind: str, phase: TracePhase, step: Option<u64>, failed: bool = false) needs { Middleware } {
     Middleware.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL,
         TraceEvent { kind: kind.clone(), phase, step, failed: failed && phase == .Finish })
+}
+
+priv fn trace_tool(phase: TracePhase, id: str, name: str) needs { Middleware } {
+    Middleware.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, TraceEvent {
+        kind: "executeTool", phase, step: .None, tool_call_id: .Some(id.clone()), tool_name: .Some(name.clone())
+    })
 }
 
 priv fn trace_run(kind: str, phase: TracePhase, model: Model, options: Options, failed: bool = false) needs { Middleware } {
@@ -32,6 +41,41 @@ priv fn trace_run(kind: str, phase: TracePhase, model: Model, options: Options, 
     })
 }
 
+priv fn operation_event(kind: str, phase: TracePhase, call_id: Option<str>, provider: str, model: str, failed: bool = false) -> TraceEvent {
+    let label = if kind.starts_with("experimental_") { kind[13..].clone() } else { kind.clone() }
+    TraceEvent {
+        kind: kind.clone(), phase, step: .None, call_id: call_id.clone(), operation_id: .Some("ai.$label")
+        provider: .Some(provider.clone()), model: .Some(model.clone()), failed
+    }
+}
+
+/// Traces every Backend operation for which the SDK has a span: embeddings, reranking,
+/// speech, transcription, decisions and extraction. The provider is the endpoint's own name.
+pub layer BackendTrace(move call_id: Option<str>): Backend needs { Backend, Middleware } {
+    fn invoke(endpoint: Endpoint, operation: str, payload: str) -> str fails { Error } {
+        let kind = match operation {
+            "embed" => "embedMany", "rerank" => "rerank", "speech" => "generateSpeech", "transcribe" => "transcribe",
+            "decision" => "experimental_decide", "extraction" => "experimental_extract",
+            _ => return Backend.invoke(endpoint, operation, payload)?,
+        }
+        let failed = true
+        Middleware.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(kind, .Start, call_id, endpoint.provider, endpoint.model))
+        defer Middleware.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(kind, .Finish, call_id, endpoint.provider, endpoint.model, failed))
+        let reply = Backend.invoke(endpoint, operation, payload)?
+        failed = false
+        reply
+    }
+}
+
+/// The SDK finds a call without a result while it prepares the first step.
+priv fn fail_first_step(missing: Vec<str>) needs { Middleware } fails { SDKError } {
+    trace_event("step", .Start, .Some(0))
+    trace_event("step", .Finish, .Some(0), true)
+    fail SDKError.missing_tool_results(missing)
+}
+
+priv fn run_failed(run: AgentRun) -> bool { run.start_error.is_some() && run.steps.is_empty() }
+
 /// Marks every event of one run, including those of parallel and background tools.
 /// A layer does not inherit omitted operations, so forward each one here.
 priv layer RunTrace(move call_id: Option<str>): Middleware needs { Middleware } {
@@ -41,6 +85,7 @@ priv layer RunTrace(move call_id: Option<str>): Middleware needs { Middleware } 
             kind: event.kind.clone(), phase: event.phase, step: event.step, call_id: call_id.clone()
             operation_id: event.operation_id.clone(), provider: event.provider.clone()
             model: event.model.clone(), failed: event.failed
+            tool_call_id: event.tool_call_id.clone(), tool_name: event.tool_name.clone()
         })
     }
     fn prepare_context(step: u64, history: Vec<Message>, mut context: AgentContext) fails { Error } {
@@ -148,13 +193,13 @@ priv layer StreamAttemptTrace(span: view ModelSpan, output: view StepOutput): St
 priv fn run_search(call: ToolCall, active: Vec<Tool>, config: AgentOptions, descriptions: ToolDescriptions, execution: ToolExecution)
     -> ToolResult needs { Middleware, Tools } fails { Error }
 {
-    trace_event("executeTool", .Start, .None)
-    defer trace_event("executeTool", .Finish, .None)
+    trace_tool(.Start, call.id, call.name)
+    defer trace_tool(.Finish, call.id, call.name)
     agent_search(prepare_search(call, active, config, descriptions)?, execution)?
 }
 
 priv fn traced_tool(call: ToolCall, bindings: Vec<BoundCaller>, execution: ToolExecution) -> ToolResult needs { Middleware, Tools, AgentDriver } fails { Error } {
-    trace_event("executeTool", .Start, .None)
-    defer trace_event("executeTool", .Finish, .None)
+    trace_tool(.Start, call.id, call.name)
+    defer trace_tool(.Finish, call.id, call.name)
     provide { LiveProgress } { agent_invoke(call, bindings, execution)? }
 }

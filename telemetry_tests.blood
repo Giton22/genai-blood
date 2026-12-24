@@ -188,3 +188,108 @@ test "every stream span ends when the request fails or never starts" {
         assert trace_rows(move log) == "streamText(c step(c languageModelCall(c languageModelCall!)c step!)c streamText!)c"
     }
 }
+
+priv layer ToolSpans(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Middleware {
+    fn trace(_channel: str, event: TraceEvent) {
+        let mark = if event.phase == .Start { "(" } else if event.failed { "!)" } else { ")" }
+        let row = "${event.kind}$mark${event.tool_call_id ?? "-"}:${event.tool_name ?? "-"}"
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+    }
+}
+
+test "parallel and serial tools name their call" {
+    for width in [1u64, 2] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+        let handle = log.share()
+        let count = std.sync.Atomic.new<u64>(0)
+        let config = traced_config(true)
+        config.tool_call_concurrency = .Some(width)
+        let outcome: Result<AgentRun, Error> = provide { TraceBusy(count, 0), TelemetryTools, ToolSpans(handle), std.tasks.PoolTasks } {
+            try run_agent(Model { provider: .OpenAI, id: "demo", api_key: "test" }, [Message { role: .User, text: "hi" }], config)
+        }
+        assert outcome.is_ok()
+        let rows = trace_rows(move log)
+        for id in ["a", "b"] {
+            assert rows.contains("executeTool($id:t")
+            assert rows.contains("executeTool)$id:t")
+        }
+        assert rows.contains("languageModelCall(-:-")
+    }
+}
+
+test "tools approved on resume run inside the span of the run" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let handle = log.share()
+    let config = traced_config(true)
+    config.approvals = .Some(AgentApprovals {})
+    let call = ToolCall { id: "a", name: "t", arguments: "{}" }
+    let history: Vec<Message> = [Message { role: .User, text: "hi" }, Message { role: .Assistant, calls: [call] }]
+    let previous = AgentRun { history, pending: [ToolApproval { id: "ask", call_id: "a" }] }
+    provide { TelemetryTape, TelemetryTools, ToolSpans(handle), std.tasks.PoolTasks } {
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let run: Option<AgentRun> = try resume_agent(model, mut previous, [ApprovalAnswer { id: "ask", approved: true }], config)
+        assert run is .Some(done) && done.steps.len() == 1
+    }
+    assert trace_rows(move log) == "generateText(-:- executeTool(a:t executeTool)a:t step(-:- languageModelCall(-:- languageModelCall)-:- step)-:- generateText)-:-"
+}
+
+priv layer SpanModel(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move broken: bool): EmbeddingModel {
+    fn trace(_channel: str, event: TraceEvent) {
+        let mark = if event.phase == .Start { "(" } else if event.failed { "!)" } else { ")" }
+        let row = "${event.kind}$mark${event.operation_id ?? ""}:${event.call_id ?? "none"}"
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+    }
+    fn do_embed(_endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        if broken { fail SDKError { name: "Error", message: "broken" } }
+        EmbeddingBatch { embeddings: call.values.map { _v => [0.5] } }
+    }
+}
+
+test "embedding operations have one span with the chosen call ID" {
+    for broken in [false, true] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+        let handle = log.share()
+        let endpoint = Endpoint { provider: "demo", model: "m" }
+        provide { SpanModel(handle, broken), std.sys.Host, std.tasks.PoolTasks } {
+            let one: Option<EmbeddingResult> = try embed_checked(endpoint, "a", EmbeddingOptions { call_id: .Some("c") })
+            let many: Option<EmbeddingResult> = try embed_many_checked(endpoint, ["a", "b"])
+            assert one.is_none() == broken && many.is_none() == broken
+        }
+        let end = if broken { "!)" } else { ")" }
+        assert trace_rows(move log) == "embed(ai.embed:c embed${end}ai.embed:c embedMany(ai.embedMany:none embedMany${end}ai.embedMany:none"
+    }
+}
+
+priv layer BackgroundSpans(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Middleware needs { OutputAudit, std.sys.Clock } {
+    fn trace(_channel: str, event: TraceEvent) {
+        if event.kind != "executeTool" { return }
+        let mark = if event.phase == .Start { "(" } else { ")" }
+        let row = "$mark${event.call_id ?? ""}:${event.tool_call_id ?? ""}:${event.tool_name ?? ""}"
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+    }
+    fn prepare(step: u64, mut _messages: Vec<Message>, mut _options: Options) fails { Error } {
+        if step == 0 { return }
+        for _i in 0..2000 {
+            if OutputAudit.live() == 1 { fail .Cancelled }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert false
+    }
+}
+
+test "a cancelled background tool ends its span under its own name" {
+    let model = Model { provider: .Anthropic, id: "claude-new", api_key: "fixture" }
+    let work = Tool { name: "work", schema: r#"{"type":"object"}"#,
+        provider_options: std.json.Value.parse(r#"{"anthropic":{"async":true}}"#)? }
+    let wait = AnthropicWait {}.tool()?
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let handle = log.share()
+    let options = Options.sdk()
+    options.tools = [work, wait]
+    provide { std.sys.Host, std.tasks.PoolTasks, BackgroundStart, BackgroundSpans(handle), WaitingWorker,
+        OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)) } {
+        let run = try run_agent(model, [Message { role: .User, text: "hi" }], AgentOptions { options, call_id: .Some("c") })
+        assert run.err() == .Some(Error.Cancelled)
+    }
+    assert trace_rows(move log) == "(c:a:work )c:a:work"
+}

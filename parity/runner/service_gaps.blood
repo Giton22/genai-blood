@@ -18,7 +18,7 @@ priv layer ServiceTrace(log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, sto
         let phase = if event.phase == .Start { "start" } else { "finish" }
         let row: Vec<std.json.Value> = [.Str("trace"), .Str(event.kind.clone()), .Str(phase), service_number(event.step),
             service_opt(event.call_id), service_opt(event.operation_id), service_opt(event.provider),
-            service_opt(event.model), .Bool(event.failed)]
+            service_opt(event.model), .Bool(event.failed), service_opt(event.tool_call_id), service_opt(event.tool_name)]
         let text = std.json.Value.List(row.items).encode()
         std.sync.Shared.with_mutex(log) { mut rows => rows.push(move text) }
     }
@@ -31,13 +31,26 @@ priv layer ServiceTrace(log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, sto
     fn cancelled() -> bool { std.sync.Shared.with_mutex(stopped) { mut value => value } }
 }
 
-priv layer ServiceTools(move abort: bool, move fails: bool, move stopped: std.sync.Shared<std.sync.Mutex<bool>>): genai.Tools {
+/// Parallel tools wait for each other, so that every start comes before the first end, as in the SDK.
+priv layer ServiceTools(move abort: bool, move fails: bool, move stopped: std.sync.Shared<std.sync.Mutex<bool>>,
+    move entered: std.sync.Atomic<u64>, width: u64): genai.Tools needs { std.sys.Clock }
+{
     fn execute(_call: genai.ToolCall) -> str fails { genai.Error } {
+        meet(entered, width)
         if abort { std.sync.Shared.with_mutex(stopped) { mut value => value = true } }
         if fails { fail .Timeout }
         "42"
     }
     fn execution_error(_call: genai.ToolCall, _error: genai.Error) -> Option<std.json.Value> { .Some(.Str("tool failed")) }
+}
+
+priv fn meet(entered: std.sync.Atomic<u64>, width: u64) needs { std.sys.Clock } {
+    let index = entered.fetch_add(1, .AcqRel)
+    if index >= width { return }
+    for _ in 0..5000 {
+        if entered.load(.Acquire) >= width { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
 }
 
 priv fn service_reply(input: std.json.Value, count: std.sync.Atomic<u64>, stopped: std.sync.Shared<std.sync.Mutex<bool>>) -> genai.Response fails { genai.Error } {
@@ -77,7 +90,91 @@ priv fn service_model(provider: str) -> genai.Model {
     genai.Model { provider: kind, id: "demo", api_key: "test" }
 }
 
-priv fn service_telemetry(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn with_messages(messages: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("messages", messages)
+    out.finish()
+}
+
+priv fn span_attempt(count: std.sync.Atomic<u64>, failures: u64) fails { genai.SDKError } {
+    let index = count.load(.Acquire)
+    count.store(index + 1, .Release)
+    if index < failures {
+        fail genai.SDKError.api_call("busy", std.json.Value.parse(r#"{"url":"mock","statusCode":500,"isRetryable":true}"#) ?? .Null)
+    }
+}
+
+priv fn span_row(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, event: genai.TraceEvent) {
+    let stopped = std.sync.Shared.new_mutex<bool>(false)
+    provide { ServiceTrace(log, stopped) } { genai.Middleware.trace(genai.AI_SDK_TELEMETRY_TRACING_CHANNEL, event) }
+    std.sync.Shared.release_mutex(move stopped)
+}
+
+priv layer SpanEmbedding(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move count: std.sync.Atomic<u64>, failures: u64, empty: bool): genai.EmbeddingModel {
+    fn limits(_endpoint: genai.Endpoint) -> genai.EmbeddingLimits { genai.EmbeddingLimits { max_values: .Some(2) } }
+    fn trace(_channel: str, event: genai.TraceEvent) { span_row(log, event) }
+    fn do_embed(_endpoint: genai.Endpoint, call: genai.EmbeddingCall) -> genai.EmbeddingBatch fails { genai.SDKError } {
+        span_attempt(count, failures)?
+        genai.EmbeddingBatch { embeddings: if empty { [] } else { call.values.map { _v => [0.5] } } }
+    }
+}
+
+priv layer SpanReranking(log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, move count: std.sync.Atomic<u64>, failures: u64, empty: bool): genai.RerankingModel {
+    fn trace(_channel: str, event: genai.TraceEvent) { span_row(log, event) }
+    fn do_rerank(_endpoint: genai.Endpoint, _call: genai.RerankCall) -> genai.RerankBatch fails { genai.SDKError } {
+        span_attempt(count, failures)?
+        let row = if empty { r#"{"index":9,"relevanceScore":0.5}"# } else { r#"{"index":0,"relevanceScore":0.5}"# }
+        genai.RerankBatch { ranking: [std.json.Value.parse(row) ?? .Null] }
+    }
+}
+
+priv layer SpanBackend(failures: u64, empty: bool): genai.Backend {
+    fn invoke(_endpoint: genai.Endpoint, operation: str, _payload: str) -> str fails { genai.Error } {
+        if failures > 0 || (empty && operation == "speech") { fail .TransportFailed(.None) }
+        if empty { return "\"\"" }
+        if operation == "speech" { r#"{"mediaType":"audio/mpeg","data":"AQID"}"# } else { "\"hi\"" }
+    }
+}
+
+priv fn service_span(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let count = std.sync.Atomic.new<u64>(0)
+    let failures = (input.get("failures") ?? .Null).as_u64() ?? 0
+    let empty = (input.get("empty") ?? .Null).as_bool() ?? false
+    let stopped = std.sync.Shared.new_mutex<bool>(false)
+    let endpoint = genai.Endpoint { provider: "mock", model: "demo" }
+    let retries = (input.get("maxRetries") ?? .Null).as_u64() ?? 0
+    let values = service_strings(input, "values")
+    let options = genai.EmbeddingOptions { max_retries: retries, call_id: .Some("call_fixed") }
+    let operation = service_text(input, "operation")
+    let done = if operation == "rerank" {
+        let documents = values.map { v => std.json.Value.Str(v.clone()) }
+        let limits = genai.RerankOptions { max_retries: retries, call_id: .Some("call_fixed") }
+        provide { SpanReranking(log, move count, failures, empty) } {
+            let result: Option<genai.RerankResult> = try genai.rerank_checked(endpoint, "q", documents, limits)
+            result.is_some()
+        }
+    } else if operation.starts_with("embed") {
+        provide { SpanEmbedding(log.share(), move count, failures, empty) } {
+            let result: Option<genai.EmbeddingResult> = if operation == "embed" { try genai.embed_checked(endpoint, values[0], options) }
+                else { try genai.embed_many_checked(endpoint, values, options) }
+            result.is_some()
+        }
+    } else {
+        provide { ServiceTrace(log, stopped), SpanBackend(failures, empty), genai.BackendTrace(.Some("call_fixed")) } {
+            if operation == "transcribe" { (try genai.transcribe(endpoint, genai.Media { media_type: "audio/mpeg", bytes: [1, 2, 3] })).is_ok() }
+            else { (try genai.generate_speech(endpoint, "hi", "v")).is_ok() }
+        }
+    }
+    let failed = !done
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move stopped)
+    print_line("{\"events\":[${std.text.join(rows, ",")}],\"failed\":$failed}")?
+}
+
+priv fn service_telemetry(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
     let count = std.sync.Atomic.new<u64>(0)
     let abort = service_text(input, "abort")
@@ -91,13 +188,31 @@ priv fn service_telemetry(input: std.json.Value) needs { std.sys.Stdio, std.task
     if ((input.get("streamRetries") ?? .Null).as_u64() ?? 0) == 1 { options.stream_retries = .Some(1) }
     options.tools = [genai.Tool { name: "t", schema: r#"{"type":"object"}"# }]
     let config = genai.AgentOptions { max_steps: (input.get("limit") ?? .Null).as_u64() ?? 20, call_id: .Some("call_fixed"), options }
-    let failed = provide { ServiceTrace(log, stopped), ServiceTools(abort == "tool", tool_fails, tool_stop) } {
+    let width = (input.get("concurrency") ?? .Null).as_u64() ?? 1
+    config.tool_call_concurrency = .Some(width)
+    let prompt = input.get("messages") ?? .Null
+    if !prompt.is_null() {
+        config.execute_prompt_approvals = true
+        config.recover_invalid_tools = true
+        config.approvals = .Some(genai.AgentApprovals {})
+        prompt = with_messages(prompt)
+    }
+    let failed = provide { ServiceTrace(log, stopped), ServiceTools(abort == "tool", tool_fails, tool_stop, std.sync.Atomic.new<u64>(0), width) } {
         if (input.get("stream") ?? .Null).as_bool() ?? false {
             provide { ServiceEvents, ServiceStream(input, count, stopped) } {
-                match (try genai.stream_agent(model, history, config)) { .Ok(run) => run.start_error.is_some(), .Err(_) => true }
+                if !prompt.is_null() {
+                    let outcome: Option<genai.AgentRun> = try genai.stream_text_with_tools(model, prompt, config)
+                    if outcome is .Some(run) { run.start_error.is_some() } else { true }
+                } else { match (try genai.stream_agent(model, history, config)) { .Ok(run) => run.start_error.is_some(), .Err(_) => true } }
             }
         } else {
-            provide { ServiceTape(input, count, stopped) } { (try genai.run_agent(model, history, config)).is_err() }
+            provide { ServiceTape(input, count, stopped) } {
+                if !prompt.is_null() {
+                    let outcome: Option<genai.AgentRun> = try genai.generate_text_with_tools(model, prompt, config)
+                    outcome.is_none()
+                }
+                else { (try genai.run_agent(model, history, config)).is_err() }
+            }
         }
     }
     let rows: Vec<str> = []
@@ -285,7 +400,7 @@ priv fn service_outcomes(steering: genai.Steering) -> str {
     "[${std.text.join(rows, ",")}]"
 }
 
-priv fn service_steering(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn service_steering(input: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
     let seen = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
     let used = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
@@ -303,7 +418,7 @@ priv fn service_steering(input: std.json.Value) needs { std.sys.Stdio, std.tasks
     let streamed = (input.get("stream") ?? .Null).as_bool() ?? false
     let texts: Vec<str> = []
     let failed: Vec<bool> = []
-    provide { ServiceInbox(input, log, used, halted), ServiceTools(false, false, tool_stop) } {
+    provide { ServiceInbox(input, log, used, halted), ServiceTools(false, false, tool_stop, std.sync.Atomic.new<u64>(0), 1) } {
         let runs: u64 = if (input.get("reuse") ?? .Null).as_bool() ?? false { 2 } else { 1 }
         for _ in 0..runs {
             let outcome = if streamed {
@@ -404,12 +519,13 @@ priv fn service_strings(input: std.json.Value, key: str) -> Vec<str> {
     out
 }
 
-pub fn test_service_gap(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, genai.Error } {
+pub fn test_service_gap(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, genai.Error } {
     let kind = (input.get("kind") ?? .Null).as_str() ?? ""
     if kind == "telemetry" {
         service_telemetry(input)?
         return
     }
+    if kind == "span" { return service_span(input)? }
     if kind == "gateway" {
         service_gateway(input)?
         return

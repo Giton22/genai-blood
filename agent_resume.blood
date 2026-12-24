@@ -206,22 +206,46 @@ pub fn resume_agent(model: Model, mut previous: AgentRun, answers: Vec<ApprovalA
     -> AgentRun needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
 {
     provide { BufferedDriver(config.options.sdk_defaults,config.options.output.clone()) } {
-        resolve_agent_approvals(mut previous, answers, config)?
-        agent_loop(model, previous.history, config)?
+        provide { RunTrace(config.call_id.clone()) } {
+            let failed = true
+            trace_run("generateText", .Start, model, config.options)
+            defer trace_run("generateText", .Finish, model, config.options, failed)
+            resolve_agent_approvals(mut previous, answers, config)?
+            check_cancel()?
+            let run = resumed_loop(model, previous.history, config)?
+            failed = run_failed(run)
+            run
+        }
     }
+}
+
+/// Approved tools run before the first step, inside the span of the run.
+priv fn resumed_loop(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
+    needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    let steering = Steering.new()
+    steering_begin(mut steering)?
+    spanned_loop(model, history, config, mut steering)?
 }
 
 pub fn resume_stream_agent(model: Model, mut previous: AgentRun, answers: Vec<ApprovalAnswer>, config: AgentOptions)
     -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
 {
-    let batch = provide { StreamDriver(false,false) } {
-        saved_approval_batch(previous, answers, config)?
+    provide { RunTrace(config.call_id.clone()) } {
+        let failed = true
+        trace_run("streamText", .Start, model, config.options)
+        defer trace_run("streamText", .Finish, model, config.options, failed)
+        let batch = provide { StreamDriver(false,false) } {
+            saved_approval_batch(previous, answers, config)?
+        }
+        let opts = config.options
+        let parts = Observer.agent_parts() || ((opts.sdk_defaults || opts.stream_retries.is_some() || opts.output.is_some()) && Observer.model_parts())
+        if parts { start_agent_parts()? }
+        provide { StreamDriver(false,parts) } {
+            finish_saved_approvals(mut previous, move batch, config)?
+        }
+        let run = provide { StreamDriver(parts,false) } { resumed_loop(model, previous.history, config)? }
+        failed = run_failed(run)
+        run
     }
-    let opts = config.options
-    let parts = Observer.agent_parts() || ((opts.sdk_defaults || opts.stream_retries.is_some() || opts.output.is_some()) && Observer.model_parts())
-    if parts { start_agent_parts()? }
-    provide { StreamDriver(false,parts) } {
-        finish_saved_approvals(mut previous, move batch, config)?
-    }
-    provide { StreamDriver(parts,false) } { agent_loop(model, previous.history, config)? }
 }

@@ -111,12 +111,20 @@ pub fn generate_text_with_tools(model: Model, input: std.json.Value, settings: A
     let messages = reviewed_history(model,input,mut config.options,allow_system_in_messages,false,mut review)?
     config.options.sdk_defaults = true
     let run = provide { BufferedDriver(true,config.options.output.clone()), TextDriver } {
-        if !review.approved.is_empty() {
-            let batch = prompt_approval_batch(model,mut messages,mut review,config)?
-            finish_prompt_batch(mut messages,move batch,config)?
-            if !review.missing.is_empty() { fail SDKError.missing_tool_results(review.missing) }
+        if review.approved.is_empty() { agent_loop(model,messages,config)? } else {
+            provide { RunTrace(config.call_id.clone()) } {
+                let failed = true
+                trace_run("generateText", .Start, model, config.options)
+                defer trace_run("generateText", .Finish, model, config.options, failed)
+                let batch = prompt_approval_batch(model,mut messages,mut review,config)?
+                finish_prompt_batch(mut messages,move batch,config)?
+                check_cancel()?
+                if !review.missing.is_empty() { fail_first_step(review.missing)? }
+                let resumed = resumed_loop(model,messages,config)?
+                failed = run_failed(resumed)
+                resumed
+            }
         }
-        agent_loop(model,messages,config)?
     }
     if run.start_error is .Some(issue) { fail issue.clone() }
     run
@@ -138,14 +146,21 @@ pub fn stream_text_with_tools(model: Model, input: std.json.Value, settings: Age
     let messages = reviewed_history(model,input,mut config.options,allow_system_in_messages,true,mut review)?
     config.options.sdk_defaults = true
     if review.approved.is_empty() { return stream_agent(model,messages,config)? }
-    let batch = provide { StreamDriver(false,false) } {
-        prompt_approval_batch(model,mut messages,mut review,config)?
+    provide { RunTrace(config.call_id.clone()) } {
+        let failed = true
+        trace_run("streamText", .Start, model, config.options)
+        defer trace_run("streamText", .Finish, model, config.options, failed)
+        let batch = provide { StreamDriver(false,false) } {
+            prompt_approval_batch(model,mut messages,mut review,config)?
+        }
+        let started = Observer.agent_parts() || Observer.model_parts()
+        if started { start_agent_parts()? } else { Observer.on_event(.Start)? }
+        provide { StreamDriver(false,started) } {
+            finish_stream_approvals(mut messages,move batch,review,mut config)?
+        }
+        if !review.missing.is_empty() { fail_first_step(review.missing)? }
+        let run = provide { StreamDriver(true,false) } { resumed_loop(model,messages,config)? }
+        failed = run_failed(run)
+        run
     }
-    let started = Observer.agent_parts() || Observer.model_parts()
-    if started { start_agent_parts()? } else { Observer.on_event(.Start)? }
-    provide { StreamDriver(false,started) } {
-        finish_stream_approvals(mut messages,move batch,review,mut config)?
-    }
-    if !review.missing.is_empty() { fail SDKError.missing_tool_results(review.missing) }
-    provide { StreamDriver(true,false) } { agent_loop(model,messages,config)? }
 }

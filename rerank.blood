@@ -12,6 +12,8 @@ pub struct RerankOptions {
     pub provider_options_present: bool = false,
     pub runtime_context_present: bool = false,
     pub max_retries_value: Option<std.json.Value> = .None,
+    /// Marks the trace events of this operation, and the observer events in place of a random ID.
+    pub call_id: Option<str> = .None,
 }
 
 pub struct RerankCall {
@@ -62,6 +64,7 @@ pub service RerankingModel {
     fn provider_name(endpoint: Endpoint) -> str { endpoint.provider.clone() }
     fn observe() -> bool { false }
     fn event(_name: str, _event: std.json.Value) {}
+    fn trace(_channel: str, _event: TraceEvent) {}
     fn cancelled() -> bool { false }
     fn pause(_ms: u64) {}
 }
@@ -121,12 +124,12 @@ priv fn rerank_response(endpoint: Endpoint, response: std.json.Value) -> std.jso
     with_field(out, "timestamp", .Str(date.replace("Z", ".${fraction[1..4]}Z")))
 }
 
-priv fn rerank_start(endpoint: Endpoint, call: RerankCall, options: RerankOptions, max_retries: std.json.Value)
-    -> std.json.Value needs { RerankingModel, std.sys.Random } fails { SDKError }
+priv fn rerank_start(endpoint: Endpoint, call: RerankCall, options: RerankOptions, max_retries: std.json.Value, id: str)
+    -> std.json.Value needs { RerankingModel }
 {
     if !RerankingModel.observe() { return .Null }
     let trace = with_field(call.json(), "documents", .List(call.documents.clone().items))
-    trace = with_field(trace, "callId", .Str(operation_id()?))
+    trace = with_field(trace, "callId", .Str(id.clone()))
     trace = with_field(trace, "operationId", .Str("ai.rerank"))
     trace = with_field(trace, "provider", .Str(RerankingModel.provider_name(endpoint)))
     trace = with_field(trace, "modelId", .Str(endpoint.model.clone()))
@@ -217,7 +220,14 @@ pub fn rerank_checked(endpoint: Endpoint, query: str, documents: Vec<std.json.Va
             start_retries = .Number(std.json.Number { text: "$mut_retries" })
         }
     }
-    let trace = rerank_start(endpoint, call, options, start_retries)?
+    let id = operation_call_id(options.call_id, RerankingModel.observe())?
+    let failed = true
+    let provider = RerankingModel.provider_name(endpoint)
+    // The SDK answers an empty list without a span.
+    let traced = !call.documents.is_empty()
+    if traced { RerankingModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event("rerank", .Start, id, provider, endpoint.model)) }
+    defer if traced { RerankingModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event("rerank", .Finish, id, provider, endpoint.model, failed)) }
+    let trace = rerank_start(endpoint, call, options, start_retries, id ?? "")
     let batch = rerank_work(endpoint, mut call, trace, mut_retries) catch {
         issue => {
             if !trace.is_null() {
@@ -241,5 +251,6 @@ pub fn rerank_checked(endpoint: Endpoint, query: str, documents: Vec<std.json.Va
         RerankingModel.event("onEnd", with_field(end, "response", result.response))
         result.response = rerank_response(endpoint, batch.response)
     }
+    failed = false
     result
 }
