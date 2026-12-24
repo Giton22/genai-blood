@@ -1,0 +1,95 @@
+namespace genai
+
+priv struct BackgroundJob {
+    call: ToolCall,
+    bindings: Vec<BoundCaller>,
+}
+
+priv struct BackgroundAnswer {
+    call: ToolCall,
+    result: ToolResult,
+}
+
+priv struct BackgroundState {
+    pending: Map<str,ToolCall> = Map.new(),
+    ready: Vec<BackgroundAnswer> = [],
+}
+
+priv service BackgroundQueue {
+    fn enabled() -> bool { false }
+    fn submit(_job: BackgroundJob) fails { Error } { fail .Unsupported("background tool") }
+    fn take(_timeout_ns: u64) -> Option<BackgroundAnswer> fails { Error } { .None }
+}
+
+priv layer InlineQueue: BackgroundQueue {}
+
+priv layer LiveQueue(jobs: view std.sync.Channel<BackgroundJob>,
+    replies: view std.sync.Channel<Result<BackgroundAnswer,Error>>): BackgroundQueue {
+    fn enabled() -> bool { true }
+    fn submit(job: BackgroundJob) fails { Error } {
+        if jobs.send(job.clone()).is_err() { fail .Cancelled }
+    }
+    fn take(timeout_ns: u64) -> Option<BackgroundAnswer> fails { Error } {
+        let reply: Option<Result<BackgroundAnswer,Error>> = if timeout_ns == 0 {
+            replies.try_recv().ok()
+        } else {
+            replies.recv_timeout(timeout_ns).ok()
+        }
+        let .Some(outcome) = reply else { return .None }
+        match outcome {
+            .Ok(value) => .Some(value.clone()),
+            .Err(error) => fail error.clone(),
+        }
+    }
+}
+
+priv fn background_worker(jobs: std.sync.Channel<BackgroundJob>, replies: std.sync.Channel<Result<BackgroundAnswer,Error>>,
+    stopped: std.sync.Atomic<bool>) needs { Tools }
+{
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if stopped.load(.Acquire) { return }
+        let answer: Result<BackgroundAnswer,Error> = match (try buffered_tool(job.call, job.bindings)) {
+            .Ok(value) => .Ok(BackgroundAnswer { call: job.call.clone(), result: value.clone() }),
+            .Err(err) => .Err(err.clone()),
+        }
+        if replies.send(move answer).is_err() { return }
+    }
+}
+
+priv fn schedule_steps(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering)
+    -> AgentRun needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
+{
+    let state = BackgroundState {}
+    if !(model.provider is .Anthropic) || wait_tool(config.options.tools).is_none() {
+        provide { InlineQueue } { return agent_steps(model, history, config, mut steering, mut state)? }
+    }
+    let jobs = std.sync.Channel.new<BackgroundJob>(0)
+    defer std.sync.Channel.release(move jobs)
+    let replies = std.sync.Channel.new<Result<BackgroundAnswer,Error>>(0)
+    defer std.sync.Channel.release(move replies)
+    let stopped = std.sync.Atomic.new<bool>(false)
+    let slots: Vec<u64> = []
+    let width = std.num.max(1, std.tasks.Tasks.width())
+    let count = config.tool_call_concurrency ?? width
+    for i in 0..std.num.min(count, width) { slots.push(i) }
+    scope {
+        let workers = fork {
+            std.tasks.par_for(slots.view_of()) { _index => background_worker(jobs, replies, stopped) }
+        }
+        let outcome = provide { LiveQueue(jobs, replies) } { try agent_steps(model, history, config, mut steering, mut state) }
+        stopped.store(true, .Release)
+        std.sync.Channel.close(jobs)
+        for id in state.pending.keys_view() {
+            if (try state.pending.get(id)) is .Ok(call) {
+                Tools.cancel_background(call)
+                trace_event("executeTool", .Finish, .None)
+            }
+        }
+        std.tasks.Task.join_ok(move workers)
+        match move outcome {
+            .Ok(run) => move run,
+            .Err(err) => fail err,
+        }
+    }
+}

@@ -1,5 +1,6 @@
+import {project} from './replay-agent.mjs';
 import assert from 'node:assert/strict';
-import {generateText,tool,jsonSchema,stepCountIs} from 'ai';
+import {generateText,streamText,tool,jsonSchema,stepCountIs} from 'ai';
 import {createAnthropic} from '@ai-sdk/anthropic';
 
 const usage={input_tokens:1,output_tokens:1};
@@ -49,4 +50,82 @@ export async function testBackground(compare) {
       for(const async of [true,false]) for(const omit of [true,false])
         cases.push({output,status,async,omit});
   await compare('wait-wire',cases,wire);
+  await compare('background',agentCases(),run);
+  await compare('background',agentCases().map(item=>({...item,stream:true})),run,project);
+}
+
+const call=(id,name,input={})=>({id,name,input,type:'tool_use'});
+function agentCases(){
+  const cases=[];
+  for(const limit of [1,2]) for(const options of [{value:'ok'},{value:{temperature:12}},{error:true}]) {
+    const work=call('a','work'),wait=call('b','wait'),poll=call('c','wait',{timeout_seconds:0});
+    const base={async:true,limit,...options};
+    for(const settings of [
+      {sequence:[[work],[wait]]},
+      {sequence:[[{...work,caller:{type:'direct'}}],[wait]]},
+      {sequence:[[{...work,caller:{type:'code_execution_20250825',tool_id:'code'}}]],release:0},
+      {sequence:[[{...work,caller:{type:'code_execution_20260120',tool_id:'code'}}]],release:0},
+      {sequence:[[work],[]]},
+      {sequence:[[work],[poll],[wait]],release:2},
+      {sequence:[[work],final]},
+      {sequence:[[work],[wait]],steps:2},
+      {sequence:[[work]],steps:1,release:0},
+      {sequence:[[work]],async:false,release:0},
+      {sequence:[[wait]]},
+      {sequence:[[work,wait],[call('d','wait')]]},
+    ]) cases.push({...base,...settings});
+  }
+  return cases;
+}
+
+function streamBody(response) {
+  const frames=[{type:'message_start',message:{...response,content:[],stop_reason:null,stop_sequence:null}}];
+  for(const [index,part] of response.content.entries()){
+    const text=part.type==='text';
+    const content_block=text?{type:'text',text:''}:{...part,input:{}};
+    const delta=text?{type:'text_delta',text:part.text}:{type:'input_json_delta',partial_json:JSON.stringify(part.input)};
+    frames.push({type:'content_block_start',index,content_block},{type:'content_block_delta',index,delta},
+      {type:'content_block_stop',index});
+  }
+  frames.push({type:'message_delta',delta:{stop_reason:response.stop_reason,stop_sequence:null},
+    usage:{output_tokens:1}},{type:'message_stop'});
+  return frames.map(frame=>'event: '+frame.type+'\ndata: '+JSON.stringify(frame)+'\n\n').join('');
+}
+
+async function run(input){
+  const events=['background'];
+  let release;
+  const gate=new Promise(resolve=>release=resolve);
+  input.responses=[];
+  const model='claude-new';
+  const provider=createAnthropic({apiKey:'fixture',fetch:async(url,init)=>{
+    const step=input.responses.length;
+    events.push(['body',JSON.parse(init.body)]);
+    if(step===(input.release??1)) release();
+    const response=message(model,input.sequence[step],'msg-'+step);
+    if(input.stream){
+      const body=streamBody(response);
+      input.responses.push(body);
+      return new Response(body,{headers:{'Content-Type':'text/event-stream'}});
+    }
+    input.responses.push(response);
+    return Response.json(response);
+  }});
+  const tools=declarations(provider,input,async()=>{
+    await gate;
+    if(input.error) throw 'worker error';
+    return input.value;
+  });
+  const result=await (input.stream?streamText:generateText)({model:provider(model),tools,prompt:'Hi',maxOutputTokens:1024,maxRetries:0,
+    toolCallConcurrency:input.limit,stopWhen:stepCountIs(input.steps??4)});
+  if(input.stream){
+    for await(const part of result.toUIMessageStream({generateMessageId:()=> 'r'})) events.push(['ui',part]);
+    events.push(['done',null]);
+  }
+  for(const step of await result.steps){
+    events.push(['text',step.text]);
+    for(const call of step.toolCalls) events.push(['call',call]);
+    for(const part of step.content) if(['tool-result','tool-error'].includes(part.type)) events.push(['output',part]);
+  }
+  return events;
 }

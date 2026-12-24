@@ -45,3 +45,68 @@ priv fn test_wait_wire(input: std.json.Value) -> str fails { genai.Error } {
     }
     event.finish().encode()
 }
+
+priv shareable service BackgroundGate {
+    fn open()
+    fn wait()
+}
+
+priv fn release_gate(move ch: std.sync.Channel<bool>) { std.sync.Channel.release(move ch) }
+
+priv layer Gate(move gate: std.sync.Channel<bool>): BackgroundGate {
+    defer release_gate(move gate)
+    fn open() { std.sync.Channel.close(gate) }
+    fn wait() { let _ = gate.recv() catch { std.sync.ChannelClosed { .. } => false } }
+}
+
+priv layer BackgroundTape(move input: std.json.Value,
+    move step: std.sync.Atomic<u64>): genai.Transport needs { std.sys.Stdio, BackgroundGate } {
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let index = step.fetch_add(1, .AcqRel)
+        completion_event("body", std.json.Value.parse(request.body) catch { _ => fail .InvalidResponse })
+        if index == ((input.get("release") ?? .Null).as_u64() ?? 1) { BackgroundGate.open() }
+        let response = (input.get("responses") ?? .Null).at(index) catch { _ => fail .InvalidResponse }
+        genai.Response { status: 200, body: response.as_str() ?? response.encode() }
+    }
+}
+
+priv layer BackgroundStream: genai.StreamTransport needs { genai.Observer, genai.Transport } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let response = genai.Transport.post(request)?
+        stream.begin(response)?
+        stream.feed(response.body)?
+    }
+}
+
+priv layer BackgroundTools(move input: std.json.Value): genai.Tools needs { BackgroundGate } {
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
+        assert call.name == "work"
+        BackgroundGate.wait()
+        if fixture_flag(input, "error") { fail .InvalidOutput }
+        (input.get("value") ?? .Null).encode()
+    }
+    fn cancel_background(_call: genai.ToolCall) { BackgroundGate.open() }
+    fn execution_error(_call: genai.ToolCall, error: genai.Error) -> Option<std.json.Value> {
+        assert error == .InvalidOutput
+        .Some(.Str("worker error"))
+    }
+}
+
+priv fn test_background(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Random } fails { genai.Error, std.sys.IoError } {
+    let opts = background_options(input)?
+    let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
+    let config = genai.AgentOptions { options: opts, max_steps: (input.get("steps") ?? .Null).as_u64() ?? 4,
+        tool_call_concurrency: (input.get("limit") ?? .Null).as_u64() }
+    provide { Gate(std.sync.Channel.new<bool>(0)), BackgroundTape(input.clone(), std.sync.Atomic.new<u64>(0)), BackgroundTools(input.clone()),
+        BackgroundStream, AgentReplaySink(false, true), genai.AgentUI, genai.DefaultMiddleware } {
+        std.sys.Stdio.write_out("[\"background\"")?
+        let run = if fixture_flag(input, "stream") { genai.stream_agent_ui("r", background_model(input), messages, config)? }
+            else { genai.run_agent(background_model(input), messages, config)? }
+        for step in run.steps {
+            completion_event("text", .Str(step.text.clone()))
+            for call in step.calls { completion_event("call", call.part()?) }
+            for output in step.tool_outputs { completion_event("output", output) }
+        }
+        print_line("]")?
+    }
+}

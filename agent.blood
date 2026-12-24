@@ -125,7 +125,7 @@ priv service AgentDriver {
     fn inputs(_calls: Vec<ToolCall>, _events: Vec<ApprovalEvent>, _redact: bool, _following: Vec<AfterInput>) fails { Error } {}
     fn progress(_part: std.json.Value) fails { Error } {}
     fn result(_output: ToolResult, _redact: bool) fails { Error } {}
-    fn finish_tools() fails { Error } {}
+    fn finish_tools(_delivery: StepDelivery) fails { Error } {}
     fn cancelled() -> bool { false }
 }
 
@@ -145,7 +145,7 @@ priv fn agent_loop(model: Model, history: Vec<Message>, config: AgentOptions) ->
     defer trace_event(operation, .Finish, .None)
     let steering = Steering.new()
     for message in config.steering { steering.add(message) }
-    match (try agent_steps(model, history, config, mut steering)) {
+    match (try schedule_steps(model, history, config, mut steering)) {
         .Err(err) => {
             let _ = steering_end(mut steering, if err == .Cancelled { "aborted" } else { "error" })
             fail err
@@ -200,8 +200,9 @@ priv fn agent_tools(mut options: Options, mut history: Vec<Message>, mut loaded:
     AgentTools { eligible, authorized, bindings }
 }
 
-priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering) -> AgentRun
-    needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error }
+priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering,
+    mut background: BackgroundState) -> AgentRun
+    needs { AgentDriver, Tools, Middleware, std.tasks.Tasks, BackgroundQueue } fails { Error }
 {
     let session = ToolSession.new()
     let text_ids: Set<str> = Set.new()
@@ -248,28 +249,37 @@ priv fn agent_steps(model: Model, history: Vec<Message>, config: AgentOptions, m
             (step.interrupted || !(step.finish is .ToolCalls | .Stop)) {
             // A proposed input is visible, but a truncated or rejected
             // model call cannot authorize an execution or a continuation.
-            AgentDriver.finish_tools()?
+            AgentDriver.finish_tools(StepDelivery {})?
             run.steps.push(move step)
             run.pending.clear()
             return run
         }
-        if !calls.is_empty() {
-            let executed = execute_batch(batch.execute, tools, config, options.descriptions)?
+        let completed = StepDelivery {}
+        if !calls.is_empty() || background.pending.len() > 0 || !background.ready.is_empty() {
+            completed = step_execution(mut background, batch.execute, step, tools, config, options.descriptions, i)?
+            let executed = completed.current
             // A successful search survives a later Middleware.prepare that
             // prunes history. This step's execution bindings stay unchanged.
             for result in executed { load_search_result(mut loaded, result, config) }
             let results = ordered_results(calls, executed, batch.synthetic)
             step.tool_outputs = tool_output_parts(calls, results)?
-            AgentDriver.finish_tools()?
-            if !results.is_empty() { run.history.push(Message { role: .User, results }) }
+            for answer in completed.late {
+                let item = answer.result
+                AgentDriver.result(item, config.redact_tool_errors)?
+                let parts = tool_output_parts([answer.call.clone()], [item.clone()])?
+                for part in move parts { step.tool_outputs.push(move part) }
+                results.push(item.clone())
+            }
+            if !results.is_empty() { append_agent_results(mut run.history, move results) }
         }
+        AgentDriver.finish_tools(completed)?
         run.steps.push(move step)
         if !run.pending.is_empty() {
             run.stop = .Tool
             return run
         }
         Middleware.steer(info, mut steering)
-        if calls.is_empty() && !steering_advance(mut steering, info.finish) { return run }
+        if calls.is_empty() && completed.late.is_empty() && !steering_advance(mut steering, info.finish) { return run }
         if Middleware.stop(info) {
             run.stop = .Tool
             return run

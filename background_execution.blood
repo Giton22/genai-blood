@@ -1,0 +1,155 @@
+namespace genai
+
+priv struct StepDelivery {
+    current: Vec<ToolResult> = [],
+    late: Vec<BackgroundAnswer> = [],
+}
+
+priv fn drains_before_step(config: AgentOptions, index: u64) -> bool {
+    if index + 1 >= config.max_steps || config.stop_on_tool.is_some() { return true }
+    for condition in config.stop_when {
+        match condition {
+            .StepCount(n) => if index + 1 >= n { return true },
+            .HasToolCall(_) => return true,
+            .LoopFinished => {},
+        }
+    }
+    false
+}
+
+priv fn read_background(mut state: BackgroundState, timeout: u64) -> bool
+    needs { BackgroundQueue, Middleware, AgentDriver } fails { Error }
+{
+    check_cancel()?
+    let .Some(reply) = BackgroundQueue.take(timeout)? else { return false }
+    if state.pending.remove(reply.call.id).is_none() { fail .InvalidInput("background result") }
+    trace_event("executeTool", .Finish, .None)
+    state.ready.push(reply.clone())
+    true
+}
+
+priv fn wait_background(mut state: BackgroundState, timeout: Option<u64>) -> u64
+    needs { BackgroundQueue, Middleware, AgentDriver } fails { Error }
+{
+    let elapsed: u64 = 0
+    while state.pending.len() > 0 {
+        let slice: u64 = 25000000
+        if timeout is .Some(limit) {
+            if elapsed >= limit { break }
+            slice = std.num.min(limit - elapsed, slice)
+        }
+        if read_background(mut state, slice)? { break }
+        elapsed += slice
+    }
+    elapsed
+}
+
+priv fn timeout_ns(wait: AnthropicWait, calls: Vec<ToolCall>) -> Option<u64> fails { Error } {
+    let timeout: Option<u64> = .None
+    if wait.max_wait_seconds is .Some(seconds) { timeout = .Some(seconds * 1000000000) }
+    for call in calls {
+        let input = tool_input(call)?
+        if (input.get("timeout_seconds") ?? .Null).as_f64() is .Some(seconds) {
+            if seconds < 0.0 { fail .InvalidInput("timeout_seconds") }
+            if seconds <= 9007199.0 {
+                let amount = (seconds * 1000000000.0).to_u64()
+                timeout = .Some(std.num.min(amount, timeout ?? amount))
+            }
+        }
+    }
+    timeout
+}
+
+priv fn may_run_async(call: ToolCall, tools: Vec<Tool>) -> bool {
+    let caller = (call.provider_metadata.get("anthropic") ?? .Null).get("caller") ?? .Null
+    if caller.get_view("type").is_some() && json_text(caller, "type") != "direct" { return false }
+    for tool in tools { if tool.name == call.name { return background_tool(tool) && tool.anthropic_wait.is_none() } }
+    false
+}
+
+priv fn wait_output(call: ToolCall, text: str) -> ToolResult {
+    ToolResult { id: call.id.clone(), name: call.name.clone(), json: std.json.encode(text), kind: .Text }
+}
+
+priv fn step_execution(mut state: BackgroundState, calls: Vec<ToolCall>, step: Generation, tools: AgentTools,
+    config: AgentOptions, descriptions: ToolDescriptions, index: u64) -> StepDelivery
+    needs { BackgroundQueue, AgentDriver, Middleware, Tools, std.tasks.Tasks } fails { Error }
+{
+    let wait = wait_tool(tools.authorized)
+    if wait.is_none() && state.pending.len() == 0 && state.ready.is_empty() {
+        return StepDelivery { current: execute_batch(calls, tools, config, descriptions)? }
+    }
+    let pausing = wait.is_none() || !BackgroundQueue.enabled() || drains_before_step(config, index) ||
+        calls.len() != step.calls.len()
+    let send = step.finish_reason != .Some("pause_turn")
+    let only_wait = true
+    for call in calls { if call.name != "wait" { only_wait = false } }
+    let elapsed: u64 = 0
+    let delivery = StepDelivery {}
+    if send {
+        if pausing {
+            while state.pending.len() > 0 { let _ = wait_background(mut state, .None)? }
+        } else if only_wait && state.pending.len() > 0 && state.ready.is_empty() {
+            let limit: Option<u64> = if wait is .Some(settings) { timeout_ns(settings, calls)? } else { .None }
+            elapsed = wait_background(mut state, limit)?
+        }
+        while state.pending.len() > 0 && read_background(mut state, 0)? {}
+        delivery.late = std.mem.take(mut state.ready)
+    }
+    let pending: Vec<ToolCall> = []
+    let notices: Vec<ToolResult> = []
+    for call in calls {
+        if !pausing && may_run_async(call, tools.authorized) {
+            check_cancel()?
+            trace_event("executeTool", .Start, .None)
+            BackgroundQueue.submit(BackgroundJob { call: call.clone(), bindings: tools.bindings.clone() })?
+            state.pending.insert(call.id.clone(), call.clone())
+            let notice = wait_output(call, "${call.name} (${call.id}) is still running.")
+            notice.anthropic_status = .Some(.Running)
+            notices.push(move notice)
+        } else if call.name != "wait" || wait.is_none() {
+            pending.push(call.clone())
+        }
+    }
+    let message = if !delivery.late.is_empty() { "A result arrived." }
+        else if state.pending.len() == 0 { "No call is running." }
+        else { "No news. The wait ended after ${elapsed / 1000000000} seconds." }
+    let synthetic: Vec<ToolResult> = []
+    for call in calls {
+        if wait.is_some() && call.name == "wait" {
+            let answer = wait_output(call, message)
+            AgentDriver.result(answer, config.redact_tool_errors)?
+            synthetic.push(move answer)
+        } else {
+            for item in notices { if item.id == call.id { synthetic.push(item.clone()) } }
+        }
+    }
+    let foreground = config.clone()
+    if !pending.is_empty() && config.tool_call_concurrency is .Some(limit) {
+        while state.pending.len() >= limit { let _ = wait_background(mut state, .None)? }
+        foreground.tool_call_concurrency = .Some(limit - state.pending.len())
+    }
+    let executed = execute_batch(pending, tools, foreground, descriptions)?
+    delivery.current = ordered_results(calls, executed, synthetic)
+    delivery
+}
+
+priv fn append_agent_results(mut history: Vec<Message>, move results: Vec<ToolResult>) {
+    if !history.is_empty() {
+        let last = history[history.len() - 1]
+        if last.role == .Assistant && last.text.is_empty() && last.calls.is_empty() && last.response_text.is_empty() {
+            assert (try history.pop()).is_ok()
+            if !history.is_empty() && !history[history.len() - 1].results.is_empty() {
+                let previous = history.len() - 1
+                for item in results {
+                    let replaced = for old in mut history[previous].results {
+                        if old.id == item.id && running_result(old) { old = item.clone(); break true }
+                    } else { false }
+                    if !replaced { history[previous].results.push(item.clone()) }
+                }
+                return
+            }
+        }
+    }
+    history.push(Message { role: .User, results })
+}

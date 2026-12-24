@@ -325,6 +325,23 @@ For a JSON option, call `config.set_tool_call_concurrency(value)?` before invoki
 
 Actual parallelism depends on the worker pool. Built-in searches each hold a slot while the calling thread evaluates ranking and description callbacks. Other slots can run independent tools. An unrecovered execution failure stops workers from taking more queued calls. Already running calls may finish.
 
+### Anthropic background tools
+
+Register the provider's `wait_20261101` tool alongside a custom tool with `anthropic.async` enabled. Supply a `Tools` layer for the custom tool. The agent answers `wait` itself.
+
+```blood
+let work = genai.Tool { name: "work", schema: r#"{"type":"object"}"#,
+    provider_options: std.json.Value.parse(r#"{"anthropic":{"async":true}}"#)? }
+let opts = genai.Options.sdk()
+opts.tools = [work, genai.AnthropicWait { max_wait_seconds: .Some(30) }.tool()?]
+let config = genai.AgentOptions { options: opts, max_steps: 4, tool_call_concurrency: .Some(2) }
+let run = genai.run_agent(model, messages, config)?
+```
+
+With a compatible Anthropic model, a direct call can continue during the next model request. The history contains a running acknowledgement. A later step receives the final output in `tool_outputs`. In `stream_agent_ui`, `finish-step` carries `runningToolResults` and `lateToolCallIds` when applicable. Background tools suppress preliminary updates. Calls from code execution and calls on the last allowed step execute inline.
+
+A wait timeout limits how long the agent waits for news. It leaves the worker running. Set `timeout_seconds` to zero to poll. If a tool can block indefinitely, implement `Tools.cancel_background` so early exit can release it. The agent joins its workers before returning. See the [cancellation test](../anthropic_wait_tests.blood). The comparison suite uses an injected transport. Timing under load, changes to the wait declaration mid-run and interleaving several pending calls with approvals remain unverified.
+
 ### Streaming tool results
 
 Implement `open_output`, `read_output` and `close_output` on your `Tools` layer for iterable results. See the [native example](../tool_progress_tests.blood). Return `.None` from `open_output` for one-shot execution. A bound caller gets its permitted targets in the second parameter. Use a distinct handle for each open execution.

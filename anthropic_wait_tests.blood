@@ -23,3 +23,54 @@ test "a running result permits one later completion for its original tool" {
     model.provider = .OpenAI
     assert (try prepare(model, history(), opts)).is_err()
 }
+
+priv layer WaitingWorker: Tools needs { OutputAudit, std.sys.Clock } {
+    fn execute(call: ToolCall) -> str {
+        assert call.id == "a"
+        OutputAudit.open()
+        defer OutputAudit.close()
+        for _i in 0..2000 {
+            if OutputAudit.count() > 0 { return "42" }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert false
+        "null"
+    }
+    fn cancel_background(call: ToolCall) {
+        assert call.id == "a"
+        OutputAudit.delivered()
+    }
+}
+
+priv layer AbortWorker: Middleware needs { OutputAudit, std.sys.Clock } {
+    fn prepare(step: u64, mut messages: Vec<Message>, mut _options: Options) fails { Error } {
+        if step == 0 { return }
+        assert running_result(messages[messages.len() - 1].results[0])
+        for _i in 0..2000 {
+            if OutputAudit.live() == 1 { fail .Cancelled }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert false
+    }
+}
+
+priv layer BackgroundStart: Transport {
+    fn post(_request: Request) -> Response {
+        Response { status: 200, body: r#"{"type":"message","id":"m","role":"assistant","model":"claude-new","content":[{"type":"tool_use","id":"a","name":"work","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}"# }
+    }
+}
+
+test "cancelling an agent interrupts background work and joins workers before returning" {
+    let model = Model { provider: .Anthropic, id: "claude-new", api_key: "fixture" }
+    let work = Tool { name: "work", schema: r#"{"type":"object"}"#,
+        provider_options: std.json.Value.parse(r#"{"anthropic":{"async":true}}"#)? }
+    let opts = Options.sdk()
+    opts.tools = [work, AnthropicWait {}.tool()?]
+    provide { std.sys.Host, std.tasks.PoolTasks, BackgroundStart, AbortWorker, WaitingWorker,
+        OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)) } {
+        let run = try run_agent(model, history(), AgentOptions { options: opts, tool_call_concurrency: .Some(1) })
+        assert run.err() == .Some(Error.Cancelled)
+        assert OutputAudit.live() == 0
+        assert OutputAudit.count() == 1
+    }
+}
