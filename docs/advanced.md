@@ -33,6 +33,10 @@ Use an application-owned outer object. Copy only `messages` from untrusted clien
 
 For a tool run by the provider, keep the `tool-call` part with `providerExecuted: true` and its `tool-result` together in the assistant history. Preserve the provider options on each part. The adapter can replay stored Responses item IDs, Anthropic server and MCP blocks, or Gemini server tool and code execution parts. Chat adapters keep the function call. These history entries do not dispatch a local tool. Rebuild the prompt from the original history after editing the assistant text or switching providers. Only replay trusted provider history because it can reference stored items.
 
+When a conversation ends with approval responses, the text and agent prompt APIs check the approval and call IDs against earlier assistant parts. Keep the request and its response together in trusted history. The first decision for a call wins. Existing results take precedence over a new denial. For OpenAI Responses, set `providerExecuted: true` on a provider approval response to emit an `mcp_approval_response` item.
+
+When preparing manually, use `prepare_stream_prompt` before `stream_text`. Observers that request model parts receive `tool-output-denied` before the first model step. The buffered `prepare_prompt` adds a denial result for a provider call, while streaming only forwards the decision and denial event. Use `resume_agent` or `resume_agent_ui` with the original pending run to execute approved local tools. Replaying a prompt does not authorize local execution.
+
 ### Prompt files
 
 In user content, mix text with `file` parts. Each file has a `mediaType`, optional `filename` and `data`. Supply base64, a data URL, a web URL or a tagged value such as `{"type":"text","text":"Hello"}` or `{"type":"reference","reference":{"openai":"file-123","anthropic":"doc-1"}}`. Only the selected provider's file ID is sent. Keep the outer input and callbacks private because they can contain IDs for other providers.

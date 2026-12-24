@@ -1,0 +1,30 @@
+namespace genai
+
+test "streamed decisions deliver local denials first and avoid synthetic provider results" {
+    let source = std.json.Value.parse(r#"{"messages":[{"role":"assistant","content":[{"type":"tool-call","toolName":"lookup","toolCallId":"a","input":{},"providerExecuted":true},{"type":"tool-approval-request","approvalId":"pa","toolCallId":"a"},{"type":"tool-call","toolName":"query","toolCallId":"b","input":{}},{"type":"tool-approval-request","approvalId":"pb","toolCallId":"b"}]},{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"pa","approved":false,"providerExecuted":true},{"type":"tool-approval-response","approvalId":"pb","approved":false,"reason":"no"}]}]}"#)?
+    let model = Model { provider:.Responses, id:"gpt-4.1-mini", api_key:"test" }
+    let before = source.encode()
+    let history = prepare_stream_prompt(model,source)?
+    let events = history.options.prompt_denials
+    assert events.len() == 2 && events[0].id == "b" && events[1].id == "a"
+    assert history.messages[1].results.len() == 1 && history.messages[1].results[0].id == "b"
+    let request = prepare_stream(model,history.messages,history.options)?
+    assert request.body.contains("mcp_approval_response")
+    let buffered = prepare_prompt(model,source)?
+    assert buffered.options.prompt_denials.is_empty() && buffered.messages[1].results.len() == 2
+    let body = prepare(model,buffered.messages,buffered.options)?.body
+    assert body.contains("mcp_approval_response") && !body.contains("Tool call execution denied.")
+    assert source.encode() == before
+}
+
+test "a repeated denial cannot overwrite an accepted call or duplicate its existing result" {
+    let source = std.json.Value.parse(r#"{"messages":[{"role":"assistant","content":[{"type":"tool-call","toolName":"lookup","toolCallId":"a","input":{},"providerExecuted":true},{"type":"tool-approval-request","approvalId":"pa","toolCallId":"a"}]},{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"pa","approved":true,"providerExecuted":true},{"type":"tool-approval-response","approvalId":"pa","approved":false,"providerExecuted":true}]}]}"#)?
+    let model = Model { provider:.Responses, id:"gpt-4.1-mini", api_key:"test" }
+    let options = Options.sdk()
+    options.provider_options = .OpenAI(false)
+    let history = prepare_stream_prompt(model,source,move options)?
+    assert history.options.prompt_denials.is_empty() && history.messages[1].results.is_empty()
+    let req = prepare_stream(model,history.messages,history.options)?
+    let input = std.json.Value.parse(req.body)?.get("input") ?? .Null
+    assert input.len() == 1 && json_flag(input.at(0) ?? .Null,"approve")
+}

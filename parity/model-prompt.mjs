@@ -28,6 +28,7 @@ async function capture(input){
     return new Response(attempts[0].body,attempts[0]);
   });
   const config={model,maxRetries:0,allowSystemInMessages:trusted,onError:()=>{}};
+  if(input.unstored)config.providerOptions={openai:{store:false}};
   const tools=input.registered?{weather:tool({inputSchema:jsonSchema(input.schema)})}:undefined;
   const agent=new ToolLoopAgent({...config,tools,instructions:source.instructions??source.system});
   const args=source.messages?{messages:source.messages}:{prompt:source.prompt};
@@ -41,7 +42,10 @@ async function capture(input){
         mode==='stream'?streamText({...config,...source}):
         mode==='agent'?await agent.generate(args):await agent.stream(args);
       if(result.fullStream){
-        for await(const part of result.fullStream)if(part.type==='error')throw part.error;
+        for await(const part of result.fullStream){
+          if(part.type==='error')throw part.error;
+          if(part.type==='tool-output-denied')trace.push(['denied',part]);
+        }
       }
       trace.push(['result',await result.text]);
     }
@@ -99,6 +103,40 @@ function providerCases(key){
   return rows;
 }
 
+function approvalCases(){
+  const user={role:'user',content:'hi'};
+  const call={type:'tool-call',toolName:'weather',toolCallId:'r',input:{city:'Rome'},providerExecuted:true};
+  const request={type:'tool-approval-request',toolCallId:'r',approvalId:'approval_1'};
+  const accept={type:'tool-approval-response',approvalId:'approval_1',approved:true,providerExecuted:true};
+  const deny={...accept,approved:false,reason:'denied'};
+  const assistant=content=>({role:'assistant',content});
+  const tool=content=>({role:'tool',content});
+  const input=(parts,answers)=>({messages:[user,assistant(parts),tool(answers)]});
+  const result={type:'tool-result',toolCallId:'r',toolName:'weather',output:{type:'execution-denied',reason:'previous'}};
+  const rows=[
+    {messages:[user,tool([accept])]},input([call],[deny]),input([request],[accept]),
+    input([call,request],[{...deny,approvalId:'constructor'}]),
+    input([call,request],[accept,deny]),input([call,request],[deny,accept]),
+    input([call,request],[deny,result]),input([call,request],[result,deny]),
+    input([call,request],[{...deny,reason:undefined}]),
+    input([call,request],[{...deny,reason:''}]),
+    input([call,request],[{...deny,providerExecuted:false}]),
+    input([call,request],[{...accept,providerExecuted:false}]),
+    input([call,request],[accept]),input([call,request],[deny]),
+    input([{...call,providerExecuted:false},request],[{...deny,providerExecuted:false}]),
+    input([{...call,providerExecuted:false},request],[{...accept,providerExecuted:false}]),
+    input([{...call,providerExecuted:false},request],[{...deny,providerExecuted:false},result]),
+    input([call,request,{...call,toolCallId:'s'},{...request,toolCallId:'s',approvalId:'approval_2'}],
+      [{...deny,approvalId:'approval_2'},deny]),
+    input([call,request,{...call,toolCallId:'local',providerExecuted:false},
+      {...request,toolCallId:'local',approvalId:'local_req'}],[deny,{...deny,approvalId:'local_req',providerExecuted:false}]),
+    input([call,request,{...request,approvalId:'other'}],[accept,{...deny,approvalId:'other'}]),
+    input([{...call,providerExecuted:false},request],[{...deny,providerExecuted:false},
+      {...result,output:{type:'json',value:{c:23}}}]),
+  ];
+  return rows;
+}
+
 function uiCases(){
   const text=text=>({type:'text',text});
   const user=(...parts)=>({id:'u',role:'user',parts});
@@ -115,6 +153,8 @@ function uiCases(){
     [first,answer({type:'source-url',sourceId:'src',url:'https://example.com'},text('a')),next],
     [first,answer(tool),next],
     [first,answer({...tool,providerExecuted:true}),next],
+    ...[true,false].map(approved=>[first,answer({...tool,output:undefined,state:'approval-responded',providerExecuted:true,
+      approval:{id:'approval_1',approved,reason:'decision'}})]),
     [first,answer({...tool,providerExecuted:true,callProviderMetadata:{anthropic:{type:'mcp-tool-use',serverName:'data'},
       google:{serverToolCallId:'x',serverToolType:'GOOGLE_SEARCH'},openai:{itemId:'id1'}}}),next],
     [first,answer({...tool,providerExecuted:true,state:'output-error',output:undefined,errorText:'oops'}),next],
@@ -146,6 +186,8 @@ export async function testModelPrompts(compare){
       else {
         cases.push(...promptCases(base));
         cases.push(...providerCases(key).map(source=>({...base,source})));
+        cases.push(...approvalCases().map(source=>({...base,source})));
+        if(key==='responses')cases.push(...approvalCases().map(source=>({...base,source,unstored:true})));
       }
     }
     await compare('model-prompt',cases,capture,project);

@@ -1,0 +1,106 @@
+namespace genai
+
+/// A provider decision retains its position among the tool results.
+pub struct PromptApproval {
+    pub id: str,
+    pub approved: bool,
+    priv after_results: u64,
+}
+
+priv fn approval_denial(call: std.json.Value, decision: std.json.Value) -> std.json.Value {
+    let output = with_field(.Null,"type",.Str("execution-denied"))
+    mapped_field(mut output,decision,"reason","reason")
+    if json_flag(call,"providerExecuted") {
+        let options = with_field(.Null,"openai",project_fields(decision,["approvalId"]))
+        output = with_field(output,"providerOptions",options)
+    }
+    let item = project_fields(call,["toolCallId","toolName"])
+    item = with_field(item,"type",.Str("tool-result"))
+    with_field(item,"output",output)
+}
+
+pub struct PromptDenial {
+    pub id: str,
+    pub name: str,
+}
+
+priv fn prompt_denial_part(denial: PromptDenial) -> std.json.Value {
+    let item = compatible_block("tool-output-denied","toolCallId",.Str(denial.id.clone()))
+    with_field(item,"toolName",.Str(denial.name.clone()))
+}
+
+// The SDK collects decisions only from the last tool message, before
+// checking for missing local results. An answered or replayed request must
+// not synthesize a second result. This path never runs an approved local tool.
+priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool, mut events: Vec<PromptDenial>) fails { SDKError } {
+    if prompt.messages.is_empty() { return }
+    let last = prompt.messages[prompt.messages.len()-1]
+    if json_text(last,"role") != "tool" { return }
+    let .List(items) = last.get("content") ?? .Null else { return }
+    let decisions: Vec<std.json.Value> = []
+    let results: Map<str,str> = Map.new()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let kind = json_text(item,"type")
+        if kind == "tool-approval-response" { decisions.push(item.clone()) }
+        if kind == "tool-result" { results.insert(json_text(item,"toolCallId"),json_text(item.get("output") ?? .Null,"type")) }
+    }
+    if decisions.is_empty() { return }
+    let requests: Map<str,str> = Map.new()
+    let calls: Map<str,std.json.Value> = Map.new()
+    for message in prompt.messages {
+        if json_text(message,"role") != "assistant" { continue }
+        let .List(parts) = message.get("content") ?? .Null else { continue }
+        for i in 0..parts.len() {
+            let part = parts.get(i)
+            let kind = json_text(part,"type")
+            if kind == "tool-call" { calls.insert(json_text(part,"toolCallId"),part.clone()) }
+            if kind == "tool-approval-request" { requests.insert(json_text(part,"approvalId"),json_text(part,"toolCallId")) }
+        }
+    }
+    let remote: Vec<PromptDenial> = []
+    let seen: Set<str> = Set.new()
+    let denied: Vec<std.json.Value> = []
+    for decision in decisions {
+        let id = json_text(decision,"approvalId")
+        let .Some(call_id) = requests.lookup(id) else { fail SDKError.invalid_tool_approval(id) }
+        let approved = json_flag(decision,"approved")
+        let existing = results.lookup(call_id)
+        if existing.is_some() && (approved || existing != .Some("execution-denied")) { continue }
+        let .Some(call) = calls.get_view(call_id) else { fail SDKError.tool_call_not_found_for_approval(id,call_id) }
+        if !seen.insert(call_id.clone()) || approved { continue }
+        if streaming {
+            let event = PromptDenial { id: call_id.clone(), name: json_text(call,"toolName") }
+            if json_flag(call,"providerExecuted") { remote.push(event); continue }
+            events.push(event)
+        }
+        if existing.is_some() { continue }
+        denied.push(approval_denial(call,decision))
+    }
+    for event in move remote { events.push(move event) }
+    if !denied.is_empty() { prompt.messages.push(model_message("tool",denied)) }
+}
+
+priv fn write_response_decisions(mut w: std.json.Writer, message: Message, stored: bool, mut seen: Set<str>,
+    mut state: ToolEncoding) fails { Error }
+{
+    let next: u64 = 0
+    for i in 0..message.results.len()+1 {
+        while next < message.provider_approvals.len() && message.provider_approvals[next].after_results == i {
+            let decision = message.provider_approvals[next]
+            next += 1
+            if !seen.insert(decision.id.clone()) { continue }
+            if stored { w.value(compatible_block("item_reference","id",.Str(decision.id.clone()))) }
+            w.begin_object()
+            w.field_str("type","mcp_approval_response")
+            w.field_str("approval_request_id",decision.id)
+            w.field_bool("approve",decision.approved)
+            w.end_object()
+        }
+        if i == message.results.len() { break }
+        let result = message.results[i]
+        let options = result.output_provider_options.get("openai") ?? .Null
+        if result.kind == .Denied && !json_text(options,"approvalId").is_empty() { continue }
+        write_tool_result(mut w,.Responses,result,mut state)?
+    }
+}
