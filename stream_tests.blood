@@ -163,3 +163,32 @@ test "schema enforcement failure suppresses unusable Claude text and tool calls"
     let result = parse_result(.Anthropic, reply, true)?
     assert result.finish == .Error && result.text.is_empty() && result.calls.is_empty()
 }
+
+test "interrupted output cannot authorize a partially streamed tool call" {
+    let chunks: Vec<str> = ["data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}\n\n"]
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let opts = Options { tools: [lookup_tool()], report_stream_errors: true }
+    provide { Silent, MockStream(move chunks) } {
+        let reply = stream_text(model, history(), opts)?
+        assert reply.interrupted && reply.calls.is_empty()
+        assert reply.finish_reason_label() == "interrupted"
+        let ui = UIStream.new("reply", false)
+        ui.accept(.Finish(reply))?
+        let frames = ui.resume(0)?
+        assert frames.contains(r#""finishReason":"interrupted""#)
+        assert !frames.contains("tool-input-available")
+        assert frames.ends_with("data: [DONE]\n\n")
+    }
+}
+
+test "recoverable malformed events preserve delivered text without exposing upstream data" {
+    let chunks: Vec<str> = ["data: {\"choices\":[{\"delta\":{\"content\":\"visible\"}}]}\n\n","data: invalid private payload\n\n"]
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { Silent, MockStream(move chunks) } {
+        let reply = stream_text(model, history(), Options { report_stream_errors: true })?
+        assert reply.finish == .Error && reply.text == "visible"
+        let .Some(issue) = reply.stream_error else { fail Error.InvalidResponse }
+        assert issue.name == "AI_JSONParseError"
+        assert !issue.json().encode().contains("private")
+    }
+}

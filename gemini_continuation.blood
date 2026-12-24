@@ -66,14 +66,7 @@ priv fn GeminiChain.advance(mut chain: GeminiChain, mut request: Request, mut re
     if chain.seen.len() == 0 || (checkpoint && chain.usage.is_null()) { chain.first_prompt = (usage.get("promptTokenCount") ?? .Null).as_u64() }
     chain.usage = sum_google_usage(chain.usage, usage)?
     if !resume {
-        result.initial_prompt_tokens = chain.first_prompt
-        if !chain.usage.is_null() {
-            let raw = chain.usage.encode()
-            gemini_usage(mut result, std.json.Cursor.new(raw)) catch {
-                std.json.Bad { .. } => fail .InvalidResponse,
-                _ => ?,
-            }
-        }
+        chain.finish(mut result)?
         return false
     }
     let token = result.continuation_token ?? ""
@@ -86,6 +79,17 @@ priv fn GeminiChain.advance(mut chain: GeminiChain, mut request: Request, mut re
     if !chain.seen.insert(token.clone()) { fail .InvalidResponse }
     request.body = with_field(body, "continuationToken", .Str(token.clone())).encode()
     true
+}
+
+priv fn GeminiChain.finish(chain: GeminiChain, mut result: Generation) fails { Error } {
+    result.initial_prompt_tokens = chain.first_prompt
+    if !chain.usage.is_null() {
+        let raw = chain.usage.encode()
+        gemini_usage(mut result, std.json.Cursor.new(raw)) catch {
+            std.json.Bad { .. } => fail .InvalidResponse,
+            _ => ?,
+        }
+    }
 }
 
 priv fn gemini_generate(original: Request, allow_empty: bool) -> Generation needs { Transport } fails { Error } {
@@ -127,9 +131,30 @@ priv fn send_stream_attempt(original: Request, mut stream: Stream, gemini: bool)
         stream.done = false
         stream.result.finish = .Other
         stream.result.finish_reason = .None
+        let previous = stream.result.continuation_token.clone()
         stream.result.continuation_token = .None
         stream.result.raw_usage = .None
-        StreamTransport.send(request, mut stream)?
-        if !stream.done { return }
+        let outcome = try StreamTransport.send(request, mut stream)
+        if outcome is .Err(err) {
+            if !stream.report_errors || stream.received != 0 || !(err is .Http(_) | .TransportFailed(_) | .Timeout) {
+                fail err.clone()
+            }
+            let issue = continuation_error(err)
+            Observer.on_stream_error(issue)?
+            stream.result.stream_error = .Some(issue)
+            stream.result.continuation_token = previous.clone()
+            stream.result.finish_reason = .Some("CONTINUATION")
+            stream.done = true
+            chain.finish(mut stream.result)?
+            return
+        }
+        if !stream.done && !stream.report_errors { return }
     }
+}
+
+priv fn continuation_error(err: Error) -> SDKError {
+    let details = std.json.object()
+    if err is .Http(status) { details.push("statusCode", .Number(std.json.Number { text: "$status" })) }
+    details.push("isRetryable", .Bool(retryable(err)))
+    SDKError { name: "AI_APICallError", message: "Gemini continuation request failed.", details: details.finish() }
 }

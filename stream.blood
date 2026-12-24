@@ -13,6 +13,7 @@ pub enum Event {
 
 pub service Observer {
     fn on_event(event: Event) fails { Error }
+    fn on_stream_error(_error: SDKError) fails { Error } {}
     fn cancelled() -> bool { false }
 }
 
@@ -45,6 +46,7 @@ pub struct Stream {
     priv done: bool = false,
     priv emitted: bool = false,
     priv continued: bool = false,
+    priv report_errors: bool = false,
     priv retain_text: bool = true,
     priv saw_text: bool = false,
     priv buffer_transform: bool = false,
@@ -86,6 +88,7 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
         if Observer.cancelled() { fail .Cancelled }
         let stream = new_stream(format)
         stream.retain_text = collect
+        stream.report_errors = options.report_stream_errors
         stream.buffer_transform = !options.transforms.is_empty()
         stream.structured = !options.output_schema.is_empty()
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
@@ -96,14 +99,30 @@ priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, coll
             continue(attempt + 1)
         }
         if Observer.cancelled() { fail .Cancelled }
-        if !stream.done { fail .InvalidResponse }
+        if !stream.done && !stream.report_errors { fail .InvalidResponse }
+        if stream.report_errors && stream.result.stream_error.is_none() {
+            if format == .Chat && stream.result.finish_reason.is_none() {
+                if model.provider is .Compatible { .. } {
+                    let issue = SDKError { name: "AI_InvalidResponseDataError", message: "Response stream ended without a finish reason." }
+                    Observer.on_stream_error(issue)?
+                    stream.result.stream_error = .Some(issue)
+                    stream.result.finish = .Error
+                } else { stream.result.interrupted = true }
+            } else if !stream.done && format != .Chat {
+                stream.result.interrupted = true
+                stream.result.continuation_token = .None
+            }
+        }
+        let incomplete = stream.result.interrupted || stream.result.stream_error.is_some()
+        // Never dispatch tool fragments from an incomplete or invalid stream.
+        if incomplete { stream.pending.clear() }
         for pending in stream.pending {
             if pending.call.name.is_empty() || pending.call.id.is_empty() { fail .InvalidResponse }
             stream.result.calls.push(pending.call.clone())
         }
-        let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text)?
+        let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text || incomplete)?
         apply_transforms(mut result, options.transforms)?
-        verify_generation(mut result, options)?
+        if !incomplete { verify_generation(mut result, options)? }
         if stream.buffer_transform && !result.text.is_empty() { Observer.on_event(.Delta(result.text.clone()))? }
         Observer.on_event(.Finish(result.clone()))?
         return result
@@ -129,7 +148,19 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         return
     }
     let delta: str = try { decode_event(mut stream, data)? } catch {
-        std.json.Bad { .. } => fail .InvalidResponse,
+        std.json.Bad { .. } => {
+            if !stream.report_errors { fail .InvalidResponse }
+            let malformed = (try std.json.Value.parse(data)).is_err()
+            let issue = SDKError {
+                name: if malformed { "AI_JSONParseError" } else { "AI_InvalidResponseDataError" },
+                message: if malformed { "Malformed JSON in stream." } else { "Unexpected stream response." },
+            }
+            Observer.on_stream_error(issue)?
+            stream.result.stream_error = .Some(issue)
+            stream.result.finish = .Error
+            stream.emitted = true
+            return
+        },
         _ => ?,
     }
     for fragment in stream.fragments {

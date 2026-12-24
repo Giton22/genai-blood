@@ -38,6 +38,12 @@ const cases=[
 export async function compareGemini(cwd,runner) {
   let count=0;
   const streamingCases=[
+    [{first,middle:{http:503}}],
+    [{first,middle,last:{http:403}}],
+    [{first,middle:[]}],
+    [{first,middle:[hop('partial',undefined,undefined,middle.usageMetadata)]}],
+    [{first,middle:'broken'}],
+    [{first:[hop('short',undefined,undefined,first.usageMetadata)]}],
     [{first:[hop('first ',undefined,'checkpoint',{promptTokenCount:3}),first],middle:[middle],last:[last]}],
     [{first:[hop('X',undefined,'saved'),hop('Y','MAX_TOKENS')]}],
     [{first:[first],middle:[hop('C',undefined,'checkpoint'),hop('D','STOP')]}],
@@ -52,23 +58,26 @@ export async function compareGemini(cwd,runner) {
         assert.ok(reply);
         requests.push({url,body});
         assert.ok(requests.length<=Object.keys(tape).length);
+        if(reply.http) return Response.json({error:{code:reply.http,message:'fixture',status:'UNAVAILABLE'}},
+          {status:reply.http});
+        if(reply==='broken') return new Response('data: broken\n\n',{headers:{'content-type':'text/event-stream'}});
         if(streaming) return new Response([reply].flat().map(x=>'data: '+JSON.stringify(x)+'\n\n').join(''),
           {headers:{'content-type':'text/event-stream'}});
         return Response.json(reply);
       }});
       const result=await (streaming?streamText:generateText)({model:provider.languageModel('gemini-4-flash'),prompt:'Hi',
-        maxOutputTokens:111,maxRetries:0,providerOptions:{google:settings}});
+        maxOutputTokens:111,maxRetries:0,onError:()=>{},providerOptions:{google:settings}});
       const events=[];
       if(streaming) for await(const part of result.fullStream) {
         if(part.type==='text-delta') events.push(['text',part.text]);
         if(part.type==='start'||part.type==='finish') events.push([part.type]);
-        if(part.type==='error') throw part.error;
+        if(part.type==='error') events.push(['error',part.error.name]);
       }
       const text=mode==='low'?'':await result.text,finishReason=await result.finishReason;
       const usage=await result.totalUsage,google=(await result.providerMetadata).google;
       const expected=mode==='native'?{text,finishReason,usage}:{text,finishReason,
         input:usage.inputTokens,output:usage.outputTokens,initial:google.initialPromptTokenCount,
-        resume:google.continuationToken,raw:usage.raw};
+        resume:google.continuationToken,raw:usage.raw,error:events.find(([event])=>event==='error')?.[1]};
       const lines=execFileSync(runner,['gemini-chain',mode,JSON.stringify(tape),JSON.stringify(settings)],
         {cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n/).map(line=>JSON.parse(line));
       const actual=lines.pop();

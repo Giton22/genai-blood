@@ -15,11 +15,11 @@ const prompt = 'Hello';
 
 export async function testStream(cwd, runner) {
   await testBinary(cwd, runner);
-  let sdkRequest;
+  let sdkRequest, reply=first+final;
   const provider = createOpenAICompatible({name:'demo', apiKey:'synthetic',
     baseURL:'http://127.0.0.1/v1', fetch:async (url, init) => {
       sdkRequest = JSON.parse(init.body);
-      return new Response(first + final, {headers});
+      return new Response(reply, {headers});
     }});
   const sdk = streamText({model:provider(modelId), prompt, maxRetries:0, maxOutputTokens:1024});
   const deltas = [];
@@ -53,6 +53,8 @@ export async function testStream(cwd, runner) {
         if (mode === 'success' || mode === 'retry') {
           // Deliberately withhold the next frame until the application emits stdout.
           release = () => { firstBeforeEnd = true; res.end(final); };
+        } else if (mode.startsWith('recover')) {
+          setTimeout(() => res.end(reply.slice(first.length)), 50);
         } else if (mode === 'truncated') {
           setTimeout(() => res.end(), 50);
         }
@@ -83,7 +85,7 @@ export async function testStream(cwd, runner) {
         if (mode === 'buffered') delete body.stream;
         assert.deepEqual(a.body, body);
       }
-      if (!error && mode !== 'buffered') assert.ok(firstBeforeEnd);
+      if (!error && mode !== 'buffered' && !mode.startsWith('recover')) assert.ok(firstBeforeEnd);
       // Child exit and the socket close notification can arrive in either order.
       await Promise.race([
         Promise.all(closed),
@@ -106,6 +108,14 @@ export async function testStream(cwd, runner) {
   await scenario('cancel', '🌍', 1, /Cancelled/);
   await scenario('fail', '🌍', 1, /ConsumerFailed/);
   await scenario('truncated', '🌍', 1, /InvalidResponse/);
+  for(const [mode,tail] of [['recover-eof',''],['recover-done','data: [DONE]\n\n'],
+      ['recover-stop',frame('!', 'stop')]]) {
+    reply=first+tail;
+    const result=streamText({model:provider(modelId),prompt,maxRetries:0,maxOutputTokens:1024,onError:()=>{}});
+    const errors=[];
+    for await(const part of result.fullStream) if(part.type==='error') errors.push(part.error.name);
+    await scenario(mode,[await result.text,await result.text,await result.finishReason,...errors].join('\n'),1);
+  }
   await scenario('idle', '🌍', 1, /Timeout/);
   await scenario('timeout', '', 2, /Timeout/);
 }
