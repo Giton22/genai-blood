@@ -626,6 +626,7 @@ await (await import('./ui-stream-options.mjs')).testUIStreamOptions(compareAsync
 await (await import('./ui-audit.mjs')).testUIAudit(compare, compareAsync);
 await (await import('./ui-history-audit.mjs')).testUIHistoryAudit(compareAsync);
 await (await import('./ui-chat-audit.mjs')).testUIChatAudit(compareAsync);
+await (await import('./ui-overlap-audit.mjs')).testUIOverlapAudit(compareAsync);
 await (await import('./ui-transport-audit.mjs')).testUITransportAudit(compareAsync);
 await (await import('./ui-socket-audit.mjs')).testUISocketAudit(compareAsync);
 await (await import('./structured-gaps.mjs')).testStructuredGaps(compare, compareAsync);

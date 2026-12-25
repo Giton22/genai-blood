@@ -14,8 +14,27 @@ pub struct ChatDispatch {
     pub request: ChatRequest,
 }
 
+// One response with the fields of the state that belong to it. The state holds
+// the newest response, which `stop` ends and tool answers update.
+priv struct ChatReply {
+    generation: u64 = 0,
+    options: ChatRequestOptions = ChatRequestOptions {},
+    reader: UIReader,
+    running: bool = false,
+    resumable: bool = false,
+    replay_start: bool = false,
+    sent_approval: Option<SentApproval> = .None,
+    earlier_message: Option<str> = .None,
+    resuming: bool = false,
+    published: bool = false,
+    shared: bool = false,
+}
+
 pub struct ChatQueue {
     pub state: ChatState,
+    /// Send at once while a reply is live, as the SDK does without its queue.
+    /// Both replies then write to the history, and `stop` ends the newest one.
+    pub concurrent: bool = false,
     pub send_automatically_when: Option<fn(std.json.Value) -> bool> = .None,
     priv waiting: Vec<std.json.Value> = [],
     priv options: Map<str,ChatRequestOptions>,
@@ -24,6 +43,19 @@ pub struct ChatQueue {
     priv paused: bool = false,
     priv generation: u64 = 0,
     priv interrupted: Set<str>,
+    // The generation of the response in the state.
+    priv slot: u64 = 0,
+    priv older: Vec<ChatReply> = [],
+    // The last older response that ended, for its finish event.
+    priv ended: Option<ChatReply> = .None,
+    // An older response that lost its connection.
+    priv lost: Option<ChatReply> = .None,
+    // A resume that waits for the server, and the resumed response.
+    priv asking: Option<u64> = .None,
+    priv resume: Option<u64> = .None,
+    // That response continues one that lost its connection.
+    priv continued: bool = false,
+    priv resume_options: ChatRequestOptions = ChatRequestOptions {},
 }
 
 pub fn ChatQueue.new(move state: ChatState) -> ChatQueue {
@@ -33,11 +65,93 @@ pub fn ChatQueue.new(move state: ChatState) -> ChatQueue {
 pub fn ChatQueue.queued_messages(queue: ChatQueue) -> Vec<std.json.Value> { queue.waiting.clone() }
 
 pub fn ChatQueue.active(queue: ChatQueue) -> bool {
-    queue.state.status == .Submitted || queue.state.status == .Streaming
+    queue.state.running || queue.state.status == .Submitted || queue.state.status == .Streaming
 }
 
+/// False once the request ended or another one replaced it. Then abort its
+/// transport.
 pub fn ChatQueue.is_current(queue: ChatQueue, generation: u64) -> bool {
-    generation == queue.generation && queue.active()
+    if generation == queue.slot && queue.state.running { return true }
+    if queue.asking == .Some(generation) { return true }
+    queue.older.any({ reply => reply.generation == generation })
+}
+
+// Put a response into the state and take out the one that was there.
+priv fn ChatQueue.exchange(mut queue: ChatQueue, reply: ChatReply) -> ChatReply {
+    let prior = ChatReply {
+        generation: queue.slot, options: queue.active_options.clone(), reader: queue.state.reader.clone(),
+        running: queue.state.running, resumable: queue.state.resumable, replay_start: queue.state.replay_start,
+        sent_approval: queue.state.sent_approval.clone(), earlier_message: queue.state.earlier_message.clone(),
+        resuming: queue.state.resuming, published: queue.state.published, shared: queue.state.shared,
+    }
+    queue.slot = reply.generation
+    queue.active_options = reply.options.clone()
+    queue.state.reader = reply.reader.clone()
+    queue.state.running = reply.running
+    queue.state.resumable = reply.resumable
+    queue.state.replay_start = reply.replay_start
+    queue.state.sent_approval = reply.sent_approval.clone()
+    queue.state.earlier_message = reply.earlier_message.clone()
+    queue.state.resuming = reply.resuming
+    queue.state.published = reply.published
+    queue.state.shared = reply.shared
+    prior
+}
+
+// Move an older response into the state. Give the result to `leave`.
+priv fn ChatQueue.enter(mut queue: ChatQueue, generation: u64) -> Option<ChatReply> {
+    let found: Option<ChatReply> = .None
+    let rest: Vec<ChatReply> = []
+    let older = move queue.older
+    queue.older = []
+    for reply in move older {
+        if reply.generation == generation { found = .Some(move reply) } else { rest.push(move reply) }
+    }
+    queue.older = move rest
+    let .Some(reply) = found else { return .None }
+    .Some(queue.exchange(reply))
+}
+
+priv fn ChatQueue.leave(mut queue: ChatQueue, prior: Option<ChatReply>) {
+    let .Some(newest) = prior else { return }
+    let done = queue.exchange(newest)
+    if done.running {
+        queue.older.push(move done)
+        return
+    }
+    if done.resumable {
+        queue.lost = .Some(done.clone())
+        queue.state.resumable = false
+        queue.continued = false
+    }
+    queue.ended = .Some(move done)
+}
+
+// Keep the running response while another request starts.
+priv fn ChatQueue.park(mut queue: ChatQueue) -> bool {
+    if !queue.state.running { return false }
+    let reply = queue.exchange(ChatReply { reader: UIReader.new() })
+    queue.older.push(move reply)
+    true
+}
+
+priv fn ChatQueue.unpark(mut queue: ChatQueue, parked: bool) {
+    if !parked || queue.older.is_empty() { return }
+    let generation = queue.older[queue.older.len() - 1].generation
+    let _ = queue.enter(generation)
+}
+
+// The response that replaced an entry of the history owns it from then on.
+priv fn ChatQueue.claim(mut queue: ChatQueue, mut prior: Option<ChatReply>, id: str) {
+    for reply in mut queue.older { if json_text(reply.reader.snapshot(), "id") == id { reply.shared = false; reply.published = false } }
+    if prior is .Some(newest) {
+        if json_text(newest.reader.snapshot(), "id") == id {
+            let changed = newest.clone()
+            changed.shared = false
+            changed.published = false
+            prior = .Some(move changed)
+        }
+    }
 }
 
 priv fn ChatQueue.last_id(queue: ChatQueue) -> Option<str> {
@@ -71,6 +185,9 @@ priv fn ChatQueue.waiting_for(queue: ChatQueue) -> ChatWait {
 
 priv fn ChatQueue.dispatch(mut queue: ChatQueue, move request: ChatRequest, options: ChatRequestOptions) -> ChatDispatch {
     queue.generation += 1
+    queue.slot = queue.generation
+    queue.lost = .None
+    queue.continued = false
     queue.active_options = options.clone()
     request.body = options.body.clone()
     request.headers = options.headers.clone()
@@ -97,14 +214,47 @@ priv fn ChatQueue.note_interrupted(mut queue: ChatQueue) -> bool {
     true
 }
 
+/// Stop the newest response, the resumed one and a resume that waits.
 pub fn ChatQueue.stop(mut queue: ChatQueue) {
-    if queue.active() { let _ = queue.note_interrupted() }
     queue.paused = true
     queue.deferred = .None
+    if queue.asking is .Some(generation) { queue.resume_missing(generation) }
+    if queue.resume is .Some(generation) {
+        if generation != queue.slot {
+            let prior = queue.enter(generation)
+            if prior.is_some() { queue.end_newest() }
+            queue.leave(prior)
+        }
+    }
+    queue.end_newest()
+}
+
+/// End one response as stopped, for example when its transport reports an
+/// AbortError. Others continue.
+pub fn ChatQueue.abort(mut queue: ChatQueue, generation: u64) {
+    if queue.asking == .Some(generation) { queue.resume_missing(generation) }
+    let .Some(prior) = queue.open(generation) else { return }
+    queue.paused = true
+    queue.end_newest()
+    queue.leave(prior)
+}
+
+priv fn ChatQueue.end_newest(mut queue: ChatQueue) {
+    if !queue.state.running { return }
+    let _ = queue.note_interrupted()
     queue.state.stop()
+    queue.close_resume()
+}
+
+// The response in the state ended, so it cannot be replaced by a resume.
+priv fn ChatQueue.close_resume(mut queue: ChatQueue) {
+    if queue.resume != .Some(queue.slot) { return }
+    queue.resume = .None
+    queue.continued = false
 }
 
 priv fn ChatQueue.rewrite(mut queue: ChatQueue) {
+    if queue.concurrent { return }
     queue.waiting.clear()
     queue.options = Map.new()
     queue.deferred = .None
@@ -114,10 +264,83 @@ priv fn ChatQueue.rewrite(mut queue: ChatQueue) {
 pub fn ChatQueue.continue_chat(mut queue: ChatQueue, response_id: str, options: ChatRequestOptions = ChatRequestOptions {},
     message_id: Option<str> = .None) -> ChatDispatch fails { Error }
 {
-    let request = queue.state.continue_chat(response_id, message_id)?
+    if !queue.concurrent { chat_check_idle(queue.state)? }
+    queue.continue_beside(response_id, options, message_id)?
+}
+
+priv fn ChatQueue.continue_beside(mut queue: ChatQueue, response_id: str, options: ChatRequestOptions, message_id: Option<str>)
+    -> ChatDispatch fails { Error }
+{
+    let parked = queue.park()
+    let request = queue.state.continue_chat(response_id, message_id) catch {
+        error => {
+            queue.unpark(parked)
+            fail error
+        },
+    }
     queue.deferred = .None
     queue.dispatch(move request, options)
 }
+
+/// Begin to ask the server for a running reply. It replaces an earlier resume.
+/// Report the answer with `resume_found`, `resume_missing` or `resume_failed`.
+pub fn ChatQueue.start_resume(mut queue: ChatQueue, options: ChatRequestOptions = ChatRequestOptions {}) -> u64 {
+    if queue.resume is .Some(generation) {
+        let prior: Option<ChatReply> = if generation == queue.slot { .None } else { queue.enter(generation) }
+        let _ = queue.note_interrupted()
+        // The status stays until the server answers the new request.
+        queue.state.running = false
+        queue.state.sent_approval = .None
+        queue.state.resumable = queue.continued
+        queue.paused = true
+        queue.resume = .None
+        queue.leave(prior)
+    }
+    queue.generation += 1
+    queue.asking = .Some(queue.generation)
+    queue.resume_options = options.clone()
+    queue.generation
+}
+
+/// The server has a reply. False means that another request replaced this
+/// resume: cancel its stream.
+pub fn ChatQueue.resume_found(mut queue: ChatQueue, generation: u64, response_id: str, replay: bool = true) -> bool fails { Error } {
+    if queue.asking != .Some(generation) { return false }
+    let _ = queue.park()
+    if queue.lost is .Some(reply) {
+        let _ = queue.exchange(reply)
+        queue.lost = .None
+    }
+    queue.continued = queue.state.resumable
+    queue.state.begin_resume(response_id, replay)?
+    queue.asking = .None
+    queue.resume = .Some(generation)
+    queue.slot = generation
+    queue.active_options = queue.resume_options.clone()
+    true
+}
+
+/// The server has no reply, or the application aborted the question.
+pub fn ChatQueue.resume_missing(mut queue: ChatQueue, generation: u64) {
+    if queue.asking != .Some(generation) { return }
+    queue.asking = .None
+    queue.lost = .None
+    queue.continued = false
+    queue.state.resumable = false
+    queue.state.status = .Ready
+    queue.state.error = .None
+}
+
+/// The question failed. A lost reply can still be resumed later.
+pub fn ChatQueue.resume_failed(mut queue: ChatQueue, generation: u64, error: Error) {
+    if queue.asking != .Some(generation) { return }
+    queue.asking = .None
+    queue.state.status = .Error
+    queue.state.error = .Some(error.clone())
+}
+
+/// The last response lost its connection. Ask again when the client is back.
+pub fn ChatQueue.can_resume(queue: ChatQueue) -> bool { queue.state.resumable || queue.lost.is_some() || queue.continued }
 
 priv fn ChatQueue.settle(mut queue: ChatQueue, response_id: str, skip_wait: bool) -> Option<ChatDispatch> fails { Error } {
     if queue.active() || queue.paused { return .None }
@@ -125,10 +348,11 @@ priv fn ChatQueue.settle(mut queue: ChatQueue, response_id: str, skip_wait: bool
     let deferred = move queue.deferred
     queue.deferred = .None
     if waiting == .Answered {
-        if deferred is .Some(settings) { return .Some(queue.continue_chat(response_id, settings)?) }
+        if deferred is .Some(settings) { return .Some(queue.continue_beside(response_id, settings, .None)?) }
     }
     if queue.waiting.is_empty() || (!skip_wait && waiting != .Ready) { return .None }
     let message = queue.waiting[0].clone()
+    let _ = queue.park()
     let request = queue.state.submit(message, false, response_id)?
     queue.waiting = queue.waiting.slice(1, queue.waiting.len())
     let settings = queue.options.remove(json_text(message,"id")) ?? ChatRequestOptions {}
@@ -140,7 +364,7 @@ priv fn ChatQueue.resume_queue(mut queue: ChatQueue, response_id: str, settings:
 {
     queue.paused = false
     if queue.waiting_for() == .Answered {
-        if !queue.active() { return .Some(queue.continue_chat(response_id, settings)?) }
+        if !queue.active() { return .Some(queue.continue_beside(response_id, settings, .None)?) }
         queue.deferred = .Some(settings.clone())
     }
     queue.settle(response_id, skip_wait)?
@@ -151,10 +375,10 @@ pub fn ChatQueue.submit(mut queue: ChatQueue, message: std.json.Value, response_
     options: ChatRequestOptions = ChatRequestOptions {}, edit: bool = false) -> Option<ChatDispatch> fails { Error }
 {
     if edit { queue.rewrite() }
-    if !edit && (queue.active() || queue.waiting_for() != .Ready || !queue.waiting.is_empty()) {
+    if !edit && !queue.concurrent && (queue.active() || queue.waiting_for() != .Ready || !queue.waiting.is_empty()) {
         let id = json_text(message, "id")
         let one: Vec<std.json.Value> = [message.clone()]
-        if id.is_empty() || json_text(message,"role") != "user" || !validate_ui_messages(.List(one.items)) {
+        if !queue.state.trust_messages && (id.is_empty() || json_text(message,"role") != "user" || !validate_ui_messages(.List(one.items))) {
             fail .InvalidInput("message")
         }
         queue.options.insert(id, options.clone())
@@ -162,7 +386,13 @@ pub fn ChatQueue.submit(mut queue: ChatQueue, message: std.json.Value, response_
         let paused = queue.paused
         return queue.resume_queue(response_id, options, paused)?
     }
-    let request = queue.state.submit(message, edit, response_id)?
+    let parked = queue.park()
+    let request = queue.state.submit(message, edit, response_id) catch {
+        error => {
+            queue.unpark(parked)
+            fail error
+        },
+    }
     queue.paused = false
     .Some(queue.dispatch(move request, options))
 }
@@ -171,7 +401,13 @@ pub fn ChatQueue.regenerate(mut queue: ChatQueue, message_id: Option<str>, respo
     options: ChatRequestOptions = ChatRequestOptions {}) -> ChatDispatch fails { Error }
 {
     queue.rewrite()
-    let request = queue.state.regenerate(message_id, response_id)?
+    let parked = queue.park()
+    let request = queue.state.regenerate(message_id, response_id) catch {
+        error => {
+            queue.unpark(parked)
+            fail error
+        },
+    }
     queue.dispatch(move request, options)
 }
 
@@ -197,21 +433,61 @@ pub fn ChatQueue.send_queued_message_now(mut queue: ChatQueue, id: str, response
 }
 
 pub fn ChatQueue.push(mut queue: ChatQueue, generation: u64, chunk: std.json.Value) -> bool fails { Error } {
-    if !queue.is_current(generation) { return false }
-    queue.state.push(chunk) catch {
-        error => {
-            let _ = queue.note_interrupted()
-            queue.paused = true
-            fail error
-        },
+    let .Some(prior) = queue.open(generation) else { return false }
+    let result = try queue.state.push(chunk)
+    queue.pushed(prior, move result)?
+}
+
+/// Like `push`, and call the application for tool calls and data parts.
+pub fn ChatQueue.push_calling(mut queue: ChatQueue, generation: u64, chunk: std.json.Value) -> bool needs { ChatCallbacks } fails { Error } {
+    let .Some(prior) = queue.open(generation) else { return false }
+    let result = try queue.state.push_calling(chunk)
+    queue.pushed(prior, move result)?
+}
+
+// None means that the request is not live. The inner value goes to `leave`.
+priv fn ChatQueue.open(mut queue: ChatQueue, generation: u64) -> Option<Option<ChatReply>> {
+    if generation == queue.slot && queue.state.running { return .Some(.None) }
+    let prior = queue.enter(generation)
+    if prior.is_none() { return .None }
+    .Some(prior)
+}
+
+priv fn ChatQueue.pushed(mut queue: ChatQueue, prior: Option<ChatReply>, move result: Result<bool, Error>) -> bool fails { Error } {
+    let other = prior.clone()
+    if result == .Ok(true) && (other.is_some() || !queue.older.is_empty()) {
+        queue.claim(mut other, json_text(queue.state.reader.snapshot(), "id"))
     }
+    if result.is_err() {
+        let _ = queue.note_interrupted()
+        queue.close_resume()
+        queue.paused = true
+        if queue.state.resumable { queue.lost = .None }
+    }
+    queue.leave(other)
+    result?
 }
 
 pub fn ChatQueue.failed(mut queue: ChatQueue, generation: u64, error: Error, disconnected: bool = false) fails { Error } {
-    if !queue.is_current(generation) { return }
+    let .Some(prior) = queue.open(generation) else { return }
     let _ = queue.note_interrupted()
+    queue.close_resume()
     queue.paused = true
-    if disconnected { queue.state.disconnect(error)? } else { queue.state.failed(error)? }
+    if disconnected {
+        queue.state.disconnect(error)?
+        queue.lost = .None
+    } else { queue.state.failed(error)? }
+    queue.leave(prior)
+}
+
+/// The finish callback payload of one request. Read it before `finish`,
+/// `failed` or `stop`, or after a failed `push`.
+pub fn ChatQueue.finish_event(queue: ChatQueue, generation: u64, end: ChatEnd) -> Option<std.json.Value> {
+    if generation == queue.slot { return .Some(queue.state.finish_event(end)) }
+    for reply in queue.older { if reply.generation == generation { return .Some(reply_event(queue.state, reply.reader, end)) } }
+    let .Some(reply) = queue.ended else { return .None }
+    if reply.generation != generation { return .None }
+    .Some(reply_event(queue.state, reply.reader, end))
 }
 
 priv fn ChatQueue.automatic(queue: ChatQueue, target: Option<str>) -> bool {
@@ -226,19 +502,25 @@ priv fn ChatQueue.automatic(queue: ChatQueue, target: Option<str>) -> bool {
 pub fn ChatQueue.after_tool(mut queue: ChatQueue, matched: Option<str>, response_id: str,
     options: ChatRequestOptions = ChatRequestOptions {}) -> Option<ChatDispatch> fails { Error }
 {
-    if queue.active() { return .None }
+    if matched is .Some(id) {
+        for reply in mut queue.older { if json_text(reply.reader.snapshot(), "id") == id { reply.shared = false } }
+    }
+    if queue.state.status == .Submitted || queue.state.status == .Streaming { return .None }
     if matched.is_some() && queue.automatic(matched) {
-        return .Some(queue.continue_chat(response_id, options, matched)?)
+        return .Some(queue.continue_beside(response_id, options, matched)?)
     }
     queue.settle(response_id, false)?
 }
 
 pub fn ChatQueue.finish(mut queue: ChatQueue, generation: u64, response_id: str) -> Option<ChatDispatch> fails { Error } {
-    if !queue.is_current(generation) { return .None }
+    let .Some(prior) = queue.open(generation) else { return .None }
     let id = queue.state.reader.id.clone()
+    let settings = queue.active_options.clone()
     let interrupted = queue.note_interrupted()
-    let sent = queue.state.sent_approval
+    let sent = queue.state.sent_approval.clone()
+    queue.close_resume()
     queue.state.stop()
+    queue.leave(prior)
     if interrupted {
         queue.paused = true
         return .None
@@ -246,8 +528,7 @@ pub fn ChatQueue.finish(mut queue: ChatQueue, generation: u64, response_id: str)
     let _ = queue.interrupted.remove(id)
     let target = queue.last_id()
     let next = if queue.automatic(target) {
-        let settings = queue.active_options.clone()
-        .Some(queue.continue_chat(response_id, settings, target)?)
+        .Some(queue.continue_beside(response_id, settings, target)?)
     } else { queue.settle(response_id, false)? }
     // A failure of the follow-up also restores the approval sent before it.
     if next.is_some() && queue.state.sent_approval.is_none() { queue.state.sent_approval = sent }
