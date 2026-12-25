@@ -84,6 +84,12 @@ priv layer AuditObserver: genai.Observer { fn on_event(_event: genai.Event) {} }
 priv fn audit_description(context: Option<std.json.Value>) -> str { if context is .Some(value) { "About ${value.encode()}" } else { "About nothing" } }
 
 priv fn audit_tool(name: str, source: std.json.Value) -> genai.Tool {
+    if (source.get("hosted") ?? .Null).as_str() is .Some(kind) {
+        let id = match kind { "webSearch_20250305" => "anthropic.web_search_20250305", "webSearch" => "openai.web_search", _ => "google.code_execution" }
+        let hosted = genai.provider_tool(id,name)
+        hosted.defer_loading = fixture_flag(source,"deferLoading")
+        return hosted
+    }
     let tool = genai.Tool { name: name.clone(), schema: (source.get("schema") ?? .Null).encode(), dynamic: fixture_flag(source,"dynamic"),
         defer_loading: fixture_flag(source,"deferLoading"), no_execute: fixture_flag(source,"noExecute"), approval: (source.get("approval") ?? .Null).as_bool() ?? false,
         metadata: source.get("metadata") ?? .Null, provider_options: source.get("providerOptions") ?? .Null }
@@ -97,6 +103,17 @@ priv fn audit_tool(name: str, source: std.json.Value) -> genai.Tool {
 priv fn audit_names(value: std.json.Value) -> Option<Vec<str>> {
     if value.is_null() { return .None }
     .Some(audit_list(value).map { name => (name.as_str() ?? "").clone() })
+}
+
+// The first tool after a search in the order of the case. Searches between them follow that tool's place.
+priv fn tool_after(input: std.json.Value, name: str) -> Option<str> {
+    let found = false
+    for other in audit_names(input.get("order") ?? .Null) ?? [] {
+        let source = (input.get("tools") ?? .Null).get(other) ?? .Null
+        if found && !fixture_flag(source,"search") && gap_text(source,"kind") != "search" { return .Some(other.clone()) }
+        if other == name { found = true }
+    }
+    .None
 }
 
 priv fn audit_config(input: std.json.Value) -> genai.AgentOptions {
@@ -113,6 +130,7 @@ priv fn audit_config(input: std.json.Value) -> genai.AgentOptions {
         if fixture_flag(source,"search") {
             let search = genai.ToolSearch { name: name.clone(), host_rank: source.get_view("ranking").is_some() }
             if (source.get("maxResults") ?? .Null).as_u64() is .Some(limit) { search.max_results = limit }
+            search.before = tool_after(input,name)
             config.searches.push(move search)
         } else {
             config.options.tools.push(audit_tool(name,source))
@@ -140,7 +158,12 @@ priv fn audit_run(input: std.json.Value) -> Vec<std.json.Value>
     let prompt = std.json.object()
     prompt.push("messages",input.get("messages") ?? .Null)
     let steps: Vec<std.json.Value> = []
-    let model = genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" }
+    let model = match gap_text(input,"provider") {
+        "responses" => genai.Model { provider: .Responses, id: "gpt-4.1-mini", api_key: "synthetic" },
+        "anthropic" => genai.Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "synthetic" },
+        "google" => genai.Model { provider: .Gemini, id: "gemini-3-pro-preview", api_key: "synthetic" },
+        _ => genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" },
+    }
     provide { AuditHost(input.get("tools") ?? .Null), AuditObserver, genai.ToolInputObserver, SettingsTransport, SettingsStream, genai.DefaultMiddleware } {
         let config = audit_config(input)
         let run = if fixture_flag(input,"stream") { genai.stream_text_with_tools(model,prompt.finish(),config)? }

@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import * as ai from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 import { createOpenAI, openai } from '@ai-sdk/openai';
-import { anthropic } from '@ai-sdk/anthropic';
-import { google } from '@ai-sdk/google';
+import { anthropic, createAnthropic } from '@ai-sdk/anthropic';
+import { createGoogle, google } from '@ai-sdk/google';
 import { paced } from './smooth-live.mjs';
 
 /** A repeatable random source. */
@@ -137,17 +137,20 @@ const named = part => {
 };
 
 /** One run over scripted replies. It traces each request body, each callback of a tool with its arguments, and the steps. */
+const models = { anthropic: 'claude-sonnet-4-5', google: 'gemini-3-pro-preview' };
 async function toolRun(text) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, ...row) => trace.push([kind, row.map(value => value === undefined ? null : value)]);
-  let sent = 0;
-  const model = createOpenAI({ apiKey: 'synthetic', fetch: async (_, init) => {
+  let sent = 0, ids = 0;
+  const provider = { chat: createOpenAI, responses: createOpenAI, anthropic: createAnthropic, google: createGoogle }[input.provider ?? 'chat']({ apiKey: 'synthetic', generateId: () => `gemini-${ids++}`, fetch: async (_, init) => {
     trace.push(['post', JSON.parse(init.body)]);
     return new Response(input.replies[sent++], { headers: { 'content-type': input.stream ? 'text/event-stream' : 'application/json' } });
-  } }).chat('gpt-4.1-mini');
+  } });
+  const model = provider[input.provider ?? 'chat']?.('gpt-4.1-mini') ?? provider(models[input.provider]);
   const tools = Object.fromEntries(input.order.map(name => {
     const { search, ranking, maxResults, dynamic, schema, callback, hooks, approval, noExecute, output, yields, broken, mapped, stops, ...fields } = input.tools[name];
     const stop = place => { if (stops === place) throw new Error('host stop'); };
     if (search) return [name, ai.toolSearch({ maxResults, search: ranking && (async ({ query, tools }) => { note('rank', name, query, tools); if (typeof ranking === 'string') throw ranking; return ranking; }) })];
+    if (fields.hosted) return [name, { ...provider.tools[fields.hosted]({}), ...(fields.deferLoading && { deferLoading: true }) }];
     const run = 'yields' in input.tools[name]
       ? async function* (value, { toolCallId, context }) { note('execute', name, toolCallId, context, value); yield* yields; if (broken !== undefined) throw broken; }
       : async (value, { toolCallId, context }) => { note('execute', name, toolCallId, context, value); if (broken !== undefined) throw broken; return output; };
@@ -183,10 +186,9 @@ export async function testSearchRuns(compare) {
     const order = [], tools = {}, stream = chance(0.5), add = (name, tool) => { order.push(name); tools[name] = tool; };
     const chosen = names.filter(() => chance(0.6)).sort(() => chance(0.5) ? 1 : -1);
     for (const name of chosen) add(name, { schema, output: pick(['ok', { a: 1 }]), ...(chance(0.8) && { deferLoading: true }), ...(chance(0.2) && !(name in {}) ? { callback: true } : chance(0.8) && { description: say(4) }), ...(chance(0.2) && { hooks: true }) });
-    if (chance(0.3)) order.sort(() => chance(0.5) ? 1 : -1);
-    // Blood declares its searches after the tools.
     const searches = ['discover', ...(chance(0.3) ? ['5'] : [])];
     for (const name of searches) add(name, { search: true, ...(chance(0.5) && { maxResults: pick([1, 2, 5, 6]) }), ...(chance(0.3) && { ranking: chance(0.15) ? 'ranking failed' : some(6, () => pick([...names, 'unknown', 'discover'])) }) });
+    if (chance(0.7)) order.sort(() => chance(0.5) ? 1 : -1);
     const all = [...chosen, ...searches], messages = [{ role: 'user', content: 'Hi' }], found = () => ({ tools: some(3, () => pick([{ name: pick(all) }, { name: pick(names) }, { name: pick(names), description: 'd' }, null, 1, { name: 1 }, {}])) });
     if (chance(0.5)) for (let turn = 0; turn <= (chance(0.3) ? 1 : 0); turn++) {
       const calls = some(3, () => ({ name: chance(0.6) ? pick(searches) : pick(all) })).map((call, n) => ({ ...call, id: `old${turn}${n}` }));
@@ -206,6 +208,58 @@ export async function testSearchRuns(compare) {
     const active = chance(0.7) ? undefined : all.filter(() => chance(0.7)).concat(chance(0.2) ? ['missing'] : []);
     rows.push(JSON.stringify({ stream, order, tools, messages, maxSteps: pick([2, 3, 4]), replies: turns.map(turn => reply(stream, turn)), activeTools: active,
       ...(chance(0.2) && { toolOrder: some(4, () => pick([...all, 'missing'])) }), ...(chance(0.5) && { contexts: Object.fromEntries(chosen.filter(() => chance(0.6)).map(name => [name, pick([{ topic: 'city' }, 'weather', null, { find: 1 }])])) }) }));
+  }
+  await pages(compare, 'audit-run', rows, toolRun);
+}
+
+const frames = rows => rows.map(row => `event: ${row.type}\ndata: ${JSON.stringify(row)}\n\n`).join('');
+/** A tool that waits for a search is also declared after a result of its own: live from the provider, or saved. */
+export async function testLoadedTools(compare) {
+  const { pick, chance, some } = randoms(29), rows = [], usage = { input_tokens: 1, output_tokens: 1 };
+  const hosted = { anthropic: ['webSearch_20250305', 'web_search'], responses: ['webSearch', 'web_search_call'], google: ['codeExecution', 'code'] };
+  // One reply per provider: calls and results that it ran itself, then calls of the application's tools.
+  const replies = {
+    anthropic: (stream, parts, id) => {
+      const content = parts.map(part => part.call ? { type: 'server_tool_use', id: part.call, name: 'web_search', input: { query: 'q' } } : part.result ? { type: 'web_search_tool_result', tool_use_id: part.result, content: part.failed ? { type: 'web_search_tool_result_error', error_code: 'unavailable' } : [] } : part.name ? { type: 'tool_use', id: part.id, name: part.name, input: { query: 'q' } } : { type: 'text', text: 'Done' });
+      const message = { type: 'message', role: 'assistant', id, model: 'claude', content, stop_reason: parts.some(part => part.name) ? 'tool_use' : 'end_turn', stop_sequence: null, usage };
+      return stream ? frames([{ type: 'message_start', message: { ...message, content: [], stop_reason: null } }, ...content.flatMap((part, index) => [{ type: 'content_block_start', index, content_block: part.type === 'text' ? { type: 'text', text: '' } : 'input' in part ? { ...part, input: {} } : part },
+        ...('input' in part || part.type === 'text' ? [{ type: 'content_block_delta', index, delta: part.type === 'text' ? { type: 'text_delta', text: part.text } : { type: 'input_json_delta', partial_json: JSON.stringify(part.input) } }] : []), { type: 'content_block_stop', index }]),
+      { type: 'message_delta', delta: { stop_reason: message.stop_reason, stop_sequence: null }, usage: { output_tokens: 1 } }, { type: 'message_stop' }]) : JSON.stringify(message);
+    },
+    responses: (stream, parts, id) => {
+      const output = parts.flatMap(part => part.call ? [{ type: 'web_search_call', id: part.call, status: 'completed', action: { type: 'search', query: 'q' } }] : part.name ? [{ type: 'function_call', id: 'fc_' + part.id, call_id: part.id, name: part.name, arguments: '{"query":"q"}', status: 'completed' }] : part.result ? [] : [{ type: 'message', id: 'm' + id, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Done', annotations: [] }] }]);
+      const response = { id, created_at: 1, model: 'gpt', status: 'completed', output, usage };
+      return stream ? frames([{ type: 'response.created', response: { id, created_at: 1, model: 'gpt' } }, ...output.flatMap((item, output_index) => [{ type: 'response.output_item.added', output_index, item: item.type === 'message' ? { ...item, content: [] } : item.arguments ? { ...item, arguments: '' } : item },
+        ...(item.type === 'message' ? [{ type: 'response.output_text.delta', item_id: item.id, output_index, content_index: 0, delta: 'Done' }] : item.arguments ? [{ type: 'response.function_call_arguments.delta', item_id: item.id, output_index, delta: item.arguments }, { type: 'response.function_call_arguments.done', item_id: item.id, output_index, arguments: item.arguments }] : []), { type: 'response.output_item.done', output_index, item }]),
+      { type: 'response.completed', response }]) : JSON.stringify(response);
+    },
+    google: (stream, parts) => {
+      const body = JSON.stringify({ candidates: [{ index: 0, finishReason: 'STOP', content: { role: 'model', parts: parts.map(part => part.call ? { executableCode: { language: 'PYTHON', code: '1' } } : part.result ? { codeExecutionResult: { outcome: part.failed ? 'OUTCOME_FAILED' : 'OUTCOME_OK', output: '1' } } : part.name ? { functionCall: { id: part.id, name: part.name, args: { query: 'q' } } } : { text: 'Done' }) } }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } });
+      return stream ? `data: ${body}\n\n` : body;
+    },
+  };
+  for (let i = 0; i < 1200; i++) {
+    const provider = pick(['anthropic', 'responses', 'google']), stream = chance(0.5), name = provider === 'google' ? 'code_execution' : pick(['lookup', 'web_search']), schema = { type: 'object' };
+    const tools = { work: { schema, output: 'ok', ...(chance(0.3) && { deferLoading: true }) }, [name]: { hosted: hosted[provider][0], ...(chance(0.85) && { deferLoading: true }) }, hidden: { schema, output: 1, deferLoading: true, description: 'find' }, discover: { search: true } };
+    const order = Object.keys(tools).sort(() => chance(0.5) ? 1 : -1), messages = [{ role: 'user', content: 'Hi' }];
+    if (chance(0.5)) {
+      // Gemini keeps a result with its own IDs in the turn of the model, wherever the result was saved.
+      const ids = chance(0.6) ? { google: { serverToolCallId: 's', serverToolType: 'GOOGLE_SEARCH_WEB', thoughtSignature: 'sig' } } : undefined, saved = some(3, () => pick(['hidden', 'discover', 'work', name])).map((toolName, n) => ({ toolName, toolCallId: 'old' + n }));
+      const result = ({ toolName, toolCallId }) => ({ type: 'tool-result', toolCallId, toolName: chance(0.95) ? toolName : 'hidden', ...(ids && chance(0.8) && { providerOptions: ids }), output: toolName === 'code_execution' ? { type: 'json', value: { outcome: 'OUTCOME_OK', output: '1' } } : toolName === name ? { type: 'json', value: [] } : pick([{ type: 'json', value: { tools: [{ name: pick([name, 'hidden', 'work']) }] } }, { type: 'json', value: 1 }, { type: 'text', value: 'x' }, { type: 'error-text', value: 'no' }]) });
+      const inline = new Set(saved.filter(() => chance(0.4))), calls = saved.flatMap(part => { const call = { type: 'tool-call', ...part, input: part.toolName === 'code_execution' ? { language: 'PYTHON', code: '1' } : { query: 'q' }, ...(ids && { providerOptions: ids }), ...((inline.has(part) || (ids && chance(0.5))) && { providerExecuted: true }) }; return inline.has(part) ? [call, result(part)] : [call]; });
+      if (calls.length) messages.push({ role: 'assistant', content: calls });
+      const rest = saved.filter(part => !inline.has(part));
+      if (rest.length) messages.push({ role: 'tool', content: rest.map(result) });
+      if (rest.length || calls.length) messages.push({ role: 'user', content: 'Next' });
+    }
+    const turns = Array.from({ length: 3 }, (_, turn) => {
+      const parts = [], id = `srv${turn}`;
+      if (chance(0.6)) { parts.push({ call: id }); if (chance(0.85)) parts.push({ result: id, failed: chance(0.3) }); }
+      else if (turn && provider === 'anthropic' && chance(0.3)) parts.push({ result: `srv${turn - 1}`, failed: chance(0.3) });
+      if (chance(0.8)) parts.push({ id: `c${turn}`, name: pick(['work', 'work', 'discover', 'hidden']) });
+      return parts.length ? parts : [{ text: 'Done' }];
+    });
+    rows.push(JSON.stringify({ provider, stream, order, tools, messages, maxSteps: 3, replies: turns.map((parts, n) => replies[provider](stream, parts, 'r' + n)), ...(chance(0.2) && { activeTools: order.filter(() => chance(0.8)) }) }));
   }
   await pages(compare, 'audit-run', rows, toolRun);
 }
@@ -237,6 +291,87 @@ export async function testToolRuns(compare) {
   await pages(compare, 'audit-run', rows, toolRun);
 }
 
+// One run whose caller aborts it inside a callback of a tool. Each call of a step works in the order of the calls,
+// after all calls that may run beside it have started. So the trace does not depend on the scheduler.
+async function abortRun(text) {
+  const input = JSON.parse(text), caller = new AbortController(), notes = [], parts = [], batches = {}, { signal } = caller;
+  const turn = () => new Promise(setImmediate), note = (...row) => notes.push(row);
+  const settled = async () => { for (let i = 0; i < 20; i++) await turn(); };
+  // The consumer reads all earlier parts first.
+  const place = async (name, id) => { if (input.abort.place === name && input.abort.id === id) { await settled(); caller.abort(); } };
+  let sent = 0, working = 0;
+  const enter = async (id, abortSignal) => {
+    const batch = batches[id[1]] ??= { entered: 0, ended: 0 }, index = Number(id[2]), size = input.sizes[id[1]];
+    working++;
+    while (batch.entered < index) await turn();
+    note('enter', id, abortSignal.aborted);
+    await place('enter', id);
+    batch.entered++;
+    while (batch.ended < index || batch.entered < Math.min(size, (signal.aborted ? 0 : index) + (input.limit ?? size))) await turn();
+    note('work', id, abortSignal.aborted);
+    return () => { batch.ended++; working--; };
+  };
+  const model = createOpenAI({ apiKey: 'synthetic', fetch: async (_, init) => {
+    init.signal?.throwIfAborted();
+    note('post', JSON.parse(init.body));
+    return new Response(input.replies[sent++], { headers: { 'content-type': input.stream ? 'text/event-stream' : 'application/json' } });
+  } }).chat('gpt-4.1-mini');
+  const hook = name => async ({ toolCallId, abortSignal }) => { note(name, toolCallId, abortSignal.aborted); await place(name, toolCallId); };
+  const tools = Object.fromEntries(Object.entries(input.tools).map(([name, { kind, hooks, approval, mapped }]) => {
+    if (kind === 'search') return [name, ai.toolSearch({ search: async ({ query }) => { const leave = await enter(query, signal); await place('end', query); leave(); return []; } })];
+    const execute = kind === 'yields' ? async function* (_, { toolCallId, abortSignal }) {
+      const leave = await enter(toolCallId, abortSignal);
+      try { for (let i = 0; i < 3; i++) { note('yield', toolCallId, i, abortSignal.aborted); await place('yield' + i, toolCallId); yield i; } await place('end', toolCallId); } finally { leave(); }
+    } : async (_, { toolCallId, abortSignal }) => {
+      const leave = await enter(toolCallId, abortSignal);
+      await place('end', toolCallId);
+      leave();
+      if (kind === 'fails') throw 'broken';
+      return toolCallId;
+    };
+    return [name, ai.tool({ inputSchema: ai.jsonSchema({ type: 'object' }), execute,
+      ...(hooks && { onInputStart: hook('start'), onInputDelta: hook('delta'), onInputAvailable: hook('available') }),
+      ...(approval && { needsApproval: async (_, { toolCallId }) => { note('approval', toolCallId); await place('approval', toolCallId); return false; } }),
+      ...(mapped && { toModelOutput: async ({ toolCallId, output }) => { note('mapped', toolCallId, output); await place('mapped', toolCallId); return { type: 'text', value: 'mapped' }; } }) })];
+  }));
+  const settings = { model, tools, prompt: 'Hi', abortSignal: signal, maxRetries: 0, stopWhen: ai.stepCountIs(input.maxSteps), onError() {}, toolCallConcurrency: input.limit,
+    onStepEnd: async step => { note('step', step.stepNumber, step.finishReason); await place('step', String(step.stepNumber)); } };
+  let outcome;
+  try {
+    let steps;
+    if (input.stream) {
+      const result = ai.streamText(settings);
+      result.steps.then(() => {}, () => {});
+      for await (const part of result.fullStream) if (part.type.startsWith('tool-')) parts.push(part);
+      steps = await result.steps;
+    } else steps = (await ai.generateText(settings)).steps;
+    outcome = steps.map(step => ({ text: step.text, calls: step.toolCalls, outputs: step.content.filter(part => part.type === 'tool-result' || part.type === 'tool-error'), messages: step.response.messages }));
+  } catch (error) { outcome = error === signal.reason ? 'aborted' : failure(error); }
+  while (working) await turn();
+  await settled();
+  return { notes, parts, outcome };
+}
+
+/** A caller that aborts before, during and after a tool works, with several tools and every limit, buffered and streamed. */
+export async function testToolAborts(compare) {
+  const { pick, chance } = randoms(23), rows = [], kinds = ['plain', 'yields', 'fails', 'search'];
+  for (const stream of [false, true]) for (const size of [1, 2, 3]) for (const limit of [undefined, 1, 2, 3]) for (let index = 0; index < size; index++) for (const kind of kinds) {
+    const places = kind === 'search' ? ['enter', 'end'] : ['start', 'delta', 'available', 'approval', 'enter', ...(kind === 'yields' ? ['yield0', 'yield1', 'yield2'] : []), 'end', ...(kind === 'fails' ? [] : ['mapped']), 'step'];
+    for (const place of places) for (const last of [false, true]) {
+      if (!stream && place === 'delta') continue;
+      const lead = chance(0.3) ? 1 : 0, id = place === 'step' ? String(lead) : `c${lead}${index}`, tools = {}, names = [];
+      for (let i = 0; i < size; i++) {
+        const other = i === index ? kind : pick(kinds), name = other + i;
+        tools[name] = other === 'search' ? { kind: other } : { kind: other, hooks: true, ...(chance(0.5) || (i === index && place === 'approval') ? { approval: true } : {}), ...(chance(0.5) || (i === index && place === 'mapped') ? { mapped: true } : {}) };
+        names.push(name);
+      }
+      const calls = Array.from({ length: 3 }, (_, turn) => (turn < lead ? [pick(names)] : names).map((name, i) => ({ id: `c${turn}${i}`, name, args: `{"query":"c${turn}${i}"}` })));
+      rows.push(JSON.stringify({ stream, limit, order: names, tools, maxSteps: last ? lead + 1 : 3, abort: { place, id }, sizes: calls.map(batch => batch.length), replies: calls.map(batch => reply(stream, { calls: batch })) }));
+    }
+  }
+  await pages(compare, 'audit-abort', rows, abortRun);
+}
+
 /** Random streams for smoothStream: each part, its time and the end of the stream. */
 export async function testSmoothRuns(compare) {
   const { pick, chance, some } = randoms(13);
@@ -261,4 +396,5 @@ export async function testCoreAudit(compare, compareAsync) {
   await testSmoothRuns(compareAsync);
   await testSearchRuns(compareAsync);
   await testToolRuns(compareAsync);
+  await testLoadedTools(compareAsync);
 }

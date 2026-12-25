@@ -1,0 +1,129 @@
+namespace genai
+
+// Two calls to "lookup". The first one cancels the run. Notes: calls that started, values that were read, and steps that ended.
+priv layer AbortFlag(move stopped: std.sync.Atomic<bool>): AbortSwitch {
+    fn stop() { stopped.store(true, .Release) }
+    fn stopped() -> bool { stopped.load(.Acquire) }
+}
+
+priv shareable service AbortSwitch {
+    fn stop()
+    fn stopped() -> bool
+}
+
+priv layer AbortTools(iterable: bool, early: bool): Tools needs { AbortSwitch, OutputAudit } {
+    fn context_decision(_call: ToolCall, _history: Vec<Message>, _runtime: std.json.Value) -> Option<ApprovalDecision> {
+        .Some(ApprovalDecision { status: .NotApplicable })
+    }
+    fn on_input_available(_call: ToolCall, _history: Vec<Message>) { if early { AbortSwitch.stop() } }
+    fn invoke_context(call: ToolCall, _execution: ToolExecution, _targets: Option<Vec<Tool>>) -> ToolInvocation {
+        if iterable { return .Stream(call.id.clone()) }
+        OutputAudit.delivered()
+        AbortSwitch.stop()
+        .Json("1")
+    }
+    fn read_output(_call: ToolCall, _id: str, index: u64) -> Option<std.json.Value> {
+        if index == 3 { return .None }
+        OutputAudit.delivered()
+        if index == 1 { AbortSwitch.stop() }
+        .Some(.Null)
+    }
+    fn execute(_call: ToolCall) -> str { assert false; "null" }
+}
+
+priv layer AbortedSteps: Middleware needs { AbortSwitch } { fn cancelled() -> bool { AbortSwitch.stopped() } }
+
+priv layer AbortParts: Observer needs { AbortSwitch } {
+    fn agent_parts() -> bool { true }
+    fn cancelled() -> bool { AbortSwitch.stopped() }
+    fn on_model_part(part: std.json.Value) { assert !AbortSwitch.stopped() || json_text(part, "type") == "" }
+    fn on_event(_event: Event) {}
+}
+
+priv const ABORT_CALLS: str = r#"[{"index":0,"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}},{"index":1,"id":"b","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]"#
+
+priv layer AbortStream: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":$ABORT_CALLS},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv fn abort_config(limit: Option<u64>, steps: u64) -> AgentOptions {
+    let config = AgentOptions.for_text(Options.sdk())
+    config.options.tools = [lookup_tool()]
+    config.max_steps = steps
+    config.tool_call_concurrency = limit
+    config
+}
+
+priv fn abort_prompt() -> std.json.Value { with_field(.Null, "prompt", .Str("Hi")) }
+
+test "an abort inside a tool ends the step first and stops only calls that wait for a slot" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    // Limit, steps, whether the run ends normally, and calls that ran.
+    let cases: Vec<(Option<u64>,u64,bool,u64)> = [(.None, 1, true, 2), (.None, 2, false, 2), (.Some(2), 1, true, 2), (.Some(1), 1, false, 1)]
+    for case in cases {
+        provide { AbortFlag(std.sync.Atomic.new<bool>(false)), OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)) } {
+            provide { AbortTools(false, false), AbortedSteps, TwoSteps, std.tasks.PoolTasks } {
+                let run = (try generate_text_with_tools(model, abort_prompt(), abort_config(case.0, case.1))).ok()
+                assert run.is_some() == case.2
+                if run is .Some(done) { assert done.steps.len() == 1 && done.steps[0].tool_outputs.len() == 2 }
+                assert OutputAudit.count() == case.3
+            }
+        }
+    }
+}
+
+test "an abort before the tools stops a limited batch only" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let cases: Vec<(Option<u64>,bool,u64)> = [(.None, true, 2), (.Some(2), false, 0)]
+    for case in cases {
+        provide { AbortFlag(std.sync.Atomic.new<bool>(false)), OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)) } {
+            provide { AbortTools(false, true), AbortedSteps, TwoSteps, std.tasks.PoolTasks } {
+                let run = (try generate_text_with_tools(model, abort_prompt(), abort_config(case.0, 1))).ok()
+                assert run.is_some() == case.1
+                assert OutputAudit.count() == case.2
+            }
+        }
+    }
+}
+
+test "a stream reports nothing after an abort and stops a tool at its next value" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    // Limit, whether the tool gives several values, whether the abort comes before it, and values read.
+    let cases: Vec<(Option<u64>,bool,bool,u64)> = [(.Some(1), true, false, 2), (.Some(1), false, false, 1), (.None, false, false, 2), (.None, false, true, 0)]
+    for case in cases {
+        provide { AbortFlag(std.sync.Atomic.new<bool>(false)), OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)) } {
+            provide { AbortTools(case.1, case.2), AbortedSteps, AbortParts, AbortStream, std.tasks.PoolTasks } {
+                let outcome: Result<AgentRun,Error> = try stream_agent(model, history(), abort_config(case.0, 1))
+                assert outcome.err() == .Some(Error.Cancelled)
+                assert OutputAudit.count() == case.3
+            }
+        }
+    }
+}
+
+test "a search comes before the tool that it names, else last" {
+    let config = AgentOptions { search: .Some(ToolSearch { name: "first", before: .Some("lookup") }),
+        searches: [ToolSearch { name: "second", before: .Some("missing") }, ToolSearch { name: "third", before: .Some("first") }, ToolSearch { name: "fourth" }] }
+    let tools: Vec<Tool> = [lookup_tool()]
+    register_searches(mut tools, config)?
+    assert tools.map { tool => tool.name.clone() } == ["third","first","lookup","second","fourth"]
+}
+
+test "a result keeps the metadata of its call unless the call was denied or invalid" {
+    let call = ToolCall { id: "a", name: "lookup", arguments: "{}", provider_metadata: with_field(.Null, "openai", .Str("x")) }
+    let results: Vec<ToolResult> = [ToolResult { id: "a", name: "lookup", json: "1" }]
+    results.push(ToolResult { id: "a", name: "lookup", json: "null", kind: .Denied })
+    results.push(ToolResult { id: "a", name: "lookup", json: "null", input_failed: true })
+    keep_call_metadata([call], mut results)
+    assert results.map { result => result.provider_metadata.is_null() } == [false,true,true]
+}
+
+test "hosted results report errors, and streams take dynamic from the result" {
+    let call = ToolCall { id: "a", name: "find", arguments: "{}", provider_executed: true, dynamic: true }
+    let results: Vec<ProviderResult> = [ProviderResult { id: "a", name: "find", is_error: true, value: .Str("no") }]
+    let text = responses_provider_parts(results, [call.clone()], false)?[0]
+    assert json_text(text, "type") == "tool-error" && json_text(text, "error") == "no" && json_flag(text, "dynamic")
+    assert responses_provider_parts(results, [call], true)?[0].get_view("dynamic").is_none()
+}

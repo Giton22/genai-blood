@@ -3,6 +3,8 @@ namespace genai
 // Only the coordinator writes to the observer and UI. Preserve delivery
 // order separately from the order used to build the provider request.
 priv enum ToolDelivery {
+    /// A worker finished its call and can take one that waits.
+    Ready,
     Started { index: u64 },
     Search { index: u64 },
     Preliminary { part: std.json.Value },
@@ -10,55 +12,70 @@ priv enum ToolDelivery {
     Failed { error: Error },
 }
 
-priv layer QueueProgress(queue: view std.sync.Channel<ToolDelivery>): ToolProgress {
+// One worker at a time waits for the answer to its value. False means that nobody reads more values.
+priv layer QueueProgress(queue: view std.sync.Channel<ToolDelivery>, turn: view std.sync.Channel<bool>,
+    read: view std.sync.Channel<bool>): ToolProgress {
     fn emit(part: std.json.Value) fails { Error } {
-        if queue.send(.Preliminary(part.clone())).is_err() { fail .Cancelled }
+        if turn.send(true).is_err() || queue.send(.Preliminary(part.clone())).is_err() { fail .Cancelled }
+        let more = read.recv() catch { std.sync.ChannelClosed { .. } => false }
+        let _ = turn.recv() catch { std.sync.ChannelClosed { .. } => false }
+        if !more { fail .Cancelled }
     }
 }
 
-priv fn tool_worker(queue: std.sync.Channel<ToolDelivery>, next: std.sync.Atomic<u64>, stopped: std.sync.Atomic<bool>,
+// The first calls start together. Later calls wait until the coordinator hands them out.
+priv fn tool_worker(queue: std.sync.Channel<ToolDelivery>, next: std.sync.Atomic<u64>, turns: std.sync.Channel<u64>,
     calls: Vec<ToolCall>, bindings: Vec<BoundCaller>, stream: bool, searches: Vec<str>, ready: std.sync.Channel<SearchTask>,
-    execution: ToolExecution)
+    execution: ToolExecution, waiting: bool, turn: std.sync.Channel<bool>, read: std.sync.Channel<bool>)
     needs { Tools }
 {
-    while !stopped.load(.Acquire) {
-        let index = next.fetch_add(1, .AcqRel)
-        if index >= calls.len() { return }
-        if queue.send(.Started(index)).is_err() || stopped.load(.Acquire) { return }
+    let index = next.fetch_add(1, .AcqRel)
+    while index < calls.len() {
+        if queue.send(.Started(index)).is_err() { return }
         let result = if searches.contains(calls[index].name) {
             // Reserve the slot until a complete search task is available.
             // Every task carries its own call ID and immutable candidate list.
             if queue.send(.Search(index)).is_err() { return }
             let task = ready.recv() catch { std.sync.ChannelClosed { .. } => return }
-            if stopped.load(.Acquire) { return }
             try agent_search(task, execution)
         } else if stream {
-            provide { QueueProgress(queue) } { try agent_invoke(calls[index], bindings, execution) }
+            provide { QueueProgress(queue, turn, read) } { try agent_invoke(calls[index], bindings, execution) }
         } else {
             provide { IgnoreProgress } { try agent_invoke(calls[index], bindings, execution) }
         }
         match move result {
             .Ok(output) => { if queue.send(.Final(move output)).is_err() { return } },
             .Err(error) => {
-                stopped.store(true, .Release)
                 let _ = queue.send(.Failed(move error))
                 return
             },
         }
+        if !waiting || queue.send(.Ready).is_err() { return }
+        index = turns.recv() catch { std.sync.ChannelClosed { .. } => return }
     }
 }
 
-priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Channel<SearchTask>, calls: Vec<ToolCall>,
-    eligible: Vec<Tool>, config: AgentOptions, descriptions: ToolDescriptions, mut active: Map<str,str>,
+priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Channel<SearchTask>, turns: std.sync.Channel<u64>, read: std.sync.Channel<bool>, count: u64,
+    calls: Vec<ToolCall>, eligible: Vec<Tool>, config: AgentOptions, descriptions: ToolDescriptions, mut active: Map<str,str>,
     completion_order: bool) -> StepDelivery needs { Middleware, AgentDriver } fails { Error }
 {
     let delivery = StepDelivery {}
     let starts: Map<str,u64> = Map.new()
     let completed: Map<str,ToolResult> = Map.new()
+    let settles = AgentDriver.settles()
+    // After an abort or a failure the calls that already run still end, but nothing starts and nothing is reported.
+    let halted: Option<Error> = .None
+    let upcoming = count
     loop {
         let next = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
-        check_cancel()?
+        // Without waiting calls, an abort does not end a batch whose step still ends.
+        if halted.is_none() && (!settles || count < calls.len() && next is .Ready) && (try check_cancel()).is_err() { halted = .Some(.Cancelled) }
         match move next {
+            .Ready => {
+                let index = if halted.is_none() { upcoming } else { calls.len() }
+                upcoming += 1
+                if turns.send(index).is_err() { fail .Cancelled }
+            },
             .Search(index) => {
                 let task = prepare_search(calls[index], eligible, config, descriptions)?
                 if ready.send(move task).is_err() { fail .Cancelled }
@@ -68,12 +85,16 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Chann
                 trace_tool(.Start, calls[index].id, calls[index].name)
                 active.insert(calls[index].id.clone(), calls[index].name.clone())
             },
-            .Preliminary(part) => AgentDriver.progress(part)?,
+            .Preliminary(part) => {
+                if halted.is_none() { AgentDriver.progress(part)? }
+                if read.send(halted.is_none()).is_err() { fail .Cancelled }
+            },
             .Final(output) => {
                 let _ = active.remove(output.id)
                 let before = starts.remove(output.id)
                 record_tool_time(mut output,before)
                 trace_tool(.Finish, output.id, output.name)
+                if halted.is_some() { continue }
                 AgentDriver.result(output, config.redact_tool_errors, calls)?
                 if completion_order { delivery.current.push(move output) }
                 else {
@@ -81,9 +102,10 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Chann
                     completed.insert(output.id.clone(),move output)
                 }
             },
-            .Failed(error) => fail error,
+            .Failed(error) => { if halted.is_none() { halted = .Some(move error) } },
         }
     }
+    if halted is .Some(error) { fail error }
     if !completion_order {
         for call in calls {
             let .Some(value) = completed.remove(call.id) else { fail .Cancelled }
@@ -104,23 +126,30 @@ priv fn parallel_tool_outputs(calls: Vec<ToolCall>, bindings: Vec<BoundCaller>, 
     let ready = std.sync.Channel.new<SearchTask>(0)
     defer std.sync.Channel.release(move ready)
     let searches = search_names(config)
+    let turns = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move turns)
+    let turn = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move turn)
+    let read = std.sync.Channel.new<bool>(0)
+    defer std.sync.Channel.release(move read)
     let next = std.sync.Atomic.new<u64>(0)
-    let stopped = std.sync.Atomic.new<bool>(false)
     let count = if limit < calls.len() { limit } else { calls.len() }
     let slots: Vec<u64> = []
     for i in 0..count { slots.push(i) }
     scope {
         let workers = fork {
             std.tasks.par_for(slots.view_of()) { _slot =>
-                tool_worker(queue, next, stopped, calls, bindings, stream, searches, ready, execution)
+                tool_worker(queue, next, turns, calls, bindings, stream, searches, ready, execution, count < calls.len(), turn, read)
             }
             std.sync.Channel.close(queue)
         }
         let active: Map<str,str> = Map.new()
-        let delivered = try drain_tools(queue, ready, calls, eligible, config, descriptions, mut active, completion_order)
-        stopped.store(true, .Release)
+        let delivered = try drain_tools(queue, ready, turns, read, count, calls, eligible, config, descriptions, mut active, completion_order)
         std.sync.Channel.close(queue)
         std.sync.Channel.close(ready)
+        std.sync.Channel.close(turns)
+        std.sync.Channel.close(turn)
+        std.sync.Channel.close(read)
         std.tasks.Task.join_ok(move workers)
         for id in active.keys_view() { trace_tool(.Finish, id, active.lookup(id) ?? "") }
         match move delivered {
