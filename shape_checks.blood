@@ -1,0 +1,439 @@
+namespace genai
+
+// The checks of a Shape, in the order and with the results of Zod 4.
+
+// None is JavaScript's undefined. Unknown keys are kept apart, because an
+// intersection accepts a key that only one side does not know.
+priv struct ShapeResult { value: Option<std.json.Value> = .None, bad: bool = false, unknown: Vec<str> = [] }
+priv struct ShapeCycle { name: str, body: Shape }
+
+priv fn collect_cycles(shape: Shape, mut found: Vec<ShapeCycle>) {
+    match shape.rule {
+        .Cycle { name, body } => {
+            for one in found { if one.name == name { return } }
+            found.push(ShapeCycle { name: name.clone(), body: body[0].clone() })
+            collect_cycles(body[0], mut found)
+        },
+        .List { item, .. } => collect_cycles(item[0], mut found),
+        .Tuple { items, rest } => {
+            for one in items { collect_cycles(one, mut found) }
+            for one in rest { collect_cycles(one, mut found) }
+        },
+        .Object { fields, extra } => {
+            for field in fields { collect_cycles(field.shape, mut found) }
+            if extra is .Accept(child) { collect_cycles(child[0], mut found) }
+        },
+        .Record { key, value, .. } => { collect_cycles(key[0], mut found); collect_cycles(value[0], mut found) },
+        .Union { choices, .. } => { for one in choices { collect_cycles(one, mut found) } },
+        .Both(sides) => { for one in sides { collect_cycles(one, mut found) } },
+        .Wrapped { inner, .. } => collect_cycles(inner[0], mut found),
+        _ => {},
+    }
+}
+
+priv fn holds_value(values: Vec<Option<std.json.Value>>, value: Option<std.json.Value>) -> bool {
+    for one in values {
+        if one is .Some(a) && value is .Some(b) { if is_deep_equal_data(a, b) { return true } }
+        else if one.is_none() && value.is_none() { return true }
+    }
+    false
+}
+
+// Every value that the shape accepts, when there is a fixed list.
+priv fn shape_only_values(shape: Shape) -> Option<Vec<Option<std.json.Value>>> {
+    match shape.rule {
+        .Values { values, .. } => .Some(values.map { value => Option.Some(value.clone()) }),
+        .Union { choices, .. } => {
+            let out: Vec<Option<std.json.Value>> = []
+            for choice in choices {
+                let .Some(values) = shape_only_values(choice) else { return .None }
+                for value in values { if !holds_value(out, value) { out.push(value.clone()) } }
+            }
+            .Some(out)
+        },
+        .Empty => .Some([.Some(.Null)]),
+        .Wrapped { inner, kind } => {
+            let .Some(values) = shape_only_values(inner[0]) else { return .None }
+            let out = values.clone()
+            if kind is .Optional { out.push(.None) }
+            if kind is .Nullable { out.push(.Some(.Null)) }
+            .Some(out)
+        },
+        .Cycle { body, .. } => shape_only_values(body[0]),
+        _ => .None,
+    }
+}
+
+priv fn shape_member_values(shape: Shape, name: str) -> Option<Vec<Option<std.json.Value>>> {
+    match shape.rule {
+        .Object { fields, .. } => {
+            for field in fields { if field.name == name { return shape_only_values(field.shape) } }
+            .None
+        },
+        .Union { choices, tag: .Some(_), .. } => {
+            let out: Vec<Option<std.json.Value>> = []
+            for choice in choices { for value in shape_member_values(choice, name) ?? [] { out.push(value.clone()) } }
+            .Some(out)
+        },
+        .Wrapped { inner, kind: .ReadOnly | .Noted } => shape_member_values(inner[0], name),
+        .Cycle { body, .. } => shape_member_values(body[0], name),
+        _ => .None,
+    }
+}
+
+// The last of repeated members counts, as in JSON.parse.
+priv fn last_member(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = value else { return .None }
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if keys[i] == name { return .Some(values[i].clone()) }
+    }
+    .None
+}
+
+priv fn Shape.may_return_nothing(shape: Shape) -> bool {
+    match shape.rule {
+        .Wrapped { inner, kind } => (kind is .Optional) || (!(kind is .Default(_) | .Prefault(_)) && inner[0].may_return_nothing()),
+        .Union { choices, .. } => choices.find_index { one => one.may_return_nothing() }.is_some(),
+        .Cycle { body, .. } => body[0].may_return_nothing(),
+        _ => false,
+    }
+}
+
+priv fn ShapeResult.member(mut result: ShapeResult, mut fields: BodyFields, name: str, found: ShapeResult, skip: bool) {
+    if found.bad || !found.unknown.is_empty() {
+        if skip { return }
+        result.bad = result.bad || found.bad
+        for key in found.unknown { result.unknown.push(key.clone()) }
+    }
+    if found.value is .Some(value) { set_body_key(mut fields, name, value) }
+}
+
+priv fn run_shape(shape: Shape, input: Option<std.json.Value>, scope: Vec<ShapeCycle>) -> ShapeResult {
+    let refused = ShapeResult { value: input.clone(), bad: true }
+    let same = ShapeResult { value: input.clone() }
+    match shape.rule {
+        .Any => {
+            if input is .Some(value) { return ShapeResult { value: .Some(js_ordered(value)) } }
+            return same
+        },
+        .Never => return refused,
+        .Back(name) => {
+            for one in scope { if one.name == name { return run_shape(one.body, input, scope) } }
+            return refused
+        },
+        .Cycle { body, .. } => return run_shape(body[0], input, scope),
+        .Wrapped { inner, kind } => return run_wrapped(inner[0], kind, input, scope),
+        .Union { choices, exclusive, tag } => return run_union(choices, exclusive, tag, input, scope),
+        .Both(sides) => return run_both(run_shape(sides[0], input, scope), run_shape(sides[1], input, scope)),
+        _ => {},
+    }
+    let .Some(value) = input else { return refused }
+    match shape.rule {
+        .Schema(schema) => {
+            let normalized = project_shape(schema, value)
+            let bad = !matches_schema(schema, normalized)
+            ShapeResult { value: .Some(move normalized), bad }
+        },
+        .Empty => if value.is_null() { same } else { refused },
+        .Flag => if value.is_bool() { same } else { refused },
+        .Values { values, .. } => {
+            for one in values { if is_deep_equal_data(one, value) { return ShapeResult { value: .Some(js_ordered(value)) } } }
+            refused
+        },
+        .Text { checks, .. } => {
+            let .Some(text) = value.as_str() else { return refused }
+            let result = text.clone()
+            let bad = false
+            for check in checks { if !text_passes(check, mut result) { bad = true } }
+            ShapeResult { value: .Some(.Str(move result)), bad }
+        },
+        .Number(checks) => {
+            let .Some(n) = value.as_f64() else { return refused }
+            if !std.f64.is_finite(n) { return refused }
+            for check in checks { if !number_passes(check, n) { return refused } }
+            ShapeResult { value: .Some(js_ordered(value)) }
+        },
+        .List { item, least, most } => {
+            let .List(items) = value else { return refused }
+            let size = items.len().to_f64()
+            let result = ShapeResult { bad: size < (least ?? 0.0) || (most is .Some(limit) && size > limit) }
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { result.element(mut out, run_shape(item[0], .Some(items[i].clone()), scope)) }
+            result.value = .Some(.List(out.items))
+            result
+        },
+        .Tuple { items, rest } => run_tuple(items, rest, value, scope),
+        .Object { fields, extra } => run_object(fields, extra, value, scope),
+        .Record { key, value: child, mode } => run_record(key[0], child[0], mode, value, scope),
+        _ => refused,
+    }
+}
+
+priv fn ShapeResult.element(mut result: ShapeResult, mut out: Vec<std.json.Value>, move found: ShapeResult) {
+    result.bad = result.bad || found.bad
+    for key in found.unknown { result.unknown.push(key.clone()) }
+    out.push(found.value ?? .Null)
+}
+
+priv fn run_wrapped(inner: Shape, kind: ShapeWrap, input: Option<std.json.Value>, scope: Vec<ShapeCycle>) -> ShapeResult {
+    match kind {
+        .Optional => {
+            if input.is_some() { return run_shape(inner, input, scope) }
+            if !skips_input(inner) { return ShapeResult {} }
+            let result = run_shape(inner, .None, scope)
+            if result.bad || !result.unknown.is_empty() { ShapeResult {} } else { result }
+        },
+        .Nullable => {
+            if input is .Some(value) { if value.is_null() { return ShapeResult { value: .Some(.Null) } } }
+            run_shape(inner, input, scope)
+        },
+        .Default(value) => {
+            if input.is_none() { return ShapeResult { value: .Some(value.clone()) } }
+            run_shape(inner, input, scope)
+        },
+        .Prefault(value) => if input.is_none() { run_shape(inner, .Some(value.clone()), scope) } else { run_shape(inner, input, scope) },
+        .Fallback(value) => {
+            let result = run_shape(inner, input, scope)
+            if result.bad || !result.unknown.is_empty() { ShapeResult { value: .Some(value.clone()) } } else { result }
+        },
+        .ReadOnly | .Noted => run_shape(inner, input, scope),
+    }
+}
+
+priv fn run_union(choices: Vec<Shape>, exclusive: bool, tag: Option<str>, input: Option<std.json.Value>, scope: Vec<ShapeCycle>) -> ShapeResult {
+    let refused = ShapeResult { value: input.clone(), bad: true }
+    if tag is .Some(name) {
+        let .Some(value) = input else { return refused }
+        if !value.is_object() { return refused }
+        let given = last_member(value, name)
+        for choice in choices {
+            if holds_value(shape_member_values(choice, name) ?? [], given) { return run_shape(choice, input, scope) }
+        }
+        return refused
+    }
+    if choices.len() == 1 { return run_shape(choices[0], input, scope) }
+    let found: Option<ShapeResult> = .None
+    for choice in choices {
+        let result = run_shape(choice, input, scope)
+        if result.bad || !result.unknown.is_empty() { continue }
+        if !exclusive { return result }
+        if found.is_some() { return refused }
+        found = .Some(move result)
+    }
+    if found is .Some(result) { result.clone() } else { refused }
+}
+
+priv fn run_both(left: ShapeResult, right: ShapeResult) -> ShapeResult {
+    let result = ShapeResult { bad: left.bad || right.bad }
+    for key in left.unknown { if right.unknown.contains(key) { result.unknown.push(key.clone()) } }
+    if result.bad || !result.unknown.is_empty() { return result }
+    if left.value is .Some(a) && right.value is .Some(b) {
+        if merged_values(a, b) is .Some(value) { result.value = .Some(value.clone()) } else { result.bad = true }
+    } else if left.value.is_some() || right.value.is_some() { result.bad = true }
+    result
+}
+
+priv fn merged_values(a: std.json.Value, b: std.json.Value) -> Option<std.json.Value> {
+    if a is .Object { keys, values } && b is .Object { keys: names, values: others } {
+        let fields = BodyFields {}
+        for i in 0..keys.len() { set_body_key(mut fields, keys[i], values[i]) }
+        for i in 0..names.len() {
+            if a.get_view(names[i]) is .Some(first) {
+                let .Some(merged) = merged_values(first, others[i]) else { return .None }
+                set_body_key(mut fields, names[i], merged)
+            } else { set_body_key(mut fields, names[i], others[i]) }
+        }
+        return .Some(body_value(fields))
+    }
+    if a is .List(items) && b is .List(others) {
+        if items.len() != others.len() { return .None }
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let .Some(merged) = merged_values(items[i], others[i]) else { return .None }
+            out.push(merged.clone())
+        }
+        return .Some(.List(out.items))
+    }
+    if a.is_object() || a.is_array() || !is_deep_equal_data(a, b) { return .None }
+    .Some(a.clone())
+}
+
+priv fn run_tuple(items: Vec<Shape>, rest: Vec<Shape>, value: std.json.Value, scope: Vec<ShapeCycle>) -> ShapeResult {
+    let refused = ShapeResult { value: .Some(value.clone()), bad: true }
+    let .List(given) = value else { return refused }
+    let needed = items.len()
+    while needed > 0 && skips_input(items[needed - 1]) { needed -= 1 }
+    if rest.is_empty() && (given.len() > items.len() || given.len() + 1 < needed) { return refused }
+    let result = ShapeResult {}
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if i >= given.len() && i >= needed { continue }
+        result.element(mut out, run_shape(items[i], if i < given.len() { .Some(given[i].clone()) } else { .None }, scope))
+    }
+    if !rest.is_empty() {
+        for i in items.len()..std.num.max(items.len(), given.len()) { result.element(mut out, run_shape(rest[0], .Some(given[i].clone()), scope)) }
+    }
+    result.value = .Some(.List(out.items))
+    result
+}
+
+priv fn run_object(fields: Vec<ShapeField>, extra: ShapeExtra, value: std.json.Value, scope: Vec<ShapeCycle>) -> ShapeResult {
+    let .Object { keys, .. } = value else { return ShapeResult { value: .Some(value.clone()), bad: true } }
+    let result = ShapeResult {}
+    let out = BodyFields {}
+    for field in fields {
+        let given = last_member(value, field.name)
+        let absent = given.is_none()
+        result.member(mut out, field.name, run_shape(field.shape, given, scope), absent && field.shape.may_return_nothing())
+    }
+    let names = fields.map { field => field.name.clone() }
+    let done: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if extra is .Drop { break }
+        let name = keys[i]
+        if names.contains(name) || !done.insert(name.clone()) { continue }
+        if extra is .Accept(child) { result.member(mut out, name, run_shape(child[0], last_member(value, name), scope), false) }
+        else { result.unknown.push(name.clone()) }
+    }
+    result.value = .Some(body_value(out))
+    result
+}
+
+priv fn key_text(value: std.json.Value) -> str { value.as_str() ?? ui_js_number_string(value.as_f64() ?? 0.0) }
+
+priv fn run_record(key: Shape, child: Shape, mode: RecordMode, value: std.json.Value, scope: Vec<ShapeCycle>) -> ShapeResult {
+    let .Object { keys, .. } = value else { return ShapeResult { value: .Some(value.clone()), bad: true } }
+    let result = ShapeResult {}
+    let out = BodyFields {}
+    let known: Set<str> = Set.new()
+    let fixed: Option<Vec<Option<std.json.Value>>> = if mode is .Partial { .None } else { shape_only_values(key) }
+    if fixed is .Some(names) {
+        for one in names {
+            let .Some(entry) = one else { continue }
+            if !entry.is_str() && entry.as_f64().is_none() { continue }
+            let name = key_text(entry)
+            let _ = known.insert(name.clone())
+            result.member(mut out, name, run_shape(child, last_member(value, name), scope), false)
+        }
+        for i in 0..keys.len() { if !known.contains(keys[i]) { result.unknown.push(keys[i].clone()) } }
+        result.value = .Some(body_value(out))
+        return result
+    }
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if name == "__proto__" || !known.insert(name.clone()) { continue }
+        let found = run_shape(key, .Some(.Str(name.clone())), scope)
+        if found.bad || !found.unknown.is_empty() {
+            if plain_decimal(name) {
+                let number = json_number(std.num.parse_f64(name) ?? 0.0)
+                let second = run_shape(key, .Some(number), scope)
+                if !second.bad && second.unknown.is_empty() { found = move second }
+            }
+        }
+        if found.bad || !found.unknown.is_empty() {
+            if mode is .Loose {
+                if last_member(value, name) is .Some(kept) { set_body_key(mut out, name, kept) }
+            } else { result.bad = true }
+            continue
+        }
+        let entry = run_shape(child, last_member(value, name), scope)
+        result.member(mut out, key_text(found.value ?? .Null), entry, false)
+    }
+    result.value = .Some(body_value(out))
+    result
+}
+
+// Digits with an optional sign and fraction, as Zod recognises numeric keys.
+priv fn plain_decimal(text: str) -> bool {
+    let digits: u64 = 0
+    let point = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '-' && i == 0 { continue }
+        if c == '.' && digits > 0 && !point { point = true; digits = 0; continue }
+        if c < '0' || c > '9' { return false }
+        digits += 1
+    }
+    digits > 0
+}
+
+priv fn number_passes(check: NumberCheck, n: f64) -> bool {
+    match check {
+        .Least(limit) => n >= limit,
+        .Most(limit) => n <= limit,
+        .Above(limit) => n > limit,
+        .Below(limit) => n < limit,
+        .Multiple(step) => multiple_remainder(n, step),
+        .Format(name) => {
+            let .Some(range) = number_range(name) else { return false }
+            (!name.contains("int") || n == n.floor()) && n >= range.0 && n <= range.1
+        },
+    }
+}
+
+// Zod compares decimal digits: both numbers are written with the same number
+// of decimals and divided as integers.
+priv fn multiple_remainder(n: f64, step: f64) -> bool {
+    // From 1e21 up toFixed gives an exponent, and parseInt stops before it.
+    let left = ui_js_number_string(n)
+    let right = ui_js_number_string(step)
+    let places = decimal_places(left)
+    let own = decimal_places(right)
+    if own == 0 && right.contains("e-") {
+        let at = (right.find("e-") ?? 0) + 2
+        if at < right.len() { own = (right.byte(at) - '0').to_u64() }
+    }
+    places = std.num.max(places, own)
+    let a = fixed_digits(left, places)
+    let b = fixed_digits(right, places)
+    b != 0.0 && std.f64.is_finite(b) && a % b == 0.0
+}
+
+// The text after the point, with an exponent counted as Zod does.
+priv fn decimal_places(text: str) -> u64 {
+    let parts = text.split(".")
+    if parts.len() < 2 { 0 } else { parts[1].len() }
+}
+
+// The value of Number.prototype.toFixed without its point.
+priv fn fixed_digits(text: str, places: u64) -> f64 {
+    let digits = ""
+    let point: i64 = 0
+    let exponent: i64 = 0
+    let seen = false
+    let parts = text.split("e")
+    if parts.len() > 1 && parts[1].starts_with("+") {
+        let digits = parts[0].replace(".", "")
+        return std.num.parse_f64(digits) ?? 0.0
+    }
+    if parts.len() > 1 { exponent = std.num.parse_i64(parts[1]) ?? 0 }
+    for c in parts[0].chars() {
+        if c == '-' { continue }
+        if c == '.' { seen = true; continue }
+        digits.push_char(c)
+        if !seen { point += 1 }
+    }
+    point += exponent + places.to_i64()
+    while digits.len().to_i64() < point { digits.push("0") }
+    if point < 0 { return 0.0 }
+    let whole = if point == 0 { "0" } else { digits[0..point.to_u64()].clone() }
+    let value = std.num.parse_f64(whole) ?? 0.0
+    if point.to_u64() < digits.len() && digits.byte(point.to_u64()) >= '5' { value += 1.0 }
+    if text.starts_with("-") { -value } else { value }
+}
+
+priv fn text_passes(check: TextCheck, mut text: str) -> bool {
+    match check {
+        .Least(limit) => text_units(text).to_f64() >= limit,
+        .Most(limit) => text_units(text).to_f64() <= limit,
+        .Exactly(limit) => text_units(text).to_f64() == limit,
+        .Trim => { text = js_trim(text); true },
+        .Match(pattern) => (try pattern.test(text)).ok() ?? false,
+        .Affix { text: part, place, .. } => match place {
+            .Start => text.starts_with(part), .End => text.ends_with(part), .Inside => text.contains(part),
+        },
+        .Format { name, pattern, options } => format_passes(name, pattern, options, mut text),
+    }
+}

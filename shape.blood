@@ -1,116 +1,301 @@
 namespace genai
 
-/// A Blood schema builder for the JSON subset of Zod 4 input schemas.
+/// A Blood schema builder that writes the JSON Schema and applies the checks of
+/// the matching Zod 4 input schema.
 pub struct Shape {
-    priv definition: std.json.Value,
-    priv optional: bool = false,
+    priv rule: ShapeRule,
+    priv notes: std.json.Value = .Null,
 }
+
+priv enum ShapeRule {
+    Schema(std.json.Value),
+    Any, Never, Empty, Flag,
+    Text { encoding: str, checks: Vec<TextCheck> },
+    Number(Vec<NumberCheck>),
+    Values { values: Vec<std.json.Value>, literal: bool },
+    List { item: Vec<Shape>, least: Option<f64>, most: Option<f64> },
+    Tuple { items: Vec<Shape>, rest: Vec<Shape> },
+    Object { fields: Vec<ShapeField>, extra: ShapeExtra },
+    Record { key: Vec<Shape>, value: Vec<Shape>, mode: RecordMode },
+    Union { choices: Vec<Shape>, exclusive: bool, tag: Option<str> },
+    Both(Vec<Shape>),
+    Wrapped { inner: Vec<Shape>, kind: ShapeWrap },
+    Cycle { name: str, body: Vec<Shape> },
+    Back(str),
+}
+
+priv enum ShapeWrap {
+    Optional, Nullable, ReadOnly, Noted,
+    Default(std.json.Value), Prefault(std.json.Value), Fallback(std.json.Value),
+}
+
+priv struct ShapeField { name: str, shape: Shape }
+priv enum ShapeExtra { Drop, Refuse, Accept(Vec<Shape>) }
+
+/// Exact needs a value for every listed key, Partial does not and Loose keeps
+/// the entries whose key does not match.
+@derive(Copy)
+pub enum RecordMode { Exact, Partial, Loose }
+
+priv enum TextCheck {
+    Least(f64), Most(f64), Exactly(f64), Trim,
+    Match(Pattern),
+    Affix { text: str, place: TextPlace, source: str },
+    Format { name: str, pattern: Option<Pattern>, options: std.json.Value },
+}
+@derive(Copy)
+priv enum TextPlace { Start, End, Inside }
+
+priv enum NumberCheck { Least(f64), Most(f64), Above(f64), Below(f64), Multiple(f64), Format(str) }
 
 pub fn Shape.scalar(kind: str) -> Shape {
-    let schema = with_field(.Null, "type", .Str(kind.clone()))
-    if kind == "integer" {
-        schema = with_field(schema, "minimum", .Number(std.json.Number { text: "-9007199254740991" }))
-        schema = with_field(schema, "maximum", .Number(std.json.Number { text: "9007199254740991" }))
+    let rule: ShapeRule = match kind {
+        "string" => .Text { encoding: "", checks: [] },
+        "number" => .Number([]),
+        "integer" => .Number([.Format("safeint")]),
+        "boolean" => .Flag,
+        "null" => .Empty,
+        "any" => .Any,
+        "never" => .Never,
+        _ => .Schema(with_field(.Null, "type", .Str(kind.clone()))),
     }
-    Shape { definition: schema }
+    Shape { rule: move rule }
 }
 
-pub fn Shape.literal(value: str) -> Shape {
-    let shape = Shape.scalar("string")
-    shape.definition = with_field(shape.definition, "const", .Str(value.clone()))
-    shape
+/// Any JSON value.
+pub fn Shape.any() -> Shape { Shape { rule: .Any } }
+
+/// A 32-bit number: int32, uint32 or float32, or a float64.
+pub fn Shape.number_format(name: str) -> Shape fails { Error } {
+    if number_range(name).is_none() { fail .InvalidInput("number format") }
+    Shape { rule: .Number([.Format(name.clone())]) }
 }
+
+priv fn number_range(name: str) -> Option<(f64, f64)> {
+    match name {
+        "safeint" => .Some((-9007199254740991.0, 9007199254740991.0)),
+        "int32" => .Some((-2147483648.0, 2147483647.0)),
+        "uint32" => .Some((0.0, 4294967295.0)),
+        "float32" => .Some((-3.4028234663852886e38, 3.4028234663852886e38)),
+        "float64" => .Some((-1.7976931348623157e308, 1.7976931348623157e308)),
+        _ => .None,
+    }
+}
+
+pub fn Shape.literal(value: str) -> Shape { Shape { rule: .Values { values: [.Str(value.clone())], literal: true } } }
 
 pub fn Shape.choices(values: Vec<str>) -> Shape {
-    let shape = Shape.scalar("string")
-    let unique: Vec<str> = []
-    for value in values { if !unique.contains(value) { unique.push(value.clone()) } }
-    let items = unique.map { v => std.json.Value.Str(v.clone()) }
-    shape.definition = with_field(shape.definition, "enum", .List(items.items))
-    shape
-}
-
-pub fn Shape.array(items: Shape) -> Shape {
-    let shape = Shape.scalar("array")
-    shape.definition = with_field(shape.definition, "items", items.definition)
-    shape
-}
-
-pub fn Shape.union(choices: Vec<Shape>) -> Shape {
-    let items = choices.map { shape => shape.definition.clone() }
-    Shape { definition: with_field(.Null,"anyOf",.List(items.items)) }
-}
-
-pub fn Shape.nullable(shape: Shape) -> Shape {
-    let result = Shape.union([shape.clone(),Shape.scalar("null")])
-    result.optional = shape.optional
-    result
+    let unique: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for value in values { if !seen.contains(value) { seen.push(value.clone()); unique.push(.Str(value.clone())) } }
+    Shape { rule: .Values { values: move unique, literal: false } }
 }
 
 /// A single JSON string, number, boolean or null.
-pub fn Shape.constant(value: std.json.Value) -> Shape fails { Error } {
-    let kind = if value.is_str() { "string" } else if value.is_bool() { "boolean" } else if value.is_null() { "null" }
-        else if value.as_f64().is_some() { "number" } else { fail .InvalidInput("constant") }
-    Shape { definition: with_field(with_field(.Null,"type",.Str(kind)),"const",value) }
-}
+pub fn Shape.constant(value: std.json.Value) -> Shape fails { Error } { Shape.constants([value.clone()])? }
 
-pub fn Shape.describe(shape: Shape, text: str) -> Shape {
-    Shape { definition: with_field(shape.definition,"description",.Str(text.clone())), optional: shape.optional }
-}
-
-/// Inclusive limits for the value of a number or the size of an array. Zod counts
-/// UTF-16 units in strings and JSON Schema counts characters, so strings are refused.
-pub fn Shape.bounded(shape: Shape, minimum: Option<f64> = .None, maximum: Option<f64> = .None) -> Shape fails { Error } {
-    let suffix = match json_text(shape.definition,"type") {
-        "array" => "Items", "number" | "integer" => "imum", _ => fail .InvalidInput("bounded shape"),
+/// Any one of these JSON strings, numbers, booleans and nulls.
+pub fn Shape.constants(values: Vec<std.json.Value>) -> Shape fails { Error } {
+    if values.is_empty() { fail .InvalidInput("constant") }
+    for value in values {
+        if !value.is_str() && !value.is_bool() && !value.is_null() && value.as_f64().is_none() { fail .InvalidInput("constant") }
     }
-    let result = shape.clone()
-    let limits: Vec<Option<f64>> = [minimum,maximum]
-    for i in 0..limits.len() {
-        let .Some(limit) = limits[i] else { continue }
-        let name = if i == 0 { "min$suffix" } else { "max$suffix" }
-        if suffix != "imum" && !whole_count(limit) { fail .InvalidInput("limit") }
-        result.definition = with_field(result.definition,name,json_number(limit))
+    Shape { rule: .Values { values: values.clone(), literal: true } }
+}
+
+pub fn Shape.array(items: Shape) -> Shape {
+    Shape { rule: .List { item: [items.clone()], least: .None, most: .None } }
+}
+
+/// One shape for each position, and one for all later items when given.
+pub fn Shape.tuple(items: Vec<Shape>, rest: Option<Shape> = .None) -> Shape {
+    let more: Vec<Shape> = []
+    if rest is .Some(shape) { more.push(shape.clone()) }
+    Shape { rule: .Tuple { items: items.clone(), rest: move more } }
+}
+
+pub fn Shape.union(choices: Vec<Shape>) -> Shape {
+    Shape { rule: .Union { choices: choices.clone(), exclusive: false, tag: .None } }
+}
+
+/// Exactly one of the choices must accept the value.
+pub fn Shape.one_of(choices: Vec<Shape>) -> Shape {
+    Shape { rule: .Union { choices: choices.clone(), exclusive: true, tag: .None } }
+}
+
+/// Object shapes that a constant field tells apart.
+pub fn Shape.tagged(tag: str, choices: Vec<Shape>) -> Shape fails { Error } {
+    let seen: Vec<Option<std.json.Value>> = []
+    for choice in choices {
+        let .Some(values) = shape_member_values(choice, tag) else { fail .InvalidInput("union tag") }
+        if values.is_empty() { fail .InvalidInput("union tag") }
+        let own: Vec<Option<std.json.Value>> = []
+        for value in values {
+            if holds_value(own, value) { continue }
+            if holds_value(seen, value) { fail .InvalidInput("union tag") }
+            own.push(value.clone())
+        }
+        for value in own { seen.push(value.clone()) }
+    }
+    Shape { rule: .Union { choices: choices.clone(), exclusive: true, tag: .Some(tag.clone()) } }
+}
+
+/// A value that both shapes accept. Objects and arrays are merged.
+pub fn Shape.both(left: Shape, right: Shape) -> Shape { Shape { rule: .Both([left.clone(), right.clone()]) } }
+
+/// An object with any number of entries.
+pub fn Shape.record(key: Shape, value: Shape, mode: RecordMode = .Exact) -> Shape {
+    Shape { rule: .Record { key: [key.clone()], value: [value.clone()], mode } }
+}
+
+/// A shape that contains itself. Use Shape.reference(name) for the inner uses.
+pub fn Shape.recursive(name: str, body: Shape) -> Shape { Shape { rule: .Cycle { name: name.clone(), body: [body.clone()] } } }
+pub fn Shape.reference(name: str) -> Shape { Shape { rule: .Back(name.clone()) } }
+
+priv fn Shape.wrapped(shape: Shape, move kind: ShapeWrap) -> Shape { Shape { rule: .Wrapped { inner: [shape.clone()], kind: move kind } } }
+
+pub fn Shape.nullable(shape: Shape) -> Shape { shape.wrapped(.Nullable) }
+pub fn Shape.optional_field(shape: Shape) -> Shape { shape.wrapped(.Optional) }
+/// Mark the value as read-only in the schema.
+pub fn Shape.read_only(shape: Shape) -> Shape { shape.wrapped(.ReadOnly) }
+/// Use this value, unchecked, for a missing field.
+pub fn Shape.default_value(shape: Shape, value: std.json.Value) -> Shape { shape.wrapped(.Default(value.clone())) }
+/// Check this value in place of a missing field.
+pub fn Shape.prefault(shape: Shape, value: std.json.Value) -> Shape { shape.wrapped(.Prefault(value.clone())) }
+/// Use this value when the given one does not match.
+pub fn Shape.fallback(shape: Shape, value: std.json.Value) -> Shape { shape.wrapped(.Fallback(value.clone())) }
+
+pub fn Shape.describe(shape: Shape, text: str) -> Shape { shape.meta(with_field(.Null, "description", .Str(text.clone()))) }
+
+/// Add fields such as title, description and examples to the schema. An id moves
+/// the schema into the shared definitions, and each use refers to it.
+pub fn Shape.meta(shape: Shape, fields: std.json.Value) -> Shape {
+    let result = if (shape.rule is .Cycle { .. }) || shape.notes.get_view("id").is_some() { shape.wrapped(.Noted) } else { shape.clone() }
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() { result.notes = with_field(result.notes, keys[i], values[i]) }
     }
     result
+}
+
+/// Inclusive limits for a number, the UTF-16 length of a string or the size of an array.
+pub fn Shape.bounded(shape: Shape, minimum: Option<f64> = .None, maximum: Option<f64> = .None) -> Shape fails { Error } {
+    if shape.rule is .Number(_) {
+        let result = shape.clone()
+        if minimum is .Some(n) { result = result.number_check(.Least(n))? }
+        if maximum is .Some(n) { result = result.number_check(.Most(n))? }
+        return result
+    }
+    for limit in [minimum, maximum] { if limit is .Some(n) { if !whole_count(n) { fail .InvalidInput("limit") } } }
+    if shape.rule is .Text { .. } {
+        let result = shape.clone()
+        if minimum is .Some(n) { result = result.text_check(.Least(n))? }
+        if maximum is .Some(n) { result = result.text_check(.Most(n))? }
+        return result
+    }
+    let .List { item, least, most } = shape.rule else { fail .InvalidInput("bounded shape") }
+    let low = least
+    let high = most
+    if minimum is .Some(n) { if n > (low ?? -1.0) { low = .Some(n) } }
+    if maximum is .Some(n) { if n < (high ?? 9007199254740992.0) { high = .Some(n) } }
+    Shape { rule: .List { item: item.clone(), least: low, most: high }, notes: shape.notes.clone() }
 }
 
 priv fn whole_count(limit: f64) -> bool {
     limit >= 0.0 && limit <= 9007199254740991.0 && limit == limit.floor()
 }
 
-pub fn Shape.optional_field(shape: Shape) -> Shape { Shape { definition: shape.definition.clone(), optional: true } }
-
-pub fn Shape.object() -> Shape {
-    let schema = std.json.object()
-    schema.push("type", .Str("object"))
-    schema.push("properties", std.json.object().finish())
-    schema.push("additionalProperties", .Bool(false))
-    Shape { definition: schema.finish() }
+priv fn Shape.number_check(shape: Shape, move check: NumberCheck) -> Shape fails { Error } {
+    let .Number(checks) = shape.rule else { fail .InvalidInput("number shape") }
+    let all = checks.clone()
+    all.push(move check)
+    Shape { rule: .Number(move all), notes: shape.notes.clone() }
 }
+
+/// Exclusive limits for a number.
+pub fn Shape.above(shape: Shape, limit: f64) -> Shape fails { Error } { shape.number_check(.Above(limit))? }
+pub fn Shape.below(shape: Shape, limit: f64) -> Shape fails { Error } { shape.number_check(.Below(limit))? }
+pub fn Shape.multiple_of(shape: Shape, step: f64) -> Shape fails { Error } { shape.number_check(.Multiple(step))? }
+
+priv fn Shape.text_check(shape: Shape, move check: TextCheck) -> Shape fails { Error } {
+    let .Text { encoding, checks } = shape.rule else { fail .InvalidInput("string shape") }
+    let all = checks.clone()
+    all.push(move check)
+    let result = Shape { rule: .Text { encoding: encoding.clone(), checks: move all }, notes: shape.notes.clone() }
+    // Zod refuses crossed lengths, but not beside a pattern.
+    let schema = json_schema_text(result)
+    if (schema.get("minLength") ?? .Null).as_f64() is .Some(least) && (schema.get("maxLength") ?? .Null).as_f64() is .Some(most) {
+        if least > most && schema.get_view("pattern").is_none() && schema.get_view("allOf").is_none() { fail .InvalidInput("limit") }
+    }
+    result
+}
+
+/// An exact UTF-16 length.
+pub fn Shape.sized(shape: Shape, length: u64) -> Shape fails { Error } { shape.text_check(.Exactly(length.to_f64()))? }
+/// Remove the outer whitespace. Checks added later see the shorter text.
+pub fn Shape.trimmed(shape: Shape) -> Shape fails { Error } { shape.text_check(.Trim)? }
+/// A JavaScript regular expression that must occur in the string.
+pub fn Shape.pattern(shape: Shape, source: str, flags: str = "") -> Shape fails { Error } {
+    shape.text_check(.Match(Pattern.new(source, flags)?))?
+}
+pub fn Shape.starting(shape: Shape, text: str) -> Shape fails { Error } {
+    shape.text_check(.Affix { text: text.clone(), place: .Start, source: "^${pattern_escape(text)}.*" })?
+}
+pub fn Shape.ending(shape: Shape, text: str) -> Shape fails { Error } {
+    shape.text_check(.Affix { text: text.clone(), place: .End, source: ".*${pattern_escape(text)}$$" })?
+}
+pub fn Shape.containing(shape: Shape, text: str) -> Shape fails { Error } {
+    shape.text_check(.Affix { text: text.clone(), place: .Inside, source: pattern_escape(text) })?
+}
+
+/// A string in a named Zod format, such as email, url, uuid, datetime, date, time,
+/// ipv4 or base64. The options are version for uuid, offset, local and precision
+/// for datetime, precision for time, and protocol and hostname patterns for url.
+pub fn Shape.format(name: str, options: std.json.Value = .Null) -> Shape fails { Error } {
+    let pattern: Option<Pattern> = .None
+    if name != "url" && name != "jwt" {
+        let .Some(source) = text_format_pattern(name, options) else { fail .InvalidInput("string format") }
+        pattern = .Some(Pattern.new(source, if name == "emoji" { "u" } else { "" })?)
+    }
+    for key in ["protocol", "hostname"] {
+        if (options.get(key) ?? .Null).as_str() is .Some(source) { let _ = Pattern.new(source)? }
+    }
+    let encoding = if name == "base64" || name == "base64url" { name.clone() } else { "" }
+    Shape { rule: .Text { encoding, checks: [.Format { name: name.clone(), pattern: move pattern, options: options.clone() }] } }
+}
+
+pub fn Shape.object() -> Shape { Shape { rule: .Object { fields: [], extra: .Drop } } }
+
+priv fn Shape.with_extra(shape: Shape, move extra: ShapeExtra) -> Shape fails { Error } {
+    let .Object { fields, .. } = shape.rule else { fail .InvalidInput("object") }
+    Shape { rule: .Object { fields: fields.clone(), extra: move extra }, notes: shape.notes.clone() }
+}
+
+/// Refuse unknown fields. An object otherwise drops them.
+pub fn Shape.strict(shape: Shape) -> Shape fails { Error } { shape.with_extra(.Refuse)? }
+/// Keep unknown fields.
+pub fn Shape.loose(shape: Shape) -> Shape fails { Error } { shape.with_extra(.Accept([Shape.any()]))? }
+/// Check and keep unknown fields.
+pub fn Shape.catchall(shape: Shape, extra: Shape) -> Shape fails { Error } { shape.with_extra(.Accept([extra.clone()]))? }
 
 pub fn Shape.field(mut shape: Shape, name: str, child: Shape) fails { Error } {
-    let .Some(properties) = shape.definition.get_view("properties") else { fail .InvalidInput("object") }
-    if properties.get_view(name).is_some() { fail .InvalidInput("duplicate property") }
-    let updated = with_field(properties, name, child.definition)
-    shape.definition = with_field(shape.definition, "properties", updated)
-    if !child.optional {
-        let fields: Vec<std.json.Value> = []
-        if shape.definition.get_view("required") is .Some(required) {
-            for i in 0..required.len() { fields.push(required.at(i) ?? .Null) }
-        }
-        fields.push(.Str(name.clone()))
-        shape.definition = with_field(shape.definition, "required", .List(fields.items))
-    }
+    let .Object { fields, extra } = shape.rule else { fail .InvalidInput("object") }
+    for field in fields { if field.name == name { fail .InvalidInput("duplicate property") } }
+    let all = fields.clone()
+    all.push(ShapeField { name: name.clone(), shape: child.clone() })
+    let rule: ShapeRule = .Object { fields: move all, extra: extra.clone() }
+    shape.rule = move rule
 }
 
-pub fn Shape.json_schema(shape: Shape) -> std.json.Value {
-    with_field(shape.definition, r#"$schema"#, .Str("http://json-schema.org/draft-07/schema#"))
-}
+// A given JSON Schema, checked with validate_json.
+priv fn schema_shape(schema: std.json.Value) -> Shape { Shape { rule: .Schema(schema.clone()) } }
 
 pub fn as_schema(schema: Option<std.json.Value>) -> std.json.Value {
     if schema is .Some(value) { return value.clone() }
-    Shape.object().definition
+    let empty = std.json.object()
+    empty.push("type", .Str("object"))
+    empty.push("properties", std.json.object().finish())
+    empty.push("additionalProperties", .Bool(false))
+    empty.finish()
 }
 
 priv fn project_shape(schema: std.json.Value, value: std.json.Value) -> std.json.Value {
@@ -147,11 +332,23 @@ priv fn project_shape(schema: std.json.Value, value: std.json.Value) -> std.json
     value.clone()
 }
 
+// The normalized value, or None after a failed check. Both the value and the
+// result can be missing, as JavaScript's undefined.
+priv fn checked_shape(shape: Shape, value: Option<std.json.Value>) -> Option<Option<std.json.Value>> {
+    if shape.rule is .Schema(schema) { if !supported_schema(schema, 0) { return .None } }
+    let scope: Vec<ShapeCycle> = []
+    collect_cycles(shape, mut scope)
+    let result = run_shape(shape, value, scope)
+    if result.bad || !result.unknown.is_empty() { .None } else { .Some(result.value) }
+}
+
+/// Check and normalize a value. A failed check gives InvalidOutput.
 pub fn Shape.parse(shape: Shape, value: std.json.Value) -> std.json.Value fails { Error } {
-    if !supported_schema(shape.definition, 0) { fail .InvalidInput("schema") }
-    let normalized = project_shape(shape.definition, value)
-    if !matches_schema(shape.definition, normalized) { fail .InvalidOutput }
-    normalized
+    if shape.rule is .Schema(schema) {
+        if !supported_schema(schema, 0) { fail .InvalidInput("schema") }
+    }
+    let .Some(result) = checked_shape(shape, .Some(value.clone())) else { fail .InvalidOutput }
+    result ?? .Null
 }
 
 pub fn parse_json(text: str) -> std.json.Value fails { SDKError } {

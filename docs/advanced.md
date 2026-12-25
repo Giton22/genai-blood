@@ -316,7 +316,23 @@ let reply = genai.generate_text_checked(model,"List three cities along the Danub
 let cities = reply.checked_output()?
 ```
 
-`Shape.describe` adds a description, `Shape.constant` allows one value and `Shape.bounded` limits a number or the length of an array.
+A `Shape` describes a value as a Zod schema does for the SDK. It produces the same JSON Schema and accepts, projects and fills in the same values.
+
+| Zod | Blood |
+| --- | --- |
+| `z.string()`, `z.number()`, `z.int()`, `z.boolean()`, `z.null()`, `z.any()` | `Shape.scalar("string")` and the other type names, `Shape.any()` |
+| `.min(2).max(9)` for numbers, strings and arrays; `.length(4)` | `bounded(.Some(2.0),.Some(9.0))`, `sized(4)`. Strings count UTF-16 units |
+| `.gt(0)`, `.lt(9)`, `.multipleOf(5)` | `above(0.0)`, `below(9.0)`, `multiple_of(5.0)` |
+| `.regex(/^a/i)`, `.startsWith()`, `.endsWith()`, `.includes()`, `.trim()` | `pattern("^a","i")`, `starting`, `ending`, `containing`, `trimmed` |
+| `z.email()`, `z.uuid()`, `z.iso.datetime()` and other formats | `Shape.format("email")`, `Shape.format("datetime",options)` |
+| `z.enum()`, `z.literal()`, `z.tuple()`, `z.record()` | `choices`, `constant`, `constants`, `tuple`, `record` |
+| `z.union()`, `z.xor()`, `z.discriminatedUnion()`, `z.intersection()` | `union`, `one_of`, `tagged`, `both` |
+| `z.object()`, `.strict()`, `.loose()`, `.catchall()` | `object` with `field` and `optional_field`, `strict`, `loose`, `catchall` |
+| `.nullable()`, `.default()`, `.prefault()`, `.catch()`, `.readonly()` | `nullable`, `default_value`, `prefault`, `fallback`, `read_only` |
+| `.describe()`, `.meta()` | `describe`, `meta` |
+| A getter or `z.lazy()` that refers to its own schema | `Shape.recursive("Node",node)` with `Shape.reference("Node")` inside |
+
+Give a shape an `id` with `meta` to send it once and refer to it with `$ref`. Custom refinements and transforms are functions of the application: run them after `parse`. Blood reports that a value does not fit, without Zod's issue list. A pattern that needs more than ten million steps fails instead of blocking the program. `Pattern` offers the same regular expressions for other uses.
 
 | Specification | What the application receives |
 | --- | --- |
