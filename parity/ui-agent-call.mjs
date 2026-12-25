@@ -52,7 +52,6 @@ function timeoutCases() {
   }));
   // Replies that end in time, and limits that prepareCall sets.
   const late = {...open,later:[{after:40,body:role+text},{after:40,body:end}]};
-  // Blood sends the start-step chunk of a compatible reply with its first output, so none of these stalls after its role.
   // A provider that starts its stream with the response head, and one that waits for its first event.
   const claude = 'event: message_start\ndata: '+JSON.stringify({type:'message_start',message:{id:'m',model:'c',role:'assistant',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}})+'\n\n';
   const created = 'data: '+JSON.stringify({type:'response.created',response:{id:'r',created_at:1,model:'m',service_tier:null}})+'\n\n', progress = 'data: '+JSON.stringify({type:'response.in_progress',response:{id:'r',created_at:1,model:'m'}})+'\n\n';
@@ -63,6 +62,21 @@ function timeoutCases() {
   for (const [entry,timeout] of [['stream',undefined],['stream',{totalMs:400}],['pipe',{totalMs:120}],['direct',undefined]]) {
     cases.push({...base,entry,timeout,call:{prepare:'limit'},replies:[{...open,body:text,later:timeout?.totalMs === 400 ? [{after:200,body:end}] : never}]});
   }
+  return cases;
+}
+
+// First frames without output, and then silence: does the step start?
+function startCases() {
+  const cases = [], open = {headers:{'content-type':'text/event-stream'}}, row = value => 'data: '+JSON.stringify(value)+'\n\n';
+  const chat = fields => ({id:'r',created:1,model:'test',choices:[],...fields}), role = delta({role:'assistant',content:''});
+  const chats = [role,chat({}),chat({id:undefined,created:undefined}),chat({id:'',model:'',created:0}),chat({id:null,model:null,created:1}),chat({id:undefined,model:undefined,created:undefined}),chat({id:'',model:'',created:0,choices:role.choices}),
+    {id:'',object:'x',created:0,model:'',choices:[]},delta({}),delta({content:null}),delta({reasoning_content:''}),delta({tool_calls:[]})];
+  const google = [{responseId:'g'},{responseId:null},{modelVersion:'v'},{usageMetadata:{promptTokenCount:3}},{responseId:'g',candidates:[]},{candidates:[{content:{role:'model',parts:[]}}]},{candidates:[{}]},{responseId:''},{responseId:'g',candidates:[{content:{parts:[{text:''}]}}]}];
+  const response = {id:'r',created_at:1,model:'m'}, responses = [{type:'response.created',response:{...response,service_tier:null}},{type:'response.queued',response},{type:'response.in_progress',response},{type:'future.event'}];
+  const claude = [{type:'message_start',message:{id:'m',model:'c',role:'assistant',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}},{type:'ping'}];
+  for (const [provider,list] of [['compatible',chats],['chat',chats],['gemini',google],['responses',responses],['anthropic',claude]]) list.forEach((first,at)=>{
+    for (const rows of [[first],[first,first]]) cases.push({...base,entry:functions[at%3],provider,timeout:{stepMs:120},replies:[{...open,body:rows.map(row).join(''),later:[{after:1500,body:''}]}]});
+  });
   return cases;
 }
 
@@ -115,5 +129,5 @@ function fileCases() {
 }
 
 export async function testUIAgentCall(compareAsync) {
-  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
+  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
 }
