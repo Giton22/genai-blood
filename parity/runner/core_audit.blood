@@ -1,0 +1,59 @@
+namespace parity
+
+// Runner side of parity/core-audit.mjs. Each input is a JSON text.
+
+priv fn test_core_audit(what: str, input: std.json.Value) -> str fails { genai.Error } {
+    if what == "audit-signature" {
+        let call = genai.ToolCall { id: "c", name: "run", arguments: input.as_str() ?? "" }
+        let signed = genai.sign_tool_approval(std.bytes.of_str("fixture").view_of(), "id", call)?
+        return std.json.encode(signed.signature)
+    }
+    let source = std.json.Value.parse(input.as_str() ?? "") catch { std.json.Bad { .. } => fail .InvalidInput("json text") }
+    if what == "audit-messages" { return audit_messages(source) }
+    if what == "audit-fingerprint" { return genai.fingerprint_tools(source)?.encode() }
+    if what == "audit-tools" { return audit_tools(source)? }
+    "null"
+}
+
+priv fn audit_list(value: std.json.Value) -> Vec<std.json.Value> {
+    let .List(items) = value else { return [] }
+    Vec { items: items.clone() }
+}
+
+priv fn audit_messages(source: std.json.Value) -> str {
+    let options = genai.ValidationOptions {}
+    if source.get_view("allowSystemMessages") is .Some(flag) { options.allow_system = flag.as_bool() ?? false }
+    if source.get_view("allowTrailingPendingToolCalls") is .Some(flag) { options.allow_trailing = flag.as_bool() ?? false }
+    if source.get_view("previousMessages") is .Some(history) { options.previous = .Some(audit_list(history.to_owned())) }
+    let messages = source.get("messages") ?? .Null
+    let issues = genai.validate_model_messages(messages, options)
+    let texts = issues.map { issue => issue.json() }
+    "{\"valid\":${issues.is_empty()},\"issues\":[${std.text.join(texts, ",")}]}"
+}
+
+// A fingerprint never evaluates a description.
+priv fn unread_description(_context: Option<std.json.Value>) -> str { assert false; "" }
+
+// The fingerprint of one tool that Blood defines.
+priv fn audit_tools(source: std.json.Value) -> str fails { genai.Error } {
+    let tool = genai.Tool { name: "t", schema: r#"{"type":"object","properties":{"z":{"type":"number"},"a":{"type":"string"}}}"# }
+    let descriptions = genai.ToolDescriptions {}
+    if source.get_view("id") is .Some(id) { tool = genai.provider_tool(id.as_str() ?? "", "t") }
+    if (try source.get("search")) is .Ok(search) {
+        let settings = genai.ToolSearch { name: "t", host_rank: (search.get("custom") ?? .Null).as_bool() ?? false }
+        if search.get_view("maxResults") is .Some(limit) { settings.max_results = limit.as_u64() ?? 0 }
+        tool = settings.definition()?
+    }
+    if (try source.get("function")) is .Ok(fields) {
+        tool.dynamic = (fields.get("dynamic") ?? .Null).as_bool() ?? false
+        if fields.get_view("description") is .Some(text) { tool.description = text.as_str() ?? ""; tool.description_present = true }
+        if fields.get_view("title") is .Some(text) { tool.title = .Some(text.as_str() ?? "") }
+        if fields.get_view("strict").is_some() { tool.strict = .Some(true) }
+        tool.metadata = fields.get("metadata") ?? .Null
+        tool.provider_options = fields.get("providerOptions") ?? .Null
+        tool.defer_loading = fields.get_view("deferLoading").is_some()
+        if (try fields.get("inputExamples")) is .Ok(examples) { tool.input_examples = .Some(audit_list(examples)) }
+        if fields.get_view("callback").is_some() { descriptions.callbacks.push(genai.ToolDescription { name: "t", describe: unread_description }) }
+    }
+    genai.fingerprint_tools(descriptions.catalog([tool])?)?.encode()
+}
