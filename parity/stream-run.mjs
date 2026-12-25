@@ -38,8 +38,8 @@ const shown = part => part;
 const promised = ['text', 'reasoningText', 'reasoning', 'content', 'finishReason', 'rawFinishReason', 'usage', 'totalUsage', 'responseMessages', 'sources', 'files', 'toolCalls', 'staticToolCalls',
   'dynamicToolCalls', 'toolResults', 'staticToolResults', 'dynamicToolResults', 'warnings', 'request', 'response', 'providerMetadata', 'stoppedBy', 'steps', 'finalStep'];
 
-/** `transforms` makes the experimental_transform of a run from the data in its input. */
-export async function streamRun(text, transforms) {
+/** `transforms` makes the experimental_transform of a run from the data in its input, and `wrap` gives the model its middleware. */
+export async function streamRun(text, transforms, wrap = model => model) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, value) => trace.push([kind, plain(value)]);
   const checked = schema => ai.jsonSchema(schema, { validate: value => (schema.required ?? []).every(key => Object.hasOwn(value, key))
     ? { success: true, value } : { success: false, error: new Error('Input does not match the tool schema.') } });
@@ -56,7 +56,7 @@ export async function streamRun(text, transforms) {
         const { status = 200, body, headers } = input.replies[sent++];
         return new Response(body, { status, headers: { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...headers } });
       } });
-      const model = name => { const provider = connect(name); return name === 'chat' ? provider.chat(models[name]) : name === 'responses' ? provider.responses(models[name]) : provider(models[name]); };
+      const model = name => { const provider = connect(name); return wrap(name === 'chat' ? provider.chat(models[name]) : name === 'responses' ? provider.responses(models[name]) : provider(models[name]), input.middleware); };
       const tools = input.order && Object.fromEntries(input.order.map(name => {
         const { hooks, approval, noExecute, output, broken, dynamic, schema, yields, ...fields } = input.tools[name];
         return [name, (dynamic ? ai.dynamicTool : ai.tool)({ ...fields, inputSchema: checked(schema),
