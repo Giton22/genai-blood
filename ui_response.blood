@@ -1,0 +1,49 @@
+namespace genai
+
+/// Sends one agent run as an HTTP response, like createAgentUIStreamResponse
+/// and pipeAgentUIStreamToResponse. The head follows with the first chunk, so
+/// that a refused request can still get another answer. Every option of
+/// StreamResponse and PipeOptions applies. For keep-alive comments call
+/// ResponseSink.write from the server's own timer when the run is silent.
+pub layer AgentUIResponse(move response: StreamResponse, move options: PipeOptions): UISink needs { ResponseSink } {
+    let state: std.sync.Mutex<ServerPipe> = new_agent_pipe()
+    defer drop_agent_pipe(move state)
+    fn write(bytes: str) fails { Error } { write_agent_response(state, response, options, bytes)? }
+    fn cancelled() -> bool { agent_response_gone(state) }
+}
+
+priv fn new_agent_pipe() -> std.sync.Mutex<ServerPipe> { std.sync.Mutex.new(ServerPipe { connected: true, copy: false }) }
+
+priv fn drop_agent_pipe(move state: std.sync.Mutex<ServerPipe>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn keep_pipe(mut held: ServerPipe, pipe: ServerPipe) { held = pipe.clone() }
+
+// A subscriber to the copy still needs the reply after the client left.
+priv fn agent_response_gone(state: std.sync.Mutex<ServerPipe>) -> bool needs { ResponseSink } {
+    let pipe = state.with { held => held.clone() }
+    !pipe.copy && (!pipe.connected || ResponseSink.disconnected())
+}
+
+priv fn write_agent_response(state: std.sync.Mutex<ServerPipe>, response: StreamResponse, options: PipeOptions, bytes: str)
+    needs { ResponseSink } fails { Error }
+{
+    let pipe = state.with { held => held.clone() }
+    if !pipe.started {
+        let body = response.open(0)?
+        let headers = prepared_stream_headers(response, true) catch { _ => fail .InvalidInput("headers") }
+        let reason: Option<str> = .None
+        if options.explicit_status_text || !response.status_text.is_empty() { reason = .Some(response.status_text.clone()) }
+        ResponseSink.head(response.status, reason, headers) catch { _ => fail .ConsumerFailed }
+        pipe = ServerPipe { connected: !ResponseSink.disconnected(), copy: options.copy_sse, started: true }
+        send_frame(mut pipe, body.prelude())
+    }
+    send_frame(mut pipe, bytes)
+    if bytes == "data: [DONE]\n\n" {
+        pipe.complete = true
+        if pipe.copy { ResponseSink.copy_end(.None) }
+        if pipe.connected { ResponseSink.end() catch { _ => fail .ConsumerFailed } }
+    }
+    let failed = pipe.write_failure.is_some() && !pipe.copy
+    state.with { mut held => keep_pipe(mut held, pipe) }
+    if failed { fail .ConsumerFailed }
+}

@@ -1,0 +1,320 @@
+namespace genai
+
+/// The SDK's `options`, `prepareCall` and `timeout` of one agent run. `stream`
+/// and `send_checked` use them after they convert the messages.
+pub struct AgentCall {
+    /// The call options. None is `undefined`, which skips the schema.
+    pub options: Option<std.json.Value> = .None,
+    /// The agent's `callOptionsSchema`.
+    pub schema: Option<Shape> = .None,
+    /// The agent's `prepareCall`. UI messages always use the agent's own tools.
+    pub prepare: Option<fn(move PreparedAgentCall) -> Result<PreparedAgentCall, SDKError>> = .None,
+    /// The SDK `timeout` in milliseconds, or an object with totalMs, stepMs,
+    /// firstChunkMs and chunkMs. The run then ends with an abort chunk that
+    /// names the limit. The transport must obey Request.timeouts and supply
+    /// monotonic_ns. Without UIMessageHooks.clock_ns, every received byte counts
+    /// as a chunk, and firstChunkMs starts with the request. With it only model
+    /// output counts, as in the SDK, and the transport must poll
+    /// Observer.cancelled(). `send_checked` counts bytes and keeps the general
+    /// abort reason. A tool must stop itself after get_tool_timeout_ms.
+    pub timeout: std.json.Value = .Null,
+}
+
+pub struct PreparedAgentCall {
+    pub agent: Agent,
+    /// SDK model messages.
+    pub messages: Vec<std.json.Value>,
+    /// The checked call options. None if the caller gave none.
+    pub options: Option<std.json.Value> = .None,
+    /// Used when the call itself has no timeout.
+    pub timeout: std.json.Value = .Null,
+}
+
+priv fn checked_agent_call(call: AgentCall, agent: Agent, messages: Vec<std.json.Value>) -> PreparedAgentCall fails { SDKError } {
+    let options = call.options.clone()
+    if call.options is .Some(value) && call.schema is .Some(schema) {
+        let place = with_field(.Null, "field", .Str("options"))
+        let checked = schema.parse(value) catch {
+            _ => fail SDKError.type_validation(value, .Exception { name: "Error", message: "Call options do not match the schema." }, place),
+        }
+        options = .Some(move checked)
+    }
+    let owned = Agent { model: agent.model.clone(), options: agent.options.clone() }
+    PreparedAgentCall { agent: move owned, messages: messages.clone(), options }
+}
+
+priv fn settled_agent_call(call: AgentCall, move given: PreparedAgentCall) -> PreparedAgentCall fails { SDKError } {
+    let ready = if call.prepare is .Some(prepare) { run_prepare(prepare, move given)? } else { copied_call(given) }
+    if !call.timeout.is_null() { ready.timeout = call.timeout.clone() }
+    ready
+}
+
+priv fn run_prepare(prepare: fn(move PreparedAgentCall) -> Result<PreparedAgentCall, SDKError>, move given: PreparedAgentCall)
+    -> PreparedAgentCall fails { SDKError }
+{
+    match prepare(move given) { .Ok(next) => copied_call(next), .Err(issue) => fail issue.clone() }
+}
+
+priv fn copied_call(call: PreparedAgentCall) -> PreparedAgentCall {
+    let agent = Agent { model: call.agent.model.clone(), options: call.agent.options.clone() }
+    PreparedAgentCall { agent: move agent, messages: call.messages.clone(), options: call.options.clone(), timeout: call.timeout.clone() }
+}
+
+// The SDK's error for a failure that carries no details.
+priv fn raw_failure(err: Error) -> SDKError {
+    match err {
+        .InvalidResponse | .ProtocolError => SDKError.invalid_response_data(.Null, .Some("The provider sent an invalid response.")),
+        .Timeout => SDKError { name: "TimeoutError", message: "The operation was aborted due to timeout" },
+        .Unsupported(feature) => SDKError.unsupported_functionality(feature),
+        .InvalidInput(field) => SDKError.invalid_argument(field, .Null, "$field is not valid"),
+        .InvalidTool(name) => SDKError.no_such_tool(name, .None),
+        .MissingToolResults => SDKError.missing_tool_results([]),
+        _ => SDKError { name: "Error", message: "The run failed." },
+    }
+}
+
+// The SDK refuses these settings before the run starts.
+priv fn check_agent_call(config: AgentOptions) fails { Error, SDKError } {
+    if config.tool_call_concurrency == .Some(0) {
+        fail SDKError.invalid_argument("toolCallConcurrency", .Number(std.json.Number { text: "0" }), "toolCallConcurrency must be >= 1")
+    }
+    check_agent_ui_config(config)?
+    check_callers(config)?
+}
+
+priv struct RunClock {
+    started: u64,
+    step: u64,
+    /// The text of the limit that ended the run.
+    reason: Option<str> = .None,
+}
+
+priv fn drop_run_clock(move clock: std.sync.Mutex<RunClock>) { let _ = std.sync.Mutex.into_inner(move clock) }
+
+priv fn run_time_ms(now: u64, since: u64) -> u64 { if now > since { (now - since) / 1000000 } else { 0 } }
+
+priv fn time_left(limit: Option<u64>, spent: u64) -> Option<u64> {
+    let .Some(ms) = limit else { return .None }
+    .Some(if ms > spent { ms - spent } else { 0 })
+}
+
+priv fn limited(own: u64, limit: Option<u64>) -> u64 { if limit is .Some(ms) { std.num.min(own, ms) } else { own } }
+
+// The limits of a run, checked against the parts that arrive.
+priv struct RunLimits {
+    timeout: std.json.Value = .Null,
+    started: u64 = 0,
+    step: u64 = 0,
+    /// The wait for output begins with the start-step part, not the request.
+    late: bool = false,
+    /// When the wait for the first output began.
+    sent: Option<u64> = .None,
+    /// When the last output arrived.
+    output: Option<u64> = .None,
+    reason: Option<str> = .None,
+}
+
+priv fn start_limits(timeout: std.json.Value, late: bool, now: u64) -> RunLimits {
+    RunLimits { timeout: timeout.clone(), started: now, step: now, late, sent: if late { .None } else { .Some(now) } }
+}
+
+priv fn pause_limits(mut limits: RunLimits) {
+    limits.sent = .None
+    limits.output = .None
+}
+
+priv fn watch_limits(mut limits: RunLimits, part: std.json.Value, now: u64) {
+    let kind = json_text(part, "type")
+    if kind == "finish-step" {
+        // The next step's request follows at once.
+        limits.step = now
+        limits.sent = if limits.late { .None } else { .Some(now) }
+        limits.output = .None
+    } else if kind == "reset-step" || limits.late && kind == "start-step" {
+        limits.sent = .Some(now)
+        limits.output = .None
+    } else if kind == "tool-call" && !json_flag(part, "providerExecuted") || kind == "error" || kind == "finish" {
+        // Local calls follow the end of the reply.
+        pause_limits(mut limits)
+    } else if output_part(kind, part) {
+        limits.sent = .None
+        limits.output = .Some(now)
+    }
+}
+
+priv fn output_part(kind: str, part: std.json.Value) -> bool {
+    match kind {
+        "text-delta" | "reasoning-delta" => !json_text(part, "text").is_empty() || !json_text(part, "delta").is_empty(),
+        "tool-input-delta" => !json_text(part, "delta").is_empty(),
+        "file" | "reasoning-file" | "tool-call" => true,
+        _ => false,
+    }
+}
+
+priv fn spent(limit: Option<u64>, since: Option<u64>, now: u64) -> bool {
+    let .Some(ms) = limit else { return false }
+    let .Some(start) = since else { return false }
+    run_time_ms(now, start) >= ms
+}
+
+priv fn check_limits(mut limits: RunLimits, now: u64) {
+    if limits.reason.is_some() || limits.timeout.is_null() { return }
+    let timeout = limits.timeout
+    if spent(get_total_timeout_ms(timeout), .Some(limits.started), now) { limits.reason = .Some(total_limit()) }
+    else if spent(get_step_timeout_ms(timeout), .Some(limits.step), now) { limits.reason = .Some(limit_text("Step", get_step_timeout_ms(timeout))) }
+    else if spent(get_first_chunk_timeout_ms(timeout), limits.sent, now) { limits.reason = .Some(limit_text("First chunk", get_first_chunk_timeout_ms(timeout))) }
+    else if spent(get_chunk_timeout_ms(timeout), limits.output, now) { limits.reason = .Some(limit_text("Chunk", get_chunk_timeout_ms(timeout))) }
+}
+
+priv fn total_limit() -> str { "TimeoutError: The operation was aborted due to timeout" }
+
+priv fn limit_text(label: str, limit: Option<u64>) -> str { "TimeoutError: $label timeout of ${limit ?? 0}ms exceeded" }
+
+/// Gives each request the time that its run and step have left. `bytes` lets
+/// the transport apply chunkMs to all that it receives, and `first` lets it
+/// apply firstChunkMs until it receives something.
+priv layer TimedTransport(move timeout: std.json.Value, bytes: bool, first: bool, clock: view std.sync.Mutex<RunClock>): StreamTransport needs { StreamTransport } {
+    fn send(request: Request, mut stream: Stream) fails { Error } { timed_send(timeout, bytes, first, clock, request, mut stream)? }
+    fn pause(ms: u64) { timed_pause(timeout, clock, ms) }
+    fn wall_ms() -> i64 { StreamTransport.wall_ms() }
+    fn monotonic_ns() -> u64 { StreamTransport.monotonic_ns() }
+    fn offset_seconds() -> i64 { StreamTransport.offset_seconds() }
+}
+
+priv fn timed_pause(timeout: std.json.Value, clock: std.sync.Mutex<RunClock>, ms: u64) needs { StreamTransport } {
+    if timeout.is_null() { return StreamTransport.pause(ms) }
+    let now = StreamTransport.monotonic_ns()
+    let total = time_left(get_total_timeout_ms(timeout), run_time_ms(now, clock.with { held => held.started }))
+    let step = time_left(get_step_timeout_ms(timeout), run_time_ms(now, clock.with { held => held.step }))
+    StreamTransport.pause(limited(limited(ms, total), step))
+}
+
+priv fn timed_send(timeout: std.json.Value, bytes: bool, first: bool, clock: std.sync.Mutex<RunClock>, request: Request, mut stream: Stream)
+    needs { StreamTransport } fails { Error }
+{
+    if timeout.is_null() { return StreamTransport.send(request, mut stream)? }
+    let now = StreamTransport.monotonic_ns()
+    if request.attempt == 0 { clock.with { mut held => held.step = now } }
+    let total = time_left(get_total_timeout_ms(timeout), run_time_ms(now, clock.with { held => held.started }))
+    let step = time_left(get_step_timeout_ms(timeout), run_time_ms(now, clock.with { held => held.step }))
+    if total == .Some(0) { return end_timed(clock, total_limit())? }
+    if step == .Some(0) { return end_timed(clock, limit_text("Step", get_step_timeout_ms(timeout)))? }
+    let limits = request.timeouts
+    limits.total_ms = limited(limited(limits.total_ms, total), step)
+    if first { limits.first_chunk_ms = limited(limits.first_chunk_ms, get_first_chunk_timeout_ms(timeout)) }
+    if bytes { limits.idle_ms = limited(limits.idle_ms, get_chunk_timeout_ms(timeout)) }
+    let timed = request.clone()
+    timed.timeouts = limits
+    if (try StreamTransport.send(timed, mut stream)) is .Err(err) {
+        if err != .Timeout || reply_ended(stream) { fail err }
+        let waited = run_time_ms(StreamTransport.monotonic_ns(), now)
+        let text = spent_limit(timeout, total, step, waited, if stream.received > 0 { bytes_open(bytes) } else if first { .Some(false) } else { .None })
+        if text is .Some(reason) { return end_timed(clock, reason)? }
+        fail err
+    }
+}
+
+priv fn end_timed(clock: std.sync.Mutex<RunClock>, reason: str) fails { Error } {
+    clock.with { mut held => held.reason = .Some(reason.clone()) }
+    fail .Cancelled
+}
+
+priv fn bytes_open(bytes: bool) -> Option<bool> { if bytes { .Some(true) } else { .None } }
+
+// None if the transport's own limit ended the request.
+priv fn spent_limit(timeout: std.json.Value, total: Option<u64>, step: Option<u64>, waited: u64, answered: Option<bool>) -> Option<str> {
+    if total is .Some(left) { if waited >= left { return .Some(total_limit()) } }
+    if step is .Some(left) { if waited >= left { return .Some(limit_text("Step", get_step_timeout_ms(timeout))) } }
+    let .Some(open) = answered else { return .None }
+    let limit = if open { get_chunk_timeout_ms(timeout) } else { get_first_chunk_timeout_ms(timeout) }
+    if limit is .Some(ms) { if waited < ms { return .None } } else { return .None }
+    .Some(limit_text(if open { "Chunk" } else { "First chunk" }, limit))
+}
+
+/// The SDK's smoothStream for UI messages. Provide it between UIMessages and
+/// UIMessageObserver. Write a similar layer for another experimental_transform,
+/// and pass every call that it does not change to the wrapped UIMessageStream.
+/// A transform that changes text must also change the step in `generated`, and
+/// the history of later steps in Middleware.prepare.
+pub layer SmoothUIMessages(move smooth: SmoothStream, move delay_ms: Option<u64>): UIMessageStream
+    needs { UIMessageStream, std.sys.Clock }
+{
+    let state: std.sync.Mutex<SmoothText> = new_smooth_text()
+    defer drop_smooth(move state)
+    fn begin(tools: std.json.Value, messages: std.json.Value, redact: bool) fails { Error } {
+        state.with { mut held => reset_smooth(mut held) }
+        UIMessageStream.begin(tools, messages, redact)?
+    }
+    fn part(part: std.json.Value) fails { Error } { smooth_part(state, smooth, delay_ms, part)? }
+    fn source_error(error: std.json.Value) { UIMessageStream.source_error(error) }
+    fn started() -> bool { UIMessageStream.started() }
+    fn generated(step: Generation) { UIMessageStream.generated(step) }
+    fn limit(timeout: std.json.Value, held: bool) -> bool { UIMessageStream.limit(timeout, held) }
+    fn watch(part: std.json.Value) { UIMessageStream.watch(part) }
+    fn overdue() -> Option<str> { UIMessageStream.overdue() }
+    fn finish(gone: bool) -> bool { UIMessageStream.finish(gone) }
+}
+
+// The buffer of a SmoothStream. Its functions cannot be in a lock.
+priv struct SmoothText {
+    text: str = "",
+    id: str = "",
+    id_value: Option<std.json.Value> = .None,
+    id_key: str = "missing",
+    kind: str = "",
+    metadata: Option<std.json.Value> = .None,
+}
+
+priv fn new_smooth_text() -> std.sync.Mutex<SmoothText> { std.sync.Mutex.new(SmoothText {}) }
+
+priv fn drop_smooth(move state: std.sync.Mutex<SmoothText>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn reset_smooth(mut held: SmoothText) { held = SmoothText {} }
+
+priv struct SmoothParts { immediate: Vec<std.json.Value> = [], paced: Vec<std.json.Value> = [] }
+
+priv fn smooth_parts(mut held: SmoothText, settings: SmoothStream, part: std.json.Value) -> Result<SmoothParts, SDKError> {
+    let stream = settings.clone()
+    stream.text = held.text.clone()
+    stream.id = held.id.clone()
+    stream.id_value = held.id_value.clone()
+    stream.id_key = held.id_key.clone()
+    stream.kind = held.kind.clone()
+    stream.metadata = held.metadata.clone()
+    let ready = take_smooth(mut stream, part)
+    held = SmoothText { text: stream.text.clone(), id: stream.id.clone(), id_value: stream.id_value.clone(),
+        id_key: stream.id_key.clone(), kind: stream.kind.clone(), metadata: stream.metadata.clone() }
+    ready
+}
+
+priv fn take_smooth(mut stream: SmoothStream, part: std.json.Value) -> Result<SmoothParts, SDKError> {
+    try {
+        let batch = begin_smooth(mut stream, part)?
+        let paced: Vec<std.json.Value> = []
+        if batch.detect {
+            let offset: u64 = 0
+            loop {
+                let .Some(item) = next_smooth(stream, mut offset)? else { break }
+                paced.push(move item)
+            }
+            retain_smooth(mut stream, offset)
+        }
+        SmoothParts { immediate: move batch.immediate, paced }
+    }
+}
+
+priv fn smooth_part(state: std.sync.Mutex<SmoothText>, settings: SmoothStream, delay_ms: Option<u64>, part: std.json.Value)
+    needs { UIMessageStream, std.sys.Clock } fails { Error }
+{
+    // The SDK gives each retry a new transform, so buffered text is lost.
+    if json_text(part, "type") == "reset-step" { state.with { mut held => reset_smooth(mut held) } }
+    let ready = state.with { mut held => smooth_parts(mut held, settings, part) } catch { SDKError { .. } => fail .InvalidInput("chunk") }
+    for item in ready.immediate { UIMessageStream.part(item)? }
+    for item in ready.paced {
+        UIMessageStream.part(item)?
+        if delay_ms is .Some(ms) {
+            let duration: u64 = if ms > 2147483647 { 1 } else { ms }
+            std.sys.Clock.sleep(std.time.millis(duration.to_i64()))
+        }
+    }
+}

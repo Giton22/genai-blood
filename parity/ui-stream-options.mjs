@@ -8,11 +8,25 @@ import {fixtureModel,ids} from './provider-http.mjs';
 
 const plain = value => JSON.parse(JSON.stringify(value,(key,item)=>item instanceof Error ? {name:item.name,message:item.message} : item) ?? 'null');
 const frames = text => text.split('\n\n').filter(Boolean).map(part=>{
+  if (part.startsWith(':')) return {comment:part};
   if (!part.startsWith('data: ')) throw Error(part);
   return part === 'data: [DONE]' ? '[DONE]' : JSON.parse(part.slice(6));
 });
 
-async function sdkRun(input) {
+const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
+// What the agent's prepareCall does with a call.
+const prepares = {
+  rules:call=>({...call,instructions:'Be '+JSON.stringify(call.options ?? null)}),
+  prompt:call=>({...call,prompt:[...call.prompt,{role:'user',content:'Now.'}]}),
+  bare:call=>({...call,tools:undefined}),limit:call=>({...call,timeout:{stepMs:120}}),zero:call=>({...call,toolCallConcurrency:0}),
+  throw(){ throw Error('no plan'); },
+};
+// Another experimental_transform, which changes the text before the reply.
+const upper = () => new TransformStream({transform(part,c){ c.enqueue(part.type === 'text-delta' ? {...part,text:part.text.toUpperCase()} : part); }});
+const generation = step => ({text:step.text,finishReason:step.finishReason,rawFinishReason:step.rawFinishReason ?? null,usage:step.usage,
+  calls:step.toolCalls.map(call=>call.toolCallId+':'+call.toolName),messages:step.response.messages});
+
+export async function sdkRun(input) {
   const events = [];
   // A step event must come before the client gets the frame that ends the step.
   let ended = 0, steps = 0;
@@ -29,6 +43,14 @@ async function sdkRun(input) {
       c.enqueue(new TextEncoder().encode(reply.body));
       setTimeout(()=>abort.abort(),30);
     }}),{status:200,headers:reply.headers});
+    // Later bodies follow after a wait. The caller's limits can end it.
+    if (reply.later) return new Response(new ReadableStream({async start(c){
+      let open = true;
+      init.signal.addEventListener('abort',()=>{ if (open) { open = false; c.error(init.signal.reason); } });
+      if (reply.body) c.enqueue(new TextEncoder().encode(reply.body));
+      for (const {after,body} of reply.later) { await pause(after); if (!open) return; c.enqueue(new TextEncoder().encode(body)); }
+      open = false; c.close();
+    }}),{status:200,headers:reply.headers});
     return new Response(reply.body,{status:reply.status ?? 200,headers:reply.headers});
   });
   const inputSchema = z.object({city:z.string()}).strict();
@@ -37,7 +59,12 @@ async function sdkRun(input) {
   const tools = input.noTools ? undefined : Object.fromEntries((input.tools ?? []).map(name=>[name,name === 'wait' ? createAnthropic({apiKey:'synthetic'}).tools.wait_20261101({}) : (name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
     ...(name === 'plain' ? {outputSchema} : {})})]));
   const shout = ({city}) => city === 'Oslo' ? {city} : {city:city+'!'};
-  const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},experimental_refineToolInput:{'shout-ask':shout,shout},
+  const {callers,...extra} = input.agent ?? {}, given = input.call ?? {};
+  if (callers) extra.experimental_toolCallers = Object.fromEntries(callers.map(name=>[name,[ai.DIRECT_TOOL_CALL ?? 'AI_SDK_DIRECT_TOOL_CALL']]));
+  if (given.schema) extra.callOptionsSchema = z.object({tone:z.string()});
+  if (given.prepare) extra.prepareCall = prepares[given.prepare];
+  const generated = input.generation ? {[input.legacy ? 'onStepFinish' : 'onStepEnd']:step=>record('generation',generation(step))} : {};
+  const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},...extra,...(input.entry === 'direct' ? generated : {}),experimental_refineToolInput:{'shout-ask':shout,shout},
     toolApproval:({toolCall})=>toolCall.toolName.endsWith('ask') ? {type:'user-approval'} : undefined});
   const {metadata,custom,describe,responseMessageId,track,originalMessages,...settings} = input.settings;
   const options = {...settings};
@@ -70,19 +97,35 @@ async function sdkRun(input) {
   const previous = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;
   const result = {error:''};
+  const steering = input.steering && ai.experimental_createSteering();
+  const outcomes = input.steering?.map(({id,text,queued})=>queued ? steering.queue(text,{id}) : steering.steer(text,{id}));
+  const http = input.http && {...input.http}, copied = [];
+  if (http) {
+    result.head = [];
+    delete http.copy;
+    if (input.http.copy) http.consumeSseStream = async ({stream}) => { for await (const text of stream) copied.push(text); copied.push('copy end'); };
+  }
   try {
-    const call = {agent,uiMessages:input.messages,abortSignal:abort.signal,...options,
+    const call = {agent,uiMessages:input.messages,abortSignal:abort.signal,...options,...generated,...('options' in given ? {options:given.options} : {}),
+      ...(input.timeout === undefined ? {} : {timeout:input.timeout}),...(steering ? {experimental_steering:steering} : {}),
+      ...(input.transform ? {experimental_transform:input.transform === 'upper' ? upper : ai.smoothStream({chunking:input.transform,delayInMs:null})} : {}),
       ...(input.convertData ? {convertDataPart:part=>part.type === 'data-skip' ? undefined : {type:'text',text:'data '+(part.data?.name ?? '')}} : {})};
     if (input.entry === 'direct') {
-      const client = new ai.DirectChatTransport({agent,...options});
+      const client = new ai.DirectChatTransport({agent,...options,...('options' in given ? {options:given.options} : {})});
       result.frames = await collect(await client.sendMessages({messages:input.messages,abortSignal:abort.signal}));
     } else if (input.entry === 'stream') result.frames = await collect(await ai.createAgentUIStream(call));
-    else if (input.entry === 'response') result.frames = frames(await (await ai.createAgentUIStreamResponse(call)).text());
+    else if (input.entry === 'response') {
+      const response = await ai.createAgentUIStreamResponse({...call,...http});
+      if (http) result.head = [{status:response.status,statusText:response.statusText,headers:[...response.headers]},'end'];
+      result.frames = frames(await response.text());
+    }
     else {
-      let body = '';
-      const response = Object.assign(new EventEmitter(),{destroyed:false,setHeaders(){},writeHead(){},flush(){},
+      let body = '', head = {};
+      const response = Object.assign(new EventEmitter(),{destroyed:false,setHeaders(list){ head.headers = [...list]; },
+        writeHead(status,statusText=''){ Object.assign(head,{status,statusText}); },flush(){},
         write(value){ body += Buffer.from(value).toString(); return true; },end(){ this.writableFinished = true; }});
-      await ai.pipeAgentUIStreamToResponse({response,...call});
+      await ai.pipeAgentUIStreamToResponse({response,...call,...http});
+      if (http) result.head = [head,...(response.writableFinished ? ['end'] : [])];
       result.frames = frames(body);
     }
   } catch (error) {
@@ -90,13 +133,15 @@ async function sdkRun(input) {
     result.frames = []; result.error = error.name; result.detail = error.message;
   } finally { globalThis.AI_SDK_LOG_WARNINGS = previous; }
   if (!input.bodies) delete result.detail;
+  if (http) { await pause(0); result.copy = copied; }
+  if (steering) result.steering = result.error ? [] : await Promise.all(outcomes);
   return {...result,events,requests,...(input.bodies ? {bodies,detail:result.detail ?? ''} : {})};
 }
 
 // Generated source, approval and text IDs are random in the SDK: number them
 // in order of appearance, so that a wrong reference still differs.
 const generated = /^aitxt-/;
-function project(value) {
+export function project(value) {
   const names = new Map();
   const rename = (item,path) => {
     if (Array.isArray(item)) return item.map(field=>rename(field,path));
@@ -118,22 +163,25 @@ function project(value) {
   });
   // A schema library words its own reason. The place and the value must match.
   const extra = value.detail === undefined ? {} : {detail:value.detail.split('\nError message:')[0]};
-  return rename({...value,...extra,events,frames:list});
+  // Blood returns the final headers as an object, a Response as pairs.
+  const head = value.head && {head:value.head.map(item=>item.headers ? {...item,headers:(Array.isArray(item.headers) ? item.headers : Object.entries(item.headers)).sort(([a],[b])=>a < b ? -1 : 1)} : item)};
+  const copy = value.copy && {copy:value.copy.flatMap(item=>item.startsWith('data: ') ? frames(item) : [item])};
+  return rename({...value,...extra,...head,...copy,events,frames:list});
 }
 
-const sse = rows => ({headers:{'content-type':'text/event-stream'},body:rows.map(row=>'data: '+JSON.stringify(row)+'\n\n').join('')+'data: [DONE]\n\n'});
-const delta = (fields,finish_reason=null) => ({id:'r',created:1,model:'test',choices:[{index:0,delta:fields,finish_reason}]});
-const usage = {id:'r',created:1,model:'test',choices:[],usage:{prompt_tokens:3,completion_tokens:2,total_tokens:5}};
+export const sse = rows => ({headers:{'content-type':'text/event-stream'},body:rows.map(row=>'data: '+JSON.stringify(row)+'\n\n').join('')+'data: [DONE]\n\n'});
+export const delta = (fields,finish_reason=null) => ({id:'r',created:1,model:'test',choices:[{index:0,delta:fields,finish_reason}]});
+export const usage = {id:'r',created:1,model:'test',choices:[],usage:{prompt_tokens:3,completion_tokens:2,total_tokens:5}};
 const work = (id,name='work',args='{"city":"Rome"}') => ({tool_calls:[{index:0,id,type:'function',function:{name,arguments:args}}]});
-const answer = sse([delta({content:'Hel'}),delta({content:'lo'}),delta({},'stop'),usage]);
+export const answer = sse([delta({content:'Hel'}),delta({content:'lo'}),delta({},'stop'),usage]);
 const claudeAnswer = {headers:{'content-type':'text/event-stream'},body:[{type:'message_start',message:{id:'m',model:'claude-test',role:'assistant',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}},
   {type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'Hello'}},{type:'content_block_stop',index:0},
   {type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:2}},{type:'message_stop'}].map(row=>`event: ${row.type}\ndata: ${JSON.stringify(row)}\n\n`).join('')};
-const thinking = sse([delta({reasoning_content:'hmm'}),delta({content:'ok'}),delta({},'stop'),usage]);
+export const thinking = sse([delta({reasoning_content:'hmm'}),delta({content:'ok'}),delta({},'stop'),usage]);
 const cited = sse([delta({content:'see'}),delta({annotations:[{type:'url_citation',url_citation:{url:'https://example.invalid/a',title:'A',start_index:0,end_index:3}}]}),delta({},'stop'),usage]);
-const called = (...args) => sse([delta({content:'use'}),delta(work(...args)),delta({},'tool_calls'),usage]);
-const user = {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]};
-const earlier = {id:'prev',role:'assistant',metadata:{old:1},parts:[{type:'text',text:'old',state:'done'}]};
+export const called = (...args) => sse([delta({content:'use'}),delta(work(...args)),delta({},'tool_calls'),usage]);
+export const user = {id:'u',role:'user',parts:[{type:'text',text:'Hi'}]};
+export const earlier = {id:'prev',role:'assistant',metadata:{old:1},parts:[{type:'text',text:'old',state:'done'}]};
 
 export function streamOptionCases() {
   const cases = [];
