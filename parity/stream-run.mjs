@@ -240,10 +240,7 @@ export async function testStreamAborts(compare, count = 1200, seed = 89, runs = 
     if (at === 'rows') {
       // Blood runs tools when the reply has ended, so these replies stop before a call is complete. The first frame of a search call completes it.
       const reply = replies[turn].body.split('\n\n').slice(0, -1), call = reply.findIndex(line => /tool_use|tool_calls|function_call|functionCall|_call"/.test(line));
-      // Missing: an abort between message_stop of Claude and the end of its reply. The SDK then has already reported the end of the call.
-      // A Chat answer ends with [DONE] in Blood and with its connection in the SDK, so no abort comes between them.
-      const whole = /message_stop|\[DONE\]/.test(reply.at(-1)) ? 1 : 0;
-      row.abort.rows = Math.floor((call < 0 ? reply.length - whole : call + /tool_use|"function_call"/.test(reply[call])) * pick([0, 0.3, 0.6, 1]));
+      row.abort.rows = Math.floor((call < 0 ? reply.length : call + /tool_use|"function_call"/.test(reply[call])) * pick([0, 0.3, 0.6, 1]));
     }
     rows.push(JSON.stringify(row));
   }
@@ -264,12 +261,12 @@ export const streamTimeoutRun = text => onClock(async ({ now, work }) => {
   const fetch = async (_, { signal }) => {
     if (signal?.aborted) throw signal.reason;
     note('post');
-    const { ms, status = 200, body, rows = [], headers } = input.replies[sent++];
+    const { ms, status = 200, body, rows = [], tail = 0, headers } = input.replies[sent++];
     await work(ms, signal);
     if (status !== 200) return new Response(body, { status, headers: { 'content-type': 'application/json', ...headers } });
     let at = 0;
     return new Response(new ReadableStream({ async pull(reply) {
-      if (at === rows.length) return reply.close();
+      if (at === rows.length) { try { if (tail) await work(tail, signal); return reply.close(); } catch (error) { return reply.error(error); } }
       const [wait, row] = rows[at++];
       try { if (wait) await work(wait, signal); reply.enqueue(encoder.encode(row)); } catch (error) { reply.error(error); }
     } }), { headers: { 'content-type': 'text/event-stream' } });
@@ -304,8 +301,8 @@ export async function testStreamTimeouts(compare, count = 1200, seed = 97, agent
       const body = answers[provider === 'compatible' ? 'chat' : provider]({ id: `r${turn}`, text: pick(['Done now', 'Some more words', '']), calls, usage: [1, 1, 0, 0] });
       const lines = streamed(JSON.stringify(body), provider === 'compatible' ? 'chat' : provider, pick([1, 3])).split('\n\n').slice(0, -1), first = lines.findIndex(line => /tool_use|tool_calls|function_call|functionCall/.test(line));
       // Blood runs tools when the reply has ended, so nothing waits after the first call.
-      // Missing: a wait after Claude's message_stop. The SDK reports the end of the call before it, and no limit for output runs.
-      replies.push({ ms: pick([0, 0, 10, 50, 100, 240]), rows: lines.map((line, at) => [first >= 0 && at > first ? 0 : pick([0, 0, 10, 60, 120, 240]), `${line}\n\n`]) });
+      // Without calls the connection can stay open after the last row.
+      replies.push({ ms: pick([0, 0, 10, 50, 100, 240]), rows: lines.map((line, at) => [first >= 0 && at > first ? 0 : pick([0, 0, 10, 60, 120, 240]), `${line}\n\n`]), tail: first >= 0 ? 0 : pick([0, 0, 60, 240, 900]) });
     }
     const blind = chance(0.2), limits = () => ({ ...(chance(0.4) && { totalMs: limit() }), ...(chance(0.4) && { stepMs: limit() }), ...(!blind && chance(0.4) && { firstChunkMs: pick([55, 105, 255]) }), ...(!blind && chance(0.4) && { chunkMs: pick([55, 105, 205]) }),
       ...(tool && (chance(0.5) ? { toolMs: tool } : { tools: { workMs: tool } })) });
@@ -320,7 +317,7 @@ const broken = { chat: { error: { message: 'Overloaded', type: 'server_error' } 
 
 /**
  * Attempts that a provider error ends, with streamRetries and with a retry that onError asks for.
- * Missing: an error of Claude after message_stop. The SDK then has already reported the end of the model call.
+ * The error can also follow the end of a message of Claude, or the [DONE] of a chat.
  */
 export async function testStreamRetries(compare, count = 1200, seed = 103) {
   const { pick, chance } = randoms(seed), rows = streamRows(count, seed).map(text => {
@@ -329,12 +326,16 @@ export async function testStreamRetries(compare, count = 1200, seed = 103) {
       const family = reply.body.includes('"candidates"') ? 'google' : reply.body.includes('message_start') ? 'anthropic' : reply.body.includes('response.created') ? 'responses' : 'chat';
       const tries = reply.status ? 0 : pick([0, 0, 1, 1, 2, 3]);
       return [...Array.from({ length: tries }, () => {
-        const lines = reply.body.split('\n\n').slice(0, -1), kept = lines.slice(0, Math.floor(lines.length * pick([0, 0.2, 0.5, 0.8, 1])) - (family === 'chat' || family === 'anthropic' ? 1 : 0));
+        const lines = reply.body.split('\n\n').slice(0, -1), kept = lines.slice(0, Math.floor(lines.length * pick([0, 0.2, 0.5, 0.8, 1])));
         return { ...reply, body: [...kept, `data: ${JSON.stringify(broken[family])}`, ...(chance(0.2) ? lines.slice(kept.length) : [])].join('\n\n') + '\n\n' };
       }), reply];
     });
     if (chance(0.8)) row.settings.streamRetries = pick([0, 1, 2]);
     if (chance(0.5)) row.recover = true;
+    // The SDK starts the tools of a complete message at once, also of an attempt that a later error replaces.
+    // Blood shows the calls of a reply once no other attempt can replace it, and runs no tool before the reply has ended.
+    if (row.recover || row.settings.streamRetries) row.replies = row.replies.map(reply => /tool_use"/.test(reply.body) && /"message_stop"[^]*"type":"error"/.test(reply.body)
+      ? { ...reply, body: reply.body.replace(/data: \{"type":"message_stop"\}\n\n(?=[^]*"type":"error")/g, '') } : reply);
     // Waiting for onChunk lets the SDK read ahead, so that even an attempt that is replaced can report its end.
     row.quiet = true;
     return JSON.stringify(row);
