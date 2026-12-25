@@ -173,7 +173,8 @@ priv fn told_loop(move outcome: Result<AgentRun,Error>) -> AgentRun needs { Agen
             run
         },
         .Err(err) => {
-            AgentDriver.broken(event_error(err))
+            // The SDK reports an aborted stream only to onAbort.
+            if err != .Cancelled || AgentDriver.operation() != "streamText" { AgentDriver.broken(event_error(err)) }
             fail err
         },
     }
@@ -242,17 +243,35 @@ priv fn watched_run(operation: str, model: Model, input: std.json.Value, mut con
 pub fn stream_text_with_tools(model: Model, input: std.json.Value, settings: AgentOptions,
     allow_system_in_messages: bool = false) -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
 {
+    streamed_run(model,input,settings,allow_system_in_messages,true)?
+}
+
+/// `tells_abort` is false for a caller that writes the abort part itself.
+priv fn streamed_run(model: Model, input: std.json.Value, settings: AgentOptions, allow_system_in_messages: bool, tells_abort: bool)
+    -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+{
     check_callers(settings)?
     let config = settings.clone()
     let watched = Middleware.run_events() && Observer.agent_parts()
     let plan = if watched { watched_run("streamText",model,input,mut config,allow_system_in_messages)? } else { no_plan() }
     let call_id = config.call_id.clone()
-    provide { StreamRecord(watched), RecordedParts, AnnouncedCalls(watched,call_id) } {
-        if !watched { return stream_prompt_run(model,input,allow_system_in_messages,config,plan)? }
-        // After its start the SDK reports every error in the stream.
-        stream_prompt_run(model,input,allow_system_in_messages,config,plan) catch {
-            SDKError { name, message, details, kind } => refused_run(SDKError { name, message, details, kind })?,
-            err => fail err,
+    // A caller that writes the abort part itself also keeps the limits.
+    let limits: std.json.Value = if tells_abort { limits_json(config.options.timeouts) } else { .Null }
+    let started = if limits.is_null() { 0 } else { StreamTransport.monotonic_ns() }
+    provide { StreamRecord(watched,tells_abort,limits,started), RecordedParts } {
+        provide { AnnouncedCalls(watched,call_id) } { stream_prompt_run(model,input,allow_system_in_messages,config,plan)? } catch {
+            // After its start the SDK reports every error in the stream.
+            SDKError { name, message, details, kind } => {
+                let issue = SDKError { name, message, details, kind }
+                if !watched { fail issue }
+                refused_run(issue)?
+            },
+            err => {
+                if err != .Cancelled { fail err }
+                tell_abort(config.call_id)?
+                if RunRecord.limited() && RunRecord.overdue(StreamTransport.monotonic_ns()).is_some() { fail .Timeout }
+                fail err
+            },
         }
     }
 }
@@ -291,9 +310,12 @@ priv fn stream_prompt_run(model: Model, input: std.json.Value, allow_system_in_m
 priv fn stream_steps(model: Model, messages: Vec<Message>, config: AgentOptions, plan: RunPlan, move answers: Vec<std.json.Value>, resumed: bool)
     -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, RunRecord, std.tasks.Tasks } fails { Error }
 {
-    let run = provide { StreamDriver(resumed,false), ToldErrors, RunWatcher(plan.on,config,plan.prompt,plan.include_messages) } {
+    let opened = open_run(config.options.prompt_denials)?
+    let asked = config.clone()
+    if opened { asked.options.prompt_denials.clear() }
+    let run = provide { StreamDriver(resumed || opened,false), ToldErrors, RunWatcher(plan.on,config,plan.prompt,plan.include_messages) } {
         AgentDriver.resumed(answers)
-        told_loop(if resumed { try resumed_loop(model,messages,config) } else { try agent_loop(model,messages,config) })?
+        told_loop(if resumed { try resumed_loop(model,messages,asked) } else { try agent_loop(model,messages,asked) })?
     }
     keep_run_messages(mut run,move answers)
     run

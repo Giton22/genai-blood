@@ -5,7 +5,9 @@ priv layer ScriptStream: StreamTransport needs { Script, Observer } {
     fn monotonic_ns() -> u64 { Script.time() * 1000000 }
     fn pause(ms: u64) { Script.event("wait$ms") }
     fn send(request: Request, mut stream: Stream) fails { Error } {
-        let (body, _) = Script.next(request)
+        let (body, ms) = Script.next(request)
+        Script.spend(ms)
+        stream.advance_time(Script.time() * 1000000)?
         if body.starts_with("busy") { return stream.begin(Response { status: 500, body: "{\"error\":{\"message\":\"Busy\"}}" })? }
         stream.begin(Response { status: 200, body: "" })?
         stream.feed(body)?
@@ -16,6 +18,7 @@ priv layer ScriptReader: Observer needs { Script } {
     fn on_event(_event: Event) {}
     fn agent_parts() -> bool { true }
     fn on_stream_error(_error: SDKError) { Script.event("onError") }
+    fn on_replaced_error(_error: SDKError) { Script.event("onRetry") }
 }
 
 /// Text and sources, then the call if asked, and the end of a Chat Completions stream.
@@ -149,5 +152,99 @@ test "a hidden call alone still ends its model call before the error" {
         let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
         assert Script.events() == ["onStart", "onStepStart", "onLanguageModelCallStart", "onLanguageModelCallEnd", "onError", "onStepEnd", "onEnd"]
         assert run.steps[0].stream_error is .Some(issue) && part_types(issue.details.get("content") ?? .Null).contains("tool-call")
+    }
+}
+
+// The caller cancels when the script has the given event.
+priv layer StopReader(after: str): Observer needs { Script } {
+    fn on_event(_event: Event) {}
+    fn agent_parts() -> bool { true }
+    fn on_stream_error(_error: SDKError) { Script.event("onError") }
+    fn on_model_part(part: std.json.Value) {
+        if json_text(part, "type") == "abort" { Script.event("abort: ${json_text(part, "reason")}") }
+    }
+    fn cancelled() -> bool { Script.events().contains(after) }
+}
+
+priv fn ended_by(config: AgentOptions) -> Option<Error> needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } {
+    try {
+        let _ = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        .None
+    } catch { SDKError { .. } => .None, err => .Some(err) }
+}
+
+test "an abort after a step reports onAbort and the abort part" {
+    let replies: Vec<(str,u64)> = [(stream_answer("Hi", true), 0), (stream_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), StopReader("onStepEnd"), ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        assert ended_by(script_config()) == .Some(Error.Cancelled)
+        assert Script.events() == ["onStart", "onStepStart", "onLanguageModelCallStart", "onLanguageModelCallEnd", "onStepEnd", "onAbort",
+            "abort: AbortError: This operation was aborted", "onStepStart", "onLanguageModelCallStart"]
+    }
+}
+
+test "an abort before the first step sends no request" {
+    provide { Scripted([], script_state()), StopReader("onStart"), ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        assert ended_by(script_config()) == .Some(Error.Cancelled)
+        assert Script.events() == ["onStart", "onAbort", "abort: AbortError: This operation was aborted", "onStepStart", "onLanguageModelCallStart"]
+    }
+}
+
+test "a limit ends a streamed run as an abort with its reason" {
+    for (limits, reason) in [(r#"{"totalMs":100}"#, "The operation was aborted due to timeout"), (r#"{"stepMs":100}"#, "Step timeout of 100ms exceeded")] {
+        let config = script_config()
+        config.options.timeouts = Timeouts.from_json(std.json.Value.parse(limits)?)
+        provide { Scripted([(stream_answer("Hi", false), 200)], script_state()), StopReader("never"), ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+            assert ended_by(config) == .Some(Error.Timeout)
+            assert Script.events() == ["onStart", "onStepStart", "onLanguageModelCallStart", "onAbort", "abort: TimeoutError: $reason"]
+        }
+    }
+}
+
+// Each event comes at its own time after the headers.
+priv layer PacedStream: StreamTransport needs { Observer } {
+    fn monotonic_ns() -> u64 { 0 }
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.begin(Response { status: 200, body: "" })?
+        stream.advance_time(0)?
+        let rows: Vec<(u64,str)> = [(50, r#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}"#), (250, r#"{"candidates":[{"content":{"parts":[{"text":"b"}]},"finishReason":"STOP"}]}"#)]
+        for (ms, row) in rows {
+            stream.advance_time(ms * 1000000)?
+            stream.feed_at("data: $row\n\n", ms * 1000000)?
+        }
+    }
+}
+
+test "the limits for output start with the reply and with each output" {
+    for (limits, reason) in [(r#"{"firstChunkMs":40}"#, "First chunk timeout of 40ms exceeded"), (r#"{"firstChunkMs":60,"chunkMs":150}"#, "Chunk timeout of 150ms exceeded"),
+        (r#"{"firstChunkMs":60,"chunkMs":250}"#, "")] {
+        let config = script_config()
+        config.options.timeouts = Timeouts.from_json(std.json.Value.parse(limits)?)
+        provide { Scripted([], script_state()), StopReader("never"), PacedStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+            let model = Model { provider: .Gemini, id: "gemini-3-flash", api_key: "test" }
+            let ended: Option<Error> = try {
+                let run = stream_text_with_tools(model, abort_prompt(), config)?
+                assert run.steps[0].text == "ab"
+                .None
+            } catch { SDKError { .. } => .None, err => .Some(err) }
+            assert ended == if reason.is_empty() { Option<Error>.None } else { .Some(Error.Timeout) }
+            assert Script.events().contains("abort: TimeoutError: $reason") == !reason.is_empty()
+        }
+    }
+}
+
+/// Text and then an error of the provider.
+priv fn broken_answer(text: str) -> str {
+    "data: {\"id\":\"r\",\"created\":1,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$text\"}}]}\n\ndata: {\"error\":{\"message\":\"Broken\",\"code\":400}}\n\n"
+}
+
+test "a new attempt replaces the content of the one before it" {
+    let config = script_config()
+    config.options.stream_retries = .Some(1)
+    let replies: Vec<(str,u64)> = [(broken_answer("Half"), 0), (stream_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ScriptReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert Script.events() == ["onStart", "onStepStart", "onLanguageModelCallStart", "onRetry", "wait2000", "onLanguageModelCallStart",
+            "onLanguageModelCallEnd", "onStepEnd", "onEnd"]
+        assert json_text(run.report, "text") == "Done" && run.steps[0].text == "Done"
     }
 }

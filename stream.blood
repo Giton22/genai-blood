@@ -53,6 +53,9 @@ pub service Observer {
     /// stream retry decision. True permits one extra retry after the limit.
     fn retry_stream(_error: SDKError) -> bool { false }
     fn on_stream_error(_error: SDKError) fails { Error } {}
+    /// An error of an attempt that stream_retries or retry_stream replaces. The SDK calls onError for it, and no
+    /// error part follows.
+    fn on_replaced_error(_error: SDKError) fails { Error } {}
     /// The reply broke off with an error that the SDK throws at the reader of
     /// its stream. No error part follows, and the call fails.
     fn on_broken_stream(_error: SDKError) fails { Error } {}
@@ -67,6 +70,9 @@ pub service Observer {
     /// The run's finish part, if a transform changed it.
     fn changed_finish() -> std.json.Value { .Null }
     fn cancelled() -> bool { false }
+    /// Why the caller cancelled, for onAbort and the abort part. An object with a name and a message is an error.
+    /// The default is the AbortError of an AbortController.
+    fn abort_reason() -> Option<std.json.Value> { .None }
 }
 
 pub service StreamTransport {
@@ -106,6 +112,9 @@ pub struct Stream {
     priv response_body: str = "",
     priv parts: bool = false,
     priv timing: ModelTiming = ModelTiming {},
+    /// The limits of the run that this reply belongs to.
+    priv limits: RunLimits = RunLimits {},
+    priv awaits_output: bool = false,
     priv agent_start: Option<std.json.Value> = .None,
     priv input_tools: Vec<Tool> = [],
     priv started_step: bool = false,
@@ -412,7 +421,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.begin_step()?
             }
             if stream.sdk {
-                if next_stream_delay(mut retry, mut terminal, stream, options) is .Some(ms) {
+                if next_stream_delay(mut retry, mut terminal, stream, options)? is .Some(ms) {
                     // Retries synthesize an end boundary without provider metadata.
                     if stream.parts && format == .Responses && stream.text_open && stream.pipeline.stages.is_empty() {
                         stream.text_open = false
@@ -642,7 +651,13 @@ priv fn response_wait_ns(stream: Stream, now_ns: u64) -> Option<u64> {
 
 /// Timed transports can release queued metadata while waiting for bytes.
 /// Use the same monotonic nanosecond clock as feed_at.
+/// Fails with .Cancelled if a limit of the run has passed.
 pub fn Stream.advance_time(mut stream: Stream, now_ns: u64) needs { Observer } fails { Error } {
+    if !stream.limits.timeout.is_null() {
+        if stream.accepted && !stream.limits.late { await_output(mut stream,now_ns) }
+        check_limits(mut stream.limits,now_ns)
+        if stream.limits.reason.is_some() { fail .Cancelled }
+    }
     if response_wait_ns(stream,now_ns) != .Some(0) { return }
     if Observer.cancelled() { fail .Cancelled }
     stream.response_wait = .None
@@ -656,6 +671,7 @@ pub fn Stream.advance_time(mut stream: Stream, now_ns: u64) needs { Observer } f
 /// Supply the receipt time in the same monotonic timebase as the transport.
 pub fn Stream.feed_at(mut stream: Stream, chunk: [u8], received_ns: u64) needs { Observer } fails { Error } {
     stream.advance_time(received_ns)?
+    if !stream.limits.late { await_output(mut stream,received_ns) }
     stream.timing.received = received_ns
     stream.feed(chunk)?
 }
@@ -900,7 +916,8 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     if stream.agent_start.is_some() {
         let count = output_count(stream,delta,deferred_before)
         for _ in 0..count { record_output(mut stream.timing) }
-    }
+        if count > 0 { output_arrived(mut stream) }
+    } else if !stream.limits.timeout.is_null() && output_count(stream,delta,deferred_before) > 0 { output_arrived(mut stream) }
     if stream.sdk && stream.format == .Anthropic && !message_open && stream.message_started {
         stream.begin_step()?
         let start = anthropic_message_start(stream.result)
@@ -1418,6 +1435,8 @@ priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observe
 }
 
 priv fn report_error_in_order(mut stream: Stream, issue: SDKError, after_inputs: bool) needs { Observer } fails { Error } {
+    stream.awaits_output = false
+    pause_limits(mut stream.limits)
     let deferred = after_inputs && stream.closed_inputs > 0 && !stream.withholds && Observer.ordered_errors() && stream.sdk
     if !deferred { report_open_error(mut stream,issue)? }
     if stream.agent_start.is_some() || deferred {
@@ -1542,6 +1561,7 @@ priv fn Stream.emit_steering(mut stream: Stream) needs { Observer } fails { Erro
 }
 
 priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error } {
+    await_output(mut stream,stream.timing.received)
     stream.emit_steering()?
     if !stream.started_step {
         if stream.parts {

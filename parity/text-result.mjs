@@ -46,7 +46,7 @@ function event(name, { tools, output, timeout, headers, ...fields }) {
 }
 
 /** Runs the same settings with a ToolLoopAgent. The call options hold a script for prepareCall. */
-export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, fields }) {
+export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, fields, method = 'generate' }) {
   return new ai.ToolLoopAgent({ ...settings, ...(schema && { callOptionsSchema: ai.jsonSchema({ type: 'object' }, { validate: value => value?.constructor === Object && ['undefined', 'string'].includes(typeof value.tone)
     ? { success: true, value: { tone: 'calm', ...value, tone: value.tone ?? 'calm' } } : { success: false, error: new Error('Call options do not match the schema.') } }) }),
     ...(prepare && { prepareCall: ({ messages, ...given }) => {
@@ -54,7 +54,7 @@ export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, 
       // The script shows what the callback got in the instructions of the run.
       const seen = JSON.stringify([given.options ?? null, given.prompt ?? null, messages ?? null, given.maxOutputTokens ?? null, given.instructions ?? null]);
       return { ...given, messages, ...changes, ...(stopSteps && { stopWhen: ai.isStepCount(stopSteps) }), ...(echo && { instructions: seen }) };
-    } }) }).generate({ ...fields, ...call });
+    } }) })[method]({ ...fields, ...call });
 }
 
 const factories = { chat: createOpenAI, responses: createOpenAI, anthropic: createAnthropic, google: createGoogle };
@@ -194,11 +194,10 @@ export async function testTextResults(compare, count = 1600, seed) {
   for (let i = 0; i < rows.length; i += 200) await compare('text-run', rows.slice(i, i + 200), textRun);
 }
 
-/** Runs a case with a clock that jumps to the next timer whenever all work waits. */
-export async function timeoutRun(text) {
-  const input = JSON.parse(text), notes = [], timers = [], saved = { set: globalThis.setTimeout, clear: globalThis.clearTimeout, limit: AbortSignal.timeout };
-  let time = 0, sent = 0, done = false;
-  const note = (...row) => notes.push([...row, time]);
+/** Runs work with a clock that jumps to the next timer whenever all work waits. */
+export async function onClock(run) {
+  const timers = [], saved = { set: globalThis.setTimeout, clear: globalThis.clearTimeout, limit: AbortSignal.timeout };
+  let time = 0, done = false;
   globalThis.setTimeout = (run, ms = 0) => { const timer = { at: time + ms, run }; timers.push(timer); return timer; };
   globalThis.clearTimeout = timer => { if (timers.includes(timer)) timers.splice(timers.indexOf(timer), 1); };
   AbortSignal.timeout = ms => { const caller = new AbortController(); setTimeout(() => caller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), ms); return caller.signal; };
@@ -207,26 +206,9 @@ export async function timeoutRun(text) {
     const timer = setTimeout(resolve, ms);
     signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); });
   });
-  const tools = { work: ai.tool({ inputSchema: ai.jsonSchema({ type: 'object' }), execute: async ({ ms }, { toolCallId }) => { note('tool', toolCallId); await work(ms); return 'ok'; } }) };
-  const fetch = async (_, { signal }) => {
-    note('post');
-    const { ms, status = 200, body } = input.replies[sent++];
-    await work(ms, signal);
-    return new Response(body, { status, headers: { 'content-type': 'application/json' } });
-  };
-  const run = async () => {
-    try {
-      const prepared = input.prepared !== undefined && { options: { script: { timeout: input.prepared } } };
-      const run = input.agent ? settings => agentRun(settings, { prepare: true, fields: { prompt: 'Hi' }, call: { ...prepared, ...(input.call !== undefined && { timeout: input.call }) } })
-        : settings => ai.generateText({ ...settings, prompt: 'Hi' });
-      const { text, steps } = await run({ model: createOpenAI({ apiKey: 'synthetic', fetch }).chat(names.chat), tools, maxRetries: input.retries, timeout: input.timeout, stopWhen: ai.isStepCount(4), toolCallConcurrency: 1,
-        onWarning: ({ warnings, provider, model }) => note('warnings', warnings, provider, model), onStepEnd: async ({ stepNumber }) => { note('step', stepNumber); await work(input.pause); } });
-      note('done', text, steps.length);
-    } catch (error) { note('failed', error.name); }
-    done = true;
-  };
   try {
-    const running = run();
+    const running = run({ now: () => time, work }).finally(() => { done = true; });
+    running.catch(() => {});
     while (!done) {
       for (let i = 0; i < 12 && !done; i++) await new Promise(setImmediate);
       if (done || !timers.length) continue;
@@ -235,10 +217,31 @@ export async function timeoutRun(text) {
       time = Math.max(time, next.at);
       next.run();
     }
-    await running;
+    return await running;
   } finally { globalThis.setTimeout = saved.set; globalThis.clearTimeout = saved.clear; AbortSignal.timeout = saved.limit; }
-  return notes;
 }
+
+/** The requests, tools and steps of one case with the time of each. */
+export const timeoutRun = text => onClock(async ({ now, work }) => {
+  const input = JSON.parse(text), notes = [], note = (...row) => notes.push([...row, now()]);
+  let sent = 0;
+  const tools = { work: ai.tool({ inputSchema: ai.jsonSchema({ type: 'object' }), execute: async ({ ms }, { toolCallId }) => { note('tool', toolCallId); await work(ms); return 'ok'; } }) };
+  const fetch = async (_, { signal }) => {
+    note('post');
+    const { ms, status = 200, body } = input.replies[sent++];
+    await work(ms, signal);
+    return new Response(body, { status, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const prepared = input.prepared !== undefined && { options: { script: { timeout: input.prepared } } };
+    const run = input.agent ? settings => agentRun(settings, { prepare: true, fields: { prompt: 'Hi' }, call: { ...prepared, ...(input.call !== undefined && { timeout: input.call }) } })
+      : settings => ai.generateText({ ...settings, prompt: 'Hi' });
+    const { text, steps } = await run({ model: createOpenAI({ apiKey: 'synthetic', fetch }).chat(names.chat), tools, maxRetries: input.retries, timeout: input.timeout, stopWhen: ai.isStepCount(4), toolCallConcurrency: 1,
+      onWarning: ({ warnings, provider, model }) => note('warnings', warnings, provider, model), onStepEnd: async ({ stepNumber }) => { note('step', stepNumber); await work(input.pause); } });
+    note('done', text, steps.length);
+  } catch (error) { note('failed', error.name); }
+  return notes;
+});
 
 /** The limits of a run and of a step during requests, retry delays, tools and callbacks. */
 export async function testTextTimeouts(compare, count = 1200, seed = 61) {
