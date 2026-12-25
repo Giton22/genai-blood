@@ -807,7 +807,7 @@ Use `options.descriptions.realtime_tools(options.tools)` for typed Blood tools o
 
 ### Deferred tools
 
-Set `Tool.defer_loading` and supply `AgentOptions.search = .Some(genai.ToolSearch {})`. The built-in search considers active deferred tools that share a caller with the search tool. For local callers, supply an announcement callback. Use `ToolRoutes.check_search` to validate discovery routes and get an SDK error before starting the agent.
+Set `Tool.defer_loading` and supply `AgentOptions.search = .Some(genai.ToolSearch {})`. The built-in search considers active deferred tools that share a caller with the search tool. For local callers, supply an announcement callback. Use `ToolRoutes.check_search` to validate discovery routes and get an SDK error before starting the agent. `ToolRoutes.validate` and the prompt functions report a route for an unknown tool as `AI_InvalidArgumentError`. Native runs return `InvalidTool`.
 
 Use `AgentOptions.searches` to register several search tools. If you also set `search`, it is registered first. All tool names must be distinct. Each search has its own caller restrictions, ranking callback and result limit. For example, `searches: [genai.ToolSearch { name: "quick", max_results: 1 }, genai.ToolSearch { name: "all_matches", max_results: 20 }]` offers two limits. Use `ToolRoutes.check_searches(tools, ["quick","all_matches"])` to check both routes. The model sees newly discovered tools on the next step. Search results from earlier messages restore visibility only within the active tool catalog.
 
