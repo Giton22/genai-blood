@@ -531,7 +531,7 @@ function textCases() {
 function changedCases() {
   const list = [], w = { description: 'Weather', output: { sunny: true } }, z = { output: 'z' }, call = (id, name = 'w') => ({ id, name, input: { city: 'Rome' } });
   const transforms = [...changes, ...several.filter(rules => !JSON.stringify(rules).includes('"ms":') || JSON.stringify(rules).includes('"ms":null'))];
-  for (const key of used(true)) {
+  for (const key of Object.keys(models)) {
     const say = (...blocks) => said(key, blocks, true), add = fields => list.push({ kind: 'streamText', model: { key, id: models[key] }, registered: ['a'], tools: { w, z }, steps: 5, ...((fields.transforms || list.length % 2) && { parts: true }), ...fields });
     const thought = [say('<think>why</think>Let me see.', call('c1')), say(call('c2'), call('c3', 'z')), say('```json\n{"x":1}\n```')];
     for (const middleware of [[], ...layers]) {
