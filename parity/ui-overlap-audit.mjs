@@ -85,14 +85,19 @@ function rareCases() {
   for (const end of [{kind:'close'},{kind:'error',error:gone},{kind:'error',error:broken},{kind:'error',error:lost},{kind:'stop'},{kind:'chunks',chunks:[{type:'text-delta',id:'missing',delta:'x'}]}])
     add([user('u0')],[{kind:'send',message:user('u1')},{kind:'chunks',chunks:say('r1','one')},{kind:'error',error:lost},{kind:'resume'},{kind:'found'},{kind:'chunks',chunks:[{type:'text-start',id:'v'},{type:'text-delta',id:'v',delta:'two'}]},end,
       {kind:'again'},{kind:'resume'},{kind:'found'},{kind:'chunks',chunks:[{type:'text-start',id:'w'},{type:'text-delta',id:'w',delta:'three'}]},{kind:'close'}]);
+  // A stopped question whose transport ignores the abort: the status waits for its answer.
+  const error = broken, talk = [{kind:'send',message:user('u1')},{kind:'chunks',chunks:say('r1','one')},{kind:'error',error:lost}];
+  for (const answer of [{kind:'found'},{kind:'missing'},{kind:'unanswered',error},{kind:'unanswered',error:gone}]) for (const start of [[],talk]) for (const end of ['stop','dispose'])
+    for (const between of [[],[{kind:'send',message:user('u2')}],[{kind:'resume'}],[{kind:end}],[{kind:'clear'},{kind:'again'}]]) for (const queue of [true,false])
+      add([user('u0')],[...start,{kind:'resume'},{kind:end},...between,answer,{...answer,ask:1},{kind:'send',message:user('u3')},{kind:'chunks',chunks:say('r3','new')},{kind:'close'}],{queue,stubborn:true});
   return cases;
 }
 
-function overlapCases(count,seed) {
+function overlapCases(count,seed,late=0.1) {
   const next = random(seed), pick = list => list[Math.floor(next()*list.length)], chance = odds => next() < odds, cases = [];
   const call = (id,q=id) => ({type:'tool-input-available',toolCallId:id,toolName:'run',input:{q}});
   for (let n=0;n<count;n++) {
-    const queue = chance(0.4), callbacks = chance(0.5), stubborn = chance(0.1);
+    const queue = chance(0.4), callbacks = chance(0.5), stubborn = chance(late);
     let serial = 0, names = 0;
     const ids = ['u0'], options = () => chance(0.3) ? {metadata:{tag:'o'+serial}} : {};
     const message = (id,extra=false) => ({id,role:extra && chance(0.25) ? pick(['assistant','system']) : 'user',parts:[{type:'text',text:'say '+id}],...(chance(0.2) ? {metadata:{m:id}} : {})});
@@ -106,7 +111,8 @@ function overlapCases(count,seed) {
       ()=>[{type:'error',errorText:'boom'}],()=>[{type:'finish',finishReason:pick(['stop','tool-calls','interrupted'])}],
     ])();
     const target = () => pick([...ids,'r1','r2','missing']), reply = () => pick([0,0,0,1,1,2]), ask = () => pick([0,0,0,1]);
-    const settles = new Set(['stop','dispose','edit','regenerate','now']);
+    // With a queue these requests wait for the answer of a stopped question.
+    const settles = new Set(queue ? ['edit','regenerate','now'] : ['now']);
     const step = () => pick([
       ()=>{ const id = 'u'+(++serial); ids.push(id); return {kind:'send',message:message(id,true),...options()}; },()=>({kind:'send',draft:draft(),...options()}),
       ()=>({kind:'chunks',reply:reply(),chunks:groups()}),()=>({kind:'chunks',reply:reply(),chunks:groups()}),()=>({kind:'chunks',reply:reply(),chunks:[...groups(),...groups()]}),()=>({kind:'chunks',reply:reply(),chunks:groups()}),
@@ -138,6 +144,6 @@ export async function testUIOverlapAudit(compareAsync) {
   await compareAsync('ui-gaps',files,sdkFile);
   await compareAsync('ui-gaps',rareCases(),sdkOverlap);
   // Every row repeats the history, so a call takes a part of the sessions.
-  const sessions = overlapCases(3000,83);
+  const sessions = [...overlapCases(3000,83),...overlapCases(500,84,1)];
   for (let at=0;at<sessions.length;at+=500) await compareAsync('ui-gaps',sessions.slice(at,at+500),sdkOverlap);
 }
