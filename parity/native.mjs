@@ -675,6 +675,7 @@ await (await import('./stream-run.mjs')).testStreamRetries(compareAsync);
 await (await import('./stream-views.mjs')).testStreamViews(compareAsync);
 await (await import('./stream-views.mjs')).testLowMemory(compareAsync);
 await (await import('./stream-views.mjs')).testLowMemoryTransforms(compareAsync);
+await (await import('./stream-views.mjs')).testLowMemoryAborts(compareAsync);
 await (await import('./stream-run.mjs')).testRefusedRetries(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreams(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreamLimits(compareAsync);

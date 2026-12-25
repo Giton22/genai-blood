@@ -407,6 +407,12 @@ Provide the same transport as for ordinary chat. On a final text turn, `Generati
 
 The [validator](../schema.blood) checks the JSON Schema keywords of draft-07 and 2020-12: types and lists of types, `const`, `enum`, limits for numbers, strings, arrays and objects, `pattern`, `multipleOf`, `properties`, `patternProperties`, `additionalProperties`, `propertyNames`, `required`, `dependentRequired`, `dependentSchemas`, `items`, `prefixItems`, `contains`, `uniqueItems`, `anyOf`, `oneOf`, `allOf`, `not`, `if` with `then` and `else`, and `$ref` to a place in the same schema. String length counts characters. `format` is a note and is not checked. A schema with any other keyword, a reference to another document or more than 32 nested levels fails with `InvalidInput("schema")` before a request. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
 
+## Low-memory runs
+
+`stream_text_low_memory_with_tools` streams a run with tools and steps to one observer and returns only the finish reason, the usage and a start error. Pass a `StreamView` to say what you read: an output that cannot give this view is refused before the request. Tools, a tool choice, an output, transforms, run events and telemetry still need the text during the run.
+
+For growing text without an output, give each part to `PartialText.push` and call `PartialText.retry` for `Event.Retry`. With an output, read `Event.Partial`.
+
 ## Tools and agents
 
 Run `blood run tool_demo.main` from the repository root for a complete [calculator example](../examples/tools/main.blood). The `Calculator` layer implements the tool. The `Offline` layer simulates the model and checks the result on its next turn. To use a hosted model, replace `Offline` in the `provide` block with `genai.Curl` and supply a tool-capable model ID and API key as in the [chat example](../examples/chat/main.blood). Hosted requests can incur charges.

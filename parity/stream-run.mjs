@@ -105,14 +105,20 @@ export async function streamRun(text, transforms, wrap = model => model) {
         // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
       } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
       if (input.low) {
-        const refusal = await readOnce(run, input, note);
+        const parts = input.low === 'parts';
+        if (parts) for await (const part of run.stream) note('part', shown(part));
+        const refusal = !parts && await readOnce(run, input, note);
+        if (input.abort) await settled();
         // The SDK starts the run before it refuses the view. Blood refuses first.
         if (refusal) return ['run', [input.low, refusal], ['kept', null]];
         waits();
         const kept = {};
         for (const name of ['finishReason', 'rawFinishReason', 'usage', 'totalUsage']) try { kept[name] = plain(await run[name]); } catch (error) { kept[name] = { rejected: plain(problem(error)) }; }
         assert.deepEqual(Object.keys(run).sort(), lowMemoryNames);
-        note('kept', kept);
+        if (caller.signal.aborted && Object.values(kept).every(value => value?.rejected !== undefined)) {
+          assert.ok(Object.values(kept).every(({ rejected }) => JSON.stringify(rejected) === JSON.stringify(plain(problem(caller.signal.reason)))));
+          note('ended', 'Cancelled');
+        } else note('kept', kept);
         return trace;
       }
       for await (const part of run.fullStream) note('part', shown(part));
@@ -338,7 +344,13 @@ const broken = { chat: { error: { message: 'Overloaded', type: 'server_error' } 
  * The error can also follow the end of a message of Claude, or the [DONE] of a chat.
  */
 export async function testStreamRetries(compare, count = 1200, seed = 103) {
-  const { pick, chance } = randoms(seed), rows = streamRows(count, seed).map(text => {
+  const rows = retryRows(count, seed);
+  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
+}
+
+export function retryRows(count, seed, change) {
+  const { pick, chance } = randoms(seed);
+  return streamRows(count, seed, change).map(text => {
     const row = JSON.parse(text);
     row.replies = row.replies.flatMap(reply => {
       const family = reply.body.includes('"candidates"') ? 'google' : reply.body.includes('message_start') ? 'anthropic' : reply.body.includes('response.created') ? 'responses' : 'chat';
@@ -358,7 +370,6 @@ export async function testStreamRetries(compare, count = 1200, seed = 103) {
     row.quiet = true;
     return JSON.stringify(row);
   });
-  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
 }
 
 /** A request that the provider refuses for good, as the first one, as the next attempt or in a later step. */
