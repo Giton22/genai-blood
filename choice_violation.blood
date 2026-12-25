@@ -15,16 +15,25 @@ priv struct StreamChoice {
 
 // A repair can still rename the calls of an agent, so a named choice waits for it.
 priv fn choice_violation(step: Generation, choice: ToolChoice, provider: str, model_id: str, agent: bool) -> Option<SDKError> {
-    // An error ends a response of Claude without a finish to check. The others still finish.
-    if !step.step_started || (provider == "anthropic.messages" && step.stream_error.is_some() && !step.stream_recovered) { return .None }
+    if !step.step_started || unfinished(step,provider) { return .None }
     if agent && choice is .Named(_) && !step.calls.is_empty() { return .None }
     let names = step.calls.map { call => call.name.clone() }
     if choice_matches(choice,names,step.interrupted) { return .None }
     .Some(SDKError.tool_choice_violation(choice,raw_content(step),step.finish_reason_label(),provider,model_id))
 }
 
+// An error ends a response of Claude without a finish to check. The others still finish, unless no new attempt began.
+priv fn unfinished(step: Generation, provider: str) -> bool {
+    provider == "anthropic.messages" && step.stream_error.is_some() && !step.stream_recovered || refused_again(step)
+}
+
+// The request for a new attempt of a started step failed, so no answer ended.
+priv fn refused_again(step: Generation) -> bool {
+    step.step_started && step.stream_error is .Some(issue) && (issue.name == "AI_APICallError" || issue.name == "AI_RetryError")
+}
+
 priv fn named_violation(step: Generation, calls: Vec<ToolCall>, options: Options, model: Model) -> Option<SDKError> {
-    if !options.sdk_tool_choice || !(options.tool_choice is .Named(_)) || step.calls.is_empty() { return .None }
+    if !options.sdk_tool_choice || !(options.tool_choice is .Named(_)) || step.calls.is_empty() || unfinished(step,object_provider(model,options)) { return .None }
     let names = calls.map { call => call.name.clone() }
     if choice_matches(options.tool_choice,names,step.interrupted) { return .None }
     .Some(SDKError.tool_choice_violation(options.tool_choice,raw_content(step),step.finish_reason_label(),object_provider(model,options),model.id))
@@ -71,15 +80,18 @@ priv fn tell_choice(mut stream: Stream) needs { Observer } fails { Error } {
 
 // A reply with a broken message keeps its first error and runs nothing.
 priv fn settle_choice(mut result: Generation, stream: Stream) {
+    // Claude's answer had no end, so nobody judges the calls that its readers did not see.
+    if stream.withholds && stream.format == .Anthropic && !stream.done && result.stream_error.is_some() { drop_calls(mut result) }
     let .Some(issue) = stream.broken else { return }
     let .Some(given) = stream.choice else { return }
+    result.choice_error = .Some(issue.clone())
     if stream.broken_first { result.stream_error = .Some(issue.clone()) }
     result.call_stages.clear()
     // The last message still has to be checked. A cut stream finishes too, and choice none rejects it as well.
     result.stream_recovered = stream.untold.is_some() || (given.choice is .None && result.interrupted)
     if result.stream_recovered { return }
     if !result.interrupted { result.finish = .Error }
-    if given.choice is .None { hide_calls(mut result) }
+    if given.choice is .None { drop_calls(mut result) }
 }
 
 priv fn end_recheck(mut step: Generation) {
@@ -194,13 +206,14 @@ priv fn end_violated(mut step: Generation, choice: ToolChoice, issue: SDKError) 
     if step.stream_error.is_none() { step.stream_error = .Some(issue.clone()) }
     step.stream_recovered = false
     step.interrupted = false
-    if choice is .None { hide_calls(mut step) }
+    step.choice_error = .Some(issue.clone())
+    if choice is .None { drop_calls(mut step) }
     if !step.calls.is_empty() {
         step.following_inputs.push(AfterInput { count: step.calls.len(), part: compatible_block("error","error",issue.fields()) })
     }
 }
 
-priv fn hide_calls(mut step: Generation) {
+priv fn drop_calls(mut step: Generation) {
     step.calls.clear()
     step.call_stages.clear()
     step.provider_results.clear()
@@ -281,6 +294,7 @@ priv layer ChoiceView(move choice: ToolChoice, move provider: str, move model_id
     fn on_reasoning(part: std.json.Value) fails { Error } { Observer.on_reasoning(part)? }
     fn on_source(source: std.json.Value) fails { Error } { Observer.on_source(source)? }
     fn retry_stream(error: SDKError) -> bool { Observer.retry_stream(error) }
+    fn on_replaced_error(error: SDKError) fails { Error } { Observer.on_replaced_error(error)? }
     fn on_stream_error(error: SDKError) fails { Error } { Observer.on_stream_error(error)? }
     fn on_broken_stream(error: SDKError) fails { Error } { Observer.on_broken_stream(error)? }
     fn stream_broke() -> bool { Observer.stream_broke() }

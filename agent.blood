@@ -76,13 +76,16 @@ pub fn AgentRun.stopped_by(run: AgentRun) -> Option<str> {
     if !run.changed_finish.is_null() { return (run.changed_finish.get("stoppedBy") ?? .Null).as_str() }
     let last = run.steps[run.steps.len()-1]
     if !last.source_finish.is_null() { return .Some(changed_stop(run, last)) }
+    // A refused or cut reply still asks for approvals, but the model ended the run.
+    if !run.pending.is_empty() { return .Some(if last.finish is .ToolCalls | .Stop { "approval" } else { "model" }) }
     // A provider's own approval request ends the run unless local calls failed.
     let asked = run.stop == .Complete && !last.interrupted && !last.provider_approval_requests.is_empty() &&
         ((last.finish is .ToolCalls | .Stop) || last.calls.all { call => call.provider_executed })
+    if asked { return .Some("approval") }
+    if run.stop == .Complete { return .Some("model") }
+    if !run.unanswered { return .Some("stop-condition") }
     // A reply that was cut off waits for no answer.
-    let waits = last.finish is .ToolCalls | .Stop
-    .Some(if asked || (waits && !run.pending.is_empty()) { "approval" } else if run.stop == .Complete || !run.pending.is_empty() { "model" }
-        else if !run.unanswered { "stop-condition" } else if waits { "tool-without-execute" } else { "model" })
+    .Some(if last.finish is .ToolCalls | .Stop { "tool-without-execute" } else { "model" })
 }
 
 // The SDK reads the last step as a transform left it.
@@ -266,6 +269,11 @@ priv service AgentDriver {
     /// True if a stream transform stopped the run. The run then ends without an error.
     fn halts() -> bool { false }
     fn halted() -> Option<HaltedRun> { .None }
+    /// The content that stream transforms made of the last step, and after the run, what steps got after their end.
+    fn retold() -> Option<LateContent> { .None }
+    /// True if a transform left messages that no request can carry. The step then never starts.
+    fn unready() -> bool { false }
+    fn late_contents() -> Vec<LateContent> { [] }
     /// A step begins, after the checks between two steps.
     fn step_started() {}
     /// True after a limit of the run or of its step has passed.
@@ -375,7 +383,7 @@ priv fn traced_loop(operation: str, model: Model, history: Vec<Message>, config:
     start_run(operation, model, history, config)
     defer trace_run(operation, .Finish, model, config.options, failed)
     let run = spanned_loop(model, history, config, mut steering)?
-    failed = run_failed(run) || (operation == "generateText" && run.start_error.is_some())
+    failed = run_failed(run) || run.steps.is_empty() || (operation == "generateText" && run.start_error.is_some())
     run
 }
 
@@ -400,16 +408,20 @@ priv fn spanned_loop(model: Model, history: Vec<Message>, config: AgentOptions, 
                 let _ = steering_end(mut steering, "aborted")
                 fail .Cancelled
             }
+            // A transform can change the end until the last part of the stream left it.
+            let streamed = AgentDriver.operation() == "streamText"
+            let unsent: Option<Error> = if streamed { (try AgentDriver.finish_run(mut run, model)).err() } else { .None }
             let last = if run.start_error.is_some() || run.steps.is_empty() { Finish.Error } else { run.steps[run.steps.len() - 1].finish }
             run.deliveries = steering_end(mut steering, if run.unanswered { "waiting-for-tool-results" } else if run.stop != .Complete { "stop-condition" } else if last == .Error { "error" } else { "finished" })
             if run.start_error is .Some(issue) {
                 note_failure(issue)
                 if !run.steps.is_empty() {
                     tell("failed", .Null)
-                    if AgentDriver.operation() == "streamText" && issue.name != "AbortError" { end_run(run, model, true) }
+                    if streamed && issue.name != "AbortError" { end_run(run, model, true) }
                 }
             } else { end_run(run, model) }
-            AgentDriver.finish_run(mut run, model)?
+            if unsent is .Some(err) { fail err.clone() }
+            if !streamed { AgentDriver.finish_run(mut run, model)? }
             run
         },
     }
@@ -490,6 +502,8 @@ priv fn halted_run(model: Model, config: AgentOptions, mut steering: Steering) -
         step.tools_context = context.tools_context.clone()
         let start = run.history.len()
         AgentDriver.finish_tools(StepDelivery {}, mut step, mut run.history, start, model, config.options, config)?
+        end_step(model, config.options, step, step, run.steps.len(), [], true)
+        trace_event("step", .Finish, .Some(run.steps.len()))
         run.steps.push(move step)
     }
     for i in 0..run.steps.len() { run.usage.on_step_end(run.steps[i], .Some(i))? }
@@ -497,8 +511,17 @@ priv fn halted_run(model: Model, config: AgentOptions, mut steering: Steering) -
     run.input_tokens = totals.input_tokens
     run.output_tokens = totals.output_tokens
     run.deliveries = steering_end(mut steering, if run.steps.is_empty() { "error" } else { "finished" })
-    AgentDriver.finish_run(mut run, model)?
+    let unsent = (try AgentDriver.finish_run(mut run, model)).err()
+    tell("halted", no_step_output().json())
+    end_run(run, model)
+    if unsent is .Some(err) { fail err.clone() }
     run
+}
+
+/// A step that a stream transform ended itself closes after its events. See halted_run.
+priv fn close_step(index: u64, failed: bool) needs { AgentDriver, Middleware } {
+    if failed && AgentDriver.halts() && AgentDriver.halted() is .Some(run) && run.step.is_some() { return }
+    trace_event("step", .Finish, .Some(index), failed)
 }
 
 priv struct StepStart {
@@ -539,11 +562,12 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
     let chooses = Middleware.prepares_model()
     let last = given.clone()
     for i in 0..config.max_steps {
-        if i > 0 { check_cancel()? }
+        // The step of a stream reports the abort itself.
+        if i > 0 && AgentDriver.operation() != "streamText" { check_cancel()? }
         AgentDriver.step_started()
         let step_failed = true
         trace_event("step", .Start, .Some(i))
-        defer trace_event("step", .Finish, .Some(i), step_failed)
+        defer close_step(i, step_failed)
         let options = config.options.clone()
         // As the messages, the instructions of a step stay for the next one.
         if options.sdk_defaults { instructions.apply(mut options) }
@@ -591,7 +615,7 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             options.trace_call_id = config.call_id.clone()
             // A step with calls that have no result fails before its start.
             steering.unanswered = missing_results(run.history, options)
-            if steering.unanswered.is_empty() { start_step(model, options, run.history, config, active, context, i, told) }
+            if steering.unanswered.is_empty() && !AgentDriver.unready() { start_step(model, options, run.history, config, active, context, i, told) }
             told = true
             if redo.is_none() || !steering_interrupted(i, mut steering) {
                 called = true
@@ -798,6 +822,11 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
         run.steps.push(move step)
         // A message that arrives here has an outcome also when the run ends with this step.
         Middleware.steer(info, mut steering)
+        // As in the SDK, an abort drops the messages that wait, so they start no further step.
+        if streaming && !AgentDriver.halts() && (Middleware.cancelled() || AgentDriver.cancelled()) {
+            if !options.sdk_defaults { fail .Cancelled }
+            let _ = steering_end(mut steering, "aborted")
+        }
         // Tools ran for the model's own reason, but the loop goes on for the changed one.
         if changed && interrupted { return run }
         if ended {

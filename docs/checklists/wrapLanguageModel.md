@@ -49,3 +49,8 @@ Proof of each [match] line: the SDK behaviour of that line was changed in memory
 - wrap-language-model.ts:86 doStream: a failure of the model reaches wrapStream, or the caller without it. [match] around.mjs testAround, operation around (123)
 - wrap-language-model.ts:90 wrapGenerate may call doStream with the changed parameters. [match] around.mjs testAround, operation around (40)
 - wrap-language-model.ts:105 wrapStream may call doGenerate with the changed parameters. [match] around.mjs testAround, operation around (40)
+
+Two cases of streamed runs with text middleware stay outside [the comparison](../../parity/provider-blocks.mjs), because the SDK itself has no fixed answer there:
+
+- A compatible model whose reply breaks off without a finish, when there is no middleware or a retry is still possible. This is a race in the SDK: it sends the error and the finish together, and `onLanguageModelCallEnd` can overtake the error.
+- A compatible model that sends its own thinking and also text with a `<think>` that never closes. This is an ID collision in the SDK: both get the ID `reasoning-0`, and `onLanguageModelCallEnd` joins them into one part.

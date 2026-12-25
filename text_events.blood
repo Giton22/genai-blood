@@ -146,6 +146,18 @@ priv fn text_events(mut log: TextLog, name: str, event: std.json.Value) -> Vec<T
             log.open = .Null
             return [ToldEvent { name: "onStepEnd", event: whole.clone() }, ToldEvent { name: "onStepFinish", event: whole }]
         },
+        // A transform stopped the run. The open step has no end, but the run did not fail.
+        "halted" => {
+            log.failed = true
+            let open = std.mem.replace(mut log.open, std.json.Value.Null)
+            return if open.is_null() { [] } else { [ToldEvent { name: "onStepError", event: with_field(open, "error", event) }] }
+        },
+        "retold" => {
+            let from = (event.get("from") ?? .Null).as_u64() ?? 0
+            let to = (event.get("to") ?? .Null).as_u64() ?? 0
+            log.steps = with_late(log.steps, [LateContent { from, to, content: json_items(event.get("content") ?? .Null) }])
+            return []
+        },
         "onToolExecutionStart" => {
             whole = tool_event(log, whole)
             log.tools.insert(json_text(whole.get("toolCall") ?? .Null, "toolCallId"), whole.clone())
@@ -430,6 +442,7 @@ priv fn answer_content(step: Generation, calls: Vec<ToolCall>, provided: Vec<std
     // Each source follows the parts that came before it. A source without a place follows all of them.
     let next: u64 = 0
     let (called, items, parts): (u64, u64, u64) = (0, 0, 0)
+    let blank: u64 = 0
     let has_text = step.response_text.any { item => item.reasoning_provider.is_none() && item.custom_kind.is_none() }
     if !has_text && !step.text.is_empty() {
         while streaming && source_due(step, next, true, 0, 0) { content.push(step.sources[next].clone()); next += 1 }
@@ -437,6 +450,10 @@ priv fn answer_content(step: Generation, calls: Vec<ToolCall>, provided: Vec<std
         items = 1
     }
     for slot in content_order(calls.len(), step.provider_results, step.response_text) {
+        while streaming && blank < step.blank_texts.len() && step.blank_texts[blank].0 <= called && step.blank_texts[blank].1 <= items {
+            content.push(extracted_part("text", ""))
+            blank += 1
+        }
         while source_due(step, next, streaming, if streaming { called } else { parts }, items) { content.push(step.sources[next].clone()); next += 1 }
         parts += 1
         match slot { .Call(_) => called += 1, .Item(_) => items += 1, .Result(_) => {} }
@@ -461,6 +478,7 @@ priv fn answer_content(step: Generation, calls: Vec<ToolCall>, provided: Vec<std
             },
         }
     }
+    if streaming { for _ in blank..step.blank_texts.len() { content.push(extracted_part("text", "")) } }
     for i in next..step.sources.len() { content.push(step.sources[i].clone()) }
     content
 }
@@ -502,15 +520,33 @@ priv fn told_content(step: Generation, streaming: bool) -> Vec<std.json.Value> f
     content
 }
 
-priv fn end_step(model: Model, options: Options, step: Generation, shown: Generation, index: u64, steered: Vec<std.json.Value>, streaming: bool) needs { Middleware } {
+priv fn end_step(model: Model, options: Options, step: Generation, shown: Generation, index: u64, steered: Vec<std.json.Value>, streaming: bool) needs { AgentDriver, Middleware } {
     if !observed() { return }
     let whole = step.clone()
-    whole.response_id = shown.response_id.clone()
-    whole.model_id = shown.model_id.clone()
-    whole.response_timestamp = shown.response_timestamp.clone()
-    whole.provider_metadata = shown.provider_metadata.clone()
-    let ended: Result<std.json.Value, Error> = try { step_event(model, options, whole, index, steered, told_content(whole, streaming)?)? }
+    // A stream transform can change these fields too.
+    if step.source_finish.is_null() {
+        whole.response_id = shown.response_id.clone()
+        whole.model_id = shown.model_id.clone()
+        whole.response_timestamp = shown.response_timestamp.clone()
+        whole.provider_metadata = shown.provider_metadata.clone()
+    }
+    let retold = AgentDriver.retold()
+    // Steps without a start-step part between them share one content.
+    if retold is .Some(told) && told.from < index { tell_retold(told.from, index, told.content) }
+    let ended: Result<std.json.Value, Error> = try {
+        let content = if retold is .Some(told) { told.content.clone() } else { told_content(whole, streaming)? }
+        step_event(model, options, whole, index, steered, content)?
+    }
     if ended is .Ok(event) { tell("onStepEnd", event) }
+}
+
+/// Replaces the content of steps that were told before.
+priv fn tell_retold(from: u64, to: u64, content: Vec<std.json.Value>) needs { Middleware } {
+    let event = std.json.object()
+    event.push("from", json_count(from))
+    event.push("to", json_count(to))
+    event.push("content", json_rows(content))
+    tell("retold", event.finish())
 }
 
 priv fn step_event(model: Model, options: Options, step: Generation, index: u64, steered: Vec<std.json.Value>, content: Vec<std.json.Value>) -> std.json.Value fails { Error } {
@@ -547,8 +583,9 @@ priv fn complete_answer(mut step: Generation, model: Model, options: Options, mu
 }
 
 /// Tells the end of a run whose last step is complete. A stream also ends when a later step fails, without a total usage.
-priv fn end_run(run: AgentRun, model: Model, broken: bool = false) needs { Middleware } {
+priv fn end_run(run: AgentRun, model: Model, broken: bool = false) needs { AgentDriver, Middleware } {
     if !observed() || run.steps.is_empty() { return }
+    for late in AgentDriver.late_contents() { tell_retold(late.from, late.to, late.content) }
     let ended: Option<std.json.Value> = try run_event(run, model)
     let .Some(event) = ended else { return }
     if broken {

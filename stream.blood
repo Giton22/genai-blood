@@ -53,6 +53,9 @@ pub service Observer {
     /// stream retry decision. True permits one extra retry after the limit.
     fn retry_stream(_error: SDKError) -> bool { false }
     fn on_stream_error(_error: SDKError) fails { Error } {}
+    /// An error of an attempt that stream_retries or retry_stream replaces. The SDK calls onError for it, and no
+    /// error part follows.
+    fn on_replaced_error(_error: SDKError) fails { Error } {}
     /// The reply broke off with an error that the SDK throws at the reader of
     /// its stream. No error part follows, and the call fails.
     fn on_broken_stream(_error: SDKError) fails { Error } {}
@@ -69,6 +72,9 @@ pub service Observer {
     /// The delay of StreamTransform.Smooth after each word. Sleep here to pace the text as the SDK does.
     fn smooth_pause(_ms: u64) {}
     fn cancelled() -> bool { false }
+    /// Why the caller cancelled, for onAbort and the abort part. An object with a name and a message is an error.
+    /// The default is the AbortError of an AbortController.
+    fn abort_reason() -> Option<std.json.Value> { .None }
 }
 
 pub service StreamTransport {
@@ -109,6 +115,9 @@ pub struct Stream {
     priv response_body: str = "",
     priv parts: bool = false,
     priv timing: ModelTiming = ModelTiming {},
+    /// The limits of the run that this reply belongs to.
+    priv limits: RunLimits = RunLimits {},
+    priv awaits_output: bool = false,
     priv timed: bool = false,
     priv agent_start: Option<std.json.Value> = .None,
     priv input_tools: Vec<Tool> = [],
@@ -135,6 +144,7 @@ pub struct Stream {
     priv text_metadata: std.json.Value = .Null,
     priv retrieved_file_ids: Set<str>,
     priv google: GoogleStream = GoogleStream {},
+    priv blocks: ProviderBlocks = ProviderBlocks {},
     priv ready: Vec<DeferredPart> = [],
     priv empty_deltas: bool = false,
     priv empty_text: bool = false,
@@ -153,6 +163,12 @@ pub struct Stream {
     priv emitted: bool = false,
     priv sdk: bool = false,
     priv replayable: bool = false,
+    /// Parts after a tool input wait for the end of an attempt that can be replaced. Withheld inputs hold nothing back.
+    priv defers: bool = false,
+    /// The reader got output. A withheld tool input is none.
+    priv visible: bool = false,
+    /// The request for a new attempt failed, so this one stands again.
+    priv reopened: bool = false,
     /// Retries that are left: the host's fixed number, and one on its request.
     priv automatic_left: bool = false,
     priv request_left: bool = false,
@@ -168,6 +184,8 @@ pub struct Stream {
     priv response_wait: Option<u64> = .None,
     priv response_released: bool = false,
     priv response_failed: bool = false,
+    /// Responses sent an error, which decides the finish reason.
+    priv provider_failed: bool = false,
     priv raw_prefix: Vec<std.json.Value> = [],
     priv deferred: Vec<DeferredPart> = [],
     priv rejected: Option<Response> = .None,
@@ -204,6 +222,8 @@ pub struct Stream {
     priv retain_text: bool = true,
     priv saw_text: bool = false,
     priv saw_output: bool = false,
+    /// Text middleware made output, also if the provider sent none.
+    priv made_output: bool = false,
     priv text_open: bool = false,
     priv boundary: TextBoundary = .None,
     priv buffer_transform: bool = false,
@@ -301,6 +321,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
     }
     else if !previews.started { Observer.on_event(.Start)? }
     let waiting: Vec<std.json.Value> = []
+    let replaced: Option<Stream> = .None
     if parts {
         for i in previews.steered..steering.len() {
             let part = steering_part(steering[i])
@@ -366,6 +387,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if model.provider is .Compatible { .. } { stream.provider_id = "txt-0" }
         }
         stream.replayable = options.stream_retries.is_some()
+        stream.defers = stream.replayable && !stream.withholds
         stream.automatic_left = retry.automatic < (options.stream_retries ?? 0)
         stream.request_left = !retry.callback_used
         stream.automatic_retry = retry.call.errors.len() < retry.call.max_retries
@@ -425,10 +447,12 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.begin_step()?
             }
             if stream.sdk {
-                if next_stream_delay(mut retry, mut terminal, stream, options) is .Some(ms) {
+                if next_stream_delay(mut retry, mut terminal, stream, options)? is .Some(ms) {
                     // Retries synthesize an end boundary without provider metadata.
                     if stream.parts && format == .Responses && stream.text_open && stream.pipeline.stages.is_empty() {
                         stream.text_open = false
+                        stream.remember_text()
+                        stream.flush_structured_text()?
                         stream.emit_part(v4_boundary("text-end",stream.text_id))?
                     } else { stream.close_text()? }
                     stream.close_sides(false)?
@@ -436,19 +460,32 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                     stream.close_sides(true)?
                     started_step = stream.started_step
                     if stream.parts {
-                        ids = move stream.used_ids
+                        ids = std.mem.replace(mut stream.used_ids,Set<str>.new())
                     }
                     if Observer.cancelled() { fail .Cancelled }
                     Observer.on_event(.Retry(attempt + 1))?
                     waiting = std.mem.take(mut stream.steering)
+                    if stream.parts && stream.started_step && attempt_began(stream,true) { replaced = .Some(move stream) }
                     StreamTransport.pause(ms)
                     continue(attempt + 1)
+                }
+            }
+            // The step keeps what it had when the request for a new attempt fails.
+            if !attempt_began(stream,true) {
+                let kept = move replaced
+                replaced = .None
+                if move kept is .Some(before) {
+                    let used = move stream.used_ids
+                    stream = reopen_attempt(move before)
+                    stream.used_ids = move used
                 }
             }
             stream.flush_deferred()?
             if missing_finish {
                 stream.reason_end(.Null)?
                 stream.close_text()?
+                stream.end_blocks()?
+                stream.flush_deferred()?
                 // The compatible adapter closes pending calls before its
                 // missing-finish error. Provider error frames arrive earlier.
                 if previews.agent_parts || (stream.sdk && Observer.ordered_errors()) { while stream.closed_inputs < stream.pending.len() { close_input(mut stream) } }
@@ -473,7 +510,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             // A reported error already ends the model call.
             if (stream.parts || (stream.sdk && !object_api)) && format == .Anthropic && !stream.done && stream.result.stream_error.is_none() &&
-                ((!stream.message_started && !stream.emitted) || !stream.saw_output) {
+                ((!stream.message_started && !stream.emitted) || !(stream.saw_output || stream.made_output)) {
                 if !stream.raw_prefix.is_empty() { stream.begin_step()? }
                 let issue = SDKError.no_output_generated(.Some("No output generated. The model stream ended without a finish chunk."))
                 report_stream_error(mut stream,issue)?
@@ -496,7 +533,11 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             } else if !stream.done && format != .Chat {
                 stream.result.interrupted = true
                 stream.result.continuation_token = .None
-                if format == .Anthropic { stream.result.finish_reason = .None }
+                if format == .Anthropic {
+                    stream.result.finish_reason = .None
+                    // Claude's adapter ends a broken reply itself only if the server sent output.
+                    stream.result.unfinished = stream.sdk && stream.stopped.is_none() && !stream.saw_output
+                }
             }
         }
         if stream.sdk { stream.result.step_started = stream.started_step }
@@ -536,6 +577,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             let found: std.json.Value = if options.compatible_hooks.stream_metadata is .Some(read) { read(stream.chunks).clone() } else { .Null }
             apply_compatible_hooks(mut stream.result,options,found)
         }
+        stream.end_blocks()?
+        stream.flush_deferred()?
         if stream.timed && stream.started_step {
             // Chat flushes completed calls after the final argument fragments.
             if format == .Chat {
@@ -545,7 +588,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if !stream.result.interrupted && stream.stopped is .Some(stop) {
                 let timing = stop.timing.clone()
                 stream.result.performance = response_performance(mut timing,stream.result,model.provider,stop.ended)?
-            } else if format == .Anthropic && stream.result.stream_error.is_some() && !stream.done {
+            } else if stream.reopened || stream.result.unfinished || (format == .Anthropic && stream.result.stream_error.is_some() && !stream.done) {
                 stream.timing = ModelTiming {}
                 stream.result.performance = response_performance(mut stream.timing,stream.result,model.provider,0)?
             } else {
@@ -565,6 +608,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if !close && stream.text_open && previews.agent {
             stream.remember_text()
             if stream.sdk && format == .Anthropic { stream.flush_structured_text()? }
+            if stream.sdk && format == .Responses { keep_late_text(mut stream) }
         }
         if close && (format == .Gemini || compatible) { stream.reason_end(.Null)? }
         // A failed step keeps reasoning that never received its end frame.
@@ -597,8 +641,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if !incomplete {
             verify_generation(mut result, options)?
         }
-        // The SDK also reads the output of a reply that ended too early.
-        if !object_api && (!incomplete || (stream.sdk && result.stream_error.is_none())) { resolve_stream_output(mut result, model, options)? }
+        // The SDK also reads the output of a reply that ended too early or with an error.
+        if !object_api && (!incomplete || stream.sdk) { resolve_stream_output(mut result, model, options)? }
         if stream.buffer_transform && !result.text.is_empty() {
             stream.start_output()?
             stream.note_text(result.text)
@@ -625,7 +669,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 result.following_inputs.clear()
             }
             ids = move stream.used_ids
-            if previews.agent_parts || options.sdk_defaults {
+            if (previews.agent_parts || options.sdk_defaults) && !stream.reopened {
                 if format == .Gemini && result.stream_error.is_some() {
                     complete_google_metadata(mut result,google_fields(result),[])?
                 }
@@ -660,7 +704,13 @@ priv fn response_wait_ns(stream: Stream, now_ns: u64) -> Option<u64> {
 
 /// Timed transports can release queued metadata while waiting for bytes.
 /// Use the same monotonic nanosecond clock as feed_at.
+/// Fails with .Cancelled if a limit of the run has passed.
 pub fn Stream.advance_time(mut stream: Stream, now_ns: u64) needs { Observer } fails { Error } {
+    if !stream.limits.timeout.is_null() {
+        if stream.accepted && !stream.limits.late { await_output(mut stream,now_ns) }
+        check_limits(mut stream.limits,now_ns)
+        if stream.limits.reason.is_some() { fail .Cancelled }
+    }
     if response_wait_ns(stream,now_ns) != .Some(0) { return }
     if Observer.cancelled() { fail .Cancelled }
     stream.response_wait = .None
@@ -674,6 +724,7 @@ pub fn Stream.advance_time(mut stream: Stream, now_ns: u64) needs { Observer } f
 /// Supply the receipt time in the same monotonic timebase as the transport.
 pub fn Stream.feed_at(mut stream: Stream, chunk: [u8], received_ns: u64) needs { Observer } fails { Error } {
     stream.advance_time(received_ns)?
+    if !stream.limits.late { await_output(mut stream,received_ns) }
     stream.timing.received = received_ns
     stream.feed(chunk)?
 }
@@ -715,6 +766,7 @@ priv fn Stream.may_replay(mut stream: Stream, issue: SDKError) -> bool needs { O
 priv fn Stream.end_replay(mut stream: Stream) needs { Observer } fails { Error } {
     if !stream.replayable { return }
     stream.replayable = false
+    stream.defers = false
     if !stream.deferred.is_empty() { stream.begin_step()? }
     stream.flush_deferred()?
 }
@@ -757,6 +809,7 @@ priv fn flush_chat_calls(mut stream: Stream) needs { Observer } fails { Error } 
     if stream.chat_tools.waiting.len() == 0 { return }
     stream.reason_end(.Null)?
     stream.close_text()?
+    stream.end_blocks()?
     let held = std.mem.take(mut stream.chat_tools.waiting)
     for key in held.keys_view() {
         let part = held.lookup(key) ?? ChatToolDelta {}
@@ -838,7 +891,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     if stream.raw_chunks {
         let part = with_field(.Null,"type",.Str("raw"))
         if parsed is .Ok(value) { part = with_field(part,"rawValue",value) }
-        let waits = stream.replayable && (!stream.pending.is_empty() || pending_google_input(stream.google))
+        let waits = stream.defers && (!stream.pending.is_empty() || pending_google_input(stream.google))
         stream.transport_part(move part,waits)?
     }
     let normalized: Option<str> = .None
@@ -875,9 +928,12 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
                     (provider is .Anthropic && stream.message_started)) {
                 if frame_failure(provider,stream.response_url,stream.response_body,stream) is .Some(issue) {
                     if issue.kind.is_none() { stream.invalid_frame = true }
-                    if (stream.emitted || provider is .Anthropic || !stream.automatic_retry || !json_flag(issue.details,"isRetryable")) && !stream.may_replay(issue) {
+                    if (gave_output(stream) || provider is .Anthropic || !stream.automatic_retry || !json_flag(issue.details,"isRetryable")) && !stream.may_replay(issue) {
                         stream.end_replay()?
-                        if responses && !stream.response_failed { stream.result.finish_reason = .Some("error") }
+                        if responses {
+                            stream.provider_failed = true
+                            if !stream.response_failed { stream.result.finish_reason = .Some("error") }
+                        }
                         return stream.invalid_event(issue.clone())?
                     }
                 }
@@ -915,10 +971,20 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     if stream.response_released && !stream.started_step && stream.result.response_id.is_some() {
         stream.begin_step()?
     }
+    if makes_blocks(stream) {
+        if stream.boundary != .None {
+            let annotations: Vec<std.json.Value> = if stream.boundary == .End { stream.end_annotations.clone() } else { [] }
+            queue_part(mut stream, .Boundary { boundary: stream.boundary, id: stream.provider_id.clone(),
+                phase: stream.response_phase.clone(), annotations, metadata: stream.next_metadata.clone() })
+            stream.boundary = .None
+        }
+        if !delta.is_empty() || std.mem.take(mut stream.empty_text) { queue_part(mut stream, .Text(std.mem.take(mut delta))) }
+    }
     if stream.timed {
         let count = output_count(stream,delta,deferred_before)
         for _ in 0..count { record_output(mut stream.timing) }
-    }
+        if count > 0 { output_arrived(mut stream) }
+    } else if !stream.limits.timeout.is_null() && output_count(stream,delta,deferred_before) > 0 { output_arrived(mut stream) }
     if stream.sdk && stream.format == .Anthropic && !message_open && stream.message_started {
         stream.begin_step()?
         let start = anthropic_message_start(stream.result)
@@ -931,7 +997,8 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             stream.show(start)?
         }
     }
-    if stream.sdk && (!stream.ready.is_empty() ||
+    let heard = std.mem.take(mut stream.blocks.heard)
+    if stream.sdk && (heard || !stream.ready.is_empty() ||
         (stream.format == .Gemini && (!stream.pending.is_empty() || !stream.google.active.is_empty()))) {
         stream.emitted = true
         stream.begin_step()?
@@ -945,7 +1012,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         stream.begin_step()?
     }
     if stream.sdk && !stream.pending.is_empty() { stream.emitted = true }
-    let defer_parts = stream.replayable && !stream.pending.is_empty()
+    let defer_parts = stream.defers && !stream.pending.is_empty()
     if stream.input_closed {
         stream.input_closed = false
         if defer_parts { stream.deferred.push(.InputEnd) }
@@ -1083,10 +1150,7 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                     stream.close_text()?
                     stream.reason_end(.Null)?
                     stream.emit_part(generated_file_part(block, file))?
-                    if stream.retain_text { stream.append_delivered(move block) }
-                    continue
-                }
-                stream.emit_part(custom_content_part(block.custom_kind ?? "", block.provider_metadata, "providerMetadata"))?
+                } else { stream.emit_part(custom_content_part(block.custom_kind ?? "", block.provider_metadata, "providerMetadata"))? }
                 if stream.retain_text {
                     if holds_item(stream) {
                         stream.sides.push(SideBlock { thought: false, open: false, id: "", after: block.after_calls, results: stream.closed_results, item: .Some(move block) })
@@ -1175,6 +1239,20 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
     }
 }
 
+// The provider ends its open blocks when its reply is over.
+priv fn Stream.end_blocks(mut stream: Stream) needs { Observer } fails { Error } {
+    if !makes_blocks(stream) || (stream.format != .Chat && stream.format != .Gemini) { return }
+    let before = stream.deferred.len()
+    end_provider_thought(mut stream, .Null)
+    end_provider_text(mut stream)
+    if stream.timed {
+        for _ in 0..output_count(stream, "", before) { record_output(mut stream.timing) }
+    }
+    let ready = std.mem.take(mut stream.ready)
+    if !ready.is_empty() { stream.begin_step()? }
+    stream.deliver(move ready)?
+}
+
 // A part of a Claude block after the text middleware. See claude_blocks.blood.
 priv fn Stream.tell_block(mut stream: Stream, part: std.json.Value) needs { Observer } fails { Error } {
     let kind = json_text(part, "type")
@@ -1183,15 +1261,23 @@ priv fn Stream.tell_block(mut stream: Stream, part: std.json.Value) needs { Obse
     let source = json_text(part, "id")
     let key = "${if thought { "reasoning" } else { "text" }}/$source"
     if kind.ends_with("-start") {
-        let id = if stream.parts { stream.reserve_id(if thought { "reasoning" } else { "text" }, source)? } else { source.clone() }
+        let id = stream.reserve_id(if thought { "reasoning" } else { "text" }, source)?
         for side in mut stream.sides { if side.key == key { side.key = "" } }
         stream.sides.push(SideBlock { key: key.clone(), thought, id: move id, after: stream.closed_inputs, results: stream.closed_results })
     }
     let id: Option<str> = .None
     for side in stream.sides { if side.key == key { id = .Some(side.id.clone()) } }
+    if id.is_none() {
+        // The ID is that of the first block again once a later block with the same ID ended.
+        for side in mut stream.sides {
+            if side.open && side.thought == thought && side.id == source { side.key = key.clone(); id = .Some(source.clone()) }
+        }
+    }
     let .Some(shown) = id else { return }
     let told = with_field(without_fields(part, ["delta"]), "id", .Str(shown.clone()))
     if kind.ends_with("-delta") { told = with_field(told, "text", .Str(json_text(part, "delta"))) }
+    // Structured text can wait for the text after it, but it has arrived.
+    stream.note_arrival(told)
     if thought || stream.output_progress.spec.is_none() { return stream.show_block(key, told)? }
     if kind == "text-delta" && json_text(told, "text").is_empty() && told.get_view("providerMetadata").is_none() { return }
     let items = output_items(mut stream.block_output, mut stream.output_progress.overflow, stream.output_progress.spec, told)
@@ -1224,7 +1310,13 @@ priv fn Stream.flush_block_output(mut stream: Stream) needs { Observer } fails {
     let id = stream.block_output.first ?? ""
     let key = ""
     for side in stream.sides { if !side.thought && side.id == id { key = side.key.clone() } }
-    stream.show_output(key, [take_output(mut stream.block_output)])?
+    let last = take_output(mut stream.block_output)
+    if last is .Part(part) && stream.agent_start.is_some() && stream.closed_inputs > 0 {
+        for side in mut stream.sides { if side.key == key && stream.retain_text { side.text.push(json_text(part, "text")) } }
+        stream.result.held_text = part.clone()
+        return
+    }
+    stream.show_output(key, [move last])?
 }
 
 // Another attempt follows. The SDK ends the open texts first, then the open thinking.
@@ -1247,7 +1339,7 @@ priv fn Stream.show_block(mut stream: Stream, key: str, part: std.json.Value) ne
         if kind.ends_with("-end") { side.open = false; side.key = "" }
         break
     }
-    if stream.parts { return stream.emit_part(part.clone())? }
+    if stream.parts { return stream.pass_part(part.clone())? }
     if thought {
         return Observer.on_reasoning(if kind == "reasoning-delta" { with_field(without_fields(part, ["text"]), "delta", .Str(text.clone())) } else { part.clone() })?
     }
@@ -1343,7 +1435,7 @@ priv fn Stream.remember_text(mut stream: Stream) {
                     else { anthropic_text_metadata(stream.end_annotations) },
                 citations: anthropic_mapped_citations(stream.end_annotations, stream.anthropic_documents),
                 text })
-        }
+        } else if stream.timed && stream.text_offset == size { stream.result.blank_texts.push((stream.text_after, stream.result.response_text.len())) }
     }
 }
 
@@ -1491,6 +1583,8 @@ priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observe
 }
 
 priv fn report_error_in_order(mut stream: Stream, issue: SDKError, after_inputs: bool) needs { Observer } fails { Error } {
+    stream.awaits_output = false
+    pause_limits(mut stream.limits)
     let deferred = after_inputs && stream.closed_inputs > 0 && !stream.withholds && Observer.ordered_errors() && stream.sdk
     if !deferred { report_open_error(mut stream,issue)? }
     if stream.agent_start.is_some() || deferred {
@@ -1504,7 +1598,7 @@ priv fn start_step_now(mut stream: Stream) needs { Observer } fails { Error } {
 }
 
 priv fn emit_provider_part(mut stream: Stream, move part: std.json.Value) {
-    if stream.replayable && !stream.pending.is_empty() { stream.deferred.push(.Raw { part }) }
+    if stream.defers && !stream.pending.is_empty() { stream.deferred.push(.Raw { part }) }
     else { stream.ready.push(.Raw { part }) }
 }
 
@@ -1516,6 +1610,7 @@ priv fn Stream.emit_part(mut stream: Stream, move part: std.json.Value) needs { 
 /// Sends a part whose arrival is noted already.
 priv fn Stream.pass_part(mut stream: Stream, move part: std.json.Value) needs { Observer } fails { Error } {
     if stream.withholds && withheld_part(part) { return }
+    if !(json_text(part,"type") is "start" | "start-step" | "raw" | "ping" | "error") { stream.visible = true }
     if stream.closed_inputs > 0 && !stream.withholds && (stream.agent_start.is_some() || Observer.ordered_inputs()) {
         stream.result.following_inputs.push(AfterInput { count: stream.closed_inputs, part: move part })
     } else { stream.show(part)? }
@@ -1569,6 +1664,14 @@ priv fn Stream.flush_structured_text(mut stream: Stream) needs { Observer } fail
     if stream.output_progress.delta.is_empty() { return }
     let tail = std.mem.take(mut stream.output_progress.delta)
     stream.output_delta(move tail)?
+}
+
+// Text that never ended is shown with the end of the step, after every error.
+priv fn keep_late_text(mut stream: Stream) {
+    if stream.output_progress.spec.is_none() || stream.output_progress.delta.is_empty() { return }
+    stream.output_progress.done = true
+    let text = std.mem.take(mut stream.output_progress.delta)
+    stream.result.late_parts.push(stream.text_part(text))
 }
 
 // Hosted tool inputs reach the same callbacks as function inputs.
@@ -1629,10 +1732,13 @@ priv fn Stream.emit_steering(mut stream: Stream) needs { Observer } fails { Erro
 }
 
 priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error } {
+    await_output(mut stream,stream.timing.received)
     stream.emit_steering()?
     if !stream.started_step {
         if stream.parts {
             let part = stream.agent_start.clone() ?? with_field(.Null, "type", .Str("start-step"))
+            // A transform can stop the run at this part.
+            stream.started_step = true
             stream.show(part)?
         }
         stream.started_step = true
@@ -1647,7 +1753,8 @@ priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error }
 }
 
 priv fn queue_part(mut stream: Stream, move part: DeferredPart) {
-    if stream.replayable && (!stream.pending.is_empty() || pending_google_input(stream.google)) { stream.deferred.push(move part) }
+    if takes_part(mut stream, part) { return }
+    if stream.defers && (!stream.pending.is_empty() || pending_google_input(stream.google)) { stream.deferred.push(move part) }
     else { stream.ready.push(move part) }
 }
 
@@ -1658,6 +1765,8 @@ priv struct StreamReasoning {
     metadata: std.json.Value = .Null,
     after: u64 = 0,
     results: u64 = 0,
+    /// How many parts the reply had when the thinking started.
+    parts: u64 = 0,
 }
 
 priv fn Stream.reason_event(mut stream: Stream, kind: str, text: str, metadata: std.json.Value)
@@ -1678,7 +1787,7 @@ priv fn Stream.reason_event(mut stream: Stream, kind: str, text: str, metadata: 
 
 priv fn Stream.reason_start(mut stream: Stream, id: str, metadata: std.json.Value) needs { Observer } fails { Error } {
     let key = if stream.parts { stream.reserve_id("reasoning", id)? } else { id.clone() }
-    stream.reasoning = StreamReasoning { open: true, id: move key, after: stream.closed_inputs, results: stream.closed_results }
+    stream.reasoning = StreamReasoning { open: true, id: move key, after: stream.closed_inputs, results: stream.closed_results, parts: stream.result.response_text.len() }
     stream.reason_event("reasoning-start", "", metadata)?
 }
 
@@ -1697,11 +1806,13 @@ priv fn Stream.reason_end(mut stream: Stream, metadata: std.json.Value) needs { 
 priv fn Stream.keep_reasoning(mut stream: Stream) {
     if !stream.reasoning.open { return }
     if stream.retain_text {
-        let provider = match stream.format {
-            .Gemini => "google", .Anthropic => "anthropic", .Chat => "compatible", .Responses => "openai",
-        }
-        add_reasoning(mut stream.result, provider, stream.reasoning.text, stream.reasoning.metadata, stream.reasoning.after,
+        // Text that started and ended inside open thinking follows it.
+        let count = std.num.min(stream.reasoning.parts, stream.result.response_text.len())
+        let later = stream.result.response_text[count..stream.result.response_text.len()].to_vec()
+        stream.result.response_text = stream.result.response_text[0..count].to_vec()
+        add_reasoning(mut stream.result, thought_provider(stream.format), stream.reasoning.text, stream.reasoning.metadata, stream.reasoning.after,
             .Some(stream.reasoning.results))
+        for item in later { place_response_text(mut stream.result, item.clone()) }
     }
     stream.reasoning = StreamReasoning {}
 }

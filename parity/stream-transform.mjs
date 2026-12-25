@@ -1,7 +1,7 @@
 // experimental_transform of streamText runs: what the application reads, its callbacks, the steps, the results and the next requests.
 import assert from 'node:assert/strict';
 import * as ai from 'ai';
-import { streamRows, streamRun, streamView, streamed, sse } from './stream-run.mjs';
+import { streamRows, streamRun, streamView, streamed, sse, testStreamAborts } from './stream-run.mjs';
 import { answers } from './text-result.mjs';
 import { randoms } from './core-audit.mjs';
 
@@ -40,7 +40,7 @@ const ending = finishReason => [{ type: 'finish-step', finishReason, rawFinishRe
 const picked = { base64: 'b3RoZXI=', mediaType: 'image/webp' };
 
 /** Changes of every kind of part. */
-const changes = [
+export const changes = [
   one('text-delta', { upper: true }), one(['text-delta', 'reasoning-delta'], { upper: true }), one('text-start', { drop: true }), one(['text-start', 'text-delta', 'text-end'], { drop: true }), one(['reasoning-start', 'reasoning-delta', 'reasoning-end'], { drop: true }),
   one('text-delta', { set: { text: '' } }), one('text-delta', { set: { providerMetadata: meta } }), one('text-delta', { set: { providerMetadata: meta }, nth: 1 }), one(['text-end', 'reasoning-end', 'tool-call', 'file'], { set: { providerMetadata: meta } }), one(['text-start', 'text-delta', 'text-end', 'reasoning-start', 'reasoning-delta', 'reasoning-end', 'tool-call', 'tool-result', 'source', 'file'], { unset: ['providerMetadata'] }),
   one('start-step', { after: block('text', 'first', 'Note. ') }), one('finish-step', { before: block('text', 'last', ' End.', meta) }), one('finish-step', { before: block('reasoning', 'why', 'Because.', meta) }), one('text-start', { before: [{ type: 'text-start', id: 'a' }, { type: 'text-delta', id: 'a', text: 'A' }], after: [{ type: 'text-delta', id: 'a', text: 'B' }, { type: 'text-end', id: 'a' }] }),
@@ -54,7 +54,7 @@ const changes = [
 ];
 // Between two steps the time decides which callbacks see such a part.
 const lately = one('finish-step', { in: 2, after: block('text', 'late', 'Late.') });
-const several = [
+export const several = [
   [{ smooth: 'word' }], [{ smooth: 'word', ms: null }], [{ smooth: 'line', ms: 5 }], [{ smooth: 'word', ms: 7 }, ...changes[0]], [...changes[0], { smooth: 'word', ms: 7 }], [...changes[7], { smooth: 'word', ms: 3 }],
   [...changes[10], ...changes[0]], [...changes[0], ...changes[10]], [...one('text-delta', { hold: 'end' }), ...changes[1]], [...one('tool-result', { set: { output: 'one' } }), ...one('tool-result', { after: [{ type: 'own' }] }), ...changes[0]], [{ smooth: 'word', ms: 1 }, { smooth: 'line', ms: 2 }],
 ];
@@ -96,7 +96,7 @@ function retryCases() {
   return cases;
 }
 
-function stopCases() {
+export function stopCases() {
   const cases = [];
   // The SDK reads a little ahead, so a stop near the end of a reply can still report the end of its model call. More text follows here.
   const text = 'Many more words follow after the place where the run stops. '.repeat(4), long = provider => reply(provider, { id: 'r1', text, thought: 'Fine' }, 60);
@@ -138,4 +138,9 @@ export async function testStreamTransforms(compare, count = 800, seed = 91) {
     assert(rows.length);
     for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), transformRun, transformView);
   }
+}
+
+/** An abort of a run with transforms. Its abort part goes through them, and then they end. */
+export async function testTransformAborts(compare, count = 800, seed = 113) {
+  await testStreamAborts(compare, count, seed, mixedCases(count, seed).map(entry => JSON.stringify(entry)), transformRun, transformView);
 }
