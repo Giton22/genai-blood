@@ -22,7 +22,19 @@ const prepares = {
   throw(){ throw Error('no plan'); },
 };
 // Another experimental_transform, which changes the text before the reply.
-const upper = () => new TransformStream({transform(part,c){ c.enqueue(part.type === 'text-delta' ? {...part,text:part.text.toUpperCase()} : part); }});
+const changed = change => () => new TransformStream({transform(part,c){ for (const next of change(part)) c.enqueue(next); }});
+const loud = (part,...kinds) => kinds.includes(part.type) ? {...part,text:part.text.toUpperCase()} : part;
+const block = (kind,id,text) => [{type:kind+'-start',id},{type:kind+'-delta',id,text},{type:kind+'-end',id}];
+const without = (...kinds) => changed(part=>kinds.some(kind=>part.type.startsWith(kind)) ? [] : [part]);
+const transforms = {
+  upper:changed(part=>[loud(part,'text-delta')]),
+  // Tools still run with the input that the model sent.
+  loud:changed(part=>[part.type === 'tool-call' ? {...part,input:{city:'Bergen'}} : part.type === 'tool-result' ? {...part,output:{found:false,more:[1]}} : loud(part,'text-delta','reasoning-delta')]),
+  plain:changed(part=>[part.type === 'tool-result' ? {...part,output:'none'} : part]),
+  quiet:without('reasoning-'),mute:without('text-'),bare:without('text-start'),
+  note:changed(part=>part.type === 'start-step' ? [part,...block('text','first','Note. ')] : part.type === 'finish-step' ? [...block('text','last',' End.'),part] : [part]),
+  think:changed(part=>part.type === 'finish-step' ? [...block('reasoning','why','Because.'),part] : [part]),
+};
 const generation = step => ({text:step.text,finishReason:step.finishReason,rawFinishReason:step.rawFinishReason ?? null,usage:step.usage,
   calls:step.toolCalls.map(call=>call.toolCallId+':'+call.toolName),messages:step.response.messages});
 
@@ -110,7 +122,7 @@ export async function sdkRun(input) {
   try {
     const call = {agent,uiMessages:input.messages,abortSignal:abort.signal,...options,...generated,...('options' in given ? {options:given.options} : {}),
       ...(input.timeout === undefined ? {} : {timeout:input.timeout}),...(steering ? {experimental_steering:steering} : {}),
-      ...(input.transform ? {experimental_transform:input.transform === 'upper' ? upper : ai.smoothStream({chunking:input.transform,delayInMs:null})} : {}),
+      ...(input.transform ? {experimental_transform:transforms[input.transform] ?? ai.smoothStream({chunking:input.transform,delayInMs:null})} : {}),
       ...(input.convertData ? {convertDataPart:part=>part.type === 'data-skip' ? undefined : {type:'text',text:'data '+(part.data?.name ?? '')}} : {})};
     if (input.entry === 'direct') {
       const client = new ai.DirectChatTransport({agent,...options,...('options' in given ? {options:given.options} : {})});
