@@ -32,8 +32,23 @@ export function failure(error) {
     ...(errors && { errors: errors.map(failure), lastError: failure(lastError) }) });
 }
 
+// The credentials of a Gateway call. A key from a function that has none leads to no login at all,
+// without the search of the SDK for a linked project. The OIDC token comes from the request context.
+const requestContext = Symbol.for('@vercel/request-context');
+export const gatewayLogin = ({ key, team, oidc }) => ({ apiKey: key === undefined ? 'synthetic' : key === '' && !oidc ? () => '' : key, teamIdOrSlug: team });
+export async function withOidc(token, run) {
+  if (token === undefined) return run();
+  const context = globalThis[requestContext];
+  globalThis[requestContext] = { get: () => ({ headers: { 'x-vercel-oidc-token': token } }) };
+  try { return await run(); } finally {
+    if (context === undefined) delete globalThis[requestContext]; else globalThis[requestContext] = context;
+  }
+}
+// The SDK reads the expiry of a token, so the synthetic one has its form.
+export const oidcToken = ['e30', Buffer.from('{"exp":4102444800}').toString('base64url'), 'synthetic'].join('.');
+
 // Runs one provider call on scripted replies and records each request and wait.
-export async function provided(input, run) {
+export async function provided(input, run, options = {}) {
   const trace = [];
   const abort = new AbortController();
   let index = 0;
@@ -56,7 +71,7 @@ export async function provided(input, run) {
   return (input.clock ? run => run([]) : run => withRetryClock(start, run))(async timers => {
     const push = timers.push;
     timers.push = ms => { trace.push({ wait: ms }); return push.call(timers, ms); };
-    const api = vendors[input.vendor]({ apiKey: 'synthetic', fetch, baseURL: input.baseURL, headers: pairs(input.headers) });
+    const api = vendors[input.vendor]({ apiKey: 'synthetic', fetch, baseURL: input.baseURL, headers: pairs(input.headers), ...(input.vendor === 'gateway' && gatewayLogin(input)), ...options });
     const settings = { maxRetries: input.maxRetries, abortSignal: abort.signal, headers: pairs(input.callHeaders) };
     try { return { trace: plain(trace), result: plain(await run(api, settings, trace)), ...(trace.length && { trace: plain(trace) }) }; }
     catch (error) { return { trace: plain(trace), error: failure(error) }; }
@@ -135,6 +150,9 @@ export function batchJobCases() {
     }
     for (const payload of [{ limit: 1 }, { limit: 0 }, { cursor: 'a b&c=é/+' }, { cursor: '' }, { limit: 100, cursor: 'x' }, { limit: null, cursor: null }]) add(vendor, 'list', payload, [page(vendor, [row], 'n')]);
     for (const provider of ['other.batch', `${vendor}`, '', undefined]) for (const operation of ['status', 'cancel']) add(vendor, operation, { batch: { ...batch, provider } }, [row]);
+    for (const id of vendor === 'google' ? ['batches/a:b+c@d', "batches/!'()*~"] : ["!'()*~", 'a:b+c@d,$', 'é 😀', 'a/b?c#d%41']) {
+      for (const operation of ['status', 'cancel']) add(vendor, operation, { batch: { ...batch, id } }, [row]);
+    }
     const good = { list: page(vendor, [row]), status: row, cancel: row };
     const busy = { status: 503, body: JSON.stringify(failures[vendor]) };
     for (const [operation, reply] of Object.entries(good)) {

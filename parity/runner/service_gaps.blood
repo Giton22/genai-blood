@@ -131,6 +131,10 @@ priv layer SpanReranking(log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, mo
 priv layer SpanBackend(failures: u64, empty: bool): genai.Backend {
     fn invoke(_endpoint: genai.Endpoint, operation: str, _payload: str) -> str fails { genai.Error } {
         if failures > 0 || (empty && operation == "speech") { fail .TransportFailed(.None) }
+        if operation == "decision" || operation == "evaluation" || operation == "extraction" {
+            if empty { fail .InvalidResponse }
+            return "{}"
+        }
         if empty { return "\"\"" }
         if operation == "speech" { r#"{"mediaType":"audio/mpeg","data":"AQID"}"# } else { "\"hi\"" }
     }
@@ -162,7 +166,10 @@ priv fn service_span(input: std.json.Value) needs { std.sys.Stdio, std.sys.Rando
         }
     } else {
         provide { ServiceTrace(log, stopped), SpanBackend(failures, empty), genai.BackendTrace(.Some("call_fixed")) } {
-            if operation == "transcribe" { (try genai.transcribe(endpoint, genai.Media { media_type: "audio/mpeg", bytes: [1, 2, 3] })).is_ok() }
+            if operation.starts_with("experimental_") {
+                let feature: genai.Preview = if operation.ends_with("extract") { .Extraction } else if operation.ends_with("evaluate") { .Evaluation } else { .Decision }
+                (try genai.preview(endpoint, feature, "{}")).is_ok()
+            } else if operation == "transcribe" { (try genai.transcribe(endpoint, genai.Media { media_type: "audio/mpeg", bytes: [1, 2, 3] })).is_ok() }
             else { (try genai.generate_speech(endpoint, "hi", "v")).is_ok() }
         }
     }
@@ -288,7 +295,7 @@ priv layer ServiceGatewayTape(input: view std.json.Value, log: view std.sync.Sha
         reply
     }
     fn wall_ms() -> i64 {
-        if input.get_view("polls").is_none() { return 1767225600000 }
+        if input.get_view("polls").is_none() && input.get_view("account").is_none() { return 1767225600000 }
         // Each wait moves the clock of a poll.
         std.sync.Shared.with_mutex(log) { mut rows =>
             let now: i64 = 1767225600000
@@ -325,9 +332,12 @@ priv fn failure_text(issue: genai.SDKError) -> std.json.Value {
 
 priv fn optional_text(input: std.json.Value, key: str) -> Option<str> { (input.get(key) ?? .Null).as_str() }
 
+priv fn gateway_key(input: std.json.Value) -> str { optional_text(input, "key") ?? "synthetic" }
+
 priv fn gateway_settings(input: std.json.Value) -> genai.GatewaySettings {
     let settings = genai.GatewaySettings { headers: service_texts(input.get("headers") ?? .Null),
-        call_headers: service_texts(input.get("callHeaders") ?? .Null) }
+        call_headers: service_texts(input.get("callHeaders") ?? .Null), team: optional_text(input, "team"),
+        oidc_token: optional_text(input, "oidc") }
     if (input.get("baseURL") ?? .Null).as_str() is .Some(url) { settings.base_url = url }
     if (input.get("maxRetries") ?? .Null).as_u64() is .Some(limit) { settings.max_retries = limit }
     let about = input.get("observability") ?? .Null
@@ -350,13 +360,13 @@ priv fn gateway_model(input: std.json.Value) -> std.json.Value
         for i in 0..rows.len() { documents.push(rows.at(i) ?? .Null) }
         let options = genai.RerankOptions { max_retries: retries, top_n: (payload.get("topN") ?? .Null).as_i64(),
             headers: payload.get("headers") ?? .Null, provider_options: payload.get("providerOptions") ?? .Null }
-        return provide { genai.GatewayReranking(gateway_settings(input), "synthetic") } {
+        return provide { genai.GatewayReranking(gateway_settings(input), gateway_key(input)) } {
             genai.rerank_checked(endpoint, service_text(payload, "query"), documents, options)?.json()
         }
     }
     let options = genai.EmbeddingOptions.parse(payload)?
     options.max_retries = retries
-    provide { genai.GatewayEmbedding(gateway_settings(input), "synthetic") } {
+    provide { genai.GatewayEmbedding(gateway_settings(input), gateway_key(input)) } {
         genai.embed_many_checked(endpoint, service_texts(payload.get("values") ?? .Null), options)?.json()
     }
 }
@@ -379,7 +389,7 @@ priv fn video_job(input: std.json.Value) -> std.json.Value needs { genai.Transpo
     if (limits.get("timeoutMs") ?? .Null).as_u64() is .Some(ms) { poll.timeout_ms = ms }
     if service_text(input, "video") == "gateway" {
         let endpoint = genai.Endpoint { provider: "gateway", model: "openai/demo" }
-        return provide { VideoFiles(input) } { genai.gateway_generate_video(gateway_settings(input), endpoint, "synthetic", payload, poll)? }
+        return provide { VideoFiles(input) } { genai.gateway_generate_video(gateway_settings(input), endpoint, gateway_key(input), payload, poll)? }
     }
     let service = genai.GoogleVideo { api_key: "synthetic", model: "veo-demo",
         headers: service_texts(input.get("headers") ?? .Null), call_headers: service_texts(input.get("callHeaders") ?? .Null) }
@@ -406,9 +416,48 @@ priv fn provider_batch(input: std.json.Value) -> std.json.Value needs { genai.Tr
     }
 }
 
+priv fn gateway_account(input: std.json.Value) -> std.json.Value needs { genai.Transport } fails { genai.Error, genai.GatewayError } {
+    let settings = gateway_settings(input)
+    let key = gateway_key(input)
+    let payload = input.get("payload") ?? .Null
+    match service_text(input, "account") {
+        "models" => {
+            let cache = genai.GatewayModelCache {}
+            if (payload.get("refreshMs") ?? .Null).as_u64() is .Some(ms) { cache.refresh_ms = ms }
+            let waits = payload.get("waits") ?? .Null
+            if waits.is_null() { return genai.gateway_available_models(settings, key)? }
+            let rows: Vec<std.json.Value> = []
+            for i in 0..waits.len() {
+                genai.Transport.pause((waits.at(i) ?? .Null).as_u64() ?? 0)
+                rows.push(try { cache.get(settings, key)? } catch {
+                    genai.GatewayError { message, .. } => std.json.Value.Str(message.clone()),
+                    _ => ?,
+                })
+            }
+            return .List(rows.items)
+        },
+        "credits" => genai.gateway_credits(settings, key)?,
+        "generation" => genai.gateway_generation_info(settings, key, service_text(payload, "id"))?,
+        "spend" => genai.gateway_spend_report(settings, key, genai.GatewaySpendQuery { start_date: service_text(payload, "startDate"),
+            end_date: service_text(payload, "endDate"), group_by: optional_text(payload, "groupBy"), date_part: optional_text(payload, "datePart"),
+            user_id: optional_text(payload, "userId"), model: optional_text(payload, "model"), provider: optional_text(payload, "provider"),
+            credential_type: optional_text(payload, "credentialType"), tags: service_texts(payload.get("tags") ?? .Null) })?,
+        _ => {
+            let model = service_text(payload, "model")
+            let socket: Option<genai.GatewaySocket> = match optional_text(payload, "api") ?? service_text(input, "account") {
+                "live" => .Some(.Live), "speech" => .Some(.Speech), "transcription" => .Some(.Transcription),
+                "realtime" => if payload.get_view("api").is_some() { .Some(.Realtime) } else { .None },
+                _ => .None,
+            }
+            genai.gateway_client_secret(settings, key, model, socket, (payload.get("expiresAfterSeconds") ?? .Null).as_u64())?
+        },
+    }
+}
+
 priv fn gateway_attempt(input: std.json.Value) -> std.json.Value
     needs { genai.Transport } fails { genai.Error, genai.GatewayError, genai.SDKError }
 {
+    if input.get_view("account").is_some() { return gateway_account(input)? }
     if input.get_view("video").is_some() { return video_job(input)? }
     if input.get_view("vendor").is_some() { return provider_batch(input)? }
     let settings = gateway_settings(input)
@@ -420,31 +469,31 @@ priv fn gateway_attempt(input: std.json.Value) -> std.json.Value
         "batch-start" => {
             let options = genai.BatchStartOptions { webhook_url: optional_text(payload, "webhookUrl"), output: format,
                 allow_system_in_messages: (payload.get("trusted") ?? .Null).as_bool() ?? false }
-            return genai.gateway_start_batch(settings, endpoint, "synthetic", payload.get("requests") ?? .Null, options)?
+            return genai.gateway_start_batch(settings, endpoint, gateway_key(input), payload.get("requests") ?? .Null, options)?
         },
-        "batch-status" => return genai.gateway_batch_status(settings, "synthetic", payload.get("batch") ?? .Null)?,
-        "batch-cancel" => return genai.gateway_cancel_batch(settings, "synthetic", payload.get("batch") ?? .Null)?,
+        "batch-status" => return genai.gateway_batch_status(settings, gateway_key(input), payload.get("batch") ?? .Null)?,
+        "batch-cancel" => return genai.gateway_cancel_batch(settings, gateway_key(input), payload.get("batch") ?? .Null)?,
         _ => {},
     }
     if service_text(input, "operation") == "batch-results" {
         let options = genai.BatchResultOptions { tools: payload.get("tools") ?? .Null, output: format }
-        let results = genai.gateway_batch_results(settings, endpoint, "synthetic", payload.get("batch") ?? .Null, options)?
+        let results = genai.gateway_batch_results(settings, endpoint, gateway_key(input), payload.get("batch") ?? .Null, options)?
         let out = std.json.object()
         out.push("rows", .List(results.rows.items))
         if results.failure is .Some(issue) { out.push("failure", failure_text(issue)) }
         return out.finish()
     }
     let raw = if service_text(input, "operation") == "embed" && !payload.is_null() {
-        std.json.encode(genai.gateway_embed(settings, endpoint, "synthetic", service_texts(payload.get("values") ?? .Null),
+        std.json.encode(genai.gateway_embed(settings, endpoint, gateway_key(input), service_texts(payload.get("values") ?? .Null),
             (payload.get("dimensions") ?? .Null).as_u64())?)
     } else if service_text(input, "operation") == "embed" {
-        std.json.encode(genai.gateway_embed(settings, endpoint, "synthetic", ["one", "two"])?)
+        std.json.encode(genai.gateway_embed(settings, endpoint, gateway_key(input), ["one", "two"])?)
     } else if service_text(input, "operation") == "rerank" && !payload.is_null() {
-        genai.gateway_request(settings, endpoint, "synthetic", "rerank", payload.encode())?
+        genai.gateway_request(settings, endpoint, gateway_key(input), "rerank", payload.encode())?
     } else if service_text(input, "operation") != "rerank" {
-        genai.gateway_request(settings, endpoint, "synthetic", service_text(input, "operation"), std.json.encode(input.get("payload") ?? .Null))?
+        genai.gateway_request(settings, endpoint, gateway_key(input), service_text(input, "operation"), std.json.encode(input.get("payload") ?? .Null))?
     } else {
-        std.json.encode(genai.gateway_rerank(settings, endpoint, "synthetic", "q", ["one", "two"], 1)?)
+        std.json.encode(genai.gateway_rerank(settings, endpoint, gateway_key(input), "q", ["one", "two"], 1)?)
     }
     std.json.Value.parse(raw) ?? .Null
 }

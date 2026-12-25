@@ -1,0 +1,274 @@
+namespace genai
+
+/// The WebSocket route that a client secret opens.
+@derive(Copy, Eq)
+pub enum GatewaySocket { Realtime, Live, Speech, Transcription }
+
+/// The route that the SDK selects for a realtime model: Live for the GPT Live models.
+pub fn GatewaySocket.for_model(model: str) -> GatewaySocket {
+    if model == "openai/gpt-live-1" || model == "openai/gpt-live-1.1" || model == "openai/gpt-live-1.2" { .Live } else { .Realtime }
+}
+
+/// The selection of a Gateway spend report. Dates are YYYY-MM-DD.
+pub struct GatewaySpendQuery {
+    pub start_date: str,
+    pub end_date: str,
+    /// day, user, model, tag, provider or credential_type.
+    pub group_by: Option<str> = .None,
+    /// day or hour.
+    pub date_part: Option<str> = .None,
+    pub user_id: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    /// byok or system.
+    pub credential_type: Option<str> = .None,
+    pub tags: Vec<str> = [],
+}
+
+/// Keeps the model list, as a createGateway provider does.
+pub struct GatewayModelCache {
+    pub refresh_ms: u64 = 300000,
+    models: Option<std.json.Value> = .None,
+    problem: Option<GatewayError> = .None,
+    asked_at: Option<i64> = .None,
+}
+
+priv fn missing_login(settings: GatewaySettings, key: str) -> Option<GatewayError> {
+    if !key.is_empty() || !(settings.oidc_token ?? "").is_empty() { return .None }
+    .Some(gateway_error("GatewayAuthenticationError", "authentication_error", 401, gateway_auth_message(.None)))
+}
+
+/// The headers of a Gateway request before those of the call, the model and the deployment.
+priv fn gateway_login(settings: GatewaySettings, key: str) -> Vec<str> fails { Error, GatewayError } {
+    if !is_visible(key) { fail Error.InvalidInput("api_key") }
+    let oidc = settings.oidc_token ?? ""
+    if !is_visible(oidc) { fail Error.InvalidInput("oidc_token") }
+    if missing_login(settings, key) is .Some(issue) { fail issue }
+    let token = if key.is_empty() { oidc.clone() } else { key.clone() }
+    let rows: Vec<str> = [
+        "Content-Type: application/json", "Authorization: Bearer $token", "ai-gateway-protocol-version: 0.0.1",
+        if key.is_empty() { "ai-gateway-auth-method: oidc" } else { "ai-gateway-auth-method: api-key" },
+    ]
+    // Only Vercel's own Gateway receives the token of the deployment next to an API key.
+    if !oidc.is_empty() && url_origin(gateway_base_url(settings)?) == .Some("https://ai-gateway.vercel.sh") {
+        rows.push("x-vercel-oidc-token: $oidc")
+    }
+    if settings.team is .Some(team) {
+        if !is_visible(team) { fail Error.InvalidInput("team") }
+        rows.push("x-vercel-ai-gateway-team: $team")
+    }
+    gateway_merge_headers(rows, settings.headers)?
+}
+
+/// The models of the Gateway with their prices. It does not keep them. See GatewayModelCache.
+pub fn gateway_available_models(settings: GatewaySettings, key: str) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError }
+{
+    let body = gateway_account_get(settings, key, "${gateway_base_url(settings)?}/config", account_nodes(
+        r#"["loose",{"input":0,"output":0,"input_cache_read":4,"input_cache_write":4}],["nullable",7],["optional",8],["values",["v4"]],["loose",{"specificationVersion":10,"provider":0,"modelId":0}],["loose",{"id":0,"name":0,"description":4,"pricing":9,"specification":11,"modelType":4}],["array",12],["loose",{"models":13}]"#))?
+    let rows = body.get("models") ?? .Null
+    let known: Vec<str> = ["embedding", "decision", "evaluation", "extraction", "image", "language", "realtime",
+        "reranking", "speech", "transcription", "video"]
+    let models: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? .Null
+        if (row.get("modelType") ?? .Null).as_str() is .Some(kind) && !known.contains(kind) { continue }
+        let model = project_fields(row, ["id", "name", "description", "pricing", "specification", "modelType"])
+        model = with_field(model, "specification",
+            project_fields(row.get("specification") ?? .Null, ["specificationVersion", "provider", "modelId"]))
+        let price = row.get("pricing") ?? .Null
+        if !price.is_null() {
+            let shown = project_fields(price, ["input", "output"])
+            for (from, to) in [("input_cache_read", "cachedInputTokens"), ("input_cache_write", "cacheCreationInputTokens")] {
+                let text = json_text(price, from)
+                if !text.is_empty() { shown = with_field(shown, to, .Str(text)) }
+            }
+            model = with_field(model, "pricing", shown)
+        }
+        models.push(model)
+    }
+    with_field(.Null, "models", .List(models.items))
+}
+
+/// The kept model list. As in the SDK, the call that starts a refresh still returns the earlier list,
+/// and a failure of the first request is returned until the time for a refresh.
+pub fn GatewayModelCache.get(mut cache: GatewayModelCache, settings: GatewaySettings, key: str) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError }
+{
+    let now = Transport.wall_ms()
+    let due = if cache.asked_at is .Some(at) { now - at > cache.refresh_ms.to_i64() } else { true }
+    let earlier = cache.models.clone()
+    if due {
+        try {
+            cache.models = .Some(gateway_available_models(settings, key)?)
+            cache.problem = .None
+        } catch {
+            GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
+                cache.problem = .Some(GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw,
+                    message, details, cause, retry })
+            },
+            // Refused settings and a cancellation do not count as a request.
+            _ => ?,
+        }
+        cache.asked_at = .Some(now)
+    }
+    if earlier is .Some(models) { return models.clone() }
+    if cache.models is .Some(models) { return models.clone() }
+    if cache.problem is .Some(issue) { fail issue.clone() }
+    fail Error.InvalidResponse
+}
+
+/// The balance and the total use of the team.
+pub fn gateway_credits(settings: GatewaySettings, key: str) -> std.json.Value needs { Transport } fails { Error, GatewayError } {
+    let url = "${gateway_origin(settings)?}/v1/credits"
+    for line in gateway_login(settings, key)? {
+        if header_name(line) != "x-vercel-ai-gateway-team" { continue }
+        let team = line[line.find(":") ?? 0..line.len()][1..].trim()
+        if team.is_empty() { break }
+        url.push(if team.starts_with("team_") { "?teamId=" } else { "?slug=" })
+        std.enc.push_percent(mut url, team, .Form)
+    }
+    let body = gateway_account_get(settings, key, url, account_nodes(r#"["loose",{"balance":0,"total_used":0}]"#))?
+    account_fields(body, ["balance"], [("total_used", "totalUsed")])
+}
+
+/// The costs and token counts of a period.
+pub fn gateway_spend_report(settings: GatewaySettings, key: str, query: GatewaySpendQuery) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError }
+{
+    let url = "${gateway_origin(settings)?}/v1/report?start_date="
+    std.enc.push_percent(mut url, query.start_date, .Form)
+    let fields: Vec<(str, Option<str>)> = [
+        ("end_date", .Some(query.end_date.clone())), ("group_by", query.group_by.clone()), ("date_part", query.date_part.clone()),
+        ("user_id", query.user_id.clone()), ("model", query.model.clone()), ("provider", query.provider.clone()),
+        ("credential_type", query.credential_type.clone()),
+        ("tags", if query.tags.is_empty() { .None } else { .Some(std.text.join(query.tags, ",")) }),
+    ]
+    for (name, value) in fields {
+        let text = value ?? ""
+        if text.is_empty() && name != "end_date" && !(name == "tags" && value.is_some()) { continue }
+        url.push("&$name=")
+        std.enc.push_percent(mut url, text, .Form)
+    }
+    let body = gateway_account_get(settings, key, url, account_nodes(
+        r#"["optional",0],["optional",1],["values",["byok","system"]],["optional",9],["loose",{"day":7,"hour":7,"user":7,"model":7,"tag":7,"provider":7,"credential_type":10,"total_cost":1,"market_cost":8,"input_tokens":8,"output_tokens":8,"cached_input_tokens":8,"cache_creation_input_tokens":8,"reasoning_tokens":8,"request_count":8}],["array",11],["loose",{"results":12}]"#))?
+    let rows = body.get("results") ?? .Null
+    let results: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        results.push(account_fields(rows.at(i) ?? .Null, ["day", "hour", "user", "model", "tag", "provider"], [
+            ("credential_type", "credentialType"), ("total_cost", "totalCost"), ("market_cost", "marketCost"),
+            ("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"), ("cached_input_tokens", "cachedInputTokens"),
+            ("cache_creation_input_tokens", "cacheCreationInputTokens"), ("reasoning_tokens", "reasoningTokens"),
+            ("request_count", "requestCount"),
+        ]))
+    }
+    with_field(.Null, "results", .List(results.items))
+}
+
+/// The cost, the use and the timing of one generation, by its generationId.
+pub fn gateway_generation_info(settings: GatewaySettings, key: str, id: str) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError }
+{
+    let url = "${gateway_origin(settings)?}/v1/generation?id="
+    push_component(mut url, id)
+    let body = gateway_account_get(settings, key, url, account_nodes(
+        r#"["loose",{"id":0,"total_cost":1,"market_cost":6,"surcharge_cost":6,"gateway_cost":6,"upstream_inference_cost":1,"usage":1,"created_at":0,"model":0,"is_byok":2,"provider_name":0,"streamed":2,"finish_reason":0,"latency":1,"generation_time":1,"native_tokens_prompt":1,"native_tokens_completion":1,"native_tokens_reasoning":1,"native_tokens_cached":1,"native_tokens_cache_creation":1,"billable_web_search_calls":1}],["loose",{"data":7}]"#))?
+    let data = body.get("data") ?? .Null
+    for name in ["market_cost", "surcharge_cost", "gateway_cost"] {
+        if (data.get(name) ?? .Null).is_null() { data = without_fields(data, [name.clone()]) }
+    }
+    account_fields(data, ["id", "usage", "model", "streamed", "latency"], [
+        ("total_cost", "totalCost"), ("market_cost", "marketCost"), ("surcharge_cost", "surchargeCost"),
+        ("gateway_cost", "gatewayCost"), ("upstream_inference_cost", "upstreamInferenceCost"), ("created_at", "createdAt"),
+        ("is_byok", "isByok"), ("provider_name", "providerName"), ("finish_reason", "finishReason"),
+        ("generation_time", "generationTime"), ("native_tokens_prompt", "promptTokens"),
+        ("native_tokens_completion", "completionTokens"), ("native_tokens_reasoning", "reasoningTokens"),
+        ("native_tokens_cached", "cachedTokens"), ("native_tokens_cache_creation", "cacheCreationTokens"),
+        ("billable_web_search_calls", "billableWebSearchCalls"),
+    ])
+}
+
+/// A short-lived token for a browser, with the URL of the WebSocket. Call it on the server only,
+/// because it needs the Gateway key. Without a socket, the model selects Realtime or Live.
+pub fn gateway_client_secret(settings: GatewaySettings, key: str, model: str, socket: Option<GatewaySocket> = .None,
+    expires_after_seconds: Option<u64> = .None) -> std.json.Value needs { Transport } fails { Error, GatewayError }
+{
+    let body = std.json.object()
+    body.push("model", .Str(model.clone()))
+    let used = socket ?? GatewaySocket.for_model(model)
+    let route = match used { .Realtime => "", .Live => "live", .Speech => "speech", .Transcription => "transcription" }
+    if !route.is_empty() { body.push("routeKind", .Str(route.clone())) }
+    if expires_after_seconds is .Some(count) { body.push("expiresIn", .Number(std.json.Number { text: "$count" })) }
+    let headers = gateway_login(settings, key)?
+    let auth_method = gateway_auth_method(headers)
+    let request = Request { url: "${gateway_origin(settings)?}/v1/realtime/client-secrets", headers,
+        body: body.finish().encode(), capture_headers: true }
+    if Transport.cancelled() { fail Error.Cancelled }
+    let reply = account_reply(try Transport.post(request), auth_method, account_nodes(r#"["loose",{"token":0,"expiresAt":6}]"#))?
+    let out = project_fields(reply, ["token"])
+    out = with_field(out, "url", .Str(gateway_socket_url(settings, model, used)?))
+    let expiry = reply.get("expiresAt") ?? .Null
+    if expiry.is_null() { out } else { with_field(out, "expiresAt", expiry) }
+}
+
+/// The WebSocket address of a model below the base URL.
+priv fn gateway_socket_url(settings: GatewaySettings, model: str, socket: GatewaySocket) -> str fails { Error } {
+    let base = gateway_base_url(settings)?
+    let path = match socket { .Realtime => "realtime", .Live => "live", .Speech => "speech", .Transcription => "transcription" }
+    let url = "ws${base[4..base.len()]}/${path}-model?ai-model-id="
+    std.enc.push_percent(mut url, model, .Form)
+    url
+}
+
+priv fn gateway_origin(settings: GatewaySettings) -> str fails { Error } {
+    let .Some(origin) = url_origin(gateway_base_url(settings)?) else { fail .InvalidInput("base_url") }
+    origin
+}
+
+// 0 string, 1 number, 2 boolean, then 4 and 6 for a string and a number with null or absent.
+priv fn account_nodes(text: str) -> std.json.Value {
+    let nodes = r#"["string"],["number"],["boolean"],["nullable",0],["optional",3],["nullable",1],["optional",5],"#
+    wire_nodes("$nodes$text")
+}
+
+priv fn gateway_account_get(settings: GatewaySettings, key: str, url: str, nodes: std.json.Value) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError }
+{
+    let headers = gateway_login(settings, key)?
+    headers.retain { line => header_name(line) != "content-type" }
+    if Transport.cancelled() { fail Error.Cancelled }
+    // The SDK explains a refused key here as if none was given.
+    account_reply(try Transport.get(Request { url: url.clone(), headers, body: "", capture_headers: true }), .None, nodes)?
+}
+
+priv fn account_reply(move sent: Result<Response,Error>, auth_method: Option<str>, nodes: std.json.Value)
+    -> std.json.Value fails { Error, GatewayError }
+{
+    let reply = match move sent {
+        .Ok(reply) => move reply,
+        .Err(err) => {
+            if gateway_transport_error(err) is .Some(issue) { fail issue.clone() }
+            fail err
+        },
+    }
+    if reply.status >= 200 && reply.status < 300 {
+        if (try parse_json(reply.body)) is .Ok(value) && invalid_wire(nodes, value).is_none() { return value.clone() }
+    }
+    let issue = gateway_parse_http_error(reply.status, reply.body, auth_method)
+    if reply.status >= 200 && reply.status < 300 { issue.cause = .Some(.InvalidResponse) }
+    fail issue
+}
+
+// encodeURIComponent keeps five marks that std encodes.
+priv fn push_component(mut url: str, text: str) {
+    let part = ""
+    std.enc.push_percent(mut part, text, .Component)
+    url.push(part.replace("%21", "!").replace("%27", "'").replace("%28", "(").replace("%29", ")").replace("%2A", "*"))
+}
+
+// The kept fields first, then the renamed ones that are present.
+priv fn account_fields(value: std.json.Value, kept: Vec<str>, names: Vec<(str, str)>) -> std.json.Value {
+    let out = project_fields(value, kept)
+    for (from, to) in names { if value.get_view(from) is .Some(field) { out = with_field(out, to, field.to_owned()) } }
+    out
+}

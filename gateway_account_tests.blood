@@ -1,0 +1,87 @@
+namespace genai
+
+// Replies in order. The log keeps the method, the URL and the headers of each request.
+priv layer AccountHost(replies: view Vec<Response>, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, now: i64): Transport {
+    fn post(request: Request) -> Response fails { Error } { account_step(replies, log, "POST ${request.body}", request)? }
+    fn get(request: Request) -> Response fails { Error } { account_step(replies, log, "GET", request)? }
+    fn wall_ms() -> i64 { now }
+}
+
+priv fn account_step(replies: Vec<Response>, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, method: str, request: Request) -> Response fails { Error } {
+    let at = std.sync.Shared.with_mutex(log) { mut rows =>
+        rows.push("$method ${request.url} ${std.text.join(request.headers, "|")}")
+        rows.len() - 1
+    }
+    if at >= replies.len() { fail .TransportFailed(.None) }
+    replies[at].clone()
+}
+
+priv fn account_log(log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
+    rows
+}
+
+priv fn listed(id: str) -> Response {
+    Response { status: 200, body: "{\"models\":[{\"id\":\"$id\",\"name\":\"n\",\"specification\":{\"specificationVersion\":\"v4\",\"provider\":\"p\",\"modelId\":\"m\"}}]}" }
+}
+
+test "gateway account calls authenticate and name the team" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    defer std.sync.Shared.release_mutex(move log)
+    let settings = GatewaySettings { team: .Some("team_1"), oidc_token: .Some("deployment") }
+    let replies: Vec<Response> = [
+        Response { status: 200, body: r#"{"balance":"2","total_used":"1"}"# },
+        Response { status: 200, body: r#"{"token":"t","expiresAt":5}"# },
+        Response { status: 200, body: r#"{"results":[{"total_cost":1,"request_count":2}]}"# },
+    ]
+    provide { AccountHost(replies, log, 0) } {
+        assert gateway_credits(settings, "synthetic")?.encode() == r#"{"balance":"2","totalUsed":"1"}"#
+        let secret = gateway_client_secret(settings, "", "openai/gpt-live-1", .None, .Some(60))?
+        assert json_text(secret, "url") == "wss://ai-gateway.vercel.sh/v4/ai/live-model?ai-model-id=openai%2Fgpt-live-1"
+        settings.base_url = "https://example.invalid/v4/ai"
+        let report = gateway_spend_report(settings, "synthetic", GatewaySpendQuery { start_date: "2026-01-01", end_date: "2026-01-02", tags: ["a", "b"] })?
+        assert report.encode() == r#"{"results":[{"totalCost":1,"requestCount":2}]}"#
+    }
+    let rows = account_log(log)
+    assert rows[0].starts_with("GET https://ai-gateway.vercel.sh/v1/credits?teamId=team_1 Authorization: Bearer synthetic|")
+    assert rows[0].contains("ai-gateway-auth-method: api-key") && rows[0].contains("x-vercel-oidc-token: deployment")
+    assert rows[1].starts_with(r#"POST {"model":"openai/gpt-live-1","routeKind":"live","expiresIn":60} https://ai-gateway.vercel.sh/v1/realtime/client-secrets "#)
+    assert rows[1].contains("Authorization: Bearer deployment") && rows[1].contains("ai-gateway-auth-method: oidc")
+    // Another host never receives the token of the deployment.
+    assert rows[2].contains("end_date=2026-01-02&tags=a%2Cb") && !rows[2].contains("deployment")
+}
+
+test "gateway model list is kept and refreshed one call later" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    defer std.sync.Shared.release_mutex(move log)
+    let replies: Vec<Response> = [listed("first"), Response { status: 500, body: "" }, listed("third")]
+    let cache = GatewayModelCache {}
+    let seen: Vec<str> = []
+    for at in [0i64, 300000, 300001, 600003, 600004] {
+        provide { AccountHost(replies, log, at) } {
+            let list = cache.get(GatewaySettings {}, "synthetic")?
+            seen.push(json_text((list.get("models") ?? .Null).at(0) ?? .Null, "id"))
+        }
+    }
+    assert std.text.join(seen, " ") == "first first first first third"
+    assert account_log(log).len() == 3
+}
+
+test "gateway calls without credentials explain how to authenticate" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    defer std.sync.Shared.release_mutex(move log)
+    let replies: Vec<Response> = []
+    provide { AccountHost(replies, log, 0) } {
+        let seen = try { gateway_credits(GatewaySettings {}, "")?.encode() } catch {
+            GatewayError { name, status, message, .. } => "$name $status ${message.contains("No authentication provided")}",
+            _ => ?,
+        }
+        assert seen == "GatewayAuthenticationError 401 true"
+        for bad in [GatewaySettings { team: .Some("a\r\nx: y") }, GatewaySettings { oidc_token: .Some("a b") }, GatewaySettings { base_url: "http://example.invalid" }] {
+            let refused = try { let _ = gateway_available_models(bad, "synthetic")?; false } catch { Error.InvalidInput(_) => true, _ => ? }
+            assert refused
+        }
+    }
+    assert account_log(log).is_empty()
+}

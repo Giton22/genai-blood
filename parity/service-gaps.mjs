@@ -5,10 +5,11 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogle } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGateway, GatewayError } from '@ai-sdk/gateway';
-import { MockEmbeddingModelV4, MockRerankingModelV4, MockSpeechModelV4, MockTranscriptionModelV4 } from 'ai/test';
+import { Experimental_DecisionMockModelV4, Experimental_ExtractionMockModelV4, MockEmbeddingModelV4, MockRerankingModelV4, MockSpeechModelV4, MockTranscriptionModelV4 } from 'ai/test';
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
-import { batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
+import { accountCases, accountReference, projectWebhook, webhookCases, webhookReference } from './account-jobs.mjs';
+import { gatewayLogin, oidcToken, withOidc, batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
 
 const opt = value => value ?? null;
 
@@ -81,6 +82,12 @@ async function spanReference(input) {
     transcribe: () => ai.transcribe({ ...common, audio: new Uint8Array([1, 2, 3]), model: new MockTranscriptionModelV4({ ...ids,
       doGenerate: async () => attempt({ text: input.empty ? '' : 'hi', segments: [], language: 'en', durationInSeconds: 1,
         warnings: [], response: { timestamp: new Date(0), modelId: 'demo', headers: {} } }) }) }),
+    ...Object.fromEntries(['decide', 'evaluate'].map(name => [`experimental_${name}`, () => ai[`experimental_${name}`]({ ...common, state: 's',
+      questions: { q: { type: 'boolean', instructions: 'i' } }, model: new Experimental_DecisionMockModelV4({ ...ids,
+        doDecide: async () => attempt({ answers: input.empty ? {} : { q: { type: 'boolean', probability: 1 } }, warnings: [] }) }) })])),
+    experimental_extract: () => ai.experimental_extract({ ...common, state: 's', fields: { q: { type: 'text' } },
+      model: new Experimental_ExtractionMockModelV4({ ...ids,
+        doExtract: async () => attempt({ answers: input.empty ? {} : { q: { type: 'text', value: 'a' } }, warnings: [] }) }) }),
   };
   let value;
   await withRetryClock(0, async () => { value = await recordSpans(run[input.operation]); });
@@ -99,7 +106,7 @@ function spanCases() {
     }
   }
   // The Backend host retries by itself. The span surrounds the complete operation.
-  for (const operation of ['generateSpeech', 'transcribe']) {
+  for (const operation of ['generateSpeech', 'transcribe', 'experimental_decide', 'experimental_evaluate', 'experimental_extract']) {
     for (const failures of [0, 1]) {
       for (const empty of [false, true]) cases.push({ kind: 'span', operation, failures, maxRetries: 0, empty, values: [] });
     }
@@ -563,7 +570,7 @@ function withDeployment(about, run) {
 const gatewayReference = input => withDeployment(input.observability, async () => {
   const before = process.env.NODE_ENV;
   if (input.production) process.env.NODE_ENV = 'production';
-  try { return await gatewayCall(input); } finally {
+  try { return await withOidc(input.oidc, () => gatewayCall(input)); } finally {
     if (before === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = before;
   }
 });
@@ -597,7 +604,7 @@ async function gatewayCall(input) {
     const push = timers.push;
     timers.push = ms => { trace.push({ wait: ms }); return push.call(timers, ms); };
     try {
-      const api = createGateway({ apiKey: 'synthetic', fetch, baseURL: input.baseURL,
+      const api = createGateway({ ...gatewayLogin(input), fetch, baseURL: input.baseURL,
         headers: input.headers && Object.fromEntries(input.headers.map(line => {
           const at = line.indexOf(':');
           return [line.slice(0, at).trim(), line.slice(at + 1).trim()];
@@ -1462,6 +1469,8 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', gatewayModelCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', batchJobCases(), batchJobReference, projectJob);
+    await compareAsync('webhook-full', webhookCases(), webhookReference, projectWebhook);
+    await compareAsync('service-gap', accountCases(), accountReference, projectJob);
     await compareAsync('service-gap', videoJobCases(), videoJobReference, projectJob);
     await compareAsync('service-gap', steeringCases(), steeringReference);
     await compareAsync('service-gap', heldCases(), heldReference, projectHeld);
