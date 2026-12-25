@@ -1,0 +1,75 @@
+namespace genai
+
+// The order of the approvals, the preparation and the repairs of a run in the SDK's mode.
+
+priv layer FreshMessages(text: str): Middleware {
+    fn prepare(step: u64, mut messages: Vec<Message>, mut _options: Options) {
+        if step == 0 && !text.is_empty() { messages = [Message { role: .User, text: text.clone() }] }
+    }
+}
+
+priv fn approved_chat() -> std.json.Value fails { std.json.Bad } {
+    let call = r#"{"type":"tool-call","toolCallId":"a","toolName":"lookup","input":{"city":"Rome"}}"#
+    let request = r#"{"type":"tool-approval-request","approvalId":"p","toolCallId":"a"}"#
+    let answer = r#"{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"p","approved":true}]}"#
+    std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},${saved_turn("$call,$request")},$answer]}")?
+}
+
+test "the messages of the preparation replace an approved call without a result" {
+    let config = script_config()
+    config.execute_prompt_approvals = true
+    config.options.tools[0].no_execute = true
+    provide { Scripted([(script_answer("Done", false), 0)], script_state()), ScriptTransport, FreshMessages("New"), RepeatTools, std.tasks.PoolTasks } {
+        assert repeat_failure(approved_chat()?, config).is_empty()
+        let sent = std.json.Value.parse(Script.bodies()[0])?.get("messages")?
+        assert sent.len() == 1 && json_text(sent.at(0)?, "content") == "New"
+    }
+    provide { Scripted([], script_state()), ScriptTransport, ScriptPolicy(false, ""), RepeatTools, std.tasks.PoolTasks } {
+        assert repeat_failure(approved_chat()?, config) == "AI_MissingToolResultsError: Tool result is missing for tool call a."
+        assert Script.bodies().is_empty() && Script.events() == ["onStart"]
+    }
+}
+
+test "an approved call runs although the steps do not offer its tool" {
+    let config = script_config()
+    config.execute_prompt_approvals = true
+    config.options.active_tools = .Some([])
+    provide { Scripted([(script_answer("Done", false), 0)], script_state()), ScriptTransport, DefaultMiddleware, RepeatTools, std.tasks.PoolTasks } {
+        assert repeat_failure(approved_chat()?, config).is_empty()
+        let body = std.json.Value.parse(Script.bodies()[0])?
+        assert body.get_view("tools").is_none() && json_text(body.get("messages")?.at(2)?, "content") == "Rome"
+    }
+    // Outside the SDK's mode such a call stays refused.
+    config.recover_invalid_tools = false
+    provide { Scripted([], script_state()), ScriptTransport, DefaultMiddleware, RepeatTools, std.tasks.PoolTasks } {
+        assert !repeat_failure(approved_chat()?, config).is_empty() && Script.bodies().is_empty()
+    }
+}
+
+// Each repair waits until the other one has started, or for two seconds.
+priv layer MeetingRepairs(move started: std.sync.Atomic<u64>): Tools needs { std.sys.Clock } {
+    fn context_decision(_call: ToolCall, _history: Vec<Message>, _runtime: std.json.Value) -> Option<ApprovalDecision> {
+        .Some(ApprovalDecision { status: .NotApplicable })
+    }
+    fn execute(call: ToolCall) -> str { std.json.encode(tool_text(call)) }
+    fn repair_call(call: ToolCall, _issue: SDKError, _history: Vec<Message>) -> ToolRepair {
+        let _ = started.fetch_add(1, .AcqRel)
+        for _i in 0..2000 {
+            if started.load(.Acquire) >= 2 { return .Replace { name: "lookup", arguments: call.arguments.clone() } }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        .Default
+    }
+}
+
+test "the repairs of one reply run together and the calls keep their order" {
+    let calls = "${repeat_call("Rome").replace("call_0", "call_1")},${repeat_call("Oslo")}".replace("lookup", "ghost")
+    let broken = script_answer("", true).replace(r#"{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}"#, calls)
+    let replies: Vec<(str,u64)> = [(broken, 0), (script_answer("Done", false), 0)]
+    provide { std.sys.Host, Scripted(replies, script_state()), ScriptTransport, DefaultMiddleware, MeetingRepairs(std.sync.Atomic.new<u64>(0)), std.tasks.PoolTasks } {
+        let run = generate_text_with_tools(script_model(), abort_prompt(), script_config())?
+        assert run.steps[0].calls.map { call => "${call.id} ${call.name} ${tool_text(call)}" } == ["call_1 lookup Rome", "call_0 lookup Oslo"]
+        let sent = std.json.Value.parse(Script.bodies()[1])?.get("messages")?
+        assert json_text(sent.at(2)?, "content") == "Rome" && json_text(sent.at(3)?, "content") == "Oslo"
+    }
+}

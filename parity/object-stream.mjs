@@ -2,6 +2,7 @@ import {streamObject} from 'ai';
 import {claude,google,responses} from './replay-agent.mjs';
 import {promptCases,settings,specs} from './objects.mjs';
 import {outputModel} from './output-wire.mjs';
+import {wrapped} from './claude-blocks.mjs';
 
 const sse=rows=>rows.map(row=>'data: '+JSON.stringify(row)+'\n\n').join('');
 function chat(chunks){
@@ -11,15 +12,15 @@ function chat(chunks){
   })))+'data: [DONE]\n\n';
 }
 
-async function capture(input){
+export async function capture(input){
   const trace=['object-stream'];
   const response=()=>new Response(input.frames,{
     status:input.status??200,headers:{'content-type':input.status?'application/json':'text/event-stream','x-test':'ok'},
   });
-  const model=outputModel(input,async(_,init)=>{
+  const model=wrapped(outputModel(input,async(_,init)=>{
     trace.push(['post',JSON.parse(init.body)]);
     return response();
-  });
+  }),input.middleware);
   const result=streamObject({model,...settings(input,trace),onError:({error})=>trace.push(['onError',{error}])});
   try{
     for await(const part of result.fullStream){
@@ -31,9 +32,15 @@ async function capture(input){
     if(input.kind==='array'){
       // streamObject's readers share a single consumable base stream.
       // Replay the identical response for an independent element reader.
-      const copy=outputModel(input,async()=>response());
+      const copy=wrapped(outputModel(input,async()=>response()),input.middleware);
       const elements=streamObject({model:copy,...settings(input,[]),onError:()=>{}});
       for await(const item of elements.elementStream)trace.push(['element',item]);
+    }
+    if(input.unsettled){
+      const settled=()=>trace.push(['settled']);
+      result.object.then(settled,settled);
+      await new Promise(done=>setTimeout(done,20));
+      return trace;
     }
     const row={};
     for(const key of ['object','finishReason','request','response','usage','warnings','providerMetadata']){
@@ -45,7 +52,7 @@ async function capture(input){
 }
 
 // Each reader and the callbacks run independently. Compare order within each.
-const project=trace=>{
+export const project=trace=>{
   const parts=['object','text-delta','finish','stream-error'];
   return {
     parts:trace.filter(([name])=>parts.includes(name)),

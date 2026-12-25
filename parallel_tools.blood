@@ -5,7 +5,6 @@ namespace genai
 priv enum ToolDelivery {
     /// A worker finished its call and can take one that waits.
     Ready,
-    Started { index: u64 },
     Search { index: u64 },
     Preliminary { part: std.json.Value },
     Final { output: ToolResult },
@@ -31,7 +30,6 @@ priv fn tool_worker(queue: std.sync.Channel<ToolDelivery>, next: std.sync.Atomic
 {
     let index = next.fetch_add(1, .AcqRel)
     while index < calls.len() {
-        if queue.send(.Started(index)).is_err() { return }
         let result = if searches.contains(calls[index].name) {
             // Reserve the slot until a complete search task is available.
             // Every task carries its own call ID and immutable candidate list.
@@ -55,6 +53,13 @@ priv fn tool_worker(queue: std.sync.Channel<ToolDelivery>, next: std.sync.Atomic
     }
 }
 
+priv fn begin_tool(call: ToolCall, mut starts: Map<str,u64>, mut active: Map<str,str>) needs { Middleware, AgentDriver } {
+    if AgentDriver.clock_ns() is .Some(time) { starts.insert(call_slot(call),time) }
+    trace_tool(.Start, call.id, call.name)
+    tell_tool_start(call)
+    active.insert(call_slot(call), call.name.clone())
+}
+
 priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Channel<SearchTask>, turns: std.sync.Channel<u64>, read: std.sync.Channel<bool>, count: u64,
     calls: Vec<ToolCall>, eligible: Vec<Tool>, config: AgentOptions, descriptions: ToolDescriptions, mut active: Map<str,str>,
     completion_order: bool) -> StepDelivery needs { Middleware, AgentDriver } fails { Error }
@@ -66,6 +71,8 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Chann
     // After an abort or a failure the calls that already run still end, but nothing starts and nothing is reported.
     let halted: Option<Error> = .None
     let upcoming = count
+    // Workers can overtake each other. As in the SDK, calls that start together start in their order.
+    for i in 0..count { begin_tool(calls[i], mut starts, mut active) }
     loop {
         let next = queue.recv() catch { std.sync.ChannelClosed { .. } => break }
         // Without waiting calls, an abort does not end a batch whose step still ends.
@@ -74,17 +81,12 @@ priv fn drain_tools(queue: std.sync.Channel<ToolDelivery>, ready: std.sync.Chann
             .Ready => {
                 let index = if halted.is_none() { upcoming } else { calls.len() }
                 upcoming += 1
+                if index < calls.len() { begin_tool(calls[index], mut starts, mut active) }
                 if turns.send(index).is_err() { fail .Cancelled }
             },
             .Search(index) => {
                 let task = prepare_search(calls[index], eligible, config, descriptions)?
                 if ready.send(move task).is_err() { fail .Cancelled }
-            },
-            .Started(index) => {
-                if AgentDriver.clock_ns() is .Some(time) { starts.insert(call_slot(calls[index]),time) }
-                trace_tool(.Start, calls[index].id, calls[index].name)
-                tell_tool_start(calls[index])
-                active.insert(call_slot(calls[index]), calls[index].name.clone())
             },
             .Preliminary(part) => {
                 if halted.is_none() { AgentDriver.progress(part)? }

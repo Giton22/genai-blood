@@ -117,7 +117,10 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         }
     }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
-        if !on { return AgentDriver.generate(model,history,options,mut ids,steering,mut previews)? }
+        // The SDK finds a call without a result before it starts the step.
+        if !on || !missing_results(history,options).is_empty() {
+            return AgentDriver.generate(model,history,options,mut ids,steering,mut previews)?
+        }
         // As in the SDK, an abort before the request still announces the model call.
         // Saved approvals that the run answered itself are a step of their own, and nothing follows an aborted one.
         let answered = watch.with { state => state.steps.is_empty() && !(state.initial.is_empty() && config.options.prompt_denials.is_empty()) }
@@ -199,6 +202,9 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
     fn unsettled_outputs() -> Vec<str> { AgentDriver.unsettled_outputs() }
     fn halts() -> bool { AgentDriver.halts() }
     fn halted() -> Option<HaltedRun> { AgentDriver.halted() }
+    fn retold() -> Option<LateContent> { AgentDriver.retold() }
+    fn unready() -> bool { AgentDriver.unready() }
+    fn late_contents() -> Vec<LateContent> { AgentDriver.late_contents() }
     fn finish_tools(delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, settings: AgentOptions) fails { Error } {
         let given = step.sdk_warnings.clone()
         AgentDriver.finish_tools(delivery,mut step,mut history,start,model,options,settings)?
@@ -263,7 +269,7 @@ priv fn call_ended(watch: view std.sync.Mutex<RunWatch>, config: view AgentOptio
     let (answer,ended,hidden) = watch.with { state => (state.answer.clone(),state.ended.clone(),state.hidden.clone()) }
     let .Some(step) = answer else { return }
     if !RunRecord.streamed() { return send_answer(step,calls,ended,config.call_id)? }
-    if refused_again(step) || RunRecord.tells_call() { return }
+    if step.unfinished || refused_again(step) || RunRecord.tells_call() { return }
     if step.choice_error.is_none() && step.stream_error.is_some() && !step.stream_recovered && ended.get_view("provider") is .Some(.Str(name)) && name.starts_with("anthropic.") { return }
     let stopped = RunRecord.call_stop()
     if !stopped.is_null() { ended = without_fields(stopped,["content"]) }
@@ -276,6 +282,8 @@ priv fn call_ended(watch: view std.sync.Mutex<RunWatch>, config: view AgentOptio
     // Text that a broken reply left open follows the calls.
     for part in step.late_parts { RunRecord.received(part) }
     let parts = RunRecord.received_parts().filter { part => json_text(part,"type") != "tool-approval-request" || own.contains(json_text(part,"approvalId")) }
+    // The model sent this text, but the application gets it at the end of the step.
+    if !step.held_text.is_null() { parts.push(step.held_text) }
     let content = if hidden.is_empty() { call_content(parts,.Null) } else { hidden }
     send_callback(.ModelCallEnd,with_field(ended,"content",.List(content.items)),config.call_id)
 }

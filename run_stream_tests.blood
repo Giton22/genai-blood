@@ -80,6 +80,24 @@ test "a streamed run reports a call without a result as an error of the stream" 
     }
 }
 
+test "a stream whose first step cannot start begins with a start part" {
+    let config = script_config()
+    config.execute_prompt_approvals = true
+    config.options.tools[0].no_execute = true
+    let chat = approved_chat()?
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let seen = log.share()
+    let outcome: Option<AgentRun> = provide { LatePartsLog(seen), Tape(""), DefaultMiddleware, RepeatTools, std.tasks.PoolTasks } {
+        try stream_text_with_tools(script_model(), chat, config)
+    }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
+    std.sync.Shared.release_mutex(move log)
+    let .Some(run) = outcome else { fail Error.InvalidOutput }
+    assert run.start_error is .Some(issue) && issue.name == "AI_MissingToolResultsError"
+    assert rows == ["start", "error"]
+}
+
 test "a stream that breaks choice none reports the hidden call to the model call only" {
     let config = script_config()
     config.options.sdk_tool_choice = true
@@ -299,4 +317,14 @@ test "a callback gets the message of a validation cause that the wire form lacks
     assert json_text(sent, "message") == ""
     assert json_text(told, "message") == issue.message
     assert told_error(issue).json() == issue.json()
+}
+
+test "an error of a retried step that started before is not a step error" {
+    let first = "data: {\"id\":\"r\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"error\":{\"message\":\"busy\",\"type\":\"server_error\",\"code\":503}}\n\n"
+    let config = script_config()
+    config.options.stream_retries = .Some(1)
+    provide { Scripted([(first, 0), ("data: [DONE]\n\n", 0)], script_state()), ScriptReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(Model { provider: .Compatible { base_url: "https://api.test/v1" }, id: "m", api_key: "test" }, abort_prompt(), config)?
+        assert run.steps.len() == 1 && Script.events().contains("onStepEnd") && !Script.events().contains("onStepError")
+    }
 }
