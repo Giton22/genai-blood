@@ -3,6 +3,7 @@ import * as mocks from 'ai/test';
 import { createGateway } from '@ai-sdk/gateway';
 import { tracingChannel } from 'node:diagnostics_channel';
 import { createHmac } from 'node:crypto';
+import { webhookCause } from './account-jobs.mjs';
 
 const requestHeaders = raw => {
   const headers = {};
@@ -839,7 +840,7 @@ async function webhookReference(input) {
   } catch (error) {
     if (!ai.GatewayWebhookVerificationError.isInstance(error)) throw error;
     return { statusCode: error.statusCode, name: error.name, type: error.type,
-      isRetryable: error.isRetryable, message: error.message };
+      isRetryable: error.isRetryable, message: error.message, cause: webhookCause(error.cause) };
   }
 }
 
