@@ -1,0 +1,103 @@
+namespace parity
+
+/// Runs the tools of a local caller, and logs each execution with the tools that the caller may use.
+priv layer CallerRunHost(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): genai.Tools {
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } { caller_target(log, call.name, call.arguments) }
+    fn execute_bound(call: genai.ToolCall, targets: Vec<genai.Tool>) -> str fails { genai.Error } {
+        let input = std.json.Value.parse(call.arguments) ?? .Null
+        let row = std.json.object()
+        row.push("caller", .Str(call.name.clone()))
+        row.push("targets", target_rows(targets))
+        service_row(log, row.finish())
+        let name = service_text(input, "name")
+        for target in targets {
+            if target.name == name { return "{\"from\":${std.json.encode(call.name)},\"got\":${caller_target(log, name, (input.get("input") ?? .Null).encode())}}" }
+        }
+        fail .InvalidInput("target")
+    }
+    fn execution_error(_call: genai.ToolCall, _error: genai.Error) -> Option<std.json.Value> { .Some(.Str("Error: no target")) }
+}
+
+priv fn target_rows(targets: Vec<genai.Tool>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for tool in targets {
+        let row: Vec<std.json.Value> = [.Str(tool.name.clone()), tool.provider_options.clone()]
+        rows.push(.List(row.items))
+    }
+    .List(rows.items)
+}
+
+priv fn caller_target(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, name: str, input: str) -> str {
+    let row = std.json.object()
+    row.push("run", .Str(name.clone()))
+    row.push("input", std.json.Value.parse(input) ?? .Null)
+    service_row(log, row.finish())
+    "{\"ran\":${std.json.encode(name)}}"
+}
+
+priv fn describe_nothing(_targets: Vec<genai.Tool>) -> Option<str> { .None }
+
+priv fn caller_run(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let seen = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let halted = std.sync.Shared.new_mutex<bool>(false)
+    let count = std.sync.Atomic.new<u64>(0)
+    let options = genai.Options.sdk()
+    options.max_retries = 0
+    for name in ["local", "remote", "hidden", "other"] {
+        options.tools.push(genai.Tool { name: name.clone(), description: name.clone(), description_present: true, schema: r#"{"type":"object"}"# })
+    }
+    options.active_tools = std.json.decode<Option<Vec<str>>>((input.get("active") ?? .Null).encode()) ?? .None
+    let routes: Vec<genai.ToolRoute> = []
+    let given = input.get("callers") ?? .Null
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() { routes.push(genai.ToolRoute { name: keys[i].clone(), callers: std.json.decode<Vec<str>>(values[i].encode()) ?? [] }) }
+    }
+    let announce: Option<fn(Vec<genai.Tool>) -> Option<str>> = match service_text(input, "announce") {
+        "text" => .Some(describe_caller),
+        "nothing" => .Some(describe_nothing),
+        _ => .None,
+    }
+    let plan = genai.ToolRoutes { routes, definitions: [
+        .Local { name: "local", bind: bind_caller, announce },
+        .Provider { name: "remote", prepare: caller_provider },
+    ] }
+    let config = genai.AgentOptions { max_steps: (input.get("limit") ?? .Null).as_u64() ?? 1, options, callers: .Some(plan), recover_invalid_tools: true }
+    let history: Vec<genai.Message> = [genai.Message { role: .User, text: service_text(input, "prompt") }]
+    let model = service_model(service_text(input, "provider"))
+    let out = std.json.object()
+    provide { CallerRunHost(log.share()), genai.DefaultMiddleware } {
+        let outcome = if (input.get("stream") ?? .Null).as_bool() ?? false {
+            provide { ServiceParts(seen), ServiceSteerStream(input, log, count, halted) } { try genai.stream_agent(model, history, config) }
+        } else {
+            provide { ServiceSteerTape(input, log, count, halted) } { try genai.run_agent(model, history, config) }
+        }
+        match move outcome {
+            .Ok(run) => {
+                let steps: Vec<std.json.Value> = []
+                for step in run.steps {
+                    let results: Vec<std.json.Value> = []
+                    for part in step.tool_outputs {
+                        let row: Vec<std.json.Value> = []
+                        for field in ["type", "toolName", "output", "error"] { row.push(part.get(field) ?? .Null) }
+                        results.push(.List(row.items))
+                    }
+                    let row: Vec<std.json.Value> = [.Str(step.text.clone()), .List(results.items)]
+                    steps.push(.List(row.items))
+                }
+                out.push("steps", .List(steps.items))
+            },
+            .Err(err) => out.push("failed", .Str(gaps_error_tag(err))),
+        }
+    }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
+    let parts: Vec<str> = []
+    std.sync.Shared.with_mutex(seen) { mut items => parts = std.mem.take(mut items) }
+    std.sync.Shared.release_mutex(move log)
+    std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.release_mutex(move halted)
+    out.push("calls", std.json.Value.parse("[${std.text.join(rows, ",")}]") ?? .Null)
+    out.push("parts", std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null)
+    print_line(out.finish().encode())?
+}

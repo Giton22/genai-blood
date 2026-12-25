@@ -247,7 +247,7 @@ priv fn service_gateway_post(input: std.json.Value, log: std.sync.Shared<std.syn
     let index = count.load(.Acquire)
     let reply = service_reply(input, count, stopped)?
     let kind = service_text(input, "network")
-    if reply.status == 0 { fail (if kind == "timeout" { genai.Error.Timeout } else { genai.Error.TransportFailed(.None) }) }
+    if reply.status == 0 { fail (if kind == "timeout" { genai.Error.Timeout } else if kind == "aborted" { genai.Error.Cancelled } else { genai.Error.TransportFailed(.None) }) }
     reply.headers = ((input.get("replies") ?? .Null).at(index) ?? .Null).get("headers") ?? .Null
     reply
 }
@@ -691,6 +691,11 @@ priv fn service_abort(input: std.json.Value, step: u64, used: std.sync.Shared<st
 priv layer ServiceInbox(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     used: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, halted: view std.sync.Shared<std.sync.Mutex<bool>>): genai.Middleware
 {
+    fn steered(_step: u64, messages: Vec<std.json.Value>) {
+        let row = std.json.object()
+        row.push("added", .List(messages.clone().items))
+        service_row(log, row.finish())
+    }
     fn prepare(step: u64, mut messages: Vec<genai.Message>, mut _options: genai.Options) {
         let row = std.json.object()
         row.push("prepare", service_number(.Some(step)))
@@ -765,13 +770,20 @@ priv fn service_steering(input: std.json.Value) needs { std.sys.Stdio, std.tasks
     let history: Vec<genai.Message> = [genai.Message { role: .User, text: "begin" }]
     let options = genai.Options.sdk()
     options.max_retries = 0
+    let kind = service_text(input, "tool")
+    if !kind.is_empty() {
+        options.tools = [genai.Tool { name: "lookup", description: "d", description_present: true, schema: r#"{"type":"object"}"#,
+            no_execute: kind == "none", approval: kind == "approval" }]
+    }
     let config = genai.AgentOptions { max_steps: (input.get("limit") ?? .Null).as_u64() ?? 1, options }
+    if kind == "approval" { config.approvals = .Some(genai.AgentApprovals {}) }
     let steering = genai.Steering.new()
     let messages = input.get("messages") ?? .Null
     for i in 0..messages.len() { steering.add(service_message(messages.at(i) ?? .Null)) }
     let streamed = (input.get("stream") ?? .Null).as_bool() ?? false
     let texts: Vec<str> = []
     let failed: Vec<bool> = []
+    let counts: Vec<u64> = []
     provide { ServiceInbox(input, log, used, halted), ServiceTools(false, false, tool_stop, std.sync.Atomic.new<u64>(0), 1) } {
         let runs: u64 = if (input.get("reuse") ?? .Null).as_bool() ?? false { 2 } else { 1 }
         for _ in 0..runs {
@@ -783,10 +795,22 @@ priv fn service_steering(input: std.json.Value) needs { std.sys.Stdio, std.tasks
             match move outcome {
                 .Ok(run) => {
                     failed.push(run.start_error.is_some())
+                    counts.push(run.steps.len())
                     if !run.steps.is_empty() { texts.push(run.steps[run.steps.len() - 1].text.clone()) }
                 },
                 .Err(_) => failed.push(true),
             }
+        }
+    }
+    // The messages of each step, which StepResult.experimental_steeringMessages holds.
+    let steps: Vec<std.json.Value> = []
+    for size in counts {
+        for step in 0..size {
+            let given: Vec<std.json.Value> = []
+            for outcome in steering.outcomes() {
+                if outcome.step == .Some(step) { given.push((std.json.Value.parse(outcome.json()) ?? .Null).get("message") ?? .Null) }
+            }
+            steps.push(.List(given.items))
         }
     }
     let late = input.get("late") ?? .Null
@@ -801,15 +825,30 @@ priv fn service_steering(input: std.json.Value) needs { std.sys.Stdio, std.tasks
     std.sync.Shared.release_mutex(move seen)
     std.sync.Shared.release_mutex(move used)
     std.sync.Shared.release_mutex(move halted)
-    print_line("{\"calls\":[${std.text.join(rows, ",")}],$shown\"texts\":${std.json.encode(texts)},\"failed\":${std.json.encode(failed)},\"outcomes\":${service_outcomes(steering)}}")?
+    print_line("{\"calls\":[${std.text.join(rows, ",")}],$shown\"texts\":${std.json.encode(texts)},\"failed\":${std.json.encode(failed)},\"steps\":${std.json.encode(steps)},\"outcomes\":${service_outcomes(steering)}}")?
 }
 
 // The script of server messages, one per read. Writes and closes go to the log.
 priv layer ServiceSocket(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, next: view std.sync.Atomic<u64>): genai.RealtimeSocket {
     fn open(_url: str, _headers: Vec<str>) {}
     fn write(text: str) fails { genai.Error } { service_row(log, std.json.Value.parse(text) ?? .Null) }
-    fn read() -> Option<str> { service_next(input, next) }
+    fn read() -> Option<str> fails { genai.Error } { realtime_read(input, placed(next))? }
     fn close(_code: u64) { service_row(log, .Str("close")) }
+    fn closed_with() -> Option<genai.RealtimeClose> { realtime_end(input, placed(next)) }
+}
+
+priv fn realtime_read(input: std.json.Value, at: u64) -> Option<str> fails { genai.Error } {
+    let step = (input.get("steps") ?? .Null).at(at) ?? .Null
+    if step.get_view("closed").is_some() { return .None }
+    if step.get_view("timeout").is_some() { fail .Timeout }
+    if step.get_view("raw") is .Some(raw) { return raw.as_str() }
+    .Some(std.json.encode(step.get("server") ?? .Null))
+}
+
+priv fn realtime_end(input: std.json.Value, at: u64) -> Option<genai.RealtimeClose> {
+    let end = ((input.get("steps") ?? .Null).at(at) ?? .Null).get("closed") ?? .Null
+    if end.is_null() { return .None }
+    .Some(genai.RealtimeClose { code: (end.get("code") ?? .Null).as_u64(), reason: service_text(end, "reason") })
 }
 
 priv fn placed(slot: std.sync.Atomic<u64>) -> u64 { slot.load(.Acquire) }
@@ -890,7 +929,11 @@ priv layer ServiceConnectSocket(input: view std.json.Value, log: view std.sync.S
             _ => place(phase, 1),
         }
     }
-    fn write(text: str) fails { genai.Error } { service_row(log, std.json.Value.parse(text) ?? .Null) }
+    fn write(text: str) fails { genai.Error } {
+        let event = std.json.Value.parse(text) ?? .Null
+        service_row(log, event.clone())
+        if service_text(event, "type") == "session-close" { place(phase, 2) }
+    }
     fn close(code: u64) {
         service_row(log, .Str("close $code"))
         place(phase, 2)
@@ -927,6 +970,7 @@ priv fn service_connect(input: std.json.Value) needs { std.sys.Stdio } fails { s
     let played = std.sync.Atomic.new<u64>(0)
     let phase = std.sync.Atomic.new<u64>(0)
     let session = genai.RealtimeSession.openai("gpt-realtime", (input.get("transcription") ?? .Null).as_bool() ?? false)
+    session.protocol = service_protocol(input)
     let reads: Vec<str> = []
     let refused = ""
     let steps = input.get("steps") ?? .Null
@@ -975,39 +1019,98 @@ priv fn service_next(input: std.json.Value, next: std.sync.Atomic<u64>) -> Optio
     .Some(std.json.encode(step.get("server") ?? .Null))
 }
 
+/// The outputs of the case, by tool name.
+priv layer RealtimeToolbox(input: view std.json.Value): genai.RealtimeTools {
+    fn answer(call: genai.ToolCall) -> Option<std.json.Value> fails { genai.SDKError } {
+        let tool = (input.get("tools") ?? .Null).get(call.name) ?? .Null
+        if tool.get_view("fail") is .Some(text) { fail genai.SDKError { name: "Error", message: text.as_str() ?? "" } }
+        if tool.get_view("output") is .Some(output) { return .Some(output.to_owned()) }
+        .None
+    }
+}
+
+priv fn service_protocol(input: std.json.Value) -> genai.RealtimeProtocol {
+    let .Some(given) = input.get_view("capabilities") else { return genai.RealtimeProtocol {} }
+    genai.RealtimeProtocol { normalized: true, starts_session: service_text(given, "startup") == "session-start",
+        closes_session: service_text(given, "finalization") == "session-close", continuous: service_text(given, "conversation") == "continuous",
+        url: .Some("wss://example.invalid/live"), headers: .Some(["x-key: synthetic"]) }
+}
+
+/// The text that the SDK gives the caller for a refused command.
+priv fn realtime_refusal(err: genai.Error) -> str {
+    match err {
+        .InvalidInput(field) => match field {
+            "closed" => "Realtime session is not accepting submissions",
+            "already connected" => "Realtime session is already active",
+            _ => field.clone(),
+        },
+        .Unsupported(feature) => "'$feature' functionality not supported.",
+        _ => "ended",
+    }
+}
+
+priv fn realtime_step(mut session: genai.RealtimeSession, step: std.json.Value, config: Option<std.json.Value>) needs { genai.RealtimeSocket } fails { genai.Error } {
+    for kind in ["server", "raw", "closed", "timeout"] {
+        if step.get_view(kind).is_some() {
+            let _ = session.receive()?
+            return
+        }
+    }
+    if step.get_view("event") is .Some(event) { return session.send(event.to_owned())? }
+    if step.get_view("text").is_some() { return session.send_text(service_text(step, "text"))? }
+    if step.get_view("output") is .Some(output) { return session.add_tool_output(service_text(step, "callId"), output.to_owned())? }
+    if step.get_view("modalities").is_some() { return session.request_response(.Some(service_strings(step, "modalities")))? }
+    match service_text(step, "act") {
+        "respond" => session.request_response(.None)?,
+        "cancel" => session.cancel_response()?,
+        "commit" => session.commit_audio()?,
+        "clear" => session.clear_audio()?,
+        "audio" => session.send_audio("AQI=")?,
+        "close" => session.close(),
+        "finish" => session.finish(optional_text(step, "id"))?,
+        _ => session.connect("synthetic", config)?,
+    }
+}
+
+priv fn realtime_view(session: genai.RealtimeSession) -> str {
+    let out = std.json.object()
+    out.push("status", .Str(session.phase()))
+    out.push("messages", .List(session.messages.clone().items))
+    out.push("events", .List(session.events.clone().items))
+    if !session.session.is_null() { out.push("session", session.session) }
+    std.json.encode(out.finish())
+}
+
 priv fn service_realtime(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
     let next = std.sync.Atomic.new<u64>(0)
     let session = genai.RealtimeSession.openai("gpt-realtime", false)
+    session.protocol = service_protocol(input)
+    session.max_events = (input.get("maxEvents") ?? .Null).as_u64() ?? 500
+    let config: Option<std.json.Value> = if input.get_view("sessionConfig") is .Some(given) { .Some(given.to_owned()) } else { .None }
     let errors: Vec<str> = []
     let calls: Vec<std.json.Value> = []
-    let refused: Vec<u64> = []
-    let phases: Vec<str> = []
+    let refused: Vec<std.json.Value> = []
+    let views: Vec<str> = []
     let steps = input.get("steps") ?? .Null
-    provide { ServiceSocket(input, log, next) } {
-        if (try session.connect("synthetic", .None)).is_err() { refused.push(0) }
-        phases.push(session.phase())
+    provide { ServiceSocket(input, log, next), RealtimeToolbox(input) } {
+        if (try session.connect("synthetic", config)) is .Err(err) { refused.push(.Str(realtime_refusal(err))) }
+        views.push(realtime_view(session))
         for i in 0..steps.len() {
-            let step = steps.at(i) ?? .Null
             next.store(i, .Release)
-            let outcome: Result<(), genai.Error> = if step.get_view("server").is_some() || step.get_view("raw").is_some() {
-                try { let _ = session.receive()? }
-            } else if step.get_view("text").is_some() { try session.send_text(service_text(step, "text")) }
-            else if step.get_view("output") is .Some(output) { try session.add_tool_output(service_text(step, "callId"), output.to_owned()) }
-            else if step.get_view("modalities").is_some() { try session.request_response(.Some(service_strings(step, "modalities"))) }
-            else {
-                match service_text(step, "act") {
-                    "respond" => try session.request_response(.None),
-                    "cancel" => try session.cancel_response(),
-                    "commit" => try session.commit_audio(),
-                    "clear" => try session.clear_audio(),
-                    "audio" => try session.send_audio("AQI="),
-                    "close" => { session.close(); .Ok(()) },
-                    _ => try { let _ = session.connect("synthetic", .None)? },
-                }
+            if (try realtime_step(mut session, steps.at(i) ?? .Null, config)) is .Err(err) {
+                let step = steps.at(i) ?? .Null
+                // Only a command has a caller that gets the error. A failure while reading ends the session, and its text is in errors.
+                let reading = ["server", "raw", "closed", "timeout"].any { name => step.get_view(name).is_some() }
+                let row: Vec<std.json.Value> = [.Number(std.json.Number { text: "$i" }), .Str(if reading { "ended" } else { realtime_refusal(err) })]
+                refused.push(.List(row.items))
             }
-            if outcome.is_err() { refused.push(i) }
-            for call in session.take_calls() {
+            let arrived = if input.get_view("tools").is_some() {
+                let seen = session.pending_calls()
+                session.answer_tools()
+                seen
+            } else { session.take_calls() }
+            for call in arrived {
                 let row = std.json.object()
                 row.push("toolCallId", .Str(call.id.clone()))
                 row.push("toolName", .Str(call.name.clone()))
@@ -1015,13 +1118,13 @@ priv fn service_realtime(input: std.json.Value) needs { std.sys.Stdio } fails { 
                 calls.push(row.finish())
             }
             for error in session.take_problems() { errors.push(error.clone()) }
-            phases.push(session.phase())
+            views.push(realtime_view(session))
         }
     }
     let rows: Vec<str> = []
     std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
     std.sync.Shared.release_mutex(move log)
-    print_line("{\"sent\":[${std.text.join(rows, ",")}],\"messages\":${std.json.encode(session.messages)},\"calls\":${std.json.encode(calls)},\"errors\":${std.json.encode(errors)},\"phases\":${std.json.encode(phases)},\"refused\":${std.json.encode(refused)},\"events\":${session.events.len()},\"failed\":${session.status == .Error}}")?
+    print_line("{\"sent\":[${std.text.join(rows, ",")}],\"views\":[${std.text.join(views, ",")}],\"calls\":${std.json.encode(calls)},\"errors\":${std.json.encode(errors)},\"refused\":${std.json.encode(refused)}}")?
 }
 
 priv fn service_strings(input: std.json.Value, key: str) -> Vec<str> {
@@ -1063,5 +1166,6 @@ pub fn test_service_gap(input: std.json.Value) needs { std.sys.Stdio, std.sys.Ra
     if kind == "connect" { return service_connect(input)? }
     if kind == "held" { return service_held(input)? }
     if kind == "steering" { return service_steering(input)? }
+    if kind == "caller-run" { return caller_run(input)? }
     fail .InvalidInput("kind")
 }

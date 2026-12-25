@@ -46,6 +46,7 @@ test "realtime messages hold speech, answers and tool calls in conversation orde
     let reads = std.sync.Channel.new<str>(32)
     defer std.sync.Channel.release(move reads)
     let script: Vec<str> = [
+        r#"{"type":"session.created","session":{"id":"s"}}"#,
         r#"{"type":"input_audio_buffer.committed","item_id":"u"}"#,
         r#"{"type":"response.output_text.delta","item_id":"i","delta":"Hi"}"#,
         r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"u","transcript":"Hello?"}"#,
@@ -90,5 +91,114 @@ test "a refused realtime text is not added to the messages" {
         assert session.messages.is_empty()
         session.send_text("hello")?
         assert json_text(session.messages[0], "id") == "user-message-1"
+    }
+}
+
+/// Plays its reads and then fails with Timeout. The other side sees every write.
+priv layer LiveSocket(writes: view std.sync.Channel<str>, reads: view std.sync.Channel<str>): RealtimeSocket {
+    fn open(url: str, headers: Vec<str>) { assert url == "wss://example.test/live" && headers == ["x-key: k"] }
+    fn write(text: str) fails { Error } { assert writes.send(text.clone()).is_ok() }
+    fn read() -> Option<str> fails { Error } { live_read(reads)? }
+    fn close(_code: u64) { assert writes.send("close").is_ok() }
+}
+
+priv fn live_read(reads: std.sync.Channel<str>) -> Option<str> fails { Error } {
+    let next = reads.try_recv().ok()
+    if next.is_none() { fail .Timeout }
+    next
+}
+
+priv fn live_session() -> RealtimeSession {
+    RealtimeSession { model: "demo", protocol: RealtimeProtocol { normalized: true, starts_session: true, closes_session: true,
+        url: .Some("wss://example.test/live"), headers: .Some(["x-key: k"]) } }
+}
+
+priv layer LiveTools: RealtimeTools {
+    fn answer(call: ToolCall) -> Option<std.json.Value> fails { SDKError } {
+        if call.name == "broken" { fail SDKError { name: "Error", message: "no access" } }
+        if call.name == "later" { return .None }
+        .Some(.Bool(true))
+    }
+}
+
+test "a live session ends after the server confirms it" {
+    let writes = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move writes)
+    let reads = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move reads)
+    let session = live_session()
+    provide { LiveSocket(writes, reads) } {
+        session.connect("", .None)?
+        assert (writes.try_recv().ok() ?? "") == r#"{"type":"session-start","config":{}}"#
+        assert (try session.send_text("early")).err() == .Some(Error.InvalidInput("closed"))
+        assert reads.send(r#"{"type":"session-started","sessionId":"s"}"#).is_ok()
+        let _ = session.receive()?
+        assert session.phase() == "connected"
+        // The ID of a mute command is new, and its confirmation changes the state.
+        session.send(std.json.Value.parse(r#"{"type":"input-audio-mute"}"#)?)?
+        let sent = std.json.Value.parse(writes.try_recv().ok() ?? "")?
+        assert reads.send("{\"type\":\"command-acknowledged\",\"clientEventId\":\"${json_text(sent, "eventId")}\"}").is_ok()
+        let _ = session.receive()?
+        assert session.session.get("isInputMuted")?.as_bool() == .Some(true)
+        session.finish(.Some("end"))?
+        assert session.phase() == "closing" && (writes.try_recv().ok() ?? "").contains("session-close")
+        assert reads.send(r#"{"type":"session-closed","usage":{"seconds":4}}"#).is_ok()
+        let _ = session.receive()?
+        assert session.phase() == "disconnected" && json_text(session.session, "finalization") == "confirmed"
+        assert (writes.try_recv().ok() ?? "") == "close" && session.receive()?.is_none()
+    }
+}
+
+test "a live session without an answer to its end stays unconfirmed" {
+    let writes = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move writes)
+    let reads = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move reads)
+    let session = live_session()
+    provide { LiveSocket(writes, reads) } {
+        session.connect("", .None)?
+        assert (try session.receive()).is_err() && session.phase() == "error"
+        assert session.take_problems() == ["Realtime session startup timed out"]
+        session.connect("", .None)?
+        assert reads.send(r#"{"type":"session-started","sessionId":"s"}"#).is_ok()
+        let _ = session.receive()?
+        session.finish()?
+        assert session.receive()?.is_none() && session.phase() == "disconnected"
+        assert json_text(session.session, "finalization") == "unconfirmed" && session.take_problems().is_empty()
+    }
+}
+
+test "at most 512 realtime commands wait for the server" {
+    let commands = RealtimeCommands {}
+    for i in 0..512 { let _ = commands.pending.insert("c$i", .None) }
+    assert (try check_command(commands, "next")).err() == .Some(Error.InvalidInput("Too many pending realtime commands"))
+    let _ = complete_command(mut commands, "c1")
+    check_command(commands, "next")?
+    assert (try check_command(commands, "c1")).is_err()
+    // Only the last 4,096 used IDs are kept.
+    for i in 0..4096 {
+        let _ = commands.pending.insert("d$i", .None)
+        let _ = complete_command(mut commands, "d$i")
+    }
+    check_command(commands, "c1")?
+}
+
+test "answer_tools sends the outputs and reports failures" {
+    let writes = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move writes)
+    let reads = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move reads)
+    let session = RealtimeSession.openai("demo", false)
+    provide { TalkSocket(writes, reads), LiveTools } {
+        session.connect("synthetic", .Some(.Bool(false)))?
+        assert reads.send(r#"{"type":"session.created","session":{"id":"s"}}"#).is_ok()
+        let _ = session.receive()?
+        for name in ["lookup", "later", "broken"] {
+            assert reads.send("{\"type\":\"response.function_call_arguments.done\",\"call_id\":\"$name\",\"name\":\"$name\",\"arguments\":\"{}\"}").is_ok()
+            let _ = session.receive()?
+        }
+        session.answer_tools()
+        assert (writes.try_recv().ok() ?? "").contains(r#""call_id":"lookup""#) && writes.try_recv().ok().is_none()
+        assert session.take_problems() == ["no access"] && session.take_calls().is_empty()
     }
 }

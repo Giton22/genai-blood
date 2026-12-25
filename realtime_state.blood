@@ -1,0 +1,110 @@
+namespace genai
+
+/// The commands of one connection that have an ID, and those that the server still has to confirm.
+priv struct RealtimeCommands {
+    priv pending: Map<str, Option<bool>> = Map.new(),
+    priv recent: Vec<str> = [],
+    priv known: Set<str> = Set.new(),
+    priv count: u64 = 0,
+}
+
+/// An ID is good for one command, and 512 commands can wait for the server.
+priv fn check_command(c: RealtimeCommands, id: str) fails { Error } {
+    if c.pending.lookup(id).is_some() || c.known.contains(id) {
+        fail .InvalidInput("Realtime command ID was already used; retry with a fresh eventId")
+    }
+    if c.pending.len() >= 512 { fail .InvalidInput("Too many pending realtime commands") }
+}
+
+/// The mute state that the command asked for.
+priv fn complete_command(mut c: RealtimeCommands, id: str) -> Option<bool> {
+    let .Some(muted) = c.pending.remove(id) else { return .None }
+    c.recent.push(id.clone())
+    let _ = c.known.insert(id.clone())
+    if c.recent.len() > 4096 {
+        let oldest = c.recent[0].clone()
+        c.recent = c.recent.slice(1, c.recent.len())
+        let _ = c.known.remove(oldest)
+    }
+    muted
+}
+
+priv fn confirm_command(mut c: RealtimeCommands, event: std.json.Value) -> Option<bool> {
+    let kind = json_text(event, "type")
+    if kind != "command-acknowledged" && kind != "error" { return .None }
+    let .Some(id) = (event.get("clientEventId") ?? .Null).as_str() else { return .None }
+    let muted = complete_command(mut c, id)
+    if kind == "error" { .None } else { muted }
+}
+
+/// Sends a command and keeps its ID. Muting always has one, because the server confirms it.
+priv fn send_command(mut s: RealtimeSession, given: std.json.Value) needs { RealtimeSocket } fails { Error } {
+    let event = given.clone()
+    let kind = json_text(event, "type")
+    let muted: Option<bool> = match kind { "input-audio-mute" => .Some(true), "input-audio-unmute" => .Some(false), _ => .None }
+    if muted.is_some() && (event.get("eventId") ?? .Null).is_null() {
+        s.commands.count += 1
+        event = with_field(event, "eventId", .Str("command-${s.commands.count}"))
+    }
+    let .Some(id) = (event.get("eventId") ?? .Null).as_str() else { return write_realtime(s, event)? }
+    check_command(s.commands, id)?
+    let _ = s.commands.pending.insert(id.clone(), muted)
+    write_realtime(s, event) catch { err => {
+        let _ = complete_command(mut s.commands, id)
+        fail err
+    } }
+    if muted.is_none() && kind != "context-append" && kind != "session-update" { let _ = complete_command(mut s.commands, id) }
+}
+
+priv fn realtime_session_state() -> std.json.Value {
+    let out = std.json.object()
+    let none: Vec<std.json.Value> = []
+    out.push("transcripts", .List(none.clone().items))
+    out.push("delegations", .List(none.items))
+    out.push("isInputMuted", .Bool(false))
+    out.push("finalization", .Str("pending"))
+    out.finish()
+}
+
+priv fn last_events(list: std.json.Value, event: std.json.Value, limit: u64) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    let first = if list.len() >= limit { list.len() - limit + 1 } else { 0 }
+    for i in first..list.len() { rows.push(list.at(i) ?? .Null) }
+    rows.push(event.clone())
+    .List(rows.items)
+}
+
+/// Follows the events of a session as the SDK does.
+priv fn realtime_session_reduce(state: std.json.Value, event: std.json.Value, limit: u64, muted: Option<bool>) -> std.json.Value {
+    let out = state.clone()
+    match json_text(event, "type") {
+        "session-started" => {
+            out = without_fields(out, ["sessionId", "delegationMode"])
+            copy_value_present(mut out, event, "sessionId", "sessionId")
+            copy_value_present(mut out, event, "delegationMode", "delegationMode")
+        },
+        "session-usage" => {
+            out = without_fields(out, ["usage"])
+            copy_value_present(mut out, event, "usage", "usage")
+        },
+        "session-closed" => {
+            out = without_fields(out, ["usage", "terminationReason"])
+            mapped_field(mut out, event, "sessionId", "sessionId")
+            copy_value_present(mut out, event, "usage", "usage")
+            copy_value_present(mut out, event, "reason", "terminationReason")
+            out = with_field(out, "finalization", .Str("confirmed"))
+        },
+        "transcript-fragment" => out = with_field(out, "transcripts", last_events(out.get("transcripts") ?? .Null, event, limit)),
+        "delegation-created" => {
+            let known = out.get("delegations") ?? .Null
+            let id = event.get("delegationId") ?? .Null
+            for i in 0..known.len() {
+                if is_deep_equal_data((known.at(i) ?? .Null).get("delegationId") ?? .Null, id) { return out }
+            }
+            out = with_field(out, "delegations", last_events(known, event, limit))
+        },
+        "command-acknowledged" => if muted is .Some(on) { out = with_field(out, "isInputMuted", .Bool(on)) },
+        _ => {},
+    }
+    out
+}
