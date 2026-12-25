@@ -101,27 +101,75 @@ pub fn generate_text_with_tools(model: Model, input: std.json.Value, settings: A
 {
     check_callers(settings)?
     let config = settings.clone()
+    let run_end = deadline_after(config.options.timeouts.run_ms)
     let review = PromptReview { enabled: config.execute_prompt_approvals }
+    let watched = Middleware.run_events()
+    let given = StandardizedPrompt { instructions: .None, messages: [] }
+    if watched {
+        given = standardize_prompt(input,allow_system_in_messages)?
+        let system = prompt_instructions(input,config.options)?
+        if !system.is_null() { given.instructions = .Some(move system) }
+        send_warnings(limit_warnings(config.options.timeouts),object_provider(model,config.options),model.id)
+        send_callback(.Start,run_start(model,config,given),config.call_id)
+        // Each step reports its messages. The step results keep them only on request.
+        config.options.include.request_messages = true
+    }
     let messages = reviewed_history(model,input,mut config.options,allow_system_in_messages,false,mut review)?
     config.options.sdk_defaults = true
-    let run = provide { BufferedDriver(true,config.options.output.clone()), TextDriver } {
-        if review.approved.is_empty() { agent_loop(model,messages,config)? } else {
-            provide { RunTrace(config.call_id.clone()) } {
-                let failed = true
-                trace_run("generateText", .Start, model, config.options)
-                defer trace_run("generateText", .Finish, model, config.options, failed)
-                let batch = prompt_approval_batch(model,mut messages,mut review,config)?
-                finish_prompt_batch(mut messages,move batch,config)?
-                check_cancel()?
-                if !review.missing.is_empty() { fail_first_step(review.missing)? }
-                let resumed = resumed_loop(model,messages,config)?
-                failed = run_failed(resumed)
-                resumed
-            }
-        }
+    let run = provide { BufferedDriver(true,config.options.output.clone()), CallLimits(config.options.timeouts.step_ms,run_end,no_deadline()), TextDriver, OutputDriver(config.options.output.clone()) } {
+        if watched {
+            provide { RunWatcher(config,given,settings.options.include.request_messages) } { prompt_run(model,move messages,move review,config)? }
+        } else { prompt_run(model,move messages,move review,config)? }
     }
     if run.start_error is .Some(issue) { fail issue.clone() }
     run
+}
+
+/// Reports the error of the steps of a run to the callbacks.
+priv fn told_loop(move outcome: Result<AgentRun,Error>) -> AgentRun needs { AgentDriver } fails { Error } {
+    match move outcome {
+        .Ok(run) => {
+            if run.start_error is .Some(issue) { AgentDriver.broken(issue.json()) }
+            run
+        },
+        .Err(err) => {
+            AgentDriver.broken(event_error(err))
+            fail err
+        },
+    }
+}
+
+/// Runs the calls that the prompt approved, and then the steps.
+priv fn prompt_run(model: Model, move messages: Vec<Message>, move review: PromptReview, config: AgentOptions) -> AgentRun
+    needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let answers: Vec<std.json.Value> = []
+    if review.approved.is_empty() {
+        answers = prompt_denial_message(messages,review.synthesized)?
+        AgentDriver.resumed(answers)
+    }
+    let run = if review.approved.is_empty() { told_loop(try agent_loop(model,messages,config))? } else {
+        provide { RunTrace(config.call_id.clone()) } {
+            let failed = true
+            trace_run("generateText", .Start, model, config.options)
+            defer trace_run("generateText", .Finish, model, config.options, failed)
+            let batch = prompt_approval_batch(model,mut messages,mut review,config)?
+            answers = finish_prompt_batch(mut messages,move batch,config)?
+            AgentDriver.resumed(answers)
+            check_cancel()?
+            if !review.missing.is_empty() { fail_first_step(review.missing)? }
+            let resumed = told_loop(try resumed_loop(model,messages,config))?
+            failed = run_failed(resumed) || resumed.start_error.is_some()
+            resumed
+        }
+    }
+    keep_run_messages(mut run,move answers)
+    run
+}
+
+priv fn keep_run_messages(mut run: AgentRun, move answers: Vec<std.json.Value>) {
+    run.response_messages = move answers
+    for step in run.steps { for message in step.response_messages { run.response_messages.push(message.clone()) } }
 }
 
 pub fn Agent.stream_prompt(agent: Agent, input: std.json.Value, allow_system_in_messages: bool = false)
@@ -140,7 +188,13 @@ pub fn stream_text_with_tools(model: Model, input: std.json.Value, settings: Age
     let review = PromptReview { enabled: config.execute_prompt_approvals }
     let messages = reviewed_history(model,input,mut config.options,allow_system_in_messages,true,mut review)?
     config.options.sdk_defaults = true
-    if review.approved.is_empty() { return stream_agent(model,messages,config)? }
+    let answers: Vec<std.json.Value> = []
+    if review.approved.is_empty() {
+        answers = prompt_denial_message(messages,review.synthesized)?
+        let direct = stream_agent(model,messages,config)?
+        keep_run_messages(mut direct,move answers)
+        return direct
+    }
     provide { RunTrace(config.call_id.clone()) } {
         let failed = true
         trace_run("streamText", .Start, model, config.options)
@@ -151,11 +205,12 @@ pub fn stream_text_with_tools(model: Model, input: std.json.Value, settings: Age
         let started = Observer.agent_parts() || Observer.model_parts()
         if started { start_agent_parts()? } else { Observer.on_event(.Start)? }
         provide { StreamDriver(false,started) } {
-            finish_stream_approvals(mut messages,move batch,review,mut config)?
+            answers = finish_stream_approvals(mut messages,move batch,review,mut config)?
         }
         if !review.missing.is_empty() { fail_first_step(review.missing)? }
         let run = provide { StreamDriver(true,false) } { resumed_loop(model,messages,config)? }
         failed = run_failed(run)
+        keep_run_messages(mut run,move answers)
         run
     }
 }

@@ -1,0 +1,185 @@
+namespace genai
+
+// A scripted model for generate_text_with_tools: each reply has its duration. The clock only moves by such durations.
+priv struct ScriptState {
+    priv time: u64 = 0,
+    priv bodies: Vec<str> = [],
+    priv events: Vec<str> = [],
+}
+
+priv service Script {
+    fn next(request: Request) -> (str, u64)
+    fn spend(ms: u64)
+    fn time() -> u64
+    fn event(name: str)
+    fn events() -> Vec<str>
+    fn bodies() -> Vec<str>
+}
+
+priv layer Scripted(move replies: Vec<(str,u64)>, move state: std.sync.Mutex<ScriptState>): Script {
+    fn next(request: Request) -> (str, u64) {
+        let index = state.with { mut run => run.bodies.push(request.body.clone()); run.bodies.len() - 1 }
+        replies[index].clone()
+    }
+    fn spend(ms: u64) { state.with { mut run => run.time += ms } }
+    fn time() -> u64 { state.with { run => run.time } }
+    fn event(name: str) { state.with { mut run => run.events.push(name.clone()) } }
+    fn events() -> Vec<str> { state.with { run => run.events.clone() } }
+    fn bodies() -> Vec<str> { state.with { run => run.bodies.clone() } }
+}
+
+priv layer ScriptTransport: Transport needs { Script } {
+    fn monotonic_ns() -> u64 { Script.time() * 1000000 }
+    fn pause(ms: u64) { Script.spend(ms) }
+    fn post(request: Request) -> Response fails { Error } {
+        let (body, ms) = Script.next(request)
+        if ms >= request.timeouts.total_ms { Script.spend(request.timeouts.total_ms); fail .Timeout }
+        Script.spend(ms)
+        if body.starts_with("busy") { return Response { status: 500, body: "{\"error\":{\"message\":\"Busy\"}}" } }
+        Response { status: 200, body }
+    }
+}
+
+priv layer ScriptPolicy(switches: bool, move text: str): Middleware needs { Script } {
+    fn run_events() -> bool { true }
+    fn on_run_event(callback: RunCallback, event: std.json.Value) {
+        let detail = if callback == .Warning { json_text((event.get("warnings") ?? .Null).at(0) ?? .Null, "feature") } else { "" }
+        Script.event("${callback.sdk_name()}$detail")
+    }
+    fn prepares_model() -> bool { switches }
+    fn prepare_model(step: u64, mut model: Model) {
+        if step == 0 { return }
+        model.provider = .Anthropic
+        model.id = "claude"
+    }
+    fn prepare(step: u64, mut _history: Vec<Message>, mut options: Options) { if step == 0 && !text.is_empty() { options.system = text.clone() } }
+}
+
+priv layer ScriptTools: Tools {
+    fn context_decision(_call: ToolCall, _history: Vec<Message>, _runtime: std.json.Value) -> Option<ApprovalDecision> {
+        .Some(ApprovalDecision { status: .NotApplicable })
+    }
+    fn execute(_call: ToolCall) -> str { "1" }
+}
+
+priv fn script_state() -> std.sync.Mutex<ScriptState> { std.sync.Mutex.new<ScriptState>(ScriptState {}) }
+
+priv fn script_answer(text: str, call: bool, usage: str = "null") -> str {
+    let calls = if call { r#","tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]"# } else { "" }
+    let end = if call { "tool_calls" } else { "stop" }
+    "{\"id\":\"r\",\"created\":1,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"$text\"$calls},\"finish_reason\":\"$end\"}],\"usage\":$usage}"
+}
+
+priv fn script_config() -> AgentOptions {
+    let config = abort_config(.None, 3)
+    config.options.max_retries = 0
+    config
+}
+
+priv fn script_model() -> Model { Model { provider: .OpenAI, id: "demo", api_key: "test" } }
+
+/// The name of the error of a run, or an empty text.
+priv fn script_failure(config: AgentOptions) -> str needs { Transport, Tools, Middleware, std.tasks.Tasks } {
+    let _ = generate_text_with_tools(script_model(), abort_prompt(), config) catch {
+        SDKError { name, .. } => return name,
+        err => return "$err",
+    }
+    ""
+}
+
+test "a buffered run reports its callbacks in the order of the SDK" {
+    let config = script_config()
+    config.options.timeouts = Timeouts.from_json(std.json.Value.parse("{\"chunkMs\":5}")?)
+    let replies: Vec<(str,u64)> = [(script_answer("", true), 0), (script_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ScriptTransport, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = generate_text_with_tools(script_model(), abort_prompt(), config)?
+        assert Script.events() == ["onWarningtimeout.chunkMs", "onStart", "onStepStart", "onLanguageModelCallStart", "onLanguageModelCallEnd", "onStepEnd",
+            "onStepStart", "onLanguageModelCallStart", "onLanguageModelCallEnd", "onStepEnd", "onEnd"]
+        assert run.response_messages.map { message => json_text(message, "role") } == ["assistant", "tool", "assistant"]
+    }
+}
+
+test "a failed request reports a step error and keeps the SDK error" {
+    let replies: Vec<(str,u64)> = [("busy", 0)]
+    provide { Scripted(replies, script_state()), ScriptTransport, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        assert script_failure(script_config()) == "AI_APICallError"
+        assert Script.events() == ["onStart", "onStepStart", "onLanguageModelCallStart", "onStepError"]
+    }
+}
+
+test "a broken named choice calls no tool and still reports the answer" {
+    let config = script_config()
+    let other = lookup_tool()
+    other.name = "other"
+    config.options.tools.push(move other)
+    config.options.sdk_tool_choice = true
+    config.options.tool_choice = .Named("other")
+    let replies: Vec<(str,u64)> = [(script_answer("", true), 0)]
+    provide { Scripted(replies, script_state()), ScriptTransport, ScriptPolicy(false, ""), AbortFlag(std.sync.Atomic.new<bool>(false)),
+        OutputCounters(std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)), AbortTools(false, true), std.tasks.PoolTasks } {
+        assert script_failure(config) == "AI_ToolChoiceViolationError"
+        assert !AbortSwitch.stopped() && OutputAudit.count() == 0
+        assert Script.events() == ["onStart", "onStepStart", "onLanguageModelCallStart", "onLanguageModelCallEnd", "onStepError"]
+    }
+}
+
+test "a step can change the model, and its instructions stay" {
+    let claude = r#"{"id":"m","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"Done"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}"#
+    let replies: Vec<(str,u64)> = [(script_answer("", true, r#"{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}"#), 0), (claude, 0)]
+    provide { Scripted(replies, script_state()), ScriptTransport, ScriptPolicy(true, "Be brief"), ScriptTools, std.tasks.PoolTasks } {
+        let run = generate_text_with_tools(script_model(), abort_prompt(), script_config())?
+        let sent = Script.bodies()
+        assert sent[0].contains("Be brief") && sent[1].contains("Be brief")
+        assert sent[1].contains("tool_result") && sent[1].contains("claude")
+        assert (run.sdk_total_usage(.OpenAI)?.get("inputTokens") ?? .Null).as_u64() == .Some(7)
+        // The history has the form of the model that the caller gave.
+        assert (try prepare(script_model(), run.history, config_options())).is_ok()
+    }
+}
+
+priv fn config_options() -> Options { script_config().options }
+
+test "run and step limits cover requests, delays and tools" {
+    // Run limit, step limit, duration of each request, retries, and the outcome.
+    let cases: Vec<(u64,u64,u64,u64,str)> = [(0, 0, 50, 0, ""), (101, 0, 50, 0, ""), (100, 0, 50, 0, "Error.Timeout"),
+        (0, 51, 50, 0, ""), (0, 50, 50, 0, "Error.Timeout")]
+    for case in cases {
+        let config = script_config()
+        config.options.timeouts.run_ms = case.0
+        config.options.timeouts.step_ms = case.1
+        config.options.max_retries = case.3
+        let replies: Vec<(str,u64)> = [(script_answer("", true), case.2), (script_answer("Done", false), case.2)]
+        provide { Scripted(replies, script_state()), ScriptTransport, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+            assert script_failure(config) == case.4
+            if !case.4.is_empty() && case.0 > 0 { assert Script.time() == case.0 }
+        }
+    }
+    // A limit that passes during a retry delay cancels the delay.
+    let config = script_config()
+    config.options.max_retries = 2
+    config.options.timeouts.run_ms = 500
+    let replies: Vec<(str,u64)> = [("busy", 10)]
+    provide { Scripted(replies, script_state()), ScriptTransport, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        assert script_failure(config) == "Error.Cancelled"
+        assert Script.time() == 500
+    }
+}
+
+test "a denied prompt call adds its tool message to the response messages" {
+    let input = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"lookup","input":{"city":"Rome"}},{"type":"tool-approval-request","approvalId":"p","toolCallId":"a"}]},{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"p","approved":false}]}]}"#)?
+    let config = script_config()
+    config.execute_prompt_approvals = true
+    let replies: Vec<(str,u64)> = [(script_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ScriptTransport, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = generate_text_with_tools(script_model(), input, config)?
+        assert run.response_messages.map { message => json_text(message, "role") } == ["tool", "assistant"]
+    }
+}
+
+test "usage details can be negative as in the SDK" {
+    let usage = Generation { text: "", input_tokens: .Some(1), output_tokens: .Some(1), cached_tokens: .Some(3), reasoning_tokens: .Some(4),
+        raw_usage: .Some(r#"{"input_tokens":1,"output_tokens":1,"total_tokens":2,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":4}}"#) }
+    let shown = usage.sdk_usage(.Responses)?
+    assert ((shown.get("inputTokenDetails") ?? .Null).get("noCacheTokens") ?? .Null).as_i64() == .Some(-2)
+    assert ((shown.get("outputTokenDetails") ?? .Null).get("textTokens") ?? .Null).as_i64() == .Some(-3)
+}
