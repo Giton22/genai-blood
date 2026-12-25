@@ -234,6 +234,14 @@ async function sdkChatSession(input) {
   return rows;
 }
 
+// The cause of a refused frame is Zod's error, whose text belongs to Zod. The
+// cause of refused messages is the validation error with its value.
+export function socketRequestResult({success,data,error}) {
+  if (success) return {valid:true,data};
+  const {name,message,value,parameter} = error.cause;
+  return {valid:false,error:{name:error.name,message:error.message},cause:name === '$ZodError' ? {name} : {name,message:message.split('\nError message: ')[0],value,parameter}};
+}
+
 // WebSocketChatTransport over a scripted socket. Each request uses its own
 // chat ID, which replaces the random request ID in frames and messages.
 // With a list, keep only the steps that a real socket and reader allow at that point.
@@ -242,7 +250,7 @@ export async function sdkSocket(input,kept) {
   let socket;
   class ScriptedSocket {
     readyState = 0;
-    constructor(url){ socket = this; actions.push(['connect',String(url)]); }
+    constructor(url,protocols=[]){ socket = this; actions.push(['connect',String(url),[protocols].flat()]); }
     send(text){
       const frame = JSON.parse(text);
       if (frame.type !== 'abort') ids['r-'+frame.id] = frame.requestId;
@@ -828,7 +836,7 @@ export async function testUIGaps(compare, compareAsync) {
     wsValid.push({...baseFrame,type,...change});
   await compareAsync('ui-gaps',wsValid.map(value=>({what:'ws-validate',value})),async input=>{
     const result = await ai.safeValidateWebSocketChatTransportRequest({value:input.value});
-    return result.success ? {valid:true,data:result.data} : {valid:false,error:plain({name:result.error.name,message:result.error.message})};
+    return socketRequestResult(result);
   });
 
   await (await import('./ui-shape-gaps.mjs')).testUIShapes(compareAsync);

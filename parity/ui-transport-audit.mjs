@@ -102,4 +102,11 @@ export async function testUITransportAudit(compareAsync) {
   await compareAsync('chat-fetch',requestCases(4000),sdkRequest);
   const streams = streamCases(4000);
   for (let at=0;at<streams.length;at+=2000) await compareAsync('chat-decoder',streams.slice(at,at+2000),sdkStream);
+  // The event parser also drops the bytes of a byte order mark that were read as Latin-1, once and only at the start.
+  const mark = '\u00ef\u00bb\u00bf', start = 'data: {"type":"start"}\n\n', step = 'data: {"type":"start-step"}\n\n';
+  const marked = [mark+start,mark+start+step,mark+mark+start+step,'\ufeff'+mark+start+step,mark+'\ufeff'+start+step,start+mark+step,'\n'+mark+start+step,mark.slice(0,2)+start+step,mark,mark+': note\n'+start,mark+'\r\n'+start];
+  await compareAsync('chat-decoder',marked.flatMap(body=>[false,true].flatMap(text=>[1,2,7,1000].map(size=>{
+    const bytes = [...Buffer.from(body)];
+    return {text,chunks:Array.from({length:Math.ceil(bytes.length/size)},(_,at)=>bytes.slice(at*size,(at+1)*size))};
+  }))),sdkStream);
 }

@@ -85,14 +85,26 @@ function rareCases() {
   for (const end of [{kind:'close'},{kind:'error',error:gone},{kind:'error',error:broken},{kind:'error',error:lost},{kind:'stop'},{kind:'chunks',chunks:[{type:'text-delta',id:'missing',delta:'x'}]}])
     add([user('u0')],[{kind:'send',message:user('u1')},{kind:'chunks',chunks:say('r1','one')},{kind:'error',error:lost},{kind:'resume'},{kind:'found'},{kind:'chunks',chunks:[{type:'text-start',id:'v'},{type:'text-delta',id:'v',delta:'two'}]},end,
       {kind:'again'},{kind:'resume'},{kind:'found'},{kind:'chunks',chunks:[{type:'text-start',id:'w'},{type:'text-delta',id:'w',delta:'three'}]},{kind:'close'}]);
+  // A stopped question whose transport ignores the abort: the status waits for its answer.
+  const error = broken, talk = [{kind:'send',message:user('u1')},{kind:'chunks',chunks:say('r1','one')},{kind:'error',error:lost}];
+  for (const answer of [{kind:'found'},{kind:'missing'},{kind:'unanswered',error},{kind:'unanswered',error:gone}]) for (const start of [[],talk]) for (const end of ['stop','dispose'])
+    for (const between of [[],[{kind:'send',message:user('u2')}],[{kind:'resume'}],[{kind:end}],[{kind:'clear'},{kind:'again'}]]) for (const queue of [true,false])
+      add([user('u0')],[...start,{kind:'resume'},{kind:end},...between,answer,{...answer,ask:1},{kind:'send',message:user('u3')},{kind:'chunks',chunks:say('r3','new')},{kind:'close'}],{queue,stubborn:true});
+  // A request that stops an open question is sent when that question has its answer.
+  const live = [{kind:'send',message:user('u1')},{kind:'chunks',chunks:say('r1','one')},{kind:'resume'},{kind:'send',message:user('u2'),metadata:{tag:'q'}},{kind:'send',message:user('u4')}];
+  const edit = {kind:'edit',id:'u1',message:user('u1'),metadata:{tag:'e'}}, renew = {kind:'regenerate',metadata:{tag:'g'}}, now = {kind:'now',id:'u4'};
+  for (const answer of [{kind:'found'},{kind:'missing'},{kind:'unanswered',error},{kind:'unanswered',error:gone}]) for (const change of [edit,{...edit,id:'gone'},renew,{...renew,id:'gone'},now])
+    for (const between of [[],[edit],[renew],[now],[{kind:'stop'}],[{kind:'send',message:user('u5')}],[{kind:'send',message:user('u5')},{kind:'chunks',chunks:say('r5','five')}],[{kind:'resume'}],[{kind:'resume'},renew],[{kind:'clear'},{kind:'continue'}]])
+      add([user('u0')],[...live,change,...between,answer,{...answer,ask:1},{kind:'chunks',chunks:say('r3','new')},{kind:'close'},{kind:'close',reply:1}],{queue:true,stubborn:true});
+  for (const change of [edit,renew,now]) add([user('u0')],[...live,change,{kind:'chunks',chunks:say('r3','new')},{kind:'close'}],{queue:true});
   return cases;
 }
 
-function overlapCases(count,seed) {
+function overlapCases(count,seed,late=0.1) {
   const next = random(seed), pick = list => list[Math.floor(next()*list.length)], chance = odds => next() < odds, cases = [];
   const call = (id,q=id) => ({type:'tool-input-available',toolCallId:id,toolName:'run',input:{q}});
   for (let n=0;n<count;n++) {
-    const queue = chance(0.4), callbacks = chance(0.5), stubborn = chance(0.1);
+    const queue = chance(0.4), callbacks = chance(0.5), stubborn = chance(late);
     let serial = 0, names = 0;
     const ids = ['u0'], options = () => chance(0.3) ? {metadata:{tag:'o'+serial}} : {};
     const message = (id,extra=false) => ({id,role:extra && chance(0.25) ? pick(['assistant','system']) : 'user',parts:[{type:'text',text:'say '+id}],...(chance(0.2) ? {metadata:{m:id}} : {})});
@@ -106,7 +118,6 @@ function overlapCases(count,seed) {
       ()=>[{type:'error',errorText:'boom'}],()=>[{type:'finish',finishReason:pick(['stop','tool-calls','interrupted'])}],
     ])();
     const target = () => pick([...ids,'r1','r2','missing']), reply = () => pick([0,0,0,1,1,2]), ask = () => pick([0,0,0,1]);
-    const settles = new Set(['stop','dispose','edit','regenerate','now']);
     const step = () => pick([
       ()=>{ const id = 'u'+(++serial); ids.push(id); return {kind:'send',message:message(id,true),...options()}; },()=>({kind:'send',draft:draft(),...options()}),
       ()=>({kind:'chunks',reply:reply(),chunks:groups()}),()=>({kind:'chunks',reply:reply(),chunks:groups()}),()=>({kind:'chunks',reply:reply(),chunks:[...groups(),...groups()]}),()=>({kind:'chunks',reply:reply(),chunks:groups()}),
@@ -117,7 +128,7 @@ function overlapCases(count,seed) {
       ()=>pick([()=>{ const id = target(); return {kind:'edit',id,...(chance(0.7) ? {message:message(id,true)} : {draft:draft()}),...options()}; },()=>({kind:'regenerate',...(chance(0.6) ? {id:target()} : {}),...options()}),()=>({kind:'continue',...options()}),()=>({kind:'now',id:target()})])(),
     ])();
     const messages = chance(0.6) ? [] : [message('u0'),{id:'r1',role:'assistant',parts:[{type:'text',text:'old',state:'done'},...(chance(0.6) ? [{type:'tool-run',toolCallId:'c',input:{q:'c'},...pick([{state:'input-available'},{state:'approval-requested',approval:{id:'p'}},{state:'approval-responded',approval:{id:'p',approved:true}}])}] : [])]}];
-    const actions = Array.from({length:4+Math.floor(next()*14)},step).filter(({kind})=>!stubborn || !settles.has(kind));
+    const actions = Array.from({length:4+Math.floor(next()*14)},step);
     cases.push({what:'audit-overlap',queue,callbacks,...(stubborn ? {stubborn} : {}),auto:pick([null,'tool','approval']),replay:chance(0.5),messages,actions});
   }
   return cases;
@@ -138,6 +149,6 @@ export async function testUIOverlapAudit(compareAsync) {
   await compareAsync('ui-gaps',files,sdkFile);
   await compareAsync('ui-gaps',rareCases(),sdkOverlap);
   // Every row repeats the history, so a call takes a part of the sessions.
-  const sessions = overlapCases(3000,83);
+  const sessions = [...overlapCases(3000,83),...overlapCases(1000,84,1)];
   for (let at=0;at<sessions.length;at+=500) await compareAsync('ui-gaps',sessions.slice(at,at+500),sdkOverlap);
 }

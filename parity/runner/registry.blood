@@ -26,11 +26,51 @@ priv fn registry_field(input: std.json.Value, key: str) -> str {
     (input.get(key) ?? .Null).as_str() ?? ""
 }
 
+/// A provider whose factories know one alias or refuse every model ID.
+priv fn refusing_entry(input: std.json.Value, family: genai.ModelFamily) -> genai.ProviderEntry {
+    let entry = genai.ProviderEntry { version: registry_field(input, "version"), provider: "raw" }
+    let has = registry_field(input, "has")
+    if has == "known" {
+        entry.aliases.push(genai.ModelAlias { family, id: "alias",
+            version: (input.get("model") ?? .Null).as_str() ?? "v4", endpoint: genai.Endpoint { provider: "raw", model: "alias" } })
+    }
+    // A factory that gives null: the registry reads it as a missing factory, a custom provider as a refused ID.
+    if has == "none" || (has == "null" && registry_field(input, "role") != "entry") { entry.refuses.push(family) }
+    entry
+}
+
+priv fn refusing_model(input: std.json.Value, role: str, family: genai.ModelFamily) -> genai.Endpoint fails { genai.SDKError } {
+    let id = registry_field(input, "id")
+    let entry = refusing_entry(input, family)
+    let registry = genai.ProviderRegistry.new()
+    match role {
+        "wrap" => return genai.ProviderMiddleware {}.resolve(entry, family, id)?.endpoint.clone(),
+        "entry" => registry.register("work", move entry),
+        "fallback" => registry.register_custom("work", genai.CustomProvider { fallback: .Some(move entry) }),
+        _ => registry.register_custom("work", genai.CustomProvider { default_provider: .Some(move entry),
+            identifiers: [genai.ModelIdAlias { family, id: "name", model: id.clone() }] }),
+    }
+    registry.resolve(family, if role == "default" { "work:name" } else { "work:$id" })?
+}
+
+priv fn resolved_ids(found: Result<genai.Endpoint, genai.SDKError>) -> str {
+    match found {
+        .Ok(model) => {
+            let ids: Vec<str> = [model.provider.clone(), model.model.clone()]
+            std.json.encode(ids)
+        },
+        .Err(err) => err.json().encode(),
+    }
+}
+
 priv fn test_provider_resolution(input: std.json.Value) -> str fails { genai.Error } {
     let methods: Vec<str> = ["languageModel","embeddingModel","imageModel","transcriptionModel","speechModel",
         "rerankingModel","videoModel","decisionModel","evaluationModel","extractionModel","files","skills"]
     let index = (input.get("family") ?? .Null).as_u64() ?? 0
     let .Some(family) = genai.ModelFamily.from_method(methods[index]) else { fail .InvalidInput("method") }
+    if input.get_view("role") is .Some(role) {
+        return resolved_ids(try refusing_model(input, role.as_str() ?? "", family))
+    }
     let registry = genai.ProviderRegistry.new()
     registry.separator = registry_field(input, "separator")
     registry.register("last", genai.ProviderEntry { provider: "empty" })
@@ -67,17 +107,12 @@ priv fn test_provider_resolution(input: std.json.Value) -> str fails { genai.Err
         }
         custom.default_provider = .Some(move defaults)
     }
+    if fixture_flag(input, "direct") { return resolved_ids(try custom.resolve(family, registry_field(input, "id"))) }
     registry.register_custom("work", move custom)
     let id = registry_field(input, "provider")
     if !resource {
         id.push(registry.separator)
         id.push(registry_field(input, "id"))
     }
-    match (try registry.resolve(family, id)) {
-        .Ok(model) => {
-            let ids: Vec<str> = [model.provider.clone(), model.model.clone()]
-            std.json.encode(ids)
-        },
-        .Err(err) => err.json().encode(),
-    }
+    resolved_ids(try registry.resolve(family, id))
 }

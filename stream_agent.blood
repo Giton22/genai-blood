@@ -19,10 +19,12 @@ priv struct StepOutput {
     step: std.sync.Atomic<u64>,
     steering: std.sync.Atomic<u64>,
     seen: std.sync.Atomic<bool>,
+    elements_ended: std.sync.Atomic<bool>,
 }
 
 priv fn step_output() -> StepOutput {
-    StepOutput { step: std.sync.Atomic.new<u64>(0), steering: std.sync.Atomic.new<u64>(0), seen: std.sync.Atomic.new<bool>(false) }
+    StepOutput { step: std.sync.Atomic.new<u64>(0), steering: std.sync.Atomic.new<u64>(0), seen: std.sync.Atomic.new<bool>(false),
+        elements_ended: std.sync.Atomic.new<bool>(false) }
 }
 
 /// Returns the number of steering messages sent before, or None for a new step.
@@ -37,6 +39,16 @@ priv fn reopen_step(output: StepOutput, step: u64, steering: u64) -> Option<u64>
 
 priv fn is_silent(output: StepOutput) -> bool { !output.seen.load(.Acquire) }
 
+// The end of the array elements in an earlier step counts for every later one.
+priv fn choice_step(output: StepOutput, model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, mut previews: InputPreviews,
+    steering: Vec<SteeringMessage>) -> Generation needs { StreamTransport, Observer } fails { Error }
+{
+    previews.elements_ended = output.elements_ended.load(.Acquire)
+    let step = try stream_choice(model, history, options, mut ids, mut previews, steering)
+    output.elements_ended.store(previews.elements_ended, .Release)
+    step?
+}
+
 priv fn note_output(output: StepOutput) { output.seen.store(true, .Release) }
 
 priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer, Middleware } {
@@ -50,17 +62,23 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
     fn input_previews() -> bool { Observer.input_previews() }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
         previews.agent_parts = Observer.agent_parts()
-        let again = reopen_step(sent, previews.step, steering.len()).is_some()
+        let before = reopen_step(sent, previews.step, steering.len())
+        let again = before.is_some()
+        if previews.step == 0 { previews.steered = before ?? 0 }
         previews.started = again || if previews.step == 0 { started } else { previews.agent_parts }
         let span = model_span(model, options)
         open_span(span)
         defer close_span(span)
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
-        provide { StreamAttemptTrace(span, sent) } { stream_choice(model, history, options, mut ids, mut previews, steering)? }
+        provide { StreamAttemptTrace(span, sent) } { choice_step(sent, model, history, options, mut ids, mut previews, steering)? }
     }
 
-    fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, _redact: bool, following: Vec<AfterInput>) fails { Error } {
-        if Observer.agent_parts() { agent_input_parts(calls, events, following)? }
+    fn input_call(call: ToolCall, _redact: bool) fails { Error } { if Observer.agent_parts() { agent_input_call(call)? } }
+    fn input_approval(event: ApprovalEvent, call: ToolCall) fails { Error } {
+        if Observer.agent_parts() { agent_input_approval(event, call)? }
+    }
+    fn input_after(part: std.json.Value, calls: Vec<ToolCall>) fails { Error } {
+        if Observer.agent_parts() { emit_agent_part(checked_result_input(part, calls))? }
     }
     fn progress(part: std.json.Value) fails { Error } {
         Observer.on_preliminary_tool_result(part)?
@@ -81,7 +99,10 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
         fail .InvalidInput("tool result")
     }
     fn finish_tools(delivery: StepDelivery, step: Generation, model: Model) fails { Error } {
-        if Observer.agent_parts() { agent_step_finish(delivery,step,model)? }
+        if Observer.agent_parts() {
+            if step.step_started { Observer.on_model_finish(step,true)? }
+            agent_step_finish(delivery,step,model)?
+        }
     }
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
         if Observer.agent_parts() { agent_run_finish(run,model.provider)? }
@@ -163,37 +184,33 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
             if before.is_none() { UISink.write("data: {\"type\":\"start-step\"}\n\n")? }
         }
         if before.is_some() { previews.started = true }
+        if previews.step == 0 { previews.steered = before ?? 0 }
         let span = model_span(model, options)
         open_span(span)
         defer close_span(span)
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
-        provide { StreamAttemptTrace(span, sent) } { stream_choice(model, history, options, mut ids, mut previews, steering)? }
+        provide { StreamAttemptTrace(span, sent) } { choice_step(sent, model, history, options, mut ids, mut previews, steering)? }
     }
 
-    fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, redact: bool, following: Vec<AfterInput>) fails { Error } {
-        let cursor: u64 = 0
-        send_after_input(following, 0, mut cursor)?
-        let emitted_events: Set<str> = Set.new()
-        for i in 0..calls.len() {
-            let call = calls[i]
-            let part = call.part()?
-            if call.input_error is .Some(issue) {
-                part = with_field(part, "error", .Str(issue.text()))
-                if !call.dynamic { part = without_fields(part, ["dynamic"]) }
-            }
-            write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { redact_tool_errors: .Some(redact) }))?
-            for event in events {
-                if event.request.call_id != call.id { continue }
-                if !emitted_events.insert(event.request.id.clone()) { continue }
-                write_agent_chunk(event.request_chunk())?
-                if event.response_chunk() is .Some(chunk) { write_agent_chunk(chunk)? }
-                if event.decision.status == .Denied {
-                    let denied = with_field(.Null, "type", .Str("tool-output-denied"))
-                    write_agent_chunk(with_field(denied, "toolCallId", .Str(call.id.clone())))?
-                }
-            }
-            send_after_input(following, i + 1, mut cursor)?
+    fn input_call(call: ToolCall, redact: bool) fails { Error } {
+        let part = call.part()?
+        if call.input_error is .Some(issue) {
+            part = with_field(part, "error", .Str(issue.text()))
+            if !call.dynamic { part = without_fields(part, ["dynamic"]) }
         }
+        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { redact_tool_errors: .Some(redact) }))?
+    }
+    fn input_approval(event: ApprovalEvent, call: ToolCall) fails { Error } {
+        write_agent_chunk(event.request_chunk())?
+        if event.response_chunk() is .Some(chunk) { write_agent_chunk(chunk)? }
+        if event.decision.status == .Denied {
+            let denied = with_field(.Null, "type", .Str("tool-output-denied"))
+            write_agent_chunk(with_field(denied, "toolCallId", .Str(call.id.clone())))?
+        }
+    }
+    fn input_after(part: std.json.Value, _calls: Vec<ToolCall>) fails { Error } {
+        if UISink.cancelled() { fail .Cancelled }
+        write_model_part(part)?
     }
 
     fn progress(part: std.json.Value) fails { Error } {

@@ -64,16 +64,17 @@ async function pipe(input) {
       events.push(['copyEnd',null]);
     } catch (error) { events.push(['copyError',describe(error)]); }
   }
-  // After a failed write the SDK never clears its keep-alive timer. The idle
-  // 60 second timers must not keep this process open.
+  // After a failed write the SDK never clears its keep-alive timer, and each
+  // one starts the next. Clear them, so that this process can end.
   const timer = globalThis.setTimeout;
-  if (input.keepAliveMs === 60000) globalThis.setTimeout = (...args) => timer(...args).unref();
+  const idle = [];
+  if (input.keepAliveMs === 60000) globalThis.setTimeout = (...args) => { const next = timer(...args); idle.push(next); return next; };
   const run = input.plain ? ai.pipeTextStreamToResponse : ai.pipeUIMessageStreamToResponse;
   try {
     await run({response,stream,status:input.status,statusText:input.statusText,headers:input.headers,
       keepAliveMs:input.keepAliveMs,consumeSseStream:input.copy ? ({stream})=>{copy=observeCopy(stream)} : undefined});
   } catch (error) { events.push(['failure',describe(error)]); }
-  finally { globalThis.setTimeout = timer; }
+  finally { globalThis.setTimeout = timer; idle.forEach(clearTimeout); }
   await copy;
   await tick();
   assert.equal(response.listenerCount('close'),0);

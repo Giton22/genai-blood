@@ -1,0 +1,320 @@
+namespace genai
+
+// The JSON Schema of a Shape, as Zod 4 writes a draft 7 input schema and the
+// SDK closes its objects.
+
+priv struct SchemaPage {
+    cycles: Vec<str> = [],
+    targets: Vec<str> = [],
+    ids: Vec<str> = [],
+    count: u64 = 0,
+    definitions: std.json.Value = .Null,
+}
+
+priv fn schema_reference(target: str) -> std.json.Value { with_field(.Null, r#"$ref"#, .Str(target.clone())) }
+
+pub fn Shape.json_schema(shape: Shape) -> std.json.Value {
+    let name = r#"$schema"#
+    let draft = std.json.Value.Str("http://json-schema.org/draft-07/schema#")
+    if shape.rule is .Schema(schema) { return with_field(schema, name, draft) }
+    let page = SchemaPage {}
+    let schema = with_field(shape.written(mut page, true), name, draft)
+    if !page.definitions.is_null() { schema = with_field(schema, "definitions", page.definitions) }
+    closed_schema(schema)
+}
+
+// The schema at one use. Shared and recursive shapes give a reference, except at the root.
+priv fn Shape.written(shape: Shape, mut page: SchemaPage, root: bool) -> std.json.Value {
+    if shape.rule is .Back(name) {
+        for i in 0..page.cycles.len() { if page.cycles[i] == name { return schema_reference(page.targets[i]) } }
+        return std.json.object().finish()
+    }
+    if shape.rule is .Cycle { name, body } {
+        for i in 0..page.cycles.len() { if page.cycles[i] == name { return schema_reference(page.targets[i]) } }
+        let label = json_text(body[0].notes, "id")
+        if !root && label.is_empty() {
+            label = "__schema${page.count}"
+            page.count += 1
+        }
+        page.cycles.push(name.clone())
+        page.targets.push(if root { "#" } else { "#/definitions/$label" })
+        let schema = body[0].own_schema(mut page)
+        if root { return schema }
+        page.definitions = with_field(page.definitions, label, schema)
+        return schema_reference("#/definitions/$label")
+    }
+    let id = json_text(shape.notes, "id")
+    if id.is_empty() || root { return shape.own_schema(mut page) }
+    if !page.ids.contains(id) {
+        page.ids.push(id.clone())
+        let schema = shape.own_schema(mut page)
+        page.definitions = with_field(page.definitions, id, schema)
+    }
+    schema_reference("#/definitions/$id")
+}
+
+priv fn written_all(shapes: Vec<Shape>, mut page: SchemaPage) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for shape in shapes { items.push(shape.written(mut page, false)) }
+    .List(items.items)
+}
+
+priv fn Shape.own_schema(shape: Shape, mut page: SchemaPage) -> std.json.Value {
+    let .Wrapped { inner, kind } = shape.rule else { return overlay(shape.rule_schema(mut page), shape.notes) }
+    let own = std.json.object().finish()
+    match kind {
+        .Nullable => {
+            let choices: Vec<std.json.Value> = [inner[0].written(mut page, false), with_field(.Null, "type", .Str("null"))]
+            return overlay(with_field(own, "anyOf", .List(choices.items)), shape.notes)
+        },
+        .ReadOnly => { own = with_field(own, "readOnly", .Bool(true)) },
+        .Default(value) => { own = with_field(own, "default", value) },
+        .Fallback(value) => { own = with_field(own, "default", value) },
+        _ => {},
+    }
+    own = overlay(own, shape.notes)
+    if kind is .Prefault(value) {
+        // Zod drops a value that JavaScript counts as false.
+        if json_truthy(value) && own.get_view("default").is_none() { own = with_field(own, "default", value) }
+    }
+    let schema = inner[0].written(mut page, false)
+    let target = json_text(schema, r#"$ref"#)
+    if target.is_empty() { return overlay(schema, own) }
+    // Draft 7 ignores the fields beside a reference.
+    let result = std.json.object().finish()
+    if own is .Object { keys, values } {
+        let prefix: u64 = "#/definitions/".len()
+        let known = if target.len() > prefix { page.definitions.get(target[prefix..target.len()]) ?? .Null } else { std.json.Value.Null }
+        for i in 0..keys.len() {
+            if known.get_view(keys[i]) is .Some(same) { if same.encode() == values[i].encode() { continue } }
+            result = with_field(result, keys[i], values[i])
+        }
+    }
+    let references: Vec<std.json.Value> = [move schema]
+    with_field(result, "allOf", .List(references.items))
+}
+
+priv fn json_truthy(value: std.json.Value) -> bool {
+    if value.is_null() || value.as_bool() == .Some(false) { return false }
+    if value.as_str() is .Some(text) { return !text.is_empty() }
+    if value.as_f64() is .Some(n) { return n != 0.0 }
+    true
+}
+
+priv fn values_type(values: Vec<std.json.Value>, literal: bool) -> str {
+    let text = true
+    let number = true
+    let flag = true
+    let empty = true
+    for value in values {
+        if !value.is_str() { text = false }
+        if value.as_f64().is_none() { number = false }
+        if !value.is_bool() { flag = false }
+        if !value.is_null() { empty = false }
+    }
+    if text { "string" } else if number { "number" } else if literal && flag { "boolean" }
+    else if literal && empty { "null" } else { "" }
+}
+
+priv fn typed_schema(name: str) -> std.json.Value { with_field(.Null, "type", .Str(name.clone())) }
+
+priv fn Shape.rule_schema(shape: Shape, mut page: SchemaPage) -> std.json.Value {
+    match shape.rule {
+        .Schema(schema) => schema.clone(),
+        .Any => std.json.object().finish(),
+        .Never => with_field(.Null, "not", std.json.object().finish()),
+        .Empty => typed_schema("null"),
+        .Flag => typed_schema("boolean"),
+        .Text { encoding, checks } => text_schema(encoding, checks),
+        .Number(checks) => number_schema(checks),
+        .Values { values, literal } => {
+            let name = values_type(values, literal)
+            let schema = if name.is_empty() { std.json.object().finish() } else { typed_schema(name) }
+            if literal && values.len() == 1 { with_field(schema, "const", values[0]) }
+            else { with_field(schema, "enum", .List(values.items.clone())) }
+        },
+        .List { item, least, most } => {
+            let schema = with_field(typed_schema("array"), "items", item[0].written(mut page, false))
+            if least is .Some(n) { schema = with_field(schema, "minItems", json_number(n)) }
+            if most is .Some(n) { schema = with_field(schema, "maxItems", json_number(n)) }
+            schema
+        },
+        .Tuple { items, rest } => {
+            let schema = with_field(typed_schema("array"), "items", written_all(items, mut page))
+            if !rest.is_empty() { schema = with_field(schema, "additionalItems", rest[0].written(mut page, false)) }
+            schema
+        },
+        .Object { fields, extra } => {
+            let properties = std.json.object()
+            let required: Vec<std.json.Value> = []
+            for field in fields {
+                properties.push(field.name, field.shape.written(mut page, false))
+                if !skips_input(field.shape) { required.push(.Str(field.name.clone())) }
+            }
+            let schema = with_field(typed_schema("object"), "properties", properties.finish())
+            if !required.is_empty() { schema = with_field(schema, "required", .List(required.items)) }
+            match extra {
+                .Drop => {},
+                .Refuse => { schema = with_field(schema, "additionalProperties", .Bool(false)) },
+                .Accept(child) => { schema = with_field(schema, "additionalProperties", child[0].written(mut page, false)) },
+            }
+            schema
+        },
+        .Record { key, value, mode } => {
+            let patterns = key[0].text_patterns()
+            let schema = typed_schema("object")
+            if (mode is .Loose) && !patterns.is_empty() {
+                let child = value[0].written(mut page, false)
+                let entries = std.json.object().finish()
+                for pattern in patterns { entries = with_field(entries, pattern, child) }
+                return with_field(schema, "patternProperties", entries)
+            }
+            schema = with_field(schema, "propertyNames", key[0].written(mut page, false))
+            schema = with_field(schema, "additionalProperties", value[0].written(mut page, false))
+            if !(mode is .Partial) {
+                let required: Vec<std.json.Value> = []
+                for name in shape_only_values(key[0]) ?? [] {
+                    if name is .Some(one) && (one.is_str() || one.as_f64().is_some()) { required.push(one.clone()) }
+                }
+                if !required.is_empty() { schema = with_field(schema, "required", .List(required.items)) }
+            }
+            schema
+        },
+        .Union { choices, exclusive, .. } => with_field(.Null, if exclusive { "oneOf" } else { "anyOf" }, written_all(choices, mut page)),
+        .Both(sides) => {
+            let parts: Vec<std.json.Value> = []
+            for side in sides {
+                let schema = side.written(mut page, false)
+                if schema.get_view("allOf") is .Some(nested) && schema.len() == 1 {
+                    for i in 0..nested.len() { parts.push(nested.at(i) ?? .Null) }
+                } else { parts.push(move schema) }
+            }
+            with_field(.Null, "allOf", .List(parts.items))
+        },
+        _ => std.json.object().finish(),
+    }
+}
+
+// Whether an input can leave the field out.
+priv fn skips_input(shape: Shape) -> bool {
+    match shape.rule {
+        .Wrapped { inner, kind } => (kind is .Optional | .Default(_) | .Prefault(_)) || skips_input(inner[0]),
+        .Union { choices, .. } => choices.find_index { one => skips_input(one) }.is_some(),
+        .Cycle { body, .. } => skips_input(body[0]),
+        _ => false,
+    }
+}
+
+priv fn Shape.text_patterns(shape: Shape) -> Vec<str> {
+    if shape.rule is .Wrapped { inner, kind: .Noted } { return inner[0].text_patterns() }
+    let .Text { checks, .. } = shape.rule else { return [] }
+    let out: Vec<str> = []
+    for check in checks {
+        let source = match check {
+            .Match(pattern) => pattern.source.clone(),
+            .Affix { source, .. } => source.clone(),
+            .Format { pattern: .Some(pattern), .. } => pattern.source.clone(),
+            _ => continue,
+        }
+        // Zod shares the pattern of a named format and keeps other repeats.
+        if !(check is .Format { .. }) || !out.contains(source) { out.push(move source) }
+    }
+    out
+}
+
+priv fn json_schema_text(shape: Shape) -> std.json.Value {
+    if shape.rule is .Text { encoding, checks } { text_schema(encoding, checks) } else { .Null }
+}
+
+priv fn text_schema(encoding: str, checks: Vec<TextCheck>) -> std.json.Value {
+    let schema = with_field(.Null, "type", .Str("string"))
+    let least: Option<f64> = .None
+    let most: Option<f64> = .None
+    let format = ""
+    for check in checks {
+        match check {
+            .Least(n) => if n > (least ?? -1.0) { least = .Some(n) },
+            .Most(n) => if most is .Some(old) && old <= n {} else { most = .Some(n) },
+            .Exactly(n) => { least = .Some(n); most = .Some(n) },
+            .Match(_) => { format = "" },
+            .Format { name, .. } => {
+                format = match name {
+                    "guid" => "uuid", "url" => "uri", "datetime" => "date-time", "time" => "", _ => name.clone(),
+                }
+            },
+            _ => {},
+        }
+    }
+    if least is .Some(n) { schema = with_field(schema, "minLength", json_number(n)) }
+    if most is .Some(n) { schema = with_field(schema, "maxLength", json_number(n)) }
+    if !format.is_empty() { schema = with_field(schema, "format", .Str(move format)) }
+    if !encoding.is_empty() { schema = with_field(schema, "contentEncoding", .Str(encoding.clone())) }
+    let patterns = Shape { rule: .Text { encoding: "", checks: checks.clone() } }.text_patterns()
+    if patterns.len() == 1 { return with_field(schema, "pattern", .Str(patterns[0].clone())) }
+    if patterns.is_empty() { return schema }
+    let parts = patterns.map { source => with_field(with_field(.Null, "type", .Str("string")), "pattern", .Str(source.clone())) }
+    with_field(schema, "allOf", .List(parts.items))
+}
+
+priv fn number_schema(checks: Vec<NumberCheck>) -> std.json.Value {
+    let whole = false
+    let least: Option<f64> = .None
+    let most: Option<f64> = .None
+    let above: Option<f64> = .None
+    let below: Option<f64> = .None
+    let step: Option<f64> = .None
+    for check in checks {
+        match check {
+            .Least(n) => if least is .Some(old) && old >= n {} else { least = .Some(n) },
+            .Most(n) => if most is .Some(old) && old <= n {} else { most = .Some(n) },
+            .Above(n) => if above is .Some(old) && old >= n {} else { above = .Some(n) },
+            .Below(n) => if below is .Some(old) && old <= n {} else { below = .Some(n) },
+            .Multiple(n) => if step.is_none() { step = .Some(n) },
+            .Format(name) => {
+                // A number format replaces the limits so far.
+                whole = name.contains("int")
+                if number_range(name) is .Some(range) { least = .Some(range.0); most = .Some(range.1) }
+            },
+        }
+    }
+    let schema = with_field(.Null, "type", .Str(if whole { "integer" } else { "number" }))
+    if above is .Some(a) && least is .Some(b) { if a >= b { least = .None } else { above = .None } }
+    if below is .Some(a) && most is .Some(b) { if a <= b { most = .None } else { below = .None } }
+    if least is .Some(n) { schema = with_field(schema, "minimum", json_number(n)) }
+    if above is .Some(n) { schema = with_field(schema, "exclusiveMinimum", json_number(n)) }
+    if most is .Some(n) { schema = with_field(schema, "maximum", json_number(n)) }
+    if below is .Some(n) { schema = with_field(schema, "exclusiveMaximum", json_number(n)) }
+    if step is .Some(n) { schema = with_field(schema, "multipleOf", json_number(n)) }
+    schema
+}
+
+priv fn closed_list(schema: std.json.Value) -> std.json.Value {
+    let .List(items) = schema else { return closed_schema(schema) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(closed_schema(items[i])) }
+    .List(out.items)
+}
+
+priv fn closed_entries(schemas: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = schemas else { return schemas.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i], closed_schema(values[i])) }
+    out.finish()
+}
+
+// The SDK sets additionalProperties to false on each object schema that gives no
+// schema for them. It visits only these keywords.
+priv fn closed_schema(schema: std.json.Value) -> std.json.Value {
+    if !schema.is_object() { return schema.clone() }
+    let result = schema.clone()
+    if json_text(schema, "type") == "object" {
+        let extra = schema.get("additionalProperties") ?? .Null
+        result = with_field(result, "additionalProperties", if extra.is_object() { closed_schema(extra) } else { .Bool(false) })
+        if schema.get_view("properties") is .Some(properties) { result = with_field(result, "properties", closed_entries(properties)) }
+    }
+    for key in ["items", "anyOf", "allOf", "oneOf"] {
+        if schema.get_view(key) is .Some(child) { result = with_field(result, key, closed_list(child)) }
+    }
+    if schema.get_view("definitions") is .Some(entries) { result = with_field(result, "definitions", closed_entries(entries)) }
+    result
+}

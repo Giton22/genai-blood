@@ -50,6 +50,8 @@ priv struct SocketRequest {
 /// request after a close connects again.
 pub struct WebSocketChatClient {
     pub url: str,
+    /// The WebSocket subprotocols to offer when a Connect action opens a socket.
+    pub protocols: Vec<str> = [],
     /// Query parameters for a new connection.
     pub params: std.json.Value = .Null,
     pub headers: std.json.Value = .Null,
@@ -361,14 +363,32 @@ priv fn safe_sequence(value: std.json.Value) -> Option<u64> {
     .Some(whole)
 }
 
+// Keep the message of the cause, which the wire form of an error leaves out.
+priv fn sdk_cause(issue: SDKError, given: bool) -> ErrorCause {
+    let fields = issue.json()
+    .Custom { name: issue.name.clone(), message: issue.message.clone(), fields: if given { fields } else { without_fields(fields, ["value"]) } }
+}
+
+priv fn refused_frame(message: str, cause: ErrorCause) -> SDKError {
+    let details = std.json.Value.Null
+    caused_by(mut details, cause)
+    SDKError { name: "Error", message: message.clone(), details }
+}
+
 /// Validate an untrusted client frame and drop its unknown fields. Check that
 /// the caller owns the chat before using it.
 pub fn parse_websocket_chat_request(value: std.json.Value) -> std.json.Value fails { SDKError } {
-    if !websocket_envelope_valid(value) { fail socket_error("Error", "Invalid WebSocket chat request frame.") }
+    if !websocket_envelope_valid(value) {
+        let reason = "The frame has a missing or invalid field."
+        let name = r#"$ZodError"#
+        let fields = with_field(with_field(.Null, "name", .Str(name.clone())), "message", .Str(reason.clone()))
+        fail refused_frame("Invalid WebSocket chat request frame.", .Custom { name, message: reason, fields })
+    }
     let request = clean_socket_request(value)
     if json_text(value, "type") != "send" { return request }
     let messages = (UIMessageSchema {}).parse(value.get("messages") ?? .Null) catch {
-        _ => fail socket_error("Error", "Invalid UI messages in WebSocket chat request."),
+        SDKError { name, message, details, kind } => fail refused_frame("Invalid UI messages in WebSocket chat request.",
+            sdk_cause(SDKError { name, message, details, kind }, value.get_view("messages").is_some())),
     }
     with_field(request, "messages", messages)
 }

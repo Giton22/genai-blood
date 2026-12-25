@@ -1,0 +1,84 @@
+namespace genai
+
+priv const RETOLD_CALL: str = "data: {\"id\":\"r\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"one\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"r\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"at\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+
+// Calls a tool in the first step and answers in the second.
+priv layer RetoldReply(log: view std.sync.Channel<str>): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let _ = log.try_send(request.body.clone())
+        stream.begin(Response { status: 200, body: "" })?
+        stream.feed(if request.body.contains("tool_call_id") { "${call_text("two")}${call_end()}" } else { RETOLD_CALL })?
+    }
+}
+
+priv layer RetoldTools: Tools {
+    fn execute(call: ToolCall) -> str fails { Error } {
+        assert call.arguments == "{\"at\":1}"
+        "{\"ok\":true}"
+    }
+}
+
+// Another experimental_transform. It changes text, inputs and outputs.
+priv layer RetoldTransform: UIMessageStream needs { UIMessageStream } {
+    fn begin(tools: std.json.Value, messages: std.json.Value, redact: bool) fails { Error } { UIMessageStream.begin(tools, messages, redact)? }
+    fn part(part: std.json.Value) fails { Error } { UIMessageStream.part(retold_test_part(part))? }
+    fn source_error(error: std.json.Value) { UIMessageStream.source_error(error) }
+    fn told_steps() -> Vec<ToldStep> { UIMessageStream.told_steps() }
+    fn started() -> bool { UIMessageStream.started() }
+    fn generated(step: Generation) { UIMessageStream.generated(step) }
+    fn watch(part: std.json.Value) { UIMessageStream.watch(part) }
+    fn finish(gone: bool) -> bool { UIMessageStream.finish(gone) }
+}
+
+priv fn retold_test_part(part: std.json.Value) -> std.json.Value {
+    match json_text(part, "type") {
+        "text-delta" => with_field(part, "text", .Str("<${json_text(part, "text")}>")),
+        "tool-call" => with_field(part, "input", .Str("hidden")),
+        "tool-result" => with_field(part, "output", .Str("hidden too")),
+        _ => part.clone(),
+    }
+}
+
+priv layer RetoldQuiet: UISink { fn write(_bytes: str) {} }
+
+priv layer RetoldHooks(log: view std.sync.Channel<str>): UIMessageHooks {
+    fn on_generation_step(step: Generation) { let _ = log.try_send("step ${step.text}") }
+}
+
+priv layer RetoldInbox(log: view std.sync.Channel<str>): Middleware {
+    fn prepare(step: u64, mut history: Vec<Message>, mut _options: Options) { if step == 1 { let _ = log.try_send("prepare ${history[1].text}") } }
+}
+
+test "a transform also changes the steps, the callbacks and the next request" {
+    let log = std.sync.Channel.new<str>(16)
+    defer std.sync.Channel.release(move log)
+    let client = call_client(AgentCall {})
+    client.agent.options.options.tools = [Tool { name: "find", schema: "{\"type\":\"object\"}" }]
+    let run = provide { std.tasks.PoolTasks, RetoldQuiet, RetoldHooks(log), UIMessages(UIMessageStreamOptions {}), RetoldTransform, UIMessageObserver,
+        RetoldReply(log), RetoldTools, RetoldInbox(log) } { client.stream(call_request())? }
+    let lines = steer_rows(log)
+    assert lines[1] == "step <one>" && lines[2] == "prepare <one>" && lines[4] == "step <two>"
+    assert lines[3].contains("\"content\":\"<one>\"") && lines[3].contains("hidden too") && !lines[3].contains("\\\"at\\\"")
+    assert run.steps.len() == 2 && run.steps[0].text == "<one>" && run.steps[1].text == "<two>"
+    assert run.steps[0].calls[0].arguments == "\"hidden\""
+    assert run.history[1].text == "<one>" && run.history[run.history.len() - 1].text == "<two>"
+}
+
+test "a step without assistant content adds no message to the next request" {
+    let log = std.sync.Channel.new<str>(16)
+    let client = call_client(AgentCall {})
+    client.agent.options.steering = [SteeringMessage { id: "q", text: "Next", queued: true }]
+    provide { std.tasks.PoolTasks, RetoldQuiet, RetoldHooks(log), UIMessages(UIMessageStreamOptions {}), UIMessageObserver, RetoldEmpty(log), RetoldTools, DefaultMiddleware } {
+        assert run_outcome(client, call_request()) == ""
+    }
+    let requests = call_lines(move log, "").filter { line => line.contains("messages") }
+    assert requests.len() == 2 && requests[1].contains("Next") && !requests[1].contains("assistant")
+}
+
+priv layer RetoldEmpty(log: view std.sync.Channel<str>): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let _ = log.try_send(request.body.clone())
+        stream.begin(Response { status: 200, body: "" })?
+        stream.feed(call_end())?
+    }
+}

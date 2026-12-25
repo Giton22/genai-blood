@@ -50,7 +50,9 @@ async function reference(input) {
     const headers=Object.fromEntries(new Headers(init.headers));
     trace.push(['post',{url,headers,body:sent}]);
     const status=attempt<(input.failures??0)?429:200;
-    const body=JSON.stringify(status===429?failure(provider):success(provider,sent,offset,input.missing));
+    const answer=status===429?failure(provider):success(provider,sent,offset,input.missing);
+    if(status!==429&&'usage' in input) Object.assign(answer,provider==='cohere'?{meta:{billed_units:input.usage}}:{usage:input.usage});
+    const body=JSON.stringify(answer);
     const reply = {sent,attempt,body,status,statusText:status===429?'Busy':'OK',
       headers:{'content-type':'application/json','x-trace':String(offset),'retry-after-ms':'1'}};
     input.replies.push(reply);
@@ -74,7 +76,8 @@ async function reference(input) {
     }
     trace.push(['error',details]);
   }
-  return JSON.parse(JSON.stringify(trace));
+  // Blood keeps the refused value, but it has no Zod issues to list.
+  return JSON.parse(JSON.stringify(trace,(key,value)=>key==='cause'&&value?.name==='ZodError'?{}:value));
 }
 
 export async function compareEmbeddings(cwd,runner) {
@@ -96,6 +99,13 @@ export async function compareEmbeddings(cwd,runner) {
     add({values:['x','y']},observe,{failures:1});
     add({values:['x','y']},observe,{providerOptions:{[provider]:settings}});
     add({values:['x','y']},{},{missing:true});
+    // A provider can report a fraction of a token, no usage, or a value that is not a number.
+    const counts=provider==='cohere'?[{input_tokens:1.5},{input_tokens:0.1,image_tokens:0.2},{input_tokens:-1},{image_tokens:null},{},{input_tokens:'2'}]
+      :[{prompt_tokens:1.5},{prompt_tokens:-1},{prompt_tokens:1e21},null,{},{prompt_tokens:null},{prompt_tokens:'2'}];
+    for(const usage of counts) {
+      add({value:'x'},observe,{usage});
+      add({values:['x','y']},observe,{usage});
+    }
     const n={openai:2049,mistral:33,google:101,cohere:97}[provider];
     const values=Array.from({length:n},(_,i)=>i%5===1?'':'val-'+i);
     add({values});

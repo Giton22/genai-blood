@@ -19,6 +19,10 @@ pub service MediaSink {
     fn on_part(part: std.json.Value) fails { SDKError }
     /// A provider error in a speech stream. The stream can still finish.
     fn on_error(_error: std.json.Value) {}
+    /// The warnings of the provider. They stay valid when the call fails later.
+    fn on_warnings(_warnings: std.json.Value) {}
+    /// The complete result. It stays valid when the stream breaks after it.
+    fn on_finish(_result: std.json.Value) {}
     fn cancelled() -> bool { false }
 }
 
@@ -66,12 +70,20 @@ pub fn MediaFeed.open(mut feed: MediaFeed, response: std.json.Value) {
 /// Send one V4 stream part. A failure ends the call.
 pub fn MediaFeed.push(mut feed: MediaFeed, part: std.json.Value) needs { MediaSink } fails { SDKError } {
     if MediaSink.cancelled() { fail SDKError.abort() }
+    let kind = json_text(part,"type")
+    if kind == "finish" && feed.stream.warnings.is_none() {
+        let empty: Vec<std.json.Value> = []
+        feed.stream.warnings = .Some(.List(empty.clone().items))
+        MediaSink.on_warnings(.List(empty.items))
+    }
     let event = feed.stream.push(part) catch {
         issue => {
             feed.issue = .Some(issue.clone())
             fail issue.sdk_error()
         },
     }
+    if kind == "stream-start" { MediaSink.on_warnings(feed.stream.warnings ?? .Null) }
+    if kind == "finish" { MediaSink.on_finish(feed.stream.completion ?? .Null) }
     if event is .Some(value) {
         MediaSink.on_part(value)?
         if feed.stream.operation == .Speech && json_text(value,"type") == "error" { MediaSink.on_error(value.get("error") ?? .Null) }
@@ -97,6 +109,7 @@ priv fn media_call_common(mut params: std.json.ObjectBuilder, endpoint: Endpoint
 pub fn stream_speech(endpoint: Endpoint, text: Vec<SpeechText>, options: SpeechStreamOptions = SpeechStreamOptions {})
     -> std.json.Value needs { StreamingMediaModel, MediaSink } fails { Error, SDKError, MediaStreamError }
 {
+    endpoint.check_version(endpoint.specification_version)?
     let params = std.json.object()
     let parts: Vec<std.json.Value> = []
     for item in text {
@@ -121,6 +134,7 @@ pub fn stream_speech(endpoint: Endpoint, text: Vec<SpeechText>, options: SpeechS
 pub fn stream_transcription(endpoint: Endpoint, input_audio_format: std.json.Value, options: TranscriptionStreamOptions = TranscriptionStreamOptions {})
     -> std.json.Value needs { StreamingMediaModel, MediaSink } fails { Error, SDKError, MediaStreamError }
 {
+    endpoint.check_version(endpoint.specification_version)?
     let params = std.json.object()
     params.push("inputAudioFormat",input_audio_format)
     media_call_common(mut params,endpoint,options.headers,options.provider_options,options.include_raw_chunks)?
@@ -132,6 +146,8 @@ pub fn stream_speech_translation(endpoint: Endpoint, input_audio_format: std.jso
     options: TranslationStreamOptions = TranslationStreamOptions {})
     -> std.json.Value needs { StreamingMediaModel, MediaSink } fails { Error, SDKError, MediaStreamError }
 {
+    // Speech translation began with version 4.
+    if endpoint.specification_version != "v4" { fail SDKError.unsupported_model_version(endpoint,endpoint.specification_version) }
     let params = std.json.object()
     params.push("inputAudioFormat",input_audio_format)
     params.push("targetLanguage",.Str(target_language.clone()))

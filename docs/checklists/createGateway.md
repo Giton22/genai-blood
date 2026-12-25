@@ -1,0 +1,82 @@
+# createGateway
+
+Verdict: PARTIAL. SDK source: `@ai-sdk/gateway/src` (P = gateway-provider.ts, other files are named).
+Tags: [match] a comparison fails if Blood differs. [host] the caller supplies the value in Blood. [language] JavaScript only.
+[stricter] Blood refuses more. [missing] Blood has no operation, or no evidence exists.
+SG = parity/service-gaps.mjs, AJ = parity/account-jobs.mjs, PJ = parity/provider-jobs.mjs, EG = parity/experimental-gaps.mjs, GG = parity/gateway-gaps.mjs.
+
+## Options
+- P:408 batchResultDownloads.maxLineBytes: line size at, below and above the limit, LF and CRLF, wide characters. [match] SG gatewayBatchCases (new). Blood sets it per call (`BatchResultOptions.max_line_bytes`).
+- P:416, P:506 baseURL, default and without its last slash. [match] AJ accountCases, SG gatewayBatchCases, gatewayTextCases.
+- P:416 a baseURL with plain HTTP to another host. [stricter] Blood refuses it; none, native test "gateway calls without credentials explain how to authenticate".
+- P:431, P:971 apiKey as text. [match] every Gateway case.
+- P:976 apiKey as a function, and its LoadAPIKeyError at P:983. [host] none: the caller resolves the key. The final error of a function without a key is compared as an empty key.
+- P:990 AI_GATEWAY_API_KEY. [host] none: Blood does not read the environment.
+- P:971 no key, OIDC token in place of it, `ai-gateway-auth-method: oidc`. [match] AJ accountCases, SG gatewayModelCases, gatewayTextCases (new).
+- P:534 no key and no token: GatewayAuthenticationError with its complete text. [match] the same three (new).
+- P:437 teamIdOrSlug header, and `headers` replacing it. [match] the same three (new).
+- P:442 headers: order and replacement of the default headers. [match] AJ accountCases, SG gatewayBatchCases, gatewayModelCases.
+- P:448 fetch. [host] the Transport service.
+- P:456 webSocket. [missing] none: no Gateway WebSocket model.
+- P:461, P:661 metadataCacheRefreshMillis: 0, 1000 and the default; before, at and after the limit. [match] AJ accountCases, `waits` (new).
+- P:467 _internal.currentDate. [host] Transport.wall_ms, used by the same cases.
+
+- Number text in every request body (3, not 3.0). [match] all Gateway cases of SG, `numberTexts` (new). JSON.parse hid it before; the image count was wrong.
+
+## Headers
+- P:509 Authorization, protocol version and authentication method. [match] every Gateway case compares all headers except the user agent.
+- P:507, P:512 x-vercel-oidc-token goes only to the origin of Vercel's Gateway. [match] AJ accountCases with five base URLs (new).
+- P:528 user-agent suffix. [language] none: it names the runtime, so Blood sends its own.
+- P:611 deployment, environment, region, request and project headers; empty values are left out. [match] SG gatewayModelCases, `observability`.
+- P:611 VERCEL_* variables and the request context. [host] none: the caller fills GatewayObservability.
+- Header order: provider, call, model, deployment. [match] SG gatewayModelCases, `callHeaders`.
+
+## Account functions
+- P:661 getAvailableModels: request, model types, prices, optional fields. [match] AJ accountCases (new).
+- P:679 the first list is kept; the call that starts a refresh returns the earlier one. [match] AJ accountCases (new).
+- P:670 a failed first request is repeated without a request until the refresh time. [match] AJ accountCases (new).
+- P:679 a failed refresh ends a Node process with an unhandled rejection. Blood keeps the earlier list. [match] for the returned values only.
+- P:691 getCredits: path at the origin, teamId or slug from the header, renamed fields. [match] AJ accountCases (new).
+- P:710 getSpendReport: every parameter, empty values, joined tags, renamed fields. [match] AJ accountCases (new).
+- P:729 getGenerationInfo: encoded ID, required and optional costs, renamed fields. [match] AJ accountCases (new).
+- Damaged replies of these calls: each field wrong, null and absent. [match] AJ accountCases, `damaged` (new).
+- A refused key in these GET calls always gives the text for "no authentication". [match] AJ accountCases (new).
+- These calls make one attempt. [match] AJ accountCases (new).
+
+## Errors
+- errors/create-gateway-error.ts: every error type, status, param and generationId. [match] SG gatewayCases, AJ accountCases.
+- errors/as-gateway-error.ts: timeout and refused connection. [match] SG gatewayCases, gatewayBatchCases (`network`).
+- errors: cause and validationError. [missing] none: Blood gives its own error code as the cause.
+- withRetry: attempts, delays, retry-after and RetryError. [match] SG gatewayCases, gatewayBatchCases, gatewayTextCases, gatewayModelCases.
+- Setup help in place of a failed authentication, development and production. [match] SG gatewayBatchCases, gatewayTextCases.
+
+## Models
+- P:641, P:772, P:947 languageModel, chat and the call itself with generateText: settings, messages, tools, tool choice, output, refused calls, warnings, metadata. [match] SG gatewayTextCases (new).
+- The nine tools of P:951 `tools` as provider definitions with arguments. [match] SG gatewayTextCases (new).
+- The typed factory functions and output schemas of `tools`. [language] none: use provider_tool with the same ID.
+- gateway-language-model.ts doStream. [missing] none.
+- Several steps with local tool execution (agents) on the Gateway. [missing] none: model wrappers are not in my files.
+- A URL file in a text reply. [missing] none: Blood refuses it, the SDK downloads it.
+- P:773 experimental_batch: start, status, results, cancel. [match] SG gatewayBatchCases, batchResultsCases, EG testBatchGaps.
+- P:783, P:784, P:948 embedding models: 2,048 values for each call, dimensions, usage, warnings, metadata. [match] SG gatewayModelCases.
+- Parallel embedding calls (supportsParallelCalls). [missing] compared with maxParallelCalls 1 only.
+- P:763, P:949 image model: n, size, aspectRatio, seed, files, mask, options, usage, metadata, media types. [match] SG gatewayModelCases, `picture` (new).
+- Image model: retry after a Gateway failure. [match] 32 cases in parity/service-gaps.mjs (added by the coordinator).
+- P:803, P:804 reranking models: text and object documents, topN. [match] SG gatewayModelCases, GG group4EmbedRerankCases.
+- P:839, P:840 speech model: request fields and media type of the audio. [match] EG testNativeMediaGaps, SG gatewayModelCases.
+- Speech result fields warnings, usage, metadata and responses. [missing] none: Blood returns the audio only.
+- P:875, P:876 transcription model: audio and media type, text. [match] EG testNativeMediaGaps.
+- Transcription segments, words, language, duration, warnings and metadata. [missing] none: Blood returns the text only.
+- P:785, P:950 video model: one request, start, status and polling. [match] SG gatewayModelCases, PJ videoJobCases, EG testNativeMediaGaps. The video functions have their own audit later.
+- P:814-817, P:827, P:828 decision, evaluation and extraction models. [match] for replies in GG gatewayCases, SG gatewayModelCases. Their functions have their own audit later.
+- P:844 experimental_speech.getToken, P:880 experimental_transcription.getToken. [match] AJ accountCases (new).
+- P:926, P:1007 experimental_realtime.getToken, `api`, the three Live models, URL and expiry. [match] AJ accountCases (new).
+- P:1012 an `api` other than live or realtime. [language] none: GatewaySocket has no such value.
+- P:573 client secret: route kind, lifetime, status errors that name the key. [match] AJ accountCases (new).
+- P:1026 getToken in a browser fails. [host] none: Blood runs on the server.
+- P:898 experimental_realtime sessions, gateway-realtime-model.ts and gateway-realtime-model-live.ts. [missing] none.
+- Speech and transcription over a WebSocket (doStream). [missing] none.
+
+## Language only
+- P:749 `new provider()` fails. [language] none.
+- P:758 specificationVersion and the WORKFLOW_SERIALIZE methods. [language] none.

@@ -18,6 +18,8 @@ pub struct ToolSearch {
     pub rank: Option<fn(str, Vec<ToolSummary>) -> Vec<str>> = .None,
     /// Use the shareable Tools service during agent execution.
     pub host_rank: bool = false,
+    /// Declare the search before this tool or earlier search. Without it, or without that tool, it comes last.
+    pub before: Option<str> = .None,
 }
 
 /// Validate a result limit supplied by a JSON client before narrowing to u64.
@@ -139,9 +141,25 @@ priv fn is_search(config: AgentOptions, name: str) -> bool {
     false
 }
 
+// Adds each search at its place among the tools.
+priv fn register_searches(mut tools: Vec<Tool>, config: AgentOptions) fails { Error } {
+    if config.search is .Some(search) { register_search(mut tools, search)? }
+    for search in config.searches { register_search(mut tools, search)? }
+}
+
 priv fn register_search(mut tools: Vec<Tool>, search: ToolSearch) fails { Error } {
     if has_tool(tools, search.name) { fail .InvalidInput("duplicate search tool") }
-    tools.push(search.definition()?)
+    let definition = search.definition()?
+    if search.before is .Some(name) && has_tool(tools, name) {
+        let ordered: Vec<Tool> = []
+        for tool in tools {
+            if tool.name == name { ordered.push(definition.clone()) }
+            ordered.push(tool.clone())
+        }
+        tools = move ordered
+        return
+    }
+    tools.push(move definition)
 }
 
 priv fn load_search_result(mut loaded: Set<str>, result: ToolResult, config: AgentOptions) {
@@ -163,7 +181,18 @@ priv fn load_search_result(mut loaded: Set<str>, result: ToolResult, config: Age
 priv fn restore_tools(mut loaded: Set<str>, history: Vec<Message>, config: AgentOptions) {
     let calls: Map<str, str> = Map.new()
     for message in history {
-        for call in message.calls { let _ = calls.insert(call.id.clone(), call.name.clone()) }
+        if message.prompt_tools.is_empty() {
+            for call in message.calls { let _ = calls.insert(call.id.clone(), call.name.clone()) }
+        }
+        for entry in message.prompt_tools {
+            let .Some(output) = entry.output else { let _ = calls.insert(entry.id.clone(), entry.name.clone()); continue }
+            let result = ToolResult { id: entry.id.clone(), name: entry.name.clone(), json: "null", model_output: .Some(output.clone()) }
+            if successful_history_result(result) && (try calls.get(entry.id)).ok() == .Some(entry.name.clone()) { let _ = loaded.insert(entry.name.clone()) }
+            load_search_result(mut loaded, result, config)
+        }
+        for result in message.provider_results {
+            if !result.is_error && (try calls.get(result.id)).ok() == .Some(result.name.clone()) { let _ = loaded.insert(result.name.clone()) }
+        }
         for result in message.results {
             if !successful_history_result(result) { continue }
             if (try calls.get(result.id)).ok() == .Some(result.name.clone()) { let _ = loaded.insert(result.name.clone()) }

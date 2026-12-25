@@ -384,6 +384,7 @@ pub struct DirectChatTransport {
     pub agent: Agent,
     pub conversion: UIConversion = UIConversion {},
     pub schema: UIMessageSchema = UIMessageSchema {},
+    pub call: AgentCall = AgentCall {},
 }
 
 /// Validate and convert UI messages before preparing the provider request.
@@ -402,8 +403,8 @@ priv fn direct_checked_messages(client: DirectChatTransport, request: ChatReques
         for tool in client.agent.options.options.tools {
             let input = parse_json(tool.schema)?
             let output: Option<Shape> = .None
-            if tool.output_schema is .Some(value) { output = .Some(Shape { definition: value.clone() }) }
-            definitions.push(UIToolSchema { name: tool.name.clone(), input: Shape { definition: input }, output })
+            if tool.output_schema is .Some(value) { output = .Some(schema_shape(value)) }
+            definitions.push(UIToolSchema { name: tool.name.clone(), input: schema_shape(input), output })
         }
         schema.tools = .Some(move definitions)
     }
@@ -415,13 +416,16 @@ priv fn direct_model_messages(client: DirectChatTransport, validated: std.json.V
 }
 
 priv fn direct_history(client: DirectChatTransport, request: ChatRequest, mut review: PromptReview) -> PreparedPrompt fails { Error, SDKError } {
-    let messages = client.model_messages(request)?
-    let input = with_field(.Null,"prompt",.List(messages.items))
+    direct_prompt(client.agent,client.model_messages(request)?,mut review)?
+}
+
+priv fn direct_prompt(agent: Agent, messages: Vec<std.json.Value>, mut review: PromptReview) -> PreparedPrompt fails { Error, SDKError } {
+    let input = with_field(.Null,"prompt",.List(messages.items.clone()))
     let options = Options.sdk()
-    options.prompt_assets = client.agent.options.options.prompt_assets.clone()
-    options.compatible_name = client.agent.options.options.compatible_name.clone()
-    options.multipart_tool_content = client.agent.options.options.multipart_tool_content
-    let history = reviewed_history(client.agent.model,input,mut options,false,true,mut review)?
+    options.prompt_assets = agent.options.options.prompt_assets.clone()
+    options.compatible_name = agent.options.options.compatible_name.clone()
+    options.multipart_tool_content = agent.options.options.multipart_tool_content
+    let history = reviewed_history(agent.model,input,mut options,false,true,mut review)?
     PreparedPrompt { messages:history, options:move options }
 }
 
@@ -453,20 +457,26 @@ pub fn DirectChatTransport.send(client: DirectChatTransport, request: ChatReques
 pub fn DirectChatTransport.send_checked(client: DirectChatTransport, request: ChatRequest, response_id: str) -> AgentRun
     needs { StreamTransport, Tools, Middleware, UISink, std.tasks.Tasks } fails { Error, SDKError }
 {
-    let config = client.agent.options.clone()
+    let given = checked_agent_call(client.call,client.agent,client.model_messages(request)?)?
+    let call = settled_agent_call(client.call,move given)?
+    let config = call.agent.options.clone()
+    check_agent_call(config)?
     let review = PromptReview { enabled:config.execute_prompt_approvals }
-    let prepared = direct_history(client,request,mut review)?
+    let prepared = direct_prompt(call.agent,call.messages,mut review)?
     config.options.prompt_denials = move prepared.options.prompt_denials
     let id = response_id.clone()
     if !request.messages.is_empty() {
         let last = request.messages[request.messages.len()-1]
         if json_text(last,"role") == "assistant" { id = json_text(last,"id") }
     }
-    provide { AgentUI } {
+    let now = StreamTransport.monotonic_ns()
+    let clock = std.sync.Mutex.new(RunClock { started: now, step: now })
+    defer drop_run_clock(move clock)
+    provide { TimedTransport(call.timeout.clone(), true, true, clock), AgentUI } {
         if !review.approved.is_empty() {
-            return stream_approved_ui(id,client.agent.model,move prepared.messages,move config,mut review)?
+            return stream_approved_ui(id,call.agent.model,move prepared.messages,move config,mut review)?
         }
-        stream_agent_ui(id,client.agent.model,prepared.messages,config)?
+        stream_agent_ui(id,call.agent.model,prepared.messages,config)?
     }
 }
 

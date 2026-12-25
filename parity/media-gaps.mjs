@@ -55,7 +55,7 @@ async function mediaCall(input) {
     return { embeddings: reply.empty ? [] : params.values.map(() => [group, 1]), usage: { tokens: 1 }, warnings: [] };
   };
   const model = { specificationVersion: 'v4', provider: 'mock', modelId: 'm', [invoke[family]]: call,
-    ...(family === 'embedMany' ? { maxEmbeddingsPerCall: 1, supportsParallelCalls: !!parallel } : {}) };
+    ...(family === 'embedMany' ? { maxEmbeddingsPerCall: input.limitless ? undefined : 1, supportsParallelCalls: !!parallel } : {}) };
   return withRetryClock(0, async waits => {
     const push = waits.push.bind(waits);
     waits.push = ms => {
@@ -93,11 +93,13 @@ function mediaCallCases() {
   for (const family of ['embed', 'embedMany', 'rerank', 'image']) {
     const add = extra => cases.push({ op: 'media-call', family, values: ['a'], maxRetries: 2, ...extra });
     for (const abort of aborts) for (const maxRetries of [0, 2]) {
-      for (const replies of [[ok, ok], [busy, ok], [busy, busy, busy], [bad], [{ empty: true }, ok, ok]]) add({ abort, maxRetries, replies: [replies] });
+      for (const replies of [[ok, ok], [busy, ok], [busy, busy, busy], [bad], [{ empty: true }, ok, ok], [busy, { empty: true }, ok]]) add({ abort, maxRetries, replies: [replies] });
     }
     if (family !== 'embedMany') continue;
     for (const abort of [...aborts, 'during-3', 'after-3']) {
       for (const replies of [[[ok], [ok], [ok]], [[ok], [busy, ok], [ok]], [[ok], [bad], [ok]], [[ok], [{ empty: true }], [ok]]]) add({ abort, values: ['a', 'b', 'c'], replies });
+      // Without a limit, one call takes every value.
+      for (const replies of [[ok, ok], [busy, ok], [bad]]) add({ abort, limitless: true, values: ['a', 'b', 'c'], replies: [replies] });
     }
   }
   // Every order of arrival. The failure that arrives first is reported, wherever it stands in the input.
@@ -181,14 +183,31 @@ async function downloadFailure(input) {
 
 const soundCallNames = { speech: 'doGenerate', transcription: 'doGenerate', skill: 'uploadSkill' };
 
-/** generateSpeech, transcribe or uploadSkill over a provider that returns `replies[attempt]`. Audio is base64 text on both sides. */
+/**
+ * generateSpeech, transcribe or uploadSkill over a provider that returns its `replies` in order. Audio is base64 text on both sides.
+ * With `url` the audio has an address. The provider answers it from `native` in order, and the default download gets `files` in order.
+ */
 async function soundCall(input) {
   const { family } = input;
   const trace = ['sound'];
   const stop = new AbortController();
   const abort = () => stop.abort(new DOMException('The operation was aborted.', 'AbortError'));
   if (input.abort === 'before') abort();
-  let sent = 0;
+  let sent = 0, asked = 0, fetched = 0;
+  const readUrl = async ({ abortSignal, audio, ...params }) => {
+    abortSignal.throwIfAborted();
+    trace.push(['url', plain({ ...params, audio: audio instanceof URL ? String(audio) : 'no URL' })]);
+    const reply = input.native[asked++];
+    if (reply?.error) throw new ai.APICallError({ url: 'mock', requestBodyValues: {}, ...reply.error });
+    return structuredClone(reply ?? undefined);
+  };
+  const fetch = async (url, init) => {
+    trace.push(['fetch', String(url)]);
+    const file = input.files[fetched++];
+    if (input.abort === 'fetching') abort();
+    init.signal?.throwIfAborted();
+    return new Response(Buffer.from(file.audio ?? '', 'base64'), { status: file.status ?? 200, statusText: file.statusText ?? '', headers: file.type === undefined ? {} : { 'content-type': file.type } });
+  };
   const call = async ({ abortSignal, ...params }) => {
     abortSignal?.throwIfAborted();
     const reply = input.replies[sent++];
@@ -196,9 +215,10 @@ async function soundCall(input) {
     if (input.abort === `during-${sent}` || input.abort === `after-${sent}`) abort();
     if (input.abort === `during-${sent}`) abortSignal.throwIfAborted();
     if (reply.error) throw new ai.APICallError({ url: 'mock', requestBodyValues: {}, ...reply.error });
-    return structuredClone(reply);
+    return { ...structuredClone(reply), ...(input.bytes ? { audio: new Uint8Array(Buffer.from(reply.audio, 'base64')) } : {}) };
   };
-  const model = { specificationVersion: 'v4', provider: 'mock', modelId: 'm', [soundCallNames[family]]: call };
+  const model = { specificationVersion: input.version ?? 'v4', provider: 'mock', modelId: 'm', [soundCallNames[family]]: call, ...(input.native ? { doGenerateFromUrl: readUrl } : {}) };
+  const saved = globalThis.fetch;
   return withRetryClock(0, async waits => {
     const push = waits.push.bind(waits);
     waits.push = ms => {
@@ -209,18 +229,22 @@ async function soundCall(input) {
     try {
       const options = { ...input.options, ...(family === 'skill' ? { api: model } : { model, abortSignal: stop.signal }) };
       if (family === 'speech') {
-        const { audio, ...result } = await ai.generateSpeech(options);
+        const { audio, ...result } = await (input.old ? ai.experimental_generateSpeech : ai.generateSpeech)(options);
         trace.push(['result', plain({ audio: { base64: audio.base64, mediaType: audio.mediaType, format: audio.format }, ...result })]);
       } else if (family === 'transcription') {
         const audio = Buffer.from(input.audio, 'base64');
         const download = async () => ({ data: new Uint8Array(audio), mediaType: input.contentType });
-        trace.push(['result', plain(await ai.transcribe({ ...options,
-          ...(input.contentType === undefined ? { audio: new Uint8Array(audio) } : { audio: new URL('https://example.com/a'), download }) }))]);
+        const forms = { text: input.audio, buffer: audio, array: new Uint8Array(audio).buffer };
+        if (input.url) globalThis.fetch = fetch;
+        trace.push(['result', plain(await (input.old ? ai.experimental_transcribe : ai.transcribe)({ ...options, ...(input.url ? { audio: new URL(input.url) }
+          : input.contentType === undefined ? { audio: forms[input.form] ?? new Uint8Array(audio) } : { audio: new URL('https://example.com/a'), download }) }))]);
       } else {
         trace.push(['result', plain(await ai.uploadSkill(options))]);
       }
     } catch (error) {
       trace.push(['error', plain(failure(error))]);
+    } finally {
+      globalThis.fetch = saved;
     }
     return trace;
   });
@@ -273,6 +297,38 @@ function soundCallCases() {
     transcription(heard, { abort, options: { maxRetries }, replies: [busy, { ...heard, text: null }, heard] });
   }
 
+  for (const version of ['v1', 'v2', 'v3', 'v4', 'v5', '']) {
+    speech(spoken, { version });
+    for (const timestampGranularities of [undefined, [], ['word']]) for (const warnings of [[], [warning]])
+      transcription({ ...heard, warnings }, { version, options: { ...(timestampGranularities ? { timestampGranularities } : {}) } });
+    transcription(heard, { version, options: { timestampGranularities: ['word'], maxRetries: 2 }, replies: [busy, { ...heard, text: null }] });
+  }
+  for (const reply of [spoken, { ...spoken, audio: '' }, busy]) speech(reply, { old: true, options: { text: 'Hi', voice: 'alto', maxRetries: 0 } });
+  for (const reply of [heard, { ...heard, text: null }, busy]) transcription(reply, { old: true, options: { timestampGranularities: ['word'], maxRetries: 0 } });
+  for (const bytes of [[], [1], [255, 251, 1], [...ascii('RIFF'), 1, 2, 3, 4, ...ascii('WAVE')], [73, 68, 51, 4, 0, 0, 0, 0, 0, 2, 0, 0, 255, 251]]) {
+    speech({ ...spoken, audio: base64(bytes) }, { bytes: true });
+    speech({ ...spoken, audio: base64(bytes) });
+    for (const form of ['text', 'buffer', 'array']) transcription(heard, { form, audio: base64(bytes) });
+  }
+
+  // Audio at an address: the provider reads it, or the default download does.
+  const file = { audio: base64([255, 251, 1]), type: 'audio/ogg' }, gone = { status: 404, statusText: 'Not Found' };
+  const at = (native, files, extra = {}) => transcription(heard, { url: 'https://example.com/a b?c=1#d', ...(native ? { native } : {}), files, ...extra });
+  for (const url of ['https://example.com', 'http://example.com/A', 'HTTPS://EXAMPLE.com/%41', 'data:audio/wav;base64,AQI=', 'ftp://example.com/a', 'https://localhost/a', 'https://10.0.0.1/a'])
+    for (const native of [undefined, [heard]]) at(native, [file], { url });
+  for (const options of [{}, { timestampGranularities: ['word'] }, { timestampGranularities: [] }, { headers: { 'X-A': '1' } }, { providerOptions: { mock: { a: 1 } } }])
+    for (const native of [undefined, [heard], [null]]) for (const version of ['v3', 'v4', 'v9']) at(native, [file], { options, version });
+  for (const type of [undefined, '', 'audio/ogg; x=1', 'Audio/FLAC', 'audio/*', 'text/plain']) for (const audio of [[], [1, 2], [255, 251, 1]]) for (const native of [undefined, [null]]) at(native, [{ audio: base64(audio), type }]);
+  for (const abort of [undefined, 'before', 'fetching', 'waiting', 'during-1', 'after-1']) for (const maxRetries of [0, 2]) {
+    const settle = (native, files, replies = [heard]) => at(native, files, { abort, options: { maxRetries }, replies });
+    for (const files of [[file], [gone]]) for (const replies of [[heard], [busy, heard], [busy, bad], [{ ...heard, text: null }]]) {
+      settle(undefined, files, replies);
+      settle([null], files, replies);
+      settle([busy, null], files, replies);
+    }
+    for (const native of [[busy, heard], [bad], [busy, busy, busy], [{ ...heard, text: null }], [{ ...heard, text: '', warnings: [warning] }]]) settle(native, [file]);
+  }
+
   // A skill is uploaded once, and the provider's result is returned as it is.
   const stored = { providerReference: { mock: 's' }, warnings: [] };
   const files = [{ path: 'SKILL.md', data: { type: 'data', data: base64(ascii('hello')) } }];
@@ -323,6 +379,15 @@ async function sentBody(url, init) {
   return Buffer.from(await request.arrayBuffer()).toString('latin1').split(`--${boundary}`).slice(1, -1).map(part => Buffer.from(part, 'latin1').toString('base64'));
 }
 
+// The same bytes in each form that uploadFile and uploadSkill accept.
+const uploadForms = {
+  bytes: bytes => Uint8Array.from(bytes),
+  base64: bytes => Buffer.from(bytes).toString('base64'),
+  data: bytes => ({ type: 'data', data: Uint8Array.from(bytes) }),
+  dataText: bytes => ({ type: 'data', data: Buffer.from(bytes).toString('base64') }),
+  text: bytes => ({ type: 'text', text: Buffer.from(bytes).toString() }),
+};
+
 /** generateSpeech and transcribe through the Gateway, and uploads through the providers' own endpoints. It traces requests, delays and the result. */
 async function nativeMedia(input) {
   const { family } = input;
@@ -356,9 +421,10 @@ async function nativeMedia(input) {
         } else if (family === 'transcription') {
           trace.push(['result', plain(await ai.transcribe({ model: api.transcription(input.model), abortSignal: stop.signal, audio: Uint8Array.from(input.bytes), ...input.options }))]);
         } else if (family === 'file') {
-          trace.push(['result', plain(await ai.uploadFile({ api, data: Uint8Array.from(input.bytes), abortSignal: stop.signal, ...input.options }))]);
+          trace.push(['result', plain(await ai.uploadFile({ api, data: uploadForms[input.form ?? 'bytes'](input.bytes), abortSignal: stop.signal, ...input.options }))]);
         } else {
-          trace.push(['result', plain(await ai.uploadSkill({ api, ...input.options }))]);
+          const files = input.options.files.map(file => input.form ? { ...file, data: uploadForms[input.form]([...Buffer.from(file.data.data, 'base64')]) } : file);
+          trace.push(['result', plain(await ai.uploadSkill({ api, ...input.options, files }))]);
         }
       } catch (error) {
         trace.push(['error', plain(chain(error))]);
@@ -428,11 +494,16 @@ function nativeMediaCases() {
     for (const key of Object.keys(stored[provider])) for (const value of values.slice(0, 9)) add({ filename: 'a.txt' }, json({ ...stored[provider], [key]: value }));
     for (const options of [{}, { purpose: 'vision' }, { purpose: '' }, { expiresAfter: 3600 }, { teamId: 't' }, { extra: 1 }]) add({ filename: 'a.txt', providerOptions: { [provider]: options } });
     add({ filename: 'a.txt' }, json(stored[provider]), { abort: 'during-1' });
+    for (const form of Object.keys(uploadForms)) for (const bytes of [[], ascii('hello'), ascii('%PDF-1.7'), [195, 169, 10], ascii('a\0b'), ...(form === 'text' ? [] : [[137, 80, 78, 71], [0, 255, 254]])]) {
+      for (const mediaType of [undefined, 'text/csv']) add({ mediaType, filename: 'a.txt', providerOptions: { [provider]: { expiresAfter: 3600 } } }, json(stored[provider]), { bytes, form });
+    }
     if (provider === 'xai') continue;
     const skill = provider === 'openai' ? { id: 's', name: 'n', created_at: 1700000000 } : { id: 's', source: 'custom', created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06Z' };
     const files = [{ path: 'SKILL.md', data: { type: 'data', data: base64(ascii('hello')) } }, { path: 'ref/é.txt', data: { type: 'data', data: base64([0, 255]) } }];
     const upload = (options, ...replies) => cases.push({ op: 'native-media', provider, family: 'skill', options: { files, ...options }, replies });
     for (const displayTitle of [undefined, 'T', '']) for (const reply of [json(skill), ...refusals]) upload({ displayTitle }, reply);
+    const texts = [{ path: 'SKILL.md', data: { type: 'data', data: base64(ascii('---\nname: é\n---')) } }, { path: 'empty.txt', data: { type: 'data', data: '' } }];
+    for (const form of Object.keys(uploadForms)) cases.push({ op: 'native-media', provider, family: 'skill', form, options: { files: texts, displayTitle: 'T' }, replies: [json(skill)] });
     if (provider === 'anthropic') for (const version of [json({ type: 'v', skill_id: 's', name: 'vn' }), json({ type: 'v' }), ...refusals]) upload({ displayTitle: 'T' }, json({ ...skill, latest_version: 'v 1' }), version);
   }
   return cases;
@@ -471,6 +542,7 @@ function skillReplyCases() {
 }
 
 const streamCalls = { speech: ai.experimental_streamSpeech, transcribe: ai.streamTranscription, translate: ai.streamSpeechTranslation };
+const oldStreamCalls = { transcribe: ai.experimental_streamTranscribe, translate: ai.experimental_streamTranslate };
 
 /**
  * One streamed media call over a scripted model that honours the abort signal. Live input audio
@@ -483,24 +555,24 @@ async function mediaRun(input) {
   if (input.cancelAfter === 0) abort();
   const refusal = () => new ai.APICallError({ message: 'busy', url: 'mock', requestBodyValues: {}, statusCode: 429 });
   const doStream = async ({ abortSignal, audio, text, ...params }) => {
-    abortSignal.throwIfAborted();
+    if (!input.deaf) abortSignal.throwIfAborted();
     trace.push(['call', plain({ ...params, ...(text ? { text: await Array.fromAsync(text) } : {}) })]);
     if (input.refused) throw refusal();
     const parts = [...input.parts];
     return { response: input.response, stream: new ReadableStream({
       async pull(controller) {
         await turn();
-        if (abortSignal.aborted) controller.error(abortSignal.reason);
+        if (abortSignal.aborted && !input.deaf) controller.error(abortSignal.reason);
         else if (!parts.length) controller.close();
         else if (parts[0].type === 'break') controller.error(refusal());
-        else controller.enqueue(structuredClone(parts.shift()));
+        else controller.enqueue(structuredClone(Array.isArray(parts[0].audio) ? { ...parts[0], audio: Uint8Array.from(parts.shift().audio) } : parts.shift()));
       },
     }, { highWaterMark: 0 }) };
   };
-  const model = { specificationVersion: 'v4', provider: 'mock', modelId: 'm', ...(input.unsupported ? {} : { doStream }) };
-  let seen = 0;
+  const model = { specificationVersion: input.version ?? 'v4', provider: 'mock', modelId: 'm', ...(input.unsupported ? {} : { doStream }) };
+  let seen = 0, result;
   try {
-    const result = streamCalls[input.family]({ ...input.options, model, audio: new ReadableStream(), abortSignal: stop.signal,
+    result = (input.old ? oldStreamCalls : streamCalls)[input.family]({ ...input.options, model, audio: new ReadableStream(), abortSignal: stop.signal,
       onError: ({ error }) => { trace.push(['onError', error]); }, _internal: { currentDate: () => new Date(0) } });
     for await (const part of result.fullStream) {
       // Parts that were read before the abort can still arrive.
@@ -514,11 +586,18 @@ async function mediaRun(input) {
   } catch (error) {
     trace.push(['error', error instanceof Error || error instanceof DOMException ? plain(failure(error)) : error]);
   }
+  // Each value of the result that is known by the end, also when the call failed.
+  const known = {};
+  for (const key of result ? Object.keys(result).filter(key => !key.endsWith('Stream')) : []) await result[key].then(value => { known[key] = value; }, () => {});
+  const { warnings, ...complete } = plain(known);
+  if (warnings) trace.push(['warnings', warnings]);
+  if (Object.keys(complete).length) trace.push(['finish', complete]);
   return trace;
 }
 
-// The SDK starts onError in a later microtask than the part.
-const splitErrors = trace => [trace.filter(([name]) => name !== 'onError'), trace.filter(([name]) => name === 'onError')];
+// The SDK starts onError in a later microtask than the part. Its promises give the last warnings and the last result.
+const splitErrors = trace => [trace.filter(([name]) => !['onError', 'warnings', 'finish'].includes(name)), trace.filter(([name]) => name === 'onError'),
+  ...['warnings', 'finish'].map(name => trace.filter(([event]) => event === name).at(-1) ?? null)];
 
 function mediaRunCases() {
   const cases = [];
@@ -549,7 +628,25 @@ function mediaRunCases() {
       [{ type: 'break' }], [start, body[0], { type: 'break' }], [...whole, { type: 'break' }], [start, fault, { type: 'break' }], [start, { type: 'raw', rawValue: { a: 1 } }, ...body, finish]]) add(parts);
     add(whole, { refused: true });
     if (family !== 'translate') add(whole, { unsupported: true });
+    for (const version of ['v1', 'v2', 'v3', 'v5']) for (const unsupported of family === 'translate' ? [false] : [false, true]) add(whole, { version, unsupported });
+    if (family !== 'speech') for (const parts of [whole, [start], [start, fault, ...body, finish]]) add(parts, { old: true });
+    // Later parts replace earlier ones, and a result stays valid when the stream breaks after it.
+    const later = { type: 'stream-start', warnings: [] };
+    for (const parts of [[start, later, ...body, finish], [...body, finish, start], [...whole, later], [...whole, { ...finish, providerMetadata: { x: { y: 2 } } }], [...whole, fault], [...body, finish, { type: 'break' }],
+      [...whole, { type: 'response-metadata', modelId: 'last' }], [...whole, ...body], [...body, finish, fault, { type: 'break' }]]) add(parts);
+    for (const audio of [[], [1, 2]]) for (const providerMetadata of [undefined, null, {}]) add([start, { type: 'audio', audio, audioFormat: pcm, providerMetadata }, finish]);
+    for (const key of Object.keys(finish)) if (key !== 'type') for (const value of ['segments', 'usage', 'providerMetadata'].includes(key) ? [undefined, null] : [undefined, null, '', 0]) add([start, ...body, { ...finish, [key]: value }]);
     for (const cancelAfter of [0, 1, 2]) add(whole, { cancelAfter });
+    // Speech also ends when the model itself does not listen to the abort.
+    if (family === 'speech') for (const cancelAfter of [1, 2]) add(whole, { cancelAfter, deaf: true });
+    // Parts that the call does not know, also those of the other calls.
+    for (const odd of [{ type: 'odd', a: 1 }, { type: 'transcript-delta', id: '1', delta: 'x' }, { type: 'output-text-delta', delta: 'x' }, { type: 'audio', audio: 'AQI=', audioFormat: pcm }])
+      for (const parts of [[start, odd, finish], [start, ...body, odd, finish], [...whole, odd], [start, fault, odd]]) add(parts);
+    for (const audio of ['A', '*']) for (const first of [start, fault]) add([first, { type: 'audio', audio, audioFormat: pcm }, finish]);
+    // Each field of the metadata replaces only itself.
+    const known = { timestamp: '2020-01-01T00:00:00.000Z', modelId: 'served', headers: { h: '1' }, body: { b: 1 } };
+    for (const field of [{ timestamp: '2021-01-01T00:00:00.000Z' }, { modelId: 'late' }, { headers: { z: '2' } }, { body: { c: 1 } }, {}, { timestamp: null, modelId: null, headers: null, body: null }])
+      for (const response of [undefined, known]) { add([start, { type: 'response-metadata', ...field }, ...body, finish], { response }); add([start, { type: 'response-metadata', ...field }], { response }); }
   }
   return cases;
 }

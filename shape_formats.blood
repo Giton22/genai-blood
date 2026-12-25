@@ -1,0 +1,148 @@
+namespace genai
+
+// The named string formats of Zod 4.3.6.
+
+priv fn pattern_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        for special in r#".*+?^${}()|[]\"#.chars() { if c == special { out.push("\\") } }
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn time_pattern(options: std.json.Value) -> str {
+    let minutes = r#"(?:[01]\d|2[0-3]):[0-5]\d"#
+    let .Some(places) = (options.get("precision") ?? .Null).as_f64() else {
+        let seconds = r#"(?::[0-5]\d(?:\.\d+)?)?"#
+        return "$minutes$seconds"
+    }
+    if places == -1.0 { return minutes.clone() }
+    let whole = r#":[0-5]\d"#
+    if places == 0.0 { return "$minutes$whole" }
+    let part = r#"\.\d{"#
+    "$minutes$whole$part${places.to_u64()}}"
+}
+
+priv fn text_format_pattern(name: str, options: std.json.Value) -> Option<str> {
+    let source: str = match name {
+        "datetime" => {
+            let zones = "Z"
+            if json_flag(options, "local") { zones.push("|") }
+            if json_flag(options, "offset") { zones.push(r#"|([+-](?:[01]\d|2[0-3]):[0-5]\d)"#) }
+            "^${DATE_PATTERN}T(?:${time_pattern(options)}(?:$zones))$$"
+        },
+        "time" => "^${time_pattern(options)}$$",
+        "date" => "^$DATE_PATTERN$$",
+        "uuid" => {
+            let tail = r#"[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}"#
+            let head = r#"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"#
+            if (options.get("version") ?? .Null).as_f64() is .Some(version) { "$head${version.to_u64()}$tail)$$" }
+            else { "$head[1-8]$tail|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$$" }
+        },
+        _ => {
+            for i in 0..FORMAT_NAMES.len() { if FORMAT_NAMES[i] == name { return .Some(FORMAT_PATTERNS[i].clone()) } }
+            return .None
+        },
+    }
+    .Some(source)
+}
+
+// The bytes atob gives, or None where it throws.
+priv fn forgiving_base64(text: str) -> Option<Vec<u8>> {
+    let kept = ""
+    for c in text.chars() {
+        if c == 9 || c == 10 || c == 12 || c == 13 || c == 32 { continue }
+        kept.push_char(c)
+    }
+    if kept.len() % 4 == 0 {
+        if kept.ends_with("==") { kept = kept[0..kept.len() - 2].clone() }
+        else if kept.ends_with("=") { kept = kept[0..kept.len() - 1].clone() }
+    }
+    if kept.len() % 4 == 1 { return .None }
+    let out: Vec<u8> = []
+    let bits: u32 = 0
+    let count: u32 = 0
+    for i in 0..kept.len() {
+        let c = kept.byte(i).to_u32()
+        let six = if c >= 'A' && c <= 'Z' { c - 65 } else if c >= 'a' && c <= 'z' { c - 71 } else if c >= '0' && c <= '9' { c + 4 }
+            else if c == '+' { 62 } else if c == '/' { 63 } else { return .None }
+        bits = bits % 4096 * 64 + six
+        count += 6
+        if count >= 8 {
+            count -= 8
+            let scale: u32 = if count == 0 { 1 } else if count == 2 { 4 } else { 16 }
+            out.push((bits / scale % 256).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+priv fn jwt_passes(token: str, algorithm: str) -> bool {
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[0].is_empty() { return false }
+    let .Some(bytes) = forgiving_base64(parts[0]) else { return false }
+    // atob gives one character for each byte.
+    let text = ""
+    for b in bytes { if std.text.Char.check(b.to_u32()) is .Some(c) { text.push_char(c) } }
+    let .Some(header) = (try std.json.Value.parse(text)).ok() else { return false }
+    if !header.is_object() { return false }
+    if last_member(header, "typ") is .Some(kind) { if kind.as_str() != .Some("JWT") { return false } }
+    let .Some(alg) = last_member(header, "alg") else { return false }
+    json_truthy(alg) && (algorithm.is_empty() || alg.as_str() == .Some(algorithm.clone()))
+}
+
+// The host of a normalized address, without its user and port.
+priv fn address_host(address: str, scheme: u64) -> str {
+    let rest = address[scheme + 1..address.len()].clone()
+    if !rest.starts_with("//") { return "" }
+    rest = rest[2..rest.len()].clone()
+    let stop: u64 = 0
+    while stop < rest.len() && rest.byte(stop) != '/' && rest.byte(stop) != '?' && rest.byte(stop) != '#' { stop += 1 }
+    let host = rest[0..stop].clone()
+    let at = host.find("@") ?? host.len()
+    if at < host.len() { host = host[at + 1..host.len()].clone() }
+    let close = if host.starts_with("[") { (host.find("]") ?? 0) + 1 } else { host.find(":") ?? host.len() }
+    host[0..close].clone()
+}
+
+priv fn url_passes(options: std.json.Value, mut text: str) -> bool {
+    text = js_trim(text)
+    let .Some(address) = (try ui_normalize_url(text)).ok() else { return false }
+    let end = address.find(":") ?? 0
+    if (options.get("protocol") ?? .Null).as_str() is .Some(source) {
+        if !source_matches(source, address[0..end].clone()) { return false }
+    }
+    if (options.get("hostname") ?? .Null).as_str() is .Some(source) {
+        if !source_matches(source, address_host(address, end)) { return false }
+    }
+    true
+}
+
+priv fn source_matches(source: str, text: str) -> bool {
+    let .Some(pattern) = (try Pattern.new(source)).ok() else { return false }
+    (try pattern.test(text)).ok() ?? false
+}
+
+priv fn format_passes(name: str, pattern: Option<Pattern>, options: std.json.Value, mut text: str) -> bool {
+    match name {
+        "url" => url_passes(options, mut text),
+        "jwt" => jwt_passes(text, json_text(options, "alg")),
+        "ipv6" => (try ui_normalize_url("http://[$text]")).is_ok(),
+        "cidrv6" => {
+            let parts = text.split("/")
+            if parts.len() != 2 || parts[1].is_empty() { return false }
+            let .Some(size) = (try std.num.parse_u64(parts[1])).ok() else { return false }
+            "$size" == parts[1] && size <= 128 && (try ui_normalize_url("http://[${parts[0]}]")).is_ok()
+        },
+        "base64" => text.is_empty() || (text_units(text) % 4 == 0 && forgiving_base64(text).is_some()),
+        "base64url" => {
+            for i in 0..text.len() {
+                let c = text.byte(i).to_u32()
+                if !pattern_word(c) && c != '-' { return false }
+            }
+            text.len() % 4 != 1
+        },
+        _ => if pattern is .Some(known) { (try known.test(text)).ok() ?? false } else { false },
+    }
+}

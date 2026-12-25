@@ -33,6 +33,7 @@ export function testSchemas(compare) {
         const copy = {...part};
         delete copy[key];
         cases.push({role,content:[copy]});
+        for (const wrong of [null,1,'other',true,{},[]]) cases.push({role,content:[{...part,[key]:wrong}]});
       }
     }
   }

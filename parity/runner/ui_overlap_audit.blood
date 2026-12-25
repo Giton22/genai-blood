@@ -149,6 +149,31 @@ priv fn ovl_answer(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRo
     }
 }
 
+priv fn ovl_asked(queue: genai.ChatQueue, host: OvlHost) -> Vec<u64> {
+    let asked: Vec<u64> = []
+    for ask in host.asks { if !ask.answered && queue.is_current(ask.generation) { asked.push(ask.generation) } }
+    asked
+}
+
+// The transport of a stopped question fails with the abort, unless it ignores it.
+priv fn ovl_aborted(mut queue: genai.ChatQueue, host: OvlHost, asked: Vec<u64>) {
+    if host.stubborn { return }
+    for generation in asked { if !queue.is_current(generation) { queue.resume_missing(generation) } }
+}
+
+// Requests that waited for the answer of a stopped question.
+priv fn ovl_next(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow) {
+    while true {
+        match (try queue.next_request(ovl_id(host))) {
+            .Ok(next) => {
+                if next.is_none() { return }
+                ovl_sent(mut host, mut row, next)
+            },
+            .Err(_) => row.rejected = true,
+        }
+    }
+}
+
 priv fn ovl_step(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow, action: std.json.Value)
     needs { genai.ChatCallbacks } fails { genai.Error }
 {
@@ -156,7 +181,10 @@ priv fn ovl_step(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow,
     let id = (action.get("id") ?? .Null).as_str()
     let options = uic_options(action)
     let next: Option<genai.ChatDispatch> = .None
-    if kind == "found" || kind == "missing" || kind == "unanswered" { return ovl_answer(mut queue, mut host, mut row, action)? }
+    if kind == "found" || kind == "missing" || kind == "unanswered" {
+        ovl_answer(mut queue, mut host, mut row, action)?
+        return ovl_next(mut queue, mut host, mut row)
+    }
     if kind == "resume" { return ovl_resume(mut queue, mut host, mut row, options) }
     let newest = if host.replies.is_empty() { 0 } else { host.replies[host.replies.len() - 1] }
     if kind == "again" {
@@ -175,6 +203,7 @@ priv fn ovl_step(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow,
         return ovl_sent(mut host, mut row, next)
     }
     let live = ovl_live(queue, host)
+    let asked = ovl_asked(queue, host)
     match kind {
         "send" => {
             let message = ovl_message(mut host, action)
@@ -195,8 +224,8 @@ priv fn ovl_step(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow,
             queue.concurrent = concurrent
             next = .Some(sent?)
         },
-        "regenerate" => match (try queue.regenerate(id, ovl_id(host), options)) {
-            .Ok(sent) => next = .Some(sent.clone()),
+        "regenerate" => match (try queue.request_regenerate(id, ovl_id(host), options)) {
+            .Ok(sent) => next = sent.clone(),
             .Err(_) => row.rejected = true,
         },
         "now" => next = queue.send_queued_message_now(id ?? "", ovl_id(host))?,
@@ -210,6 +239,8 @@ priv fn ovl_step(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow,
     }
     ovl_stopped(queue, mut row, live)
     ovl_sent(mut host, mut row, next)
+    ovl_aborted(mut queue, host, asked)
+    ovl_next(mut queue, mut host, mut row)
 }
 
 priv fn ovl_sent(mut host: OvlHost, mut row: OvlRow, next: Option<genai.ChatDispatch>) {

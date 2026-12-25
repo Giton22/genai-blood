@@ -9,7 +9,7 @@ const text={type:'text',value:'ok'};
 const value={tools:[{name:'hidden'}]};
 const found={type:'json',value};
 
-async function run({history,active,callers,announce=true,ask,second,order,additional=[]}) {
+async function run({history,active,callers,announce=true,ask,second,order,additional=[],stream}) {
   const events=['discovery'];
   const base={...tool(),deferLoading:true,description:'find'};
   const local=ai.experimental_toolCaller(tool(),{type:'local',bind:()=>tool(),
@@ -23,7 +23,7 @@ async function run({history,active,callers,announce=true,ask,second,order,additi
     messages.push({role:'assistant',content:[call(name,'prior',{})]},
       {role:'tool',content:[{type:'tool-result',toolName:name,toolCallId:'prior',output}]});
   }
-  const model=new MockLanguageModelV4({doGenerate:async ({tools,prompt})=>{
+  const answer=async ({tools,prompt})=>{
     const names=(tools??[]).map(t=>t.name);
     const announcements=prompt.filter(m=>m.role==='user'&&m.content[0]?.text?.startsWith('sees ')).map(m=>m.content[0].text);
     const query=ask&&events.length===1;
@@ -33,11 +33,17 @@ async function run({history,active,callers,announce=true,ask,second,order,additi
     if(second) calls.push(call('lookup','extra',input));
     return {content:query?calls:[{type:'text',text:'done'}],
       finishReason:{unified:query?'tool-calls':'stop'},warnings:[],usage:{inputTokens:{},outputTokens:{}}};
+  };
+  const model=new MockLanguageModelV4({doGenerate:answer,doStream:async options=>{
+    const {content,finishReason,usage}=await answer(options);
+    const parts=content.flatMap(part=>part.type==='text'?[{type:'text-start',id:'t'},{type:'text-delta',id:'t',delta:part.text},{type:'text-end',id:'t'}]:[part]);
+    return {stream:ai.simulateReadableStream({chunks:[{type:'stream-start',warnings:[]},...parts,{type:'finish',finishReason,usage}]})};
   }});
   try {
-    const result=await ai.generateText({model,tools,messages,activeTools:active,toolOrder:order,
-      experimental_toolCallers:callers,stopWhen:ai.stepCountIs(2)});
-    if(ask) for(const part of result.steps[0].toolResults) events.push(['matches',part.output]);
+    const settings={model,tools,messages,activeTools:active,toolOrder:order,
+      experimental_toolCallers:callers,stopWhen:ai.stepCountIs(2)};
+    const steps=stream?await ai.streamText(settings).steps:(await ai.generateText(settings)).steps;
+    if(ask) for(const part of steps[0].toolResults) events.push(['matches',part.output]);
   } catch(error) {
     if(!ai.InvalidArgumentError.isInstance(error)) throw error;
     events.push(['error',{...error,message:error.message}]);
@@ -83,4 +89,5 @@ export async function testDiscovery(compare) {
     cases.push({second:true,history:{name,output}});
   }
   await compare('discovery',cases,run);
+  await compare('discovery',cases.map(input=>({...input,stream:true})),run);
 }

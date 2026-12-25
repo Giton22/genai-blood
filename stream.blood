@@ -53,6 +53,9 @@ pub service Observer {
     /// stream retry decision. True permits one extra retry after the limit.
     fn retry_stream(_error: SDKError) -> bool { false }
     fn on_stream_error(_error: SDKError) fails { Error } {}
+    /// The reply broke off with an error that the SDK throws at the reader of
+    /// its stream. No error part follows, and the call fails.
+    fn on_broken_stream(_error: SDKError) fails { Error } {}
     fn cancelled() -> bool { false }
 }
 
@@ -119,6 +122,8 @@ pub struct Stream {
     priv retrieved_file_ids: Set<str>,
     priv google: GoogleStream = GoogleStream {},
     priv ready: Vec<DeferredPart> = [],
+    priv empty_deltas: bool = false,
+    priv empty_text: bool = false,
     priv anthropic_thinking: Option<u64> = .None,
     priv reasoning: StreamReasoning = StreamReasoning {},
     priv text_offset: u64 = 0,
@@ -208,6 +213,8 @@ pub struct Stream {
     priv previews: InputPreviews = InputPreviews {},
     // Parts for the steering messages in this request.
     priv steering: Vec<std.json.Value> = [],
+    /// The server answered with a success status.
+    priv accepted: bool = false,
     priv received: u64 = 0,
 }
 
@@ -272,9 +279,19 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         }
     }
     else if !previews.started { Observer.on_event(.Start)? }
+    let waiting: Vec<std.json.Value> = []
+    if parts {
+        for i in previews.steered..steering.len() {
+            let part = steering_part(steering[i])
+            if previews.agent_parts { part = with_field(part, "stepNumber", .Number(std.json.Number { text: "${previews.step}" })) }
+            // The first step tells them before its request.
+            if previews.step == 0 { Observer.on_model_part(part)? } else { waiting.push(move part) }
+        }
+    }
     loop (attempt: u64 = 0) {
         if Observer.cancelled() { fail .Cancelled }
         let stream = new_stream(format)
+        stream.steering = std.mem.take(mut waiting)
         stream.retain_text = collect
         stream.sdk = request.capture_headers
         if stream.sdk && format == .Anthropic {
@@ -299,6 +316,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         }
         if previews.agent_parts || previews.agent { stream.input_tools = options.tools.clone() }
         stream.choice = previews.choice.clone()
+        stream.empty_deltas = previews.empty_deltas
         stream.withholds = withheld
         if !previews.allowed.is_empty() && !withheld {
             stream.previews.agent = previews.agent
@@ -318,13 +336,6 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
         }
         stream.started_step = started_step
-        if parts && attempt == 0 {
-            for item in steering {
-                let part = steering_part(item)
-                if previews.agent_parts { part = with_field(part, "stepNumber", .Number(std.json.Number { text: "${previews.step}" })) }
-                stream.steering.push(move part)
-            }
-        }
         if stream.parts {
             stream.used_ids = move ids
             ids = Set.new()
@@ -345,17 +356,21 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.reports_pings = parts && request.reports_pings
         stream.output_progress.spec = options.output.clone()
         stream.output_progress.object_api = object_api
+        stream.output_progress.overflow = previews.elements_ended
         if object_api { stream.output_progress.started_at = Observer.object_clock_ms() }
         let opened_ms = if previews.agent_parts { StreamTransport.wall_ms() } else { 0 }
         if previews.agent_parts { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
+        // An accepted request tells its messages even if no output follows.
+        if stream.accepted && !stream.check_early_error { stream.emit_steering()? }
+        previews.elements_ended = stream.output_progress.overflow
         if reply_ended(stream) { stream.done = true }
         let complete = settle_stopped(mut stream) || (stream.sdk && format != .Anthropic && stream.done)
         // A server that keeps the connection open does not undo a complete message.
         if complete && outcome is .Err(.Timeout) { outcome = .Ok(()) }
         if outcome.is_ok() { stream.release_frames()? }
         if Observer.cancelled() { fail .Cancelled }
-        if outcome.is_ok() && stream.chat_tools.waiting.len() > 0 { fail .InvalidResponse }
+        if outcome.is_ok() { outcome = try flush_chat_calls(mut stream) }
         if stream.chat_tools.indexed && stream.chat_tools.labels.len() > 1 { stream.pending.sort_by(compare_chat_calls) }
         let missing_finish = outcome.is_ok() && stream.report_errors && stream.result.stream_error.is_none() &&
             format == .Chat && stream.result.finish_reason.is_none() && model.provider is .Compatible { .. }
@@ -368,13 +383,15 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 continue(attempt + 1)
             }
             failure = stream_failure(model.provider, request, stream, err)
-            if failure.is_none() { fail err.clone() }
+            if failure.is_none() {
+                if err == .InvalidResponse { stream.report_broken()? }
+                fail err.clone()
+            }
         } else if missing_finish {
             failure = .Some(SDKError { kind: .Some(.InvalidResponseData), name: "AI_InvalidResponseDataError", message: "Response stream ended without a finish reason." })
         }
         if failure is .Some(issue) {
             let terminal = issue.clone()
-            stream.emit_steering()?
             if terminal.kind == .Some(.StreamProvider) || stream.invalid_frame || missing_finish {
                 stream.begin_step()?
             }
@@ -392,6 +409,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                     }
                     if Observer.cancelled() { fail .Cancelled }
                     Observer.on_event(.Retry(attempt + 1))?
+                    waiting = std.mem.take(mut stream.steering)
                     StreamTransport.pause(ms)
                     continue(attempt + 1)
                 }
@@ -405,6 +423,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 if previews.agent_parts || (stream.sdk && Observer.ordered_errors()) { stream.closed_inputs = stream.pending.len() }
             }
             report_error_in_order(mut stream,terminal,missing_finish || format != .Chat)?
+            // The error of a refused request comes before the messages it held.
+            stream.emit_steering()?
             stream.flush_responses_sources()?
             stream.flush_parallel_inputs()?
             if !stream.response_failed {
@@ -589,6 +609,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             else { Observer.on_model_finish(result, stream.started_step)? }
         } else { Observer.on_event(.Finish(result.clone()))? }
+        previews.elements_ended = stream.output_progress.overflow
         previews.bindings = move stream.previews.bindings
         return result
     }
@@ -626,7 +647,7 @@ pub fn Stream.feed_at(mut stream: Stream, chunk: [u8], received_ns: u64) needs {
 /// Keep bytes across reads until a complete line, including split UTF-8.
 /// CR, LF and CRLF delimit lines. Multiple data fields form one SSE event.
 pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { Error } {
-    if chunk.len() > 16777216 - stream.received { fail .InvalidResponse }
+    if chunk.len() > REPLY_LIMIT - stream.received { fail .InvalidResponse }
     stream.received += chunk.len()
     for b in chunk {
         // Stop at the same protocol boundary regardless of network chunk size.
@@ -695,6 +716,44 @@ priv fn Stream.transport_part(mut stream: Stream, move part: std.json.Value, wai
     if stream.check_early_error && !stream.emitted && !stream.message_started { return stream.raw_prefix.push(move part) }
     stream.begin_step()?
     if waits { stream.deferred.push(.Raw(move part)) } else { stream.emit_part(move part)? }
+}
+
+// Compatible deltas that never got a name can still continue another call.
+priv fn flush_chat_calls(mut stream: Stream) needs { Observer } fails { Error } {
+    if stream.chat_tools.waiting.len() == 0 { return }
+    stream.reason_end(.Null)?
+    stream.close_text()?
+    let held = std.mem.take(mut stream.chat_tools.waiting)
+    for key in held.keys_view() {
+        let part = held.lookup(key) ?? ChatToolDelta {}
+        if place_chat_delta(mut stream,key,part)? {
+            let delta = with_field(.Null,"index",.Number(std.json.Number { text: key.clone() }))
+            if part.id is .Some(id) { delta = with_field(delta,"id",.Str(id.clone())) }
+            stream.chat_tools.unnamed = .Some(with_field(delta,"function",with_field(.Null,"arguments",.Str(part.arguments ?? ""))))
+            fail .InvalidResponse
+        }
+    }
+    for fragment in std.mem.take(mut stream.fragments) { stream.output_arguments(fragment)? }
+}
+
+priv fn Stream.report_broken(mut stream: Stream) needs { Observer } fails { Error } {
+    let .Some(delta) = stream.chat_tools.unnamed.clone() else { return }
+    let ready = std.mem.take(mut stream.ready)
+    stream.deliver(move ready)?
+    Observer.on_broken_stream(SDKError.invalid_response_data(delta, .Some("Expected 'function.name' to be a string.")))?
+}
+
+// The SDK's compatible and Google providers send the metadata of their reply
+// at once. OpenAI's Chat provider does so when it stops waiting for output.
+priv fn tells_reply(stream: Stream, value: std.json.Value) -> bool {
+    if !stream.sdk || !stream.parts || stream.started_step { return false }
+    match stream.event_provider {
+        .Some(.Compatible { .. }) => json_truthy_field(value,"id") || json_truthy_field(value,"model") || json_truthy_field(value,"created"),
+        .Some(.Gemini) => (value.get("responseId") ?? .Null).as_str().is_some(),
+        .Some(.OpenAI) => !stream.check_early_error &&
+            (json_truthy_field(value,"id") || json_truthy_field(value,"model") || !(value.get("created") ?? .Null).is_null()),
+        _ => false,
+    }
 }
 
 // OpenAI Chat frames before the first output wait, because an error after them
@@ -791,6 +850,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             }
             fail .StreamFailed
         },
+        Error.InvalidResponse => {
+            if parsed is .Ok(value) { if tells_reply(stream,value) { stream.begin_step()? } }
+            fail .InvalidResponse
+        },
         std.json.Bad { .. } => {
             if !stream.report_errors { fail .InvalidResponse }
             let issue = match (try parse_json(data)) {
@@ -805,6 +868,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         },
         _ => ?,
     }
+    if parsed is .Ok(value) { if tells_reply(stream,value) { stream.begin_step()? } }
     if std.mem.take(mut stream.ping) {
         return stream.transport_part(with_field(.Null,"type",.Str("ping")),false)?
     }
@@ -891,6 +955,9 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         stream.emitted = true
         if defer_parts { stream.deferred.push(.Text(move delta)) }
         else { stream.accept_text(move delta)? }
+    } else if std.mem.take(mut stream.empty_text) {
+        stream.emitted = true
+        if defer_parts { stream.deferred.push(.Text("")) } else { stream.accept_text("")? }
     }
 }
 
@@ -966,8 +1033,8 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
             .Raw(item) => {
                 let kind = json_text(item, "type")
                 if (kind == "tool-result" || kind == "tool-error") && !json_flag(item, "preliminary") { stream.closed_results += 1 }
+                stream.emit_part(item.clone())?
                 stream.preview_part(item)?
-                stream.emit_part(move item)?
             },
             .Custom(block) => {
                 if block.file is .Some(file) {
@@ -1333,7 +1400,7 @@ priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observe
 
 priv fn report_error_in_order(mut stream: Stream, issue: SDKError, after_inputs: bool) needs { Observer } fails { Error } {
     let deferred = after_inputs && stream.closed_inputs > 0 && !stream.withholds && Observer.ordered_errors() && stream.sdk
-    if !deferred { Observer.on_stream_error(issue)? }
+    if !deferred { report_open_error(mut stream,issue)? }
     if stream.agent_start.is_some() || deferred {
         if Observer.cancelled() { fail .Cancelled }
         stream.emit_part(compatible_block("error","error",issue.fields()))?
@@ -1394,23 +1461,34 @@ priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { 
     if stream.output_progress.object_api { return }
     if !fragment.delta.is_empty() || fragment.complete { stream.saw_output = true }
     if stream.withholds { return }
-    if !stream.previews.allowed.is_empty() {
-        notify_tool_input(mut stream.previews, fragment, stream.closed_inputs, mut stream.result.following_previews)?
-        if !stream.parts && fragment.delta.is_empty() { return }
+    let hears = !stream.previews.allowed.is_empty()
+    let start = !fragment.name.is_empty()
+    if !stream.parts {
+        if hears {
+            stream.hear_fragment(fragment, start, fragment.delta)?
+            if fragment.delta.is_empty() { return }
+        }
+        return Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })?
     }
-    if !stream.parts { return Observer.on_event(.Arguments { index: fragment.index, delta: fragment.delta.clone() })? }
-    if !fragment.name.is_empty() {
+    if start {
         let part = v4_boundary("tool-input-start", fragment.id)
         if !fragment.metadata.is_null() { part = with_field(part, "providerMetadata", fragment.metadata) }
         if fragment.text { part = with_field(part, "inputEncoding", .Str("text")) }
         start_input_part(mut part,stream,fragment.name)
         stream.emit_part(with_field(part, "toolName", .Str(fragment.name.clone())))?
+        if hears { stream.hear_fragment(fragment, true, "")? }
     }
     if !fragment.delta.is_empty() || fragment.explicit_delta {
         let part = v4_delta("tool-input-delta", fragment.id, fragment.delta)
         if !fragment.metadata.is_null() { part = with_field(part, "providerMetadata", fragment.metadata) }
         stream.emit_part(move part)?
     }
+    if hears && (!start || !fragment.delta.is_empty()) { stream.hear_fragment(fragment, false, fragment.delta)? }
+}
+
+priv fn Stream.hear_fragment(mut stream: Stream, fragment: Fragment, start: bool, delta: str) needs { Observer } fails { Error } {
+    let item = Fragment { index: fragment.index, delta: delta.clone(), id: fragment.id.clone(), name: if start { fragment.name.clone() } else { "" } }
+    notify_tool_input(mut stream.previews, item, stream.closed_inputs, mut stream.result.following_previews)?
 }
 
 // No additional host capability is required by existing observers. A sink

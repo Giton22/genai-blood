@@ -79,7 +79,7 @@ async function testValidation(compare) {
   await compare('validate', cases, ([messages, allowSystemMessages, allowTrailingPendingToolCalls,
     previousMessages]) => ai.validateModelMessages({
     messages, allowSystemMessages, allowTrailingPendingToolCalls, previousMessages,
-  }).issues.map(({ message: _message, ...issue }) => issue));
+  }).issues);
 }
 
 async function testShapes(compareAsync) {

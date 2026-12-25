@@ -18,6 +18,7 @@ async function reference(input) {
       });
       return input.reply;
     }});
+    if('version' in input)model.specificationVersion=input.version;
     try {
       const result=await rerank({...input,model,onStart:record('onStart'),onEnd:record('onEnd'),
         telemetry:{integrations:{onRerankStart:record('onRerankStart'),onRerankEnd:record('onRerankEnd'),onError:record('onError')}}});
@@ -70,6 +71,10 @@ export async function testRerank(compare) {
   for(const response of [{modelId:null},{modelId:5},{id:null},{id:0},{timestamp:null},{timestamp:0},
     {timestamp:'2020-01-01T00:00:00.000Z'},{headers:null},{headers:{}},{body:null},{body:false}])
     cases.push({documents:['a','b','c'],query:'q',reply:{...reply,response}});
+  for(const version of ['v1','v2','v3','v4','v5',''])for(const settings of [{},{documents:[]},{maxRetries:-1}])
+    cases.push({documents:['a','b','c'],query:'q',reply,version,...settings});
+  for(const failures of [1,2])for(const maxRetries of [1,2,3])
+    cases.push({documents:['a'],query:'q',reply:{ranking:[{index:5,relevanceScore:1}]},failures,maxRetries});
   const old=globalThis.AI_SDK_LOG_WARNINGS, DateImpl=globalThis.Date;
   try {
     globalThis.Date=class extends DateImpl { constructor(...args){ super(...(args.length?args:[0])); } };

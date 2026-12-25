@@ -69,7 +69,10 @@ const describe = error => {
   if ((error instanceof TypeError && error.code !== 'ERR_INVALID_URL') || error instanceof RangeError) throw error;
   return error;
 };
+// Everything that the SDK logs during one case.
+const warnings = [];
 export async function sdkHistory(input) {
+  warnings.length = 0;
   const options = {messages:clean(input.messages)};
   if (input.metadata) options.metadataSchema = shapes[input.metadata];
   if (input.data) options.dataSchemas = Object.fromEntries(Object.entries(input.data).map(([name,shape])=>[name,shapes[shape]]));
@@ -77,23 +80,24 @@ export async function sdkHistory(input) {
     options.tools = Object.fromEntries(input.tools.map(tool=>[tool.name,{inputSchema:shapes[tool.input],...(tool.output ? {outputSchema:shapes[tool.output]} : {})}]));
     options.experimental_refineToolInput = Object.fromEntries(input.tools.filter(tool=>tool.refine).map(tool=>[tool.name,refines[tool.refine]]));
   }
-  const checked = await ai.safeValidateUIMessages(options);
+  const checked = await ai.safeValidateUIMessages(options), validated = warnings.splice(0);
   const thrown = await ai.validateUIMessages({...options,messages:clean(input.messages)}).then(data=>({data}),error=>({error}));
   assert.deepEqual(clean(thrown),clean(checked.success ? {data:checked.data} : {error:checked.error}));
+  assert.deepEqual(warnings.splice(0),validated);
   if (!checked.success) {
     const error = describe(checked.error), [head,...reason] = error.message.split('\nError message: ');
-    return {ok:false,name:error.name,head,reason:error.cause?.name === 'ZodError' ? 'schema' : reason.join('\nError message: '),value:error.value,context:error.context};
+    return {refused:{ok:false,name:error.name,head,reason:error.cause?.name === 'ZodError' ? 'schema' : reason.join('\nError message: '),value:error.value,context:error.context},validated};
   }
   const convert = {ignoreIncompleteToolCalls:input.ignore};
   if (input.known) convert.tools = Object.fromEntries(input.known.map(name=>[name,input.format && name !== 'plain' ? {toModelOutput:args=>({type:'json',value:args})} : {}]));
   if (input.convertData) convert.convertDataPart = part => part.type === 'data-skip' ? undefined : {type:'text',text:'data',part:clean(part)};
-  try { return {ok:true,data:checked.data,model:await ai.convertToModelMessages(input.raw ? input.messages : checked.data,convert)}; }
-  catch (error) { return {ok:true,data:checked.data,failed:{...describe(error),name:error.name,message:error.message}}; }
+  try { return {ok:true,data:checked.data,validated,model:await ai.convertToModelMessages(input.raw ? input.messages : checked.data,convert),converted:warnings.splice(0)}; }
+  catch (error) { return {ok:true,data:checked.data,validated,converted:warnings.splice(0),failed:{...describe(error),name:error.name,message:error.message}}; }
 }
 
 export async function testUIHistoryAudit(compareAsync) {
   const previous = globalThis.AI_SDK_LOG_WARNINGS;
-  globalThis.AI_SDK_LOG_WARNINGS = false;
+  globalThis.AI_SDK_LOG_WARNINGS = event => { warnings.push(...event.warnings); };
   try {
     const cases = randomHistories();
     for (let at=0;at<cases.length;at+=1000) await compareAsync('ui-gaps',cases.slice(at,at+1000),sdkHistory);

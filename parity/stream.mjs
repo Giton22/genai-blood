@@ -10,6 +10,8 @@ const frame = (text, finish_reason = null) =>
 const first = frame('🌍');
 const final = frame('!', 'stop') + 'data: [DONE]\n\n';
 const headers = {'Content-Type':'text/event-stream'};
+// Larger than the 16 MiB that Blood once allowed. The SDK has no limit.
+const padding = 'x'.repeat(18*2**20);
 const modelId = 'gpt-4.1-mini';
 const prompt = 'Hello';
 
@@ -37,7 +39,7 @@ export async function testStream(cwd, runner) {
       attempts.push({path:req.url, auth:req.headers.authorization,
         body:JSON.parse(Buffer.concat(chunks).toString())});
       closed.push(new Promise(resolve => res.on('close', resolve)));
-      if ((mode === 'retry' || mode === 'buffered') && attempts.length === 1) {
+      if ((mode === 'retry' || mode.startsWith('buffered')) && attempts.length === 1) {
         res.writeHead(429).end('busy');
       } else if (mode === 'responses-grace') {
         const sse = value => 'data: '+JSON.stringify(value)+'\n\n';
@@ -49,8 +51,8 @@ export async function testStream(cwd, runner) {
         };
       } else if (mode === 'unauthorized') {
         res.writeHead(401).end('private');
-      } else if (mode === 'buffered') {
-        res.end(JSON.stringify({choices:[{message:{content:'ok'},finish_reason:'stop'}]}));
+      } else if (mode.startsWith('buffered')) {
+        res.end(JSON.stringify({...(mode==='buffered-large'&&{padding}),choices:[{message:{content:'ok'},finish_reason:'stop'}]}));
       } else {
         res.writeHead(200,headers);
         res.flushHeaders();
@@ -73,7 +75,7 @@ export async function testStream(cwd, runner) {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const base = 'http://127.0.0.1:' + server.address().port + '/v1';
-    const child = spawn(runner, [base, mode], {cwd, timeout:8000, windowsHide:true,
+    const child = spawn(runner, [base, mode], {cwd, timeout:20000, windowsHide:true,
       env:{...process.env, NO_PROXY:'127.0.0.1', no_proxy:'127.0.0.1'}});
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', data => {
@@ -99,10 +101,10 @@ export async function testStream(cwd, runner) {
         }
         assert.equal(a.path,'/v1/chat/completions');
         const body = {...sdkRequest};
-        if (mode === 'buffered') delete body.stream;
+        if (mode.startsWith('buffered')) delete body.stream;
         assert.deepEqual(a.body, body);
       }
-      if (!error && mode !== 'buffered' && !mode.startsWith('recover')) assert.ok(firstBeforeEnd);
+      if (!error && !mode.startsWith('buffered') && !mode.startsWith('recover')) assert.ok(firstBeforeEnd);
       // Child exit and the socket close notification can arrive in either order.
       await Promise.race([
         Promise.all(closed),
@@ -120,6 +122,7 @@ export async function testStream(cwd, runner) {
   await scenario('success', text + '\n' + text, 1);
   await scenario('retry', text + '\n' + text, 2);
   await scenario('buffered', 'ok', 2);
+  await scenario('buffered-large', 'ok', 2);
   await scenario('responses-grace', 'acceptedAI_StreamProviderError\n', 1);
   await scenario('unauthorized', '', 1, /401/);
   await scenario('pre-cancel', '', 0, /Cancelled/);
@@ -127,7 +130,8 @@ export async function testStream(cwd, runner) {
   await scenario('fail', '🌍', 1, /ConsumerFailed/);
   await scenario('truncated', '🌍', 1, /InvalidResponse/);
   for(const [mode,tail] of [['recover-eof',''],['recover-done','data: [DONE]\n\n'],
-      ['recover-stop',frame('!', 'stop')]]) {
+      ['recover-stop',frame('!', 'stop')],
+      ['recover-large',': '+padding+'\n\n'+'data: '+JSON.stringify({padding,choices:[]})+'\n\n'+frame('!', 'stop')]]) {
     reply=first+tail;
     const result=streamText({model:provider(modelId),prompt,maxRetries:0,maxOutputTokens:1024,onError:()=>{}});
     const errors=[];

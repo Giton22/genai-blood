@@ -1,0 +1,67 @@
+# generateImage
+
+Verdict: VERIFIED. SDK source: `ai/src/generate-image/generate-image.ts`.
+59 lines: 55 [match], 4 without a comparison and with a reason. 3 [match] lines had no comparison before.
+
+Tags: [match] the named comparison fails if Blood differs. [host] the caller supplies the value in Blood, or no result shows it. [language] JavaScript only. [stricter] Blood refuses more. [missing] a difference that is still open.
+Proof of each [match] line: the SDK behaviour of that line was changed in memory, and the comparison then failed. The number is the count of cases that failed. (new) means that the comparisons of a03b201 did not notice the same change.
+
+- generate-image.ts:95 n: 1 by default. [match] provider-gaps.mjs testProviderGaps, operation image (288); images.mjs testImages, operation image (248)
+- generate-image.ts:177 model: a version other than v2, v3 and v4 is refused before anything else. [match] images.mjs testImages, operation image (6) (new)
+- generate-image.ts:177 model: a text is looked up in the default provider. [host] none: The caller chooses the endpoint.
+- generate-image.ts:179 headers: the own headers and the user agent of the SDK reach every call. [match] images.mjs testImages, operation image (664); provider-gaps.mjs testProviderGaps, operation image (288)
+- generate-image.ts:185 maxRetries: the limit, 2 without a value, and the refusal of a negative or fractional value. [match] images.mjs testImages, operation image (78)
+- generate-image.ts:188 a reply without images is tried again. [match] images.mjs testImages, operation image (49)
+- generate-image.ts:194 maxImagesPerCall: the option wins over the model. [match] images.mjs testImages, operation image (84)
+- generate-image.ts:194 maxImagesPerCall: 1 without a limit. [match] images.mjs testImages, operation image (272); provider-gaps.mjs testProviderGaps, operation image (1)
+- generate-image.ts:443 maxImagesPerCall as a function receives the model ID, so one model can choose its limit by ID. [match] images.mjs testImages, operation image (38)
+- generate-image.ts:443 maxImagesPerCall as a function: a failure stops the call. [match] images.mjs testImages, operation image (1) (new)
+- generate-image.ts:443 maxImagesPerCall as a function that waits. [language] none: A Blood function may block.
+- generate-image.ts:197 the number of calls is rounded up. [match] media-gaps.mjs testMediaGaps, operation model-gaps (145); images.mjs testImages, operation image (89)
+- generate-image.ts:198 a limit that gives no valid number of calls fails with RangeError. [match] images.mjs testImages, operation image (2); provider-gaps.mjs testProviderGaps, operation image (1)
+- generate-image.ts:203 the last call asks for the rest. [match] images.mjs testImages, operation image (89); media-gaps.mjs testMediaGaps, operation model-gaps (31)
+- generate-image.ts:203 the last call asks for a complete group when nothing remains. [match] images.mjs testImages, operation image (575); provider-gaps.mjs testProviderGaps, operation image (287)
+- generate-image.ts:219 every call receives its number of images. [match] images.mjs testImages, operation image (94)
+- generate-image.ts:222 size: reaches the model, also when it is absent. [match] images.mjs testImages, operation image (164); provider-gaps.mjs testProviderGaps, operation image (6)
+- generate-image.ts:223 aspectRatio: reaches the model, also when it is absent. [match] images.mjs testImages, operation image (164); provider-gaps.mjs testProviderGaps, operation image (5)
+- generate-image.ts:224 seed: reaches the model, also when it is absent. [match] images.mjs testImages, operation image (164); provider-gaps.mjs testProviderGaps, operation image (9)
+- generate-image.ts:225 providerOptions: reaches the model, {} without a value. [match] images.mjs testImages, operation image (500); provider-gaps.mjs testProviderGaps, operation image (287)
+- generate-image.ts:220 abortSignal: reaches the model and stops the waits between attempts. [host] none: ImageModel.cancelled and pause. The final results are compared by media-gaps.mjs testMediaGaps, operation media-call, family image.
+- generate-image.ts:228 every reply counts, also one without images that is tried again. [match] images.mjs testImages, operation image (29)
+- generate-image.ts:230 a reply without images and isRetryable false is not tried again. [match] images.mjs testImages, operation image (10)
+- generate-image.ts:248 when all attempts give no image, the call keeps its replies and does not fail. [match] images.mjs testImages, operation image (101)
+- generate-image.ts:251 another failure of one call fails the whole request. [match] images.mjs testImages, operation image (52); provider-gaps.mjs testProviderGaps, operation image (3)
+- generate-image.ts:255 replies keep the order of the calls. [match] images.mjs testImages, operation image (377); provider-gaps.mjs testProviderGaps, operation image (1)
+- generate-image.ts:273 image: the media type of the reply wins over detection. [match] media-gaps.mjs testMediaGaps, operation model-gaps (43); images.mjs testImages, operation image (26)
+- generate-image.ts:399 image: application/octet-stream and an empty text are no media type. [match] images.mjs testImages, operation image (26); provider-gaps.mjs testProviderGaps, operation image (1)
+- generate-image.ts:408 image: image/png when detection finds nothing. [match] images.mjs testImages, operation image (439); provider-gaps.mjs testProviderGaps, operation image (282)
+- generate-image.ts:274 image: the metadata of the same index. [match] images.mjs testImages, operation image (55)
+- generate-image.ts:428 image: metadata that is no object is left out. [match] images.mjs testImages, operation image (55); provider-gaps.mjs testProviderGaps, operation image (1)
+- generate-image.ts:280 images: all images in order. [match] images.mjs testImages, operation image (38)
+- generate-image.ts:283 calls: providerMetadata of each reply. [match] images.mjs testImages, operation image (345); provider-gaps.mjs testProviderGaps, operation image (229)
+- generate-image.ts:284 calls: response of each reply. [match] images.mjs testImages, operation image (618); provider-gaps.mjs testProviderGaps, operation image (288)
+- generate-image.ts:285 calls: warnings of each reply. [match] images.mjs testImages, operation image (618); provider-gaps.mjs testProviderGaps, operation image (288)
+- generate-image.ts:286 calls: usage of each reply. [match] images.mjs testImages, operation image (189); provider-gaps.mjs testProviderGaps, operation image (5)
+- generate-image.ts:282 calls: images of each reply. [match] images.mjs testImages, operation image (531); provider-gaps.mjs testProviderGaps, operation image (288)
+- generate-image.ts:288 warnings: all warnings in order. [match] images.mjs testImages, operation image (102)
+- generate-image.ts:291 usage: the sum of all replies. [match] images.mjs testImages, operation image (63); provider-gaps.mjs testProviderGaps, operation image (1)
+- generate-image.ts:298 providerMetadata: gateway metadata is merged. [match] images.mjs testImages, operation image (345); provider-gaps.mjs testProviderGaps, operation image (226)
+- generate-image.ts:309 providerMetadata: gateway costs are added. [match] images.mjs testImages, operation image (59)
+- generate-image.ts:326 providerMetadata: an empty gateway images list is removed. [match] images.mjs testImages, operation image (345); provider-gaps.mjs testProviderGaps, operation image (225)
+- generate-image.ts:334 providerMetadata: the images of every other provider are joined. [match] images.mjs testImages, operation image (38)
+- generate-image.ts:340 responses: one for each reply. [match] images.mjs testImages, operation image (618); provider-gaps.mjs testProviderGaps, operation image (288)
+- generate-image.ts:343 warnings are written to the console. [host] none: ImageModel.warnings receives them; image cases with a trace compare the event.
+- generate-image.ts:346 no image at all: AI_NoImageGeneratedError with the calls and responses. [match] images.mjs testImages, operation image (87)
+- generate-image.ts:384 image: the first image. [match] images.mjs testImages, operation image (67); provider-gaps.mjs testProviderGaps, operation image (6)
+- generate-image.ts:448 costs: only plain decimal texts are added. [match] images.mjs testImages, operation image (43) (new)
+- generate-image.ts:465 costs: different numbers of decimals. [match] images.mjs testImages, operation image (37)
+- generate-image.ts:473 costs: zeros at the end are removed. [match] images.mjs testImages, operation image (53)
+- generate-image.ts:479 prompt: a text has no files and no mask. [match] images.mjs testImages, operation image (479); provider-gaps.mjs testProviderGaps, operation image (274)
+- generate-image.ts:484 prompt: the text of an object. [match] images.mjs testImages, operation image (104); provider-gaps.mjs testProviderGaps, operation image (14)
+- generate-image.ts:485 prompt: every input image is a file. [match] images.mjs testImages, operation image (161); provider-gaps.mjs testProviderGaps, operation image (15)
+- generate-image.ts:486 prompt: the mask is a file, absent without a value. [match] images.mjs testImages, operation image (154); provider-gaps.mjs testProviderGaps, operation image (4)
+- generate-image.ts:491 prompt image: an HTTP address stays an address. [match] images.mjs testImages, operation image (27); provider-gaps.mjs testProviderGaps, operation image (2)
+- generate-image.ts:499 prompt image: a data URL is decoded. [match] images.mjs testImages, operation image (55); provider-gaps.mjs testProviderGaps, operation image (7)
+- generate-image.ts:508 prompt image: the media type of the data URL wins. [match] images.mjs testImages, operation image (54); provider-gaps.mjs testProviderGaps, operation image (1)
+- generate-image.ts:519 prompt image: bytes and base64 are the same file. [match] images.mjs testImages, operation image (104); provider-gaps.mjs testProviderGaps, operation image (6)
+- generate-image.ts:527 prompt image: image/png when detection finds nothing. [match] images.mjs testImages, operation image (16); provider-gaps.mjs testProviderGaps, operation image (1)
