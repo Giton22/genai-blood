@@ -89,6 +89,6 @@ export async function testProviderBlocks(compare, count = 1600, seed = 53) {
   const rows = providerRows(count, seed).map(row => JSON.stringify(row)), run = text => streamRun(text, made, wrapped);
   for (let i = 0; i < rows.length; i += 200) {
     await compare('stream-run', rows.slice(i, i + 200), run, transformView);
-    await compare('claude-call', rows.slice(i, i + 200).filter(text => !JSON.parse(text).transforms && JSON.parse(text).middleware.length && JSON.parse(text).replies.length === 1), providerCall, callView);
+    await compare('claude-call', rows.slice(i, i + 200).filter(text => !JSON.parse(text).transforms && JSON.parse(text).replies.length === 1), providerCall, callView);
   }
 }
