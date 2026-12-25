@@ -11,12 +11,13 @@ import { MockLanguageModelV4 } from 'ai/test';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { buildPrograms, pathOf } from './programs.mjs';
 import fixtures from './fixtures.json' with { type: 'json' };
 
 const cwd = fileURLToPath(new URL('../', import.meta.url));
-const runner = process.platform === 'win32' ? 'parity/trace.exe' : 'parity/trace';
+const runner = pathOf('trace');
 execFileSync(process.execPath,['parity/stream-schema.mjs'],{cwd,stdio:'inherit'});
-execFileSync('blood', ['build', 'parity.main', '--dev', '-o', runner], {cwd, stdio: 'inherit'});
+buildPrograms(cwd);
 
 function request(url, method, headers, body) {
   const values = new Headers(headers);
