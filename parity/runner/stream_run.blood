@@ -91,7 +91,7 @@ priv layer RunTape(input: view std.json.Value, move sent: std.sync.Atomic<u64>):
     }
 }
 
-priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>): genai.Observer needs { std.sys.Stdio, RunHalt } {
+priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>, seen: view std.sync.Mutex<ViewLog>): genai.Observer needs { std.sys.Stdio, RunHalt } {
     fn agent_parts() -> bool { true }
     fn cancelled() -> bool { RunHalt.stopped() }
     fn abort_reason() -> Option<std.json.Value> {
@@ -105,15 +105,29 @@ priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>
     fn new_tool_call_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
     fn new_source_id(_serial: u64) -> Option<str> { .Some("made-${made.fetch_add(1,.AcqRel)}") }
     fn retry_stream(_error: genai.SDKError) -> bool { fixture_flag(input,"recover") }
-    fn on_stream_error(error: genai.SDKError) { completion_event("onError",error.json()) }
-    fn on_replaced_error(error: genai.SDKError) { completion_event("onError",error.json()) }
-    fn on_model_part(part: std.json.Value) { completion_event("part",part) }
+    fn on_stream_error(error: genai.SDKError) { if !fixture_flag(input,"silent") { completion_event("onError",error.json()) } }
+    fn on_replaced_error(error: genai.SDKError) { if !fixture_flag(input,"silent") { completion_event("onError",error.json()) } }
+    fn on_model_part(part: std.json.Value) {
+        if input.get_view("low").is_none() { completion_event("part",part) }
+        seen.with { mut log => log.parts.push(part.clone()) }
+    }
     fn smooth_pause(ms: u64) { completion_event("pause",.Number(std.json.Number { text: "$ms" })) }
     fn on_event(event: genai.Event) fails { genai.Error } {
-        if event is .Partial(json) && input.get_view("partials").is_some() { completion_event("partial",std.json.Value.parse(json) catch { _ => fail .InvalidOutput }) }
+        if event is .Partial(json) {
+            let value = std.json.Value.parse(json) catch { _ => fail .InvalidOutput }
+            if input.get_view("partials").is_some() { completion_event("partial",value) }
+            seen.with { mut log => log.partials.push(value.clone()) }
+        }
     }
-    fn on_element(element: std.json.Value) { completion_event("element",element) }
-    fn on_element_error(issue: genai.SDKError) { completion_event("element",issue.json()) }
+    fn on_element(element: std.json.Value) {
+        if input.get_view("partials").is_some() { completion_event("element",element) }
+        seen.with { mut log => log.elements.push(element.clone()) }
+    }
+    fn on_element_error(issue: genai.SDKError) {
+        let error = view_refusal(issue).get("refused") ?? .Null
+        if input.get_view("partials").is_some() { completion_event("element",issue.json()) }
+        seen.with { mut log => log.elements.push(error.clone()) }
+    }
 }
 
 priv fn drop_asked(move asked: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move asked) }
@@ -219,13 +233,59 @@ priv fn stream_run(input: std.json.Value) -> std.json.Value needs { std.sys.Stdi
     config.options.stream_transforms = stream_changes(input.get("transforms") ?? .Null)
     add_middleware(mut config.options,input)?
     config.options.stream_retries = (settings.get("streamRetries") ?? .Null).as_u64()
+    let seen = std.sync.Mutex.new<ViewLog>(ViewLog {})
+    defer release_views(move seen)
+    let output = config.options.output.clone()
+    let result = stream_seen(input,model,prompt.finish(),move config,seen)?
+    let log = seen.with { mut state => std.mem.take(mut state) }
+    let low = gap_text(input,"low")
+    if result.get_view("refused").is_some() {
+        completion_event(low,result)
+        return .Null
+    }
+    if !low.is_empty() { completion_event(low,run_view(low,log,input,output,true)?) }
+    if fixture_flag(input,"views") {
+        completion_event("result",result)
+        for name in ["text","partial","element","consume","textResponse","uiResponse","textPipe","uiPipe"] { completion_event(name,run_view(name,log,input,output,false)?) }
+    }
+    result
+}
+
+priv fn low_run(input: std.json.Value, model: genai.Model, prompt: std.json.Value, config: genai.AgentOptions) -> std.json.Value
+    needs { genai.StreamTransport, genai.Observer, genai.Tools, genai.Middleware, std.tasks.Tasks } fails { genai.Error, genai.SDKError }
+{
+    let run = genai.stream_text_low_memory_with_tools(model,prompt,config,view_kind(gap_text(input,"low"))) catch {
+        genai.SDKError { name, message, kind, details } => {
+            let issue = genai.SDKError { name, message, kind, details }
+            if issue.kind == .Some(.UnsupportedFunctionality) { return view_refusal(issue) }
+            fail issue
+        },
+        err => fail err,
+    }
+    let kept = std.json.object()
+    if run.finish_reason is .Some(reason) {
+        kept.push("finishReason",.Str(reason.clone()))
+        kept.push("rawFinishReason",if run.raw_finish_reason is .Some(raw) { .Str(raw.clone()) } else { .Null })
+        kept.push("usage",run.usage)
+        kept.push("totalUsage",run.usage)
+    } else {
+        let issue = genai.SDKError { name: "AI_NoOutputGeneratedError", message: "No output generated. Check the stream for errors." }
+        for name in ["finishReason","rawFinishReason","usage","totalUsage"] { kept.push(name,rejected_result(issue)) }
+    }
+    kept.finish()
+}
+
+priv fn stream_seen(input: std.json.Value, model: genai.Model, prompt: std.json.Value, move config: genai.AgentOptions, seen: std.sync.Mutex<ViewLog>) -> std.json.Value
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, genai.SDKError }
+{
     let abort = input.get("abort") ?? .Null
-    provide { HaltAt(gap_text(abort,"at"),(abort.get("turn") ?? .Null).as_u64() ?? 0), AuditHost(input.get("tools") ?? .Null,.Null,""), HaltTools, RunReader(input,std.sync.Atomic.new<u64>(0)), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
+    provide { HaltAt(gap_text(abort,"at"),(abort.get("turn") ?? .Null).as_u64() ?? 0), AuditHost(input.get("tools") ?? .Null,.Null,""), HaltTools, RunReader(input,std.sync.Atomic.new<u64>(0),seen), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
         TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
         if gap_text(abort,"at") == "before" { let _ = RunHalt.reach("before") }
+        if input.get_view("low").is_some() { return low_run(input,model,prompt,config)? }
         let run = if input.get_view("agent") is .Some(fixture) {
-            agent_loop_agent(model,config.clone(),input).stream_call(prompt.finish(),agent_loop_call(fixture.to_owned())?)?
-        } else { genai.stream_text_with_tools(model,prompt.finish(),config)? }
+            agent_loop_agent(model,config.clone(),input).stream_call(prompt,agent_loop_call(fixture.to_owned())?)?
+        } else { genai.stream_text_with_tools(model,prompt,config)? }
         let result = std.json.object()
         for name in ["text","reasoningText","reasoning","content","finishReason","rawFinishReason","usage","totalUsage","responseMessages","sources","files","toolCalls","staticToolCalls",
             "dynamicToolCalls","toolResults","staticToolResults","dynamicToolResults","warnings","request","response","providerMetadata","stoppedBy","steps","finalStep"] {
@@ -321,7 +381,7 @@ priv fn test_stream_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.T
             return print_line("]")?
         },
     }
-    completion_event("result",result)
+    if !fixture_flag(input,"views") { completion_event(if input.get_view("low").is_some() { "kept" } else { "result" },result) }
     print_line("]")?
 }
 

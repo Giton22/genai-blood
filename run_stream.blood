@@ -1,8 +1,18 @@
 namespace genai
 
+/// What a streamed run collects for its reader.
+@derive(Copy)
+priv struct Retention {
+    /// False if nobody reads the text of the steps after the run.
+    priv text: bool = true,
+    /// The parts pass as the transforms made them. Otherwise a delta without text joins the text after it.
+    priv direct: bool = false,
+}
+
 /// The parts of the open step, for the callbacks of a streamed run.
 priv service RunRecord {
     fn streamed() -> bool { false }
+    fn retention() -> Retention { Retention {} }
     /// The start event of the next model call. A retry repeats it.
     fn opened(_call: std.json.Value) {}
     fn opening() -> std.json.Value { .Null }
@@ -16,6 +26,9 @@ priv service RunRecord {
     fn step_opened(_event: std.json.Value) {}
     fn step_closed() -> std.json.Value { .Null }
     fn first_step() -> bool { false }
+    /// The calls without a result in the prompt of a step that could not start.
+    fn left_open(_calls: Vec<str>) {}
+    fn open_calls() -> Vec<str> { [] }
     /// The model gave no ID. The SDK then makes one for the call and another one for the step.
     fn name_call(_id: str) {}
     fn call_name() -> str { "" }
@@ -98,6 +111,7 @@ priv struct PartLog {
     priv begun: bool = false,
     priv aborted: bool = false,
     priv limits: RunLimits = RunLimits {},
+    priv unanswered: Vec<str> = [],
 }
 
 // No step runs, so its limit rests.
@@ -129,10 +143,11 @@ priv fn clear_parts(mut log: PartLog) {
 priv fn release_parts(move log: std.sync.Mutex<PartLog>) { let _ = std.sync.Mutex.into_inner(move log) }
 
 /// Records nothing while `on` is false. One set of layers for both cases keeps programs small.
-priv layer StreamRecord(on: bool, tells: bool, limits: view std.json.Value, started: u64): RunRecord {
+priv layer StreamRecord(on: bool, tells: bool, keep: Retention, limits: view std.json.Value, started: u64): RunRecord {
     let log: std.sync.Mutex<PartLog> = run_log(limits,started)
     defer release_parts(move log)
     fn streamed() -> bool { on }
+    fn retention() -> Retention { keep }
     fn opened(call: std.json.Value) { log.with { mut state => state.call = call.clone() } }
     fn opening() -> std.json.Value {
         log.with { mut state =>
@@ -144,6 +159,8 @@ priv layer StreamRecord(on: bool, tells: bool, limits: view std.json.Value, star
     fn stepped() -> bool { log.with { state => state.stepped } }
     fn step_opened(event: std.json.Value) { log.with { mut state => state.open = event.clone(); state.stepped = false } }
     fn step_closed() -> std.json.Value { log.with { mut state => std.mem.replace(mut state.open,std.json.Value.Null) } }
+    fn left_open(calls: Vec<str>) { log.with { mut state => state.unanswered = calls.clone() } }
+    fn open_calls() -> Vec<str> { log.with { state => state.unanswered.clone() } }
     fn first_step() -> bool { log.with { state => (state.open.get("stepNumber") ?? .Null).as_u64() == .Some(0) } }
     fn name_call(id: str) { log.with { mut state => state.name = id.clone() } }
     fn call_name() -> str { log.with { state => state.name.clone() } }
