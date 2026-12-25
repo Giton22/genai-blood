@@ -828,6 +828,104 @@ priv fn service_steering(input: std.json.Value) needs { std.sys.Stdio, std.tasks
     print_line("{\"calls\":[${std.text.join(rows, ",")}],$shown\"texts\":${std.json.encode(texts)},\"failed\":${std.json.encode(failed)},\"steps\":${std.json.encode(steps)},\"outcomes\":${service_outcomes(steering)}}")?
 }
 
+/// A connection of the case: a socket or the transport of a provider, whose failures have a text.
+priv layer ServiceDoor(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, next: view std.sync.Atomic<u64>, lost: view std.sync.Atomic<u64>): genai.RealtimeSocket {
+    fn open(url: str, headers: Vec<str>) fails { genai.Error } {
+        let names: Vec<std.json.Value> = []
+        for line in headers {
+            let own = line.replace("Sec-WebSocket-Protocol: ", "")
+            for name in own.split(", ") { names.push(.Str(name.clone())) }
+        }
+        let row = std.json.object()
+        row.push("open", .Str(url.clone()))
+        row.push("protocols", .List(names.items))
+        service_row(log, row.finish())
+        if input.get_view("fails").is_some() { fail .TransportFailed(.None) }
+    }
+    fn join(api: str, config: Option<std.json.Value>) fails { genai.Error } {
+        if input.get_view("unprovided").is_some() { fail .Unsupported("provider transport") }
+        let row = std.json.object()
+        row.push("join", .Str(api.clone()))
+        if config is .Some(given) { row.push("config", given) }
+        service_row(log, row.finish())
+        if input.get_view("join").is_some() { place(lost, 1); fail .TransportFailed(.None) }
+    }
+    fn write(text: str) fails { genai.Error } {
+        if realtime_at(input, placed(next)).get_view("rejects").is_some() { place(lost, 2); fail .TransportFailed(.None) }
+        service_row(log, std.json.Value.parse(text) ?? .Null)
+    }
+    fn read() -> Option<str> fails { genai.Error } {
+        let step = realtime_at(input, placed(next))
+        if step.get_view("problem").is_some() { place(lost, 3) }
+        if step.get_view("fatal").is_some() { place(lost, 4); fail .TransportFailed(.None) }
+        if step.get_view("settled") is .Some(end) {
+            if end.as_str().is_none() { return .None }
+            place(lost, 5)
+            fail .TransportFailed(.None)
+        }
+        if (input.get("api") ?? .Null).get_view("provider").is_some() && step.get_view("closed") is .Some(end) && end.get_view("reason").is_some() {
+            place(lost, 6)
+            fail .TransportFailed(.None)
+        }
+        realtime_read(input, placed(next))?
+    }
+    fn leave() fails { genai.Error } {
+        service_row(log, .Str("leave"))
+        if input.get_view("leave").is_some() { place(lost, 7); fail .TransportFailed(.None) }
+    }
+    fn problem() -> Option<str> {
+        let step = realtime_at(input, placed(next))
+        let kind = placed(lost)
+        place(lost, 0)
+        match kind {
+            1 => .Some(service_text(input, "join")),
+            2 => .Some(service_text(step, "rejects")),
+            3 => .Some(service_text(step, "problem")),
+            4 => .Some(service_text(step, "fatal")),
+            5 => .Some(service_text(step, "settled")),
+            6 => .Some(service_text(step.get("closed") ?? .Null, "reason")),
+            7 => .Some(service_text(input, "leave")),
+            _ => .None,
+        }
+    }
+    fn close(_code: u64) { service_row(log, .Str("close")) }
+    fn closed_with() -> Option<genai.RealtimeClose> {
+        if input.get_view("fails") is .Some(end) { return .Some(genai.RealtimeClose { code: (end.get("code") ?? .Null).as_u64(), reason: service_text(end.to_owned(), "reason") }) }
+        realtime_end(input, placed(next))
+    }
+}
+
+priv fn realtime_at(input: std.json.Value, at: u64) -> std.json.Value { (input.get("steps") ?? .Null).at(at) ?? .Null }
+
+priv layer ServiceSetup(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>): genai.RealtimeSetup {
+    fn post(endpoint: str, body: str) -> genai.RealtimeSetupReply fails { genai.Error } {
+        let row = std.json.object()
+        row.push("post", .Str(endpoint.clone()))
+        row.push("body", std.json.Value.parse(body) ?? .Null)
+        service_row(log, row.finish())
+        let setup = input.get("setup") ?? .Null
+        genai.RealtimeSetupReply { status: (setup.get("status") ?? .Null).as_u64() ?? 200,
+            body: (setup.get("body") ?? .Null).as_str() ?? r#"{"token":"synthetic","url":"wss://example.invalid/v1/realtime"}"# }
+    }
+}
+
+/// Connects the way that the case names.
+priv fn service_open(mut session: genai.RealtimeSession, input: std.json.Value, config: Option<std.json.Value>) needs { genai.RealtimeSocket, genai.RealtimeSetup } fails { genai.Error } {
+    let .Some(api) = input.get_view("api") else { return session.connect("synthetic", config)? }
+    let chosen = api.to_owned()
+    if chosen.get_view("token").is_some() { return session.connect_token(service_text(chosen, "token"), config)? }
+    if chosen.get_view("provider").is_some() { return session.connect_provider(service_text(chosen, "provider"), config)? }
+    session.connect_relay(service_text(chosen, "websocket"), service_strings(chosen, "protocols"), config)?
+}
+
+priv fn service_secret(input: std.json.Value) -> genai.RealtimeSecret {
+    match service_text(input, "secret") {
+        "xai" => .XAI, "google" => .Google, "gateway" => .Gateway(.None), "team" => .Gateway(.Some("my-team/ä?")), "none" => .Unsupported, _ => .OpenAI,
+    }
+}
+
+priv fn service_names(input: std.json.Value, key: str) -> Option<Vec<str>> { if input.get_view(key).is_some() { .Some(service_strings(input, key)) } else { .None } }
+
 // The script of server messages, one per read. Writes and closes go to the log.
 priv layer ServiceSocket(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, next: view std.sync.Atomic<u64>): genai.RealtimeSocket {
     fn open(_url: str, _headers: Vec<str>) {}
@@ -1033,6 +1131,7 @@ priv fn service_protocol(input: std.json.Value) -> genai.RealtimeProtocol {
     let .Some(given) = input.get_view("capabilities") else { return genai.RealtimeProtocol {} }
     genai.RealtimeProtocol { normalized: true, starts_session: service_text(given, "startup") == "session-start",
         closes_session: service_text(given, "finalization") == "session-close", continuous: service_text(given, "conversation") == "continuous",
+        connections: service_names(given.to_owned(), "connections"), transports: service_names(given.to_owned(), "transports"), secret: service_secret(input),
         url: .Some("wss://example.invalid/live"), headers: .Some(["x-key: synthetic"]) }
 }
 
@@ -1049,8 +1148,8 @@ priv fn realtime_refusal(err: genai.Error) -> str {
     }
 }
 
-priv fn realtime_step(mut session: genai.RealtimeSession, step: std.json.Value, config: Option<std.json.Value>) needs { genai.RealtimeSocket } fails { genai.Error } {
-    for kind in ["server", "raw", "closed", "timeout"] {
+priv fn realtime_step(mut session: genai.RealtimeSession, step: std.json.Value, input: std.json.Value, config: Option<std.json.Value>) needs { genai.RealtimeSocket, genai.RealtimeSetup } fails { genai.Error } {
+    for kind in ["server", "raw", "closed", "timeout", "fatal", "settled"] {
         if step.get_view(kind).is_some() {
             let _ = session.receive()?
             return
@@ -1068,7 +1167,7 @@ priv fn realtime_step(mut session: genai.RealtimeSession, step: std.json.Value, 
         "audio" => session.send_audio("AQI=")?,
         "close" => session.close(),
         "finish" => session.finish(optional_text(step, "id"))?,
-        _ => session.connect("synthetic", config)?,
+        _ => service_open(mut session, input, config)?,
     }
 }
 
@@ -1084,6 +1183,18 @@ priv fn realtime_view(session: genai.RealtimeSession) -> str {
 priv fn service_realtime(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
     let next = std.sync.Atomic.new<u64>(0)
+    let lost = std.sync.Atomic.new<u64>(0)
+    let seen = if input.get_view("api").is_some() {
+        provide { ServiceDoor(input, log, next, lost), ServiceSetup(input, log), RealtimeToolbox(input) } { realtime_play(input, next) }
+    } else { provide { ServiceSocket(input, log, next), ServiceSetup(input, log), RealtimeToolbox(input) } { realtime_play(input, next) } }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
+    std.sync.Shared.release_mutex(move log)
+    print_line("{\"sent\":[${std.text.join(rows, ",")}],$seen}")?
+}
+
+/// Plays the steps and gives everything besides the socket.
+priv fn realtime_play(input: std.json.Value, next: std.sync.Atomic<u64>) -> str needs { genai.RealtimeSocket, genai.RealtimeSetup, genai.RealtimeTools } {
     let session = genai.RealtimeSession.openai("gpt-realtime", false)
     session.protocol = service_protocol(input)
     session.max_events = (input.get("maxEvents") ?? .Null).as_u64() ?? 500
@@ -1093,38 +1204,39 @@ priv fn service_realtime(input: std.json.Value) needs { std.sys.Stdio } fails { 
     let refused: Vec<std.json.Value> = []
     let views: Vec<str> = []
     let steps = input.get("steps") ?? .Null
-    provide { ServiceSocket(input, log, next), RealtimeToolbox(input) } {
-        if (try session.connect("synthetic", config)) is .Err(err) { refused.push(.Str(realtime_refusal(err))) }
-        views.push(realtime_view(session))
-        for i in 0..steps.len() {
-            next.store(i, .Release)
-            if (try realtime_step(mut session, steps.at(i) ?? .Null, config)) is .Err(err) {
-                let step = steps.at(i) ?? .Null
-                // Only a command has a caller that gets the error. A failure while reading ends the session, and its text is in errors.
-                let reading = ["server", "raw", "closed", "timeout"].any { name => step.get_view(name).is_some() }
-                let row: Vec<std.json.Value> = [.Number(std.json.Number { text: "$i" }), .Str(if reading { "ended" } else { realtime_refusal(err) })]
-                refused.push(.List(row.items))
-            }
-            let arrived = if input.get_view("tools").is_some() {
-                let seen = session.pending_calls()
-                session.answer_tools()
-                seen
-            } else { session.take_calls() }
-            for call in arrived {
-                let row = std.json.object()
-                row.push("toolCallId", .Str(call.id.clone()))
-                row.push("toolName", .Str(call.name.clone()))
-                row.push("args", std.json.Value.parse(call.arguments) ?? .Null)
-                calls.push(row.finish())
-            }
-            for error in session.take_problems() { errors.push(error.clone()) }
-            views.push(realtime_view(session))
-        }
+    if (try service_open(mut session, input, config)) is .Err(err) {
+        // The application gets a failed connection in onError.
+        if input.get_view("api").is_none() { refused.push(.Str(realtime_refusal(err))) }
     }
-    let rows: Vec<str> = []
-    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
-    std.sync.Shared.release_mutex(move log)
-    print_line("{\"sent\":[${std.text.join(rows, ",")}],\"views\":[${std.text.join(views, ",")}],\"calls\":${std.json.encode(calls)},\"errors\":${std.json.encode(errors)},\"refused\":${std.json.encode(refused)}}")?
+    for error in session.take_problems() { errors.push(error.clone()) }
+    views.push(realtime_view(session))
+    for i in 0..steps.len() {
+        next.store(i, .Release)
+        let broken = session.phase() == "error"
+        if (try realtime_step(mut session, steps.at(i) ?? .Null, input, config)) is .Err(err) {
+            let step = steps.at(i) ?? .Null
+            // Only a command has a caller that gets the error. A failure while reading ends the session, and its text is in errors.
+            let reading = ["server", "raw", "closed", "timeout", "fatal", "settled"].any { name => step.get_view(name).is_some() }
+            let opening = input.get_view("api").is_some() && service_text(step, "act") == "connect" && err != .InvalidInput("already connected")
+            let row: Vec<std.json.Value> = [.Number(std.json.Number { text: "$i" }), .Str(if reading || opening { "ended" } else { realtime_refusal(err) })]
+            if !opening || !broken { refused.push(.List(row.items)) }
+        }
+        let arrived = if input.get_view("tools").is_some() {
+            let seen = session.pending_calls()
+            session.answer_tools()
+            seen
+        } else { session.take_calls() }
+        for call in arrived {
+            let row = std.json.object()
+            row.push("toolCallId", .Str(call.id.clone()))
+            row.push("toolName", .Str(call.name.clone()))
+            row.push("args", std.json.Value.parse(call.arguments) ?? .Null)
+            calls.push(row.finish())
+        }
+        for error in session.take_problems() { errors.push(error.clone()) }
+        views.push(realtime_view(session))
+    }
+    "\"views\":[${std.text.join(views, ",")}],\"calls\":${std.json.encode(calls)},\"errors\":${std.json.encode(errors)},\"refused\":${std.json.encode(refused)}"
 }
 
 priv fn service_strings(input: std.json.Value, key: str) -> Vec<str> {

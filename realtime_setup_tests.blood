@@ -1,0 +1,118 @@
+namespace genai
+
+/// The application endpoint. It notes each request.
+priv layer SetupTape(log: view std.sync.Channel<str>, move reply: str, move status: u64): RealtimeSetup {
+    fn post(endpoint: str, body: str) -> RealtimeSetupReply {
+        assert log.send("$endpoint $body").is_ok()
+        RealtimeSetupReply { status, body: reply.clone() }
+    }
+}
+
+/// A socket or the transport of a provider, which fails with a text where the test says so.
+priv layer DoorTape(log: view std.sync.Channel<str>, move broken: str): RealtimeSocket {
+    fn open(url: str, headers: Vec<str>) fails { Error } {
+        assert log.send("open $url ${std.text.join(headers, "|")}").is_ok()
+        if broken == "open" { fail .TransportFailed(.None) }
+    }
+    fn join(api: str, _config: Option<std.json.Value>) fails { Error } {
+        if broken == "none" { fail .Unsupported("provider transport") }
+        assert log.send("join $api").is_ok()
+        if broken == "join" { fail .TransportFailed(.None) }
+    }
+    fn leave() fails { Error } {
+        assert log.send("leave").is_ok()
+        if broken == "leave" { fail .TransportFailed(.None) }
+    }
+    fn problem() -> Option<str> { if broken.is_empty() || broken == "read" { .None } else { .Some("no access") } }
+    fn write(text: str) fails { Error } { assert log.send(text.clone()).is_ok() }
+    fn read() -> Option<str> fails { Error } {
+        if broken == "read" { fail .Timeout }
+        .Some(r#"{"type":"session-created","sessionId":"s"}"#)
+    }
+    fn close(_code: u64) { assert log.send("close").is_ok() }
+}
+
+priv const GOOD_SETUP: str = r#"{"token":"t","url":"wss://a.example/x","tools":[{"type":"function","name":"f","parameters":{},"other":1}]}"#
+
+/// Connects as the test says and gives the log, the phase and the problems.
+priv fn connected_by(kind: str, broken: str = "", reply: str = GOOD_SETUP, status: u64 = 200, secret: RealtimeSecret = .OpenAI, url: str = "wss://relay.example") -> (Vec<str>, str, Vec<str>) {
+    let log = std.sync.Channel.new<str>(64)
+    defer std.sync.Channel.release(move log)
+    let session = RealtimeSession { model: "demo", protocol: RealtimeProtocol { normalized: true, secret: secret.clone(),
+        connections: .Some(["client-secret-websocket", "server-websocket", "provider"]) } }
+    provide { SetupTape(log, reply.clone(), status), DoorTape(log, broken.clone()) } {
+        let done: Result<(), Error> = match kind {
+            "token" => try session.connect_token("/setup"),
+            "relay" => try session.connect_relay(url, ["a", "b"]),
+            _ => try session.connect_provider("/voice"),
+        }
+        if done.is_ok() {
+            let _ = (try session.receive())
+            if kind == "provider" { let _ = (try session.finish()) }
+        }
+    }
+    let out: Vec<str> = []
+    while log.try_recv().ok() is .Some(row) { out.push(row) }
+    (out, session.phase(), session.take_problems())
+}
+
+test "a session connects with the secret of an application" {
+    let (rows, phase, problems) = connected_by("token")
+    assert phase == "connected" && problems.is_empty() && rows == ["/setup {}",
+        "open wss://a.example/x Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.t",
+        r#"{"type":"session-update","config":{"tools":[{"type":"function","name":"f","parameters":{}}]}}"#]
+    for (secret, want) in [(RealtimeSecret.XAI, "open wss://a.example/x Sec-WebSocket-Protocol: xai-client-secret.t"),
+        (RealtimeSecret.Google, "open wss://a.example/x?access_token=t "),
+        (RealtimeSecret.Gateway(.Some("team")), "open wss://a.example/x Sec-WebSocket-Protocol: ai-gateway-realtime.v1, ai-gateway-auth.t, ai-gateway-team.dGVhbQ")] {
+        assert connected_by("token", "", GOOD_SETUP, 200, secret).0[1] == want
+    }
+}
+
+test "a refused setup never opens a socket" {
+    let words = "Invalid realtime setup: expected a nonempty token, a ws(s) URL, and valid optional expiresAt/tools"
+    let cases: Vec<(str, u64, str)> = [(GOOD_SETUP, 401, "Failed to fetch realtime setup: 401"), ("{", 200, "Invalid realtime setup response"), ("{}", 200, words.clone()),
+        (r#"{"token":" ","url":"wss://a.example"}"#, 200, words.clone()), (r#"{"token":"t","url":"https://a.example"}"#, 200, words.clone()),
+        (r#"{"token":"t","url":"wss://a.example","expiresAt":0}"#, 200, words.clone()), (r#"{"token":"t","url":"wss://a.example","tools":[{"type":"x"}]}"#, 200, words.clone())]
+    for (reply, status, text) in cases {
+        let (rows, phase, problems) = connected_by("token", "", reply, status)
+        assert rows.len() == 1 && phase == "error" && problems == [text.clone()]
+    }
+    // A header cannot carry this token.
+    let (rows, _, problems) = connected_by("token", "", r#"{"token":"a\r\nX: 1","url":"wss://a.example"}"#)
+    assert rows.len() == 1 && problems == ["Invalid WebSocket subprotocol"]
+    assert connected_by("token", "", GOOD_SETUP, 200, .Unsupported).2 == ["Realtime model does not support client-secret WebSocket configuration"]
+}
+
+test "a relay needs an address with a host and no fragment" {
+    assert connected_by("relay").0[0] == "open wss://relay.example Sec-WebSocket-Protocol: a, b"
+    for url in ["https://a.example", "/x", "wss://a.example/#x", " wss://a.example"] {
+        let (rows, phase, problems) = connected_by("relay", "", GOOD_SETUP, 200, .OpenAI, url)
+        assert rows.is_empty() && phase == "error" && problems.len() == 1 && problems[0].starts_with("Invalid realtime WebSocket URL;")
+    }
+    assert connected_by("relay", "open").2 == ["no access"]
+}
+
+test "a session runs through the transport of a provider" {
+    let (rows, phase, problems) = connected_by("provider")
+    assert rows == ["join /voice", "leave"] && phase == "closing" && problems.is_empty()
+    assert connected_by("provider", "none") == ([], "error", ["Realtime model does not support a provider transport"])
+    assert connected_by("provider", "join") == (["join /voice", "close"], "error", ["no access"])
+    assert connected_by("provider", "leave") == (["join /voice", "leave", "close"], "disconnected", ["no access", "no access"])
+    assert connected_by("provider", "read") == (["join /voice", "close"], "error", ["Realtime session startup timed out"])
+}
+
+/// No test may reach this socket.
+priv layer ShutDoor: RealtimeSocket {
+    fn open(_url: str, _headers: Vec<str>) { assert false }
+    fn write(_text: str) { assert false }
+    fn read() -> Option<str> { .None }
+    fn close(_code: u64) {}
+}
+
+test "a model names its connections" {
+    let session = RealtimeSession.openai("gpt-realtime", false)
+    provide { ShutDoor } {
+        assert (try session.connect_relay("wss://relay.example")).is_err() && (try session.connect_provider("/voice")).is_err()
+    }
+    assert session.take_problems() == ["Realtime model does not support server-websocket", "Realtime model does not support provider"]
+}
