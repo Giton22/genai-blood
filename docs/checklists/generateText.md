@@ -1,0 +1,109 @@
+# generateText
+
+Verdict: PARTIAL. Three differences come neither from the language nor from a stricter check: the prompt is checked before `prepareStep` replaces the messages (approved call of a tool without `execute`), the order of the repair callbacks of several calls in one buffered reply, and the history after a final conversion that is impossible.
+SDK `ai@7.1.20`. 101 items: 87 compared, 14 without a comparison for the reason given, 0 open.
+Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
+
+1,600 seeded runs with all options together, 1,200 runs with time limits, 2,400 runs with repeated call IDs, 1,600 runs with repair and refinement, 2,800 aborted runs, besides the comparisons named below.
+
+- `ai/src/generate-text/generate-text.ts:346` `model`: four providers; another provider in later steps — `parity/text-result.mjs` (testTextResults)
+- `ai/src/model/resolve-model.ts:39` a model given as a string — none. Reason: form of the API: Blood takes a `Model`; a registry or the Gateway makes one from an ID, which their own checklists compare
+- `ai/src/generate-text/generate-text.ts:349` `tools`: function and dynamic tools, title, metadata, hooks, approval, no `execute`, failing `execute` — `parity/text-result.mjs` (testTextResults); `parity/core-audit.mjs` (testToolRuns)
+- `ai/src/generate-text/generate-text.ts:352` `toolChoice`: `auto`, `required`, `none`, a named tool — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:302` `toolChoice` left out: the `onStart` event has no choice — none. Reason: form of the API: `Options.tool_choice` has the default `auto`; the request is the same
+- `ai/src/generate-text/generate-text.ts:360` `stopWhen`: default one step; one condition; several conditions — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/stop-condition.ts:27` `isStepCount` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/stop-condition.ts:68` `hasToolCall` with one and several names; `stoppedBy` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/stop-condition.ts:58` `isLoopFinished` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:359` a custom stop condition that reads the steps — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:365` `telemetry`: spans and events of a run; `experimental_telemetry` is the old name — `parity/service-gaps.mjs` (testServiceGaps)
+- `ai/src/generate-text/generate-text.ts:382` `providerOptions`, merged for each step — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:387` `experimental_sandbox` — none. Reason: form of the API, accepted: the SDK only passes the object to the application's callbacks
+- `ai/src/generate-text/generate-text.ts:394` `experimental_steering`: messages between steps, an interrupt that redoes a step, the end of the run — `parity/steering.mjs` (testSteering); `parity/service-gaps.mjs` (testServiceGaps)
+- `ai/src/generate-text/generate-text.ts:400` `runtimeContext`: default, value, change by `prepareStep` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:313` `toolsContext`: in hooks, approvals, execution and events — `parity/text-result.mjs` (testTextResults); `parity/agent-context.mjs` (testAgentContext)
+- `ai/src/generate-text/generate-text.ts:406` `activeTools`, also an empty list — `parity/text-result.mjs` (testTextResults); `parity/core-audit.mjs` (testToolRuns)
+- `ai/src/generate-text/generate-text.ts:415` `toolOrder` — `parity/text-result.mjs` (testTextResults); `parity/core-audit.mjs` (testToolRuns)
+- `ai/src/generate-text/generate-text.ts:423` `toolCallConcurrency`: 1, several, none; 0 fails — `parity/tool-execution.mjs` (testExecution); `parity/core-audit.mjs` (testToolAborts)
+- `ai/src/generate-text/generate-text.ts:428` `output`: text, JSON, object, choice; result, or no output — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:435` `toolApproval`: for all tools, for each tool, a function — `parity/approval.mjs` (testApprovals)
+- `ai/src/generate-text/generate-text.ts:440` `experimental_toolCallers` — `parity/caller.mjs` (testCaller)
+- `ai/src/generate-text/generate-text.ts:448` `experimental_toolApprovalSecret`: signature in requests; missing, wrong and old signatures — `parity/approval.mjs` (testApprovals); `parity/prompt-approval.mjs` (localApprovalCases)
+- `ai/src/generate-text/generate-text.ts:458` `experimental_download` for prompt files and tool results — `parity/prompt-file.mjs` (testPromptFiles)
+- `ai/src/generate-text/generate-text.ts:468` `repairToolCall` (also as `experimental_repairToolCall`): replaced, unchanged, `null`, a failure — `parity/tool-execution.mjs` (testExecution); `parity/tool-inputs.mjs` (testToolInputs); `parity/core-audit.mjs` (testMendedCalls)
+- `ai/src/generate-text/generate-text.ts:483` `experimental_refineToolInput`: a changed input, a failure, and the input that the schema saw — `parity/tool-inputs.mjs` (testToolInputs); `parity/core-audit.mjs` (testMendedCalls)
+- `ai/src/generate-text/generate-text.ts:1325` with `toolChoice: none` neither repair nor refinement runs — `parity/core-audit.mjs` (testMendedCalls)
+- `ai/src/prompt/prepare-language-model-call-options.ts:7` `maxOutputTokens`, `temperature`, `topP`, `topK`, penalties, `stopSequences`, `seed`, `reasoning` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/prompt/prepare-language-model-call-options.ts:7` settings with a wrong type or range — `parity/call-settings.mjs` (testCallSettings)
+- `ai/src/generate-text/generate-text.ts:292` `headers` and the user agent of the SDK — `parity/text-result.mjs` (testTextResults); `parity/call-settings.mjs` (testCallSettings)
+- `ai/src/generate-text/generate-text.ts:735` `maxRetries`: 0, 1, 2 — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:728` `abortSignal`: before, during and after a tool; which results and requests follow — `parity/core-audit.mjs` (testToolAborts)
+- `ai/src/generate-text/generate-text.ts:293` an abort during a model request — `parity/core-audit.mjs` (testToolAborts); `parity/text-result.mjs` (testTextTimeouts, time limits)
+- `ai/src/prompt/standardize-prompt.ts:27` `prompt`, `messages`, `instructions`: text, one message, several messages — `parity/text-result.mjs` (testTextResults)
+- `ai/src/prompt/standardize-prompt.ts:27` `system` (old name), `allowSystemInMessages`, wrong prompts — `parity/model-prompt.mjs` (testModelPrompts); `parity/service-gaps.mjs` (testServiceGaps)
+- `ai/src/generate-text/generate-text.ts:646` `include` (also as `experimental_include`): request body, request messages, response body — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:658` `_internal` — none. Reason: test hooks of the SDK. Blood: `AgentOptions.call_id` and the `Clock` of the transport
+- `ai/src/generate-text/generate-text.ts:723` `timeout.totalMs`, or a number, for requests, retry delays, tools and callbacks — `parity/text-result.mjs` (testTextTimeouts)
+- `ai/src/generate-text/generate-text.ts:1022` `timeout.stepMs` starts again in each step — `parity/text-result.mjs` (testTextTimeouts)
+- `ai/src/generate-text/generate-text.ts:698` warnings for `chunkMs` and `firstChunkMs` — `parity/text-result.mjs` (testTextTimeouts)
+- `ai/src/prompt/request-options.ts:89` `timeout.toolMs` and `timeout.tools` — none. Reason: form of the API: this limit only aborts the signal that one tool gets. In Blood `execute` is the application's own layer
+- `ai/src/generate-text/generate-text.ts:489` `onStart` with its event — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:511` `onStepStart` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:532` `onLanguageModelCallStart`: the messages and tools that the model gets — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:545` `onLanguageModelCallEnd` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:588` `onStepEnd`, also as `onStepFinish` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:597` `onStepError`: a failed request, an abort, a time limit — `parity/text-result.mjs` (testTextResults); `parity/text-result.mjs` (testTextTimeouts)
+- `ai/src/generate-text/generate-text.ts:608` `onWarning` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:623` `onEnd`, also as `onFinish`; its totals and lists — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:560` `onToolExecutionStart` — `parity/agent-context.mjs` (testAgentContext)
+- `ai/src/generate-text/generate-text.ts:574` `onToolExecutionEnd` with the time of the tool — `parity/agent-context.mjs` (testAgentContext)
+- `ai/src/generate-text/generate-text.ts:800` order of the callbacks, requests, hooks and tools in one trace — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:800` the events leave out the tool set, the output specification and the timeouts — none. Reason: form of the API: these are objects that the application already has
+- `ai/src/util/notify.ts:8` a callback that throws is ignored — none. Reason: language: a Blood callback of a run cannot fail
+- `ai/src/generate-text/generate-text.ts:501` the names with `experimental_`, `onStepFinish`, `onFinish` — none. Reason: form of the API: old names of the same callbacks
+- `ai/src/generate-text/generate-text.ts:817` approved and denied calls of the prompt run before the first step; their tool message is the first response message — `parity/text-result.mjs` (testTextResults); `parity/prompt-approval.mjs` (localApprovalCases)
+- `ai/src/generate-text/generate-text.ts:842` the check of saved approvals: changed input, another schema, another policy — `parity/approval.mjs` (testApprovals)
+- `ai/src/generate-text/generate-text.ts:842` an approved call of a tool that is not active — none. Reason: stricter safety check: Blood refuses it, the SDK runs it
+- `ai/src/generate-text/generate-text.ts:842` an approved call whose ID is ambiguous in the saved messages — none. Reason: stricter safety check: Blood refuses it, the SDK runs the last call with the ID
+- `ai/src/generate-text/generate-text.ts:842` an approved call of a tool without `execute`, when `prepareStep` replaces the messages — none. Reason: difference: Blood checks the prompt before it prepares the step and reports the missing result; the SDK uses the new messages
+- `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `model` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `instructions` and messages stay for later steps — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `messages` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `toolChoice` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `activeTools`, `toolOrder` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `providerOptions` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: call settings — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `runtimeContext`, `toolsContext` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1158` the prompt of each step for its model; files of tool results — `parity/text-result.mjs` (testTextResults); `parity/prompt-file.mjs` (testPromptFiles)
+- `ai/src/generate-text/generate-text.ts:1254` retries: status, `retry-after-ms`, delays, the error after the last try — `parity/text-result.mjs` (testTextResults); `parity/retry.mjs` (testRetries)
+- `ai/src/generate-text/generate-text.ts:1313` calls: unknown tools, broken and wrong inputs — `parity/text-result.mjs` (testTextResults); `parity/core-audit.mjs` (testToolRuns)
+- `ai/src/generate-text/generate-text.ts:1420` a broken tool choice fails the step, after its events — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1313` the order of the repair callbacks of several calls in one buffered reply — none. Reason: difference: the SDK starts them together, Blood runs them one after the other
+- `ai/src/generate-text/generate-text.ts:1441` `onInputStart` and `onInputAvailable` of a buffered call — `parity/text-result.mjs` (testTextResults); `parity/core-audit.mjs` (testToolRuns)
+- `ai/src/generate-text/generate-text.ts:1548` finish reasons after which no tool runs — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text.ts:1553` background tools and the last step — `parity/background.mjs` (testBackground)
+- `ai/src/generate-text/generate-text.ts:1545` calls that share an ID, in one step and in several, with approvals — `parity/core-audit.mjs` (testRepeatedCalls)
+- `ai/src/generate-text/generate-text.ts:1592` `performance` of a step — `parity/agent-parts.mjs` (testBufferedPerformance)
+- `ai/src/generate-text/generate-text.ts:1621` deferred results of provider tools — `parity/wire-gaps.mjs` (testWireGaps); `parity/core-audit.mjs` (testLoadedTools); `parity/wire-gaps.mjs` (testLateClaudeTools)
+- `ai/src/generate-text/to-response-messages.ts:18` response messages: text, reasoning, files, calls, results, approvals — `parity/text-result.mjs` (testTextResults); `parity/core-audit.mjs` (testToolRuns)
+- `ai/src/generate-text/generate-text.ts:1723` when the loop ends and when it goes on — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/stopped-by.ts:1` `stoppedBy` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/types/usage.ts:122` `usage` and `totalUsage` with missing counts and details — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:41` `content` (in the `onEnd` event) — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:48` `text` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:55` `reasoning`, `reasoningText` (in the `onEnd` event) — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:69` `files` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:74` `sources` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:79` `toolCalls`, static and dynamic (in the `onEnd` event) — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:94` `toolResults`, static and dynamic (in the `onEnd` event) — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:109` `finishReason`, `rawFinishReason` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:141` `warnings` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:148` `request` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:155` `response` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:160` `responseMessages` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:169` `providerMetadata` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:176` `steps`, `finalStep` — `parity/text-result.mjs` (testTextResults)
+- `ai/src/generate-text/generate-text-result.ts:190` `output`, which fails when there is none — `parity/text-result.mjs` (testTextResults)
+- `ai/src/prompt/wrap-gateway-error.ts:4` errors: request, retry, Gateway, output, tool choice, missing results — `parity/text-result.mjs` (testTextResults); `parity/gateway-gaps.mjs` (testGatewayGaps); `parity/retry.mjs` (testRetries)
+- `ai/src/generate-text/generate-text.ts:735` a request without a time limit — none. Reason: stricter: a Blood request ends after 120 s when no limit is set
+- `ai/src/generate-text/generate-text.ts:1158` the final conversion for another provider is impossible — none. Reason: difference: Blood keeps the form of the last model; the SDK has no such conversion

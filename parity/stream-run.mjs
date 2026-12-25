@@ -7,7 +7,7 @@ import { createGoogle } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
-import { names, textRows } from './text-result.mjs';
+import { agentRun, names, textRows } from './text-result.mjs';
 
 const wall = 1234, OriginalDate = Date;
 class FixedDate extends OriginalDate {
@@ -68,11 +68,16 @@ export async function streamRun(text) {
       const callbacks = Object.fromEntries(['onStart', 'onStepStart', 'onLanguageModelCallStart', 'onLanguageModelCallEnd', 'onStepEnd', 'onStepError', 'onWarning', 'onEnd', 'onAbort'].map(name =>
         [name, value => { waits(); trace.push([name, event(name, value)]); }]));
       const stops = input.stopWhen.map(({ steps, calls, text }) => steps ? ai.isStepCount(steps) : calls ? ai.hasToolCall(...calls) : text !== undefined ? ({ steps }) => steps.at(-1).text === text : ai.isLoopFinished());
-      const run = ai.streamText({ ...input.settings, ...input.prompt, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
-        ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks,
-        onChunk: ({ chunk }) => note('chunk', shown(chunk)), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
-        ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
-        _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
+      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: input.prompt }, 'stream') : settings => ai.streamText({ ...settings, ...input.prompt });
+      let run;
+      try {
+        run = await start({ ...input.settings, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
+          ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks,
+          onChunk: ({ chunk }) => note('chunk', shown(chunk)), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
+          ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
+          _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
+        // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
+      } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
       for await (const part of run.fullStream) note('part', shown(part));
       waits();
       const result = {};

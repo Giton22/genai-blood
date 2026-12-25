@@ -46,7 +46,7 @@ function event(name, { tools, output, timeout, headers, ...fields }) {
 }
 
 /** Runs the same settings with a ToolLoopAgent. The call options hold a script for prepareCall. */
-export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, fields }) {
+export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, fields }, method = 'generate') {
   return new ai.ToolLoopAgent({ ...settings, ...(schema && { callOptionsSchema: ai.jsonSchema({ type: 'object' }, { validate: value => value?.constructor === Object && ['undefined', 'string'].includes(typeof value.tone)
     ? { success: true, value: { tone: 'calm', ...value, tone: value.tone ?? 'calm' } } : { success: false, error: new Error('Call options do not match the schema.') } }) }),
     ...(prepare && { prepareCall: ({ messages, ...given }) => {
@@ -54,7 +54,7 @@ export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, 
       // The script shows what the callback got in the instructions of the run.
       const seen = JSON.stringify([given.options ?? null, given.prompt ?? null, messages ?? null, given.maxOutputTokens ?? null, given.instructions ?? null]);
       return { ...given, messages, ...changes, ...(stopSteps && { stopWhen: ai.isStepCount(stopSteps) }), ...(echo && { instructions: seen }) };
-    } }) }).generate({ ...fields, ...call });
+    } }) })[method]({ ...fields, ...call });
 }
 
 const factories = { chat: createOpenAI, responses: createOpenAI, anthropic: createAnthropic, google: createGoogle };

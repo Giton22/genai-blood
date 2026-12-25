@@ -11,7 +11,7 @@ export async function testCaller(compareAsync) {
   await compareAsync('caller',cases,async ([announce,callers,prompt])=>{
     let bound,result;
     const local=experimental_toolCaller(make('local'),{type:'local',bind:tools=>{
-      bound='calls '+Object.keys(tools);
+      bound='calls '+Object.entries(tools).map(([name,{providerOptions}])=>name+(providerOptions?JSON.stringify(providerOptions):''));
       return make(bound);
     },prepareModelMessage:announce?tools=>'sees '+Object.keys(tools):undefined});
     const remote=experimental_toolCaller(make('remote'),{type:'provider',

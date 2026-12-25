@@ -28,4 +28,4 @@ Each of these was broken in a private copy, and the comparison above failed at t
 - The definition is not a property of the tool. The caller gives `ToolRoutes.definitions` with the name of the tool, so that a callback never comes near a request. [language]
 - `bind` returns a tool, and `Tools.execute_bound` runs it with the tools that it may use. The SDK puts the function in the tool. [language]
 - With parallel tools, JavaScript decides the order of two tools that end in the same tick. CR lets the tools of a step take turns.
-- A provider that repeats a tool call ID in a later step: Blood refuses the reply (`tool call id`), the SDK accepts it. [stricter]
+- A provider that repeats a tool call ID in a later step: `parity/core-audit.mjs` (testRepeatedCalls). [match]
