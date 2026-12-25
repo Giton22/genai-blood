@@ -6,6 +6,10 @@ priv service RunRecord {
     /// The start event of the next model call. A retry repeats it.
     fn opened(_call: std.json.Value) {}
     fn opening() -> std.json.Value { .Null }
+    /// A new attempt has begun, so the content of the one before it goes. A refused request leaves that content.
+    fn replace() {}
+    /// Whether an attempt has started the step.
+    fn stepped() -> bool { false }
     fn sent(_part: std.json.Value) {}
     fn received(_part: std.json.Value) {}
     fn sent_parts() -> Vec<std.json.Value> { [] }
@@ -78,6 +82,7 @@ priv struct PartLog {
     priv name: str = "",
     priv sent: Vec<std.json.Value> = [],
     priv received: Vec<std.json.Value> = [],
+    priv stepped: bool = false,
     priv waiting: bool = false,
     priv held: Vec<HeldReport> = [],
     priv steps: Vec<std.json.Value> = [],
@@ -105,6 +110,12 @@ priv fn run_log(limits: std.json.Value, started: u64) -> std.sync.Mutex<PartLog>
     std.sync.Mutex.new<PartLog>(PartLog { limits: move state })
 }
 
+priv fn clear_parts(mut log: PartLog) {
+    log.sent.clear()
+    log.received.clear()
+    log.name = ""
+}
+
 priv fn release_parts(move log: std.sync.Mutex<PartLog>) { let _ = std.sync.Mutex.into_inner(move log) }
 
 /// Records nothing while `on` is false. One set of layers for both cases keeps programs small.
@@ -113,22 +124,27 @@ priv layer StreamRecord(on: bool, tells: bool, limits: view std.json.Value, star
     defer release_parts(move log)
     fn streamed() -> bool { on }
     fn opened(call: std.json.Value) { log.with { mut state => state.call = call.clone() } }
-    // A repeated model call replaces the content of the call before it.
     fn opening() -> std.json.Value {
         log.with { mut state =>
-            state.sent.clear()
-            state.received.clear()
-            state.name = ""
+            if !state.stepped { clear_parts(mut state) }
             state.call.clone()
         }
     }
-    fn step_opened(event: std.json.Value) { log.with { mut state => state.open = event.clone() } }
+    fn replace() { log.with { mut state => clear_parts(mut state) } }
+    fn stepped() -> bool { log.with { state => state.stepped } }
+    fn step_opened(event: std.json.Value) { log.with { mut state => state.open = event.clone(); state.stepped = false } }
     fn step_closed() -> std.json.Value { log.with { mut state => std.mem.replace(mut state.open,std.json.Value.Null) } }
     fn first_step() -> bool { log.with { state => (state.open.get("stepNumber") ?? .Null).as_u64() == .Some(0) } }
     fn name_call(id: str) { log.with { mut state => state.name = id.clone() } }
     fn call_name() -> str { log.with { state => state.name.clone() } }
     fn sent(part: std.json.Value) { if on { log.with { mut state => state.sent.push(part.clone()) } } }
-    fn received(part: std.json.Value) { if on { log.with { mut state => state.received.push(part.clone()) } } }
+    fn received(part: std.json.Value) {
+        if !on { return }
+        log.with { mut state =>
+            if json_text(part,"type") == "start-step" { state.stepped = true }
+            state.received.push(part.clone())
+        }
+    }
     fn sent_parts() -> Vec<std.json.Value> { log.with { state => state.sent.clone() } }
     fn received_parts() -> Vec<std.json.Value> { log.with { state => state.received.clone() } }
     fn await_end(waiting: bool) { log.with { mut state => state.waiting = waiting } }
@@ -184,7 +200,7 @@ priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord, Stre
     fn on_replaced_error(error: SDKError) fails { Error } { Observer.on_replaced_error(error)? }
     // The SDK reports a step that never started to onStepError before the error itself.
     fn on_stream_error(error: SDKError) fails { Error } {
-        if RunRecord.received_parts().is_empty() && RunRecord.first_step() { step_failed(error.json()) }
+        if !RunRecord.stepped() && RunRecord.received_parts().is_empty() && RunRecord.first_step() { step_failed(told_error(error).json()) }
         if RunRecord.awaits_end() && error.kind == .Some(.ToolChoiceViolation) { return RunRecord.hold(.Issue(error.clone())) }
         Observer.on_stream_error(error)?
     }
@@ -221,8 +237,11 @@ priv layer AnnouncedCalls(on: bool, call_id: view Option<str>): StreamTransport 
         stream.keeps_parts = true
         let sent = try limited_send(request,mut stream)
         stream.keeps_parts = false
+        let began = attempt_began(stream,sent.is_err())
+        let named = began || !RunRecord.stepped()
+        if began { RunRecord.replace() }
         for part in std.mem.take(mut stream.kept_parts) { RunRecord.received(part); RunRecord.sent(part) }
-        if stream.result.response_id.is_none() { RunRecord.name_call(Observer.new_part_id(0)?) }
+        if named && stream.result.response_id.is_none() { RunRecord.name_call(Observer.new_part_id(0)?) }
         sent?
     }
     fn pause(ms: u64) { StreamTransport.pause(if RunRecord.limited() { limited(ms,run_time_left(RunRecord.limits(),StreamTransport.monotonic_ns())) } else { ms }) }
@@ -300,6 +319,12 @@ priv fn tell_abort(call_id: Option<str>) needs { Observer, Middleware, RunRecord
     Observer.on_model_part(with_field(with_field(.Null,"type",.Str("abort")),"reason",.Str(reason_text(reason))))?
 }
 
+/// Reports the abort and gives the error of the call.
+priv fn aborted_run(call_id: Option<str>) -> Error needs { Observer, Middleware, RunRecord, StreamTransport } fails { Error } {
+    tell_abort(call_id)?
+    if RunRecord.limited() && RunRecord.overdue(StreamTransport.monotonic_ns()).is_some() { Error.Timeout } else { Error.Cancelled }
+}
+
 priv fn reason_text(reason: std.json.Value) -> str {
     if reason.is_null() { return "unknown error" }
     if reason.as_str() is .Some(text) { return text.clone() }
@@ -319,7 +344,9 @@ priv fn open_run(denials: Vec<PromptDenial>) -> bool needs { Observer, RunRecord
 }
 
 /// Reports an error that ends the run before its first step.
-priv fn refused_run(issue: SDKError) -> AgentRun needs { Observer, RunRecord } fails { Error } {
+priv fn refused_run(issue: SDKError, call_id: Option<str>) -> AgentRun needs { Observer, Middleware, RunRecord, StreamTransport } fails { Error } {
+    // After an abort nobody hears of the error.
+    if Observer.cancelled() { fail aborted_run(call_id)? }
     if !RunRecord.begun() { start_agent_parts()? }
     Observer.on_stream_error(issue)?
     emit_agent_part(compatible_block("error","error",issue.fields()))?

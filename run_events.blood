@@ -340,6 +340,7 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         let ended = model_end_event(model,config.options,step,step.request_metadata)?
         watch.with { mut state => state.answer = .Some(step.clone()); state.ended = ended.clone() }
         if RunRecord.streamed() {
+            for part in step.late_parts { RunRecord.received(part) }
             let (tools,choice) = watch.with { state => (state.tools.clone(),state.settings.get("toolChoice") ?? .Null) }
             let hidden: Vec<std.json.Value> = if choice.as_str() == .Some("none") {
                 provide { QuietTools } { hidden_content(step,tools,history)? }
@@ -368,7 +369,8 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         let content = if RunRecord.streamed() { recorded_content(RunRecord.sent_parts()) } else { step_content(step)? }
         let event = step_end(step,number,model,config.options,steering,content)?
         if config.call_id is .Some(id) { event = with_field(event,"callId",.Str(id.clone())) }
-        let warnings = step.sdk_warnings[noted..step.sdk_warnings.len()].to_vec()
+        // The SDK builds the prompt again for each attempt. After a refused one it no longer knows the warnings that it sent.
+        let warnings = step.sdk_warnings[if refused_again(step) { 0 } else { noted }..step.sdk_warnings.len()].to_vec()
         if !RunRecord.streamed() { send_warnings(warnings,object_provider(model,config.options),model.id) }
         watch.with { mut state => state.steps.push(event.clone()); state.open = .Null }
         let _ = RunRecord.step_closed()
@@ -377,8 +379,6 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         if !LateErrors.aborted(config.call_id)? { RunRecord.step_ended(event) }
         RunRecord.limit_step(NO_STEP)
         if RunRecord.streamed() { send_warnings(warnings,object_provider(model,config.options),model.id) }
-        // The callback outlasted a limit, so no other step has started. An abort in the callback comes too late for that.
-        if RunRecord.limits().reason.is_some() { fail .Cancelled }
     }
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
         if !on { return AgentDriver.finish_run(mut run,model)? }
@@ -413,10 +413,10 @@ priv fn call_ended(watch: view std.sync.Mutex<RunWatch>, config: view AgentOptio
     let (answer,ended,hidden) = watch.with { state => (state.answer.clone(),state.ended.clone(),state.hidden.clone()) }
     let .Some(step) = answer else { return }
     if !RunRecord.streamed() { return send_answer(step,calls,ended,config.call_id)? }
-    let violated = step.stream_error is .Some(cause) && cause.kind == .Some(.ToolChoiceViolation)
-    if !violated && step.stream_error.is_some() && !step.stream_recovered && ended.get_view("provider") is .Some(.Str(name)) && name.starts_with("anthropic.") { return }
+    if refused_again(step) { return }
+    if step.choice_error.is_none() && step.stream_error.is_some() && !step.stream_recovered && ended.get_view("provider") is .Some(.Str(name)) && name.starts_with("anthropic.") { return }
     // The step ends with an error, but the model call ended with its own reason.
-    if step.stream_error is .Some(issue) && issue.kind == .Some(.ToolChoiceViolation) {
+    if step.choice_error is .Some(issue) {
         ended = with_field(ended,"finishReason",issue.details.get("finishReason") ?? .Null)
     }
     if !RunRecord.call_name().is_empty() { ended = with_field(ended,"responseId",.Str(RunRecord.call_name())) }
@@ -428,8 +428,8 @@ priv fn call_ended(watch: view std.sync.Mutex<RunWatch>, config: view AgentOptio
 
 /// The complete answer, with calls that the application does not see.
 priv fn hidden_content(step: Generation, tools: Vec<Tool>, history: Vec<Message>) -> Vec<std.json.Value> needs { Tools } fails { Error } {
-    if step.stream_error.is_none() { return [] }
-    let content = json_items(step.hidden_answer)
+    let .Some(issue) = step.choice_error else { return [] }
+    let content = json_items(issue.details.get("content") ?? .Null)
     let raw = content.filter { part => json_text(part,"type") == "tool-call" }
     let parts: Vec<std.json.Value> = []
     let position: u64 = 0

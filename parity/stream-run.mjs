@@ -89,7 +89,7 @@ export async function streamRun(text) {
         [name, async value => { waits(); trace.push([name, event(name, value)]); if (!due(name)) return; if (input.abort.late) await settled(); stop(); }]));
       const stops = input.stopWhen.map(({ steps, calls, text }) => steps ? ai.isStepCount(steps) : calls ? ai.hasToolCall(...calls) : text !== undefined ? ({ steps }) => steps.at(-1).text === text : ai.isLoopFinished());
       if (input.abort?.at === 'before') stop();
-      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: input.prompt }, 'stream') : settings => ai.streamText({ ...settings, ...input.prompt });
+      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: { ...input.prompt, abortSignal: settings.abortSignal } }, 'stream') : settings => ai.streamText({ ...settings, ...input.prompt });
       let run;
       try {
         run = await start({ ...input.settings, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
@@ -210,9 +210,9 @@ export async function testStreamRuns(compare, count = 1200, seed = 73) {
 const abortReasons = [{}, {}, {}, { reason: 'Closed' }, { reason: 'Left', name: 'Stop' }, { reason: 'gone', name: '' }, { reason: { code: 7 }, name: '' }, { reason: null, name: '' }];
 
 /** An abort before the run, in a callback, during a request, a reply, a delay or a tool. Each run reaches its abort. */
-export async function testStreamAborts(compare, count = 1200, seed = 89) {
+export async function testStreamAborts(compare, count = 1200, seed = 89, runs = streamRows(count, seed)) {
   const { pick, chance } = randoms(seed), rows = [];
-  for (const text of streamRows(count, seed)) {
+  for (const text of runs) {
     const row = JSON.parse(text), seen = {}, order = [];
     // The run without an abort shows which places it has.
     for (const [kind] of (await streamRun(text)).slice(1)) { seen[kind] = (seen[kind] ?? 0) + 1; order.push(kind); }
@@ -271,17 +271,20 @@ export const streamTimeoutRun = text => onClock(async ({ now, work }) => {
   const prepared = input.prepared !== undefined && { options: { script: { timeout: input.prepared } } };
   const run = input.agent ? await agentRun(settings, { prepare: true, fields: { prompt: 'Hi' }, call: { ...prepared, ...(input.call !== undefined && { timeout: input.call }) } }, 'stream') : ai.streamText({ ...settings, prompt: 'Hi' });
   for await (const part of run.fullStream) parts.push([part.type, ...(part.type === 'abort' ? [part.reason] : [now()]), ...(part.type === 'tool-error' ? [String(part.error)] : [])]);
+  // A callback that the limit interrupted goes on after the stream, and the run may still report its next step.
+  await work(Math.max(0, busy - now()));
+  await settled();
   let last;
   try { last = ['done', await run.text, (await run.steps).length]; } catch (error) { last = ['failed', error.name]; }
   return { notes, parts, last };
 });
 
 /** The limits of a streamed run: total, step, first output, output and tool. */
-export async function testStreamTimeouts(compare, count = 1200, seed = 97) {
+export async function testStreamTimeouts(compare, count = 1200, seed = 97, agents = 0.25) {
   const { pick, chance } = randoms(seed), rows = [];
   for (let i = 0; i < count; i++) {
     // Limits end with 5 and all other times with 0, so a limit never passes together with an event.
-    const provider = pick(['chat', 'responses', 'anthropic', 'google', 'compatible']), limit = () => pick([55, 105, 255, 1005, 2005, 2105, 5005]), agent = chance(0.25), tool = agent ? undefined : pick([undefined, undefined, 65, 105]), replies = [];
+    const provider = pick(['chat', 'responses', 'anthropic', 'google', 'compatible']), limit = () => pick([55, 105, 255, 1005, 2005, 2105, 5005]), agent = chance(agents), tool = agent ? undefined : pick([undefined, undefined, 65, 105]), replies = [];
     for (let turn = 0; turn < 6; turn++) {
       while (chance(0.15)) replies.push({ ms: pick([0, 40, 100]), status: pick([500, 503, 400]), body: '{"error":{"message":"Busy","type":"server_error"}}' });
       const calls = chance(0.5) ? Array.from({ length: pick([1, 2]) }, (_, n) => ({ id: `c${turn}${n}`, name: 'work', args: JSON.stringify({ ms: pick([0, 10, 60, 100, 900]) }) })) : [];

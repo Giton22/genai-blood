@@ -190,7 +190,9 @@ test "an abort before the first step sends no request" {
 }
 
 test "a limit ends a streamed run as an abort with its reason" {
-    for (limits, reason) in [(r#"{"totalMs":100}"#, "The operation was aborted due to timeout"), (r#"{"stepMs":100}"#, "Step timeout of 100ms exceeded")] {
+    for (limits, reason) in [(r#"{"totalMs":100}"#, "The operation was aborted due to timeout"), (r#"{"stepMs":100}"#, "Step timeout of 100ms exceeded"),
+        // Both limits have passed when the reply arrives, the one of the step first.
+        (r#"{"totalMs":150,"stepMs":100}"#, "Step timeout of 100ms exceeded"), (r#"{"totalMs":100,"stepMs":150}"#, "The operation was aborted due to timeout")] {
         let config = script_config()
         config.options.timeouts = Timeouts.from_json(std.json.Value.parse(limits)?)
         provide { Scripted([(stream_answer("Hi", false), 200)], script_state()), StopReader("never"), ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
@@ -256,11 +258,45 @@ test "a prompt that the SDK refuses ends the stream with its error" {
     let prompt = std.json.object()
     let turns: Vec<std.json.Value> = [turn.finish()]
     prompt.push("messages",.List(turns.items))
+    let input = prompt.finish()
     provide { Scripted([], script_state()), ScriptReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
-        let run = stream_text_with_tools(script_model(), prompt.finish(), script_config())?
+        let run = stream_text_with_tools(script_model(), input, script_config())?
         assert Script.events() == ["onError"]
         assert run.start_error is .Some(issue) && issue.name == "AI_InvalidPromptError"
         let failed: Option<Vec<Generation>> = try { run.completed_steps()? }
         assert failed.is_none()
     }
+    // After an abort only the abort counts.
+    provide { Scripted([], script_state()), StopReader("stop"), ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        Script.event("stop")
+        let ended: Option<Error> = try {
+            let _ = stream_text_with_tools(script_model(), input, script_config())?
+            .None
+        } catch { SDKError { .. } => .None, err => .Some(err) }
+        assert ended == .Some(Error.Cancelled)
+        assert Script.events() == ["stop", "onAbort", "abort: AbortError: This operation was aborted"]
+    }
+}
+
+test "a step keeps its content if the request for a new attempt fails" {
+    let config = script_config()
+    config.options.stream_retries = .Some(1)
+    let replies: Vec<(str,u64)> = [(broken_answer("Half"), 0), ("busy", 0)]
+    provide { Scripted(replies, script_state()), ScriptReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert Script.events() == ["onStart", "onStepStart", "onLanguageModelCallStart", "onRetry", "wait2000",
+            "onLanguageModelCallStart", "onError", "onStepEnd", "onEnd"]
+        assert json_text(run.report, "text") == "Half" && json_text(run.report, "finishReason") == "error"
+        assert run.start_error.is_none() && run.steps.len() == 1 && run.steps[0].text == "Half"
+    }
+}
+
+test "a callback gets the message of a validation cause that the wire form lacks" {
+    let issue = SDKError.type_validation(.Null, .Custom { name: "ZodError", message: "[]", fields: std.json.Value.parse(r#"{"name":"ZodError","message":"[]"}"#)? })
+    let error = SDKError.api_call("Invalid", .Null, .Sdk(issue.clone()))
+    let sent = error.json().get("cause") ?? .Null
+    let told = told_error(error).json().get("cause") ?? .Null
+    assert json_text(sent, "message") == ""
+    assert json_text(told, "message") == issue.message
+    assert told_error(issue).json() == issue.json()
 }
