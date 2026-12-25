@@ -30,6 +30,8 @@ export async function testOutput(compare){
         [{},{minItems:0,maxItems:0},{minItems:2},{maxItems:2},{minItems:1,maxItems:3}].map(bounds=>({kind:'array',schema,...bounds}))),
   ];
   const texts=['','{','{"__proto__":{}}','nonsense','{"elements":[1,','{"elements":["abc","ab',
+    '{"result":"b","result":"a"}','{"result":"a","result":"nope"}','{"elements":[3],"elements":["x","y"]}','{"a":1,"b":{"c":1,"c":2},"a":3}',
+    '{"a":1,"a":2','{"elements":[{"a":1,"a":2,"b":1}]}','{"elements":["x"],"elements":3}',
     ...[null,1,false,'yes',[],{},...['','a','ab','abc','b','c','cat','🌎','太','太阳',true].map(result=>({result})),
       ...[{},null,'',[1],[],[null,'x'],[''],['x','y'],['a','b','c'],[1,2,3,4]].map(elements=>({elements,extra:true}))]
       .map(value=>JSON.stringify(value))];
