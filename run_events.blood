@@ -2,7 +2,7 @@ namespace genai
 
 /// The callbacks of the SDK's generateText.
 @derive(Copy, Eq, Show)
-pub enum RunCallback { Start, StepStart, ModelCallStart, ModelCallEnd, StepEnd, StepError, Warning, End }
+pub enum RunCallback { Start, StepStart, ModelCallStart, ModelCallEnd, StepEnd, StepError, Warning, End, Abort }
 
 /// The name of the SDK option, such as onStepStart.
 pub fn RunCallback.sdk_name(callback: RunCallback) -> str {
@@ -15,6 +15,7 @@ pub fn RunCallback.sdk_name(callback: RunCallback) -> str {
         .StepError => "onStepError"
         .Warning => "onWarning"
         .End => "onEnd"
+        .Abort => "onAbort"
     }
 }
 
@@ -88,7 +89,10 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
     fn settles() -> bool { AgentDriver.settles() }
     fn silent() -> bool { AgentDriver.silent() }
     fn clock_ns() -> Option<u64> { AgentDriver.clock_ns() }
-    fn step_started() { AgentDriver.step_started() }
+    fn step_started() {
+        LateErrors.step_started()
+        AgentDriver.step_started()
+    }
     fn overdue() -> bool { AgentDriver.overdue() }
     fn operation() -> str { AgentDriver.operation() }
     fn input_previews() -> bool { AgentDriver.input_previews() }
@@ -114,6 +118,10 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
     }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
         if !on { return AgentDriver.generate(model,history,options,mut ids,steering,mut previews)? }
+        // As in the SDK, an abort before the request still announces the model call.
+        // Saved approvals that the run answered itself are a step of their own, and nothing follows an aborted one.
+        let answered = watch.with { state => state.steps.is_empty() && !(state.initial.is_empty() && config.options.prompt_denials.is_empty()) }
+        if LateErrors.aborted(config.call_id)? && answered { fail .Cancelled }
         let turns = steering_turns(steering)
         let known = watch.with { mut state =>
             state.steering = turns.clone()
@@ -151,6 +159,10 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         let call = call_start(model,options,sent)?
         // A stream sends this for every attempt.
         if RunRecord.streamed() { RunRecord.opened(call) } else { send_callback(.ModelCallStart,call,config.call_id) }
+        if LateErrors.aborted(config.call_id)? {
+            send_callback(.ModelCallStart,call,config.call_id)
+            fail .Cancelled
+        }
         RunRecord.await_end(config.recover_invalid_tools)
         let asked = options.clone()
         // Only the application's own setting puts the messages into the parts.
@@ -164,6 +176,7 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         let ended = model_end_event(model,config.options,step,step.request_metadata)?
         watch.with { mut state => state.answer = .Some(step.clone()); state.ended = ended.clone() }
         if RunRecord.streamed() {
+            for part in step.late_parts { RunRecord.received(part) }
             let (tools,quiet) = watch.with { state => (state.tools.clone(),state.quiet) }
             let hidden: Vec<std.json.Value> = if quiet {
                 provide { QuietTools } { hidden_content(step,tools,history)? }
@@ -181,6 +194,7 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
     fn parsed(calls: Vec<ToolCall>) fails { Error } {
         if !on { return AgentDriver.parsed(calls)? }
         call_ended(watch,config,calls)?
+        if LateErrors.aborted(config.call_id)? { fail .Cancelled }
         LateErrors.tell()?
     }
     fn unsettled_outputs() -> Vec<str> { AgentDriver.unsettled_outputs() }
@@ -189,13 +203,14 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
     fn finish_tools(delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, settings: AgentOptions) fails { Error } {
         let given = step.sdk_warnings.clone()
         AgentDriver.finish_tools(delivery,mut step,mut history,start,model,options,settings)?
-        if !on { return }
+        if !on { return RunRecord.limit_step(NO_STEP) }
         let (number,steering,noted) = watch.with { state => (state.steps.len(),state.steering.clone(),state.prompt_warnings) }
         let content = if RunRecord.streamed() { RunRecord.content() } else { told_content(step,false)? }
         let event = step_event(model,config.options,step,number,steering,content)?
         if config.call_id is .Some(id) { event = with_field(event,"callId",.Str(id.clone())) }
-        // The start of the step reported these before.
-        let known = given[0..std.num.min(noted,given.len())].to_vec()
+        // The start of the step reported these before. The SDK builds the prompt again for each attempt, and after a refused one
+        // it no longer knows the warnings that it sent.
+        let known = given[0..if refused_again(step) { 0 } else { std.num.min(noted,given.len()) }].to_vec()
         let kept = step.sdk_warnings.len() >= known.len() && is_deep_equal_data(.List(known.clone().items),.List(step.sdk_warnings[0..known.len()].to_vec().items))
         let warnings = if kept { step.sdk_warnings[known.len()..step.sdk_warnings.len()].to_vec() } else { step.sdk_warnings.clone() }
         if !RunRecord.streamed() { send_warnings(warnings,object_provider(model,config.options),model.id) }
@@ -208,6 +223,9 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         }
         let _ = RunRecord.step_closed()
         send_callback(.StepEnd,event,.None)
+        // A step counts as finished when its callback has returned.
+        if !LateErrors.aborted(config.call_id)? { RunRecord.step_ended(event) }
+        RunRecord.limit_step(NO_STEP)
         if RunRecord.streamed() { send_warnings(warnings,object_provider(model,config.options),model.id) }
     }
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
@@ -246,10 +264,10 @@ priv fn call_ended(watch: view std.sync.Mutex<RunWatch>, config: view AgentOptio
     let (answer,ended,hidden) = watch.with { state => (state.answer.clone(),state.ended.clone(),state.hidden.clone()) }
     let .Some(step) = answer else { return }
     if !RunRecord.streamed() { return send_answer(step,calls,ended,config.call_id)? }
-    let violated = step.stream_error is .Some(cause) && cause.kind == .Some(.ToolChoiceViolation)
-    if !violated && step.stream_error.is_some() && !step.stream_recovered && ended.get_view("provider") is .Some(.Str(name)) && name.starts_with("anthropic.") { return }
+    if refused_again(step) { return }
+    if step.choice_error.is_none() && step.stream_error.is_some() && !step.stream_recovered && ended.get_view("provider") is .Some(.Str(name)) && name.starts_with("anthropic.") { return }
     // The step ends with an error, but the model call ended with its own reason.
-    if step.stream_error is .Some(issue) && issue.kind == .Some(.ToolChoiceViolation) {
+    if step.choice_error is .Some(issue) {
         ended = with_field(ended,"finishReason",issue.details.get("finishReason") ?? .Null)
     }
     if !RunRecord.call_name().is_empty() { ended = with_field(ended,"responseId",.Str(RunRecord.call_name())) }
@@ -261,12 +279,13 @@ priv fn call_ended(watch: view std.sync.Mutex<RunWatch>, config: view AgentOptio
 
 /// The complete answer, with calls that the application does not see.
 priv fn hidden_content(step: Generation, tools: Vec<Tool>, history: Vec<Message>) -> Vec<std.json.Value> needs { Tools } fails { Error } {
-    let .Some(issue) = step.stream_error else { return [] }
-    let raw = json_items(issue.details.get("content") ?? .Null).filter { part => json_text(part,"type") == "tool-call" }
+    let .Some(issue) = step.choice_error else { return [] }
+    let content = json_items(issue.details.get("content") ?? .Null)
+    let raw = content.filter { part => json_text(part,"type") == "tool-call" }
     let parts: Vec<std.json.Value> = []
     let position: u64 = 0
     // An answer of only a call has no other part to place it by.
-    let placed = if step.arrived.is_empty() { json_items(issue.details.get("content") ?? .Null) } else { placed_calls(step,raw.len()) }
+    let placed = if step.arrived.is_empty() { content } else { placed_calls(step,raw.len()) }
     for part in placed {
         let kind = json_text(part,"type")
         if kind == "tool-approval-request" { continue }

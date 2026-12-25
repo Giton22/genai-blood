@@ -2,41 +2,111 @@ namespace parity
 
 // Runner side of parity/stream-run.mjs. Blood sends the callbacks of streamText as events, its parts and its results.
 
-priv layer RunTape(input: view std.json.Value, move sent: std.sync.Atomic<u64>): genai.StreamTransport needs { genai.Observer, std.sys.Stdio } {
+/// The caller's abort at the given turn of one place.
+priv shareable service RunHalt {
+    /// True if the run has to stop here.
+    fn reach(_place: str) -> bool { false }
+    /// The same without stopping yet.
+    fn meets(_place: str) -> bool { false }
+    fn stop() {}
+    fn stopped() -> bool { false }
+}
+
+priv layer NoHalt: RunHalt {}
+
+priv struct HaltState { turns: Map<str,u64> = Map.new(), stopped: bool = false }
+
+priv fn HaltState.turn(mut held: HaltState, at: str) -> u64 {
+    let count = held.turns.get(at) ?? 0
+    held.turns.insert(at.clone(),count+1)
+    count
+}
+
+priv fn halt_state() -> std.sync.Mutex<HaltState> { std.sync.Mutex.new<HaltState>(HaltState {}) }
+
+priv fn drop_halt(move state: std.sync.Mutex<HaltState>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv layer HaltAt(place: str, turn: u64): RunHalt {
+    let state: std.sync.Mutex<HaltState> = halt_state()
+    defer drop_halt(move state)
+    fn reach(at: str) -> bool {
+        let met = at == place && state.with { mut held => held.turn(at) == turn }
+        if met { state.with { mut held => held.stopped = true } }
+        met
+    }
+    fn meets(at: str) -> bool {
+        at == place && state.with { mut held => held.turn(at) == turn }
+    }
+    fn stop() { state.with { mut held => held.stopped = true } }
+    fn stopped() -> bool { state.with { held => held.stopped } }
+}
+
+/// Tools that the caller's abort can stop.
+priv layer HaltTools: genai.Tools needs { genai.Tools, RunHalt } {
+    fn rank_tools(name: str, query: str, candidates: Vec<genai.ToolSummary>) -> Vec<str> fails { genai.Error } { genai.Tools.rank_tools(name,query,candidates)? }
+    fn repair_call(call: genai.ToolCall, issue: genai.SDKError, history: Vec<genai.Message>) -> genai.ToolRepair { genai.Tools.repair_call(call,issue,history) }
+    fn refine_input(name: str, input: std.json.Value) -> Option<std.json.Value> fails { genai.SDKError } { genai.Tools.refine_input(name,input)? }
+    fn on_input_preview(name: str, id: str, delta: Option<str>, history: Vec<genai.Message>, context: Option<std.json.Value>) fails { genai.Error } {
+        genai.Tools.on_input_preview(name,id,delta,history,context)?
+    }
+    fn on_input_available(call: genai.ToolCall, history: Vec<genai.Message>) fails { genai.Error } { genai.Tools.on_input_available(call,history)? }
+    fn context_decision(call: genai.ToolCall, history: Vec<genai.Message>, runtime: std.json.Value) -> Option<genai.ApprovalDecision> {
+        genai.Tools.context_decision(call,history,runtime)
+    }
+    fn invoke_context(call: genai.ToolCall, execution: genai.ToolExecution, targets: Option<Vec<genai.Tool>>) -> genai.ToolInvocation fails { genai.Error } {
+        let made = try genai.Tools.invoke_context(call,execution,targets)
+        let _ = RunHalt.reach("execute")
+        made?
+    }
+    fn read_output(call: genai.ToolCall, handle: str, index: u64) -> Option<std.json.Value> fails { genai.Error } { genai.Tools.read_output(call,handle,index)? }
+    fn execution_error(call: genai.ToolCall, issue: genai.Error) -> Option<std.json.Value> { genai.Tools.execution_error(call,issue) }
+    fn to_model_output(call: genai.ToolCall, output: std.json.Value) -> Option<std.json.Value> fails { genai.Error } { genai.Tools.to_model_output(call,output)? }
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } { genai.Tools.execute(call)? }
+}
+
+priv layer RunTape(input: view std.json.Value, move sent: std.sync.Atomic<u64>): genai.StreamTransport needs { genai.Observer, std.sys.Stdio, RunHalt } {
     fn wall_ms() -> i64 { 1234 }
-    fn pause(ms: u64) { completion_event("wait",.Number(std.json.Number { text: "$ms" })) }
+    fn pause(ms: u64) {
+        completion_event("wait",.Number(std.json.Number { text: "$ms" }))
+        let _ = RunHalt.reach("wait")
+    }
     fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
         completion_event("post",std.json.Value.parse(request.body) catch { _ => fail .InvalidOutput })
         let reply = (input.get("replies") ?? .Null).at(sent.fetch_add(1,.AcqRel)) catch { _ => fail .InvalidInput("replies") }
+        if RunHalt.reach("post") { fail .Cancelled }
         let status = (reply.get("status") ?? .Null).as_u64() ?? 200
         let headers = std.json.object()
         headers.push("content-type",.Str(if status == 200 { "text/event-stream" } else { "application/json" }))
         let extra = reply.get("headers") ?? .Null
         for name in text_keys(extra) { headers.push(name,extra.get(name) ?? .Null) }
         stream.begin(genai.Response { status, status_text: "", body: if status == 200 { "" } else { gap_text(reply,"body") }, headers: headers.finish() })?
+        if status == 200 && RunHalt.meets("rows") {
+            let count = ((input.get("abort") ?? .Null).get("rows") ?? .Null).as_u64() ?? 0
+            let rows = gap_text(reply,"body").split("\n\n")
+            for at in 0..std.num.min(count,rows.len()) { stream.feed("${rows[at]}\n\n")? }
+            RunHalt.stop()
+            fail .Cancelled
+        }
         stream.feed(gap_text(reply,"body"))?
     }
 }
 
-priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>): genai.Observer needs { std.sys.Stdio } {
-    let asked: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
-    defer drop_asked(move asked)
+priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>): genai.Observer needs { std.sys.Stdio, RunHalt } {
     fn agent_parts() -> bool { true }
+    fn cancelled() -> bool { RunHalt.stopped() }
+    fn abort_reason() -> Option<std.json.Value> {
+        let given = input.get("abort") ?? .Null
+        let .Some(reason) = given.get_view("reason") else { return .None }
+        if reason.as_str().is_none() || given.get_view("name") is .Some(.Str(name)) && name.is_empty() { return .Some(reason.to_owned()) }
+        .Some(genai.SDKError { name: (given.get("name") ?? .Null).as_str() ?? "Error", message: reason.as_str() ?? "" }.json())
+    }
     fn agent_clock_ns() -> Option<u64> { .Some(0) }
     fn new_part_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
     fn new_tool_call_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
     fn new_source_id(_serial: u64) -> Option<str> { .Some("made-${made.fetch_add(1,.AcqRel)}") }
-    // onError of the SDK covers both: the question for a retry, and an error that no retry follows.
-    fn retry_stream(error: genai.SDKError) -> bool {
-        completion_event("onError",error.json())
-        let text = error.json().encode()
-        asked.with { mut last => last = text.clone() }
-        fixture_flag(input,"recover")
-    }
-    fn on_stream_error(error: genai.SDKError) {
-        let text = error.json().encode()
-        if asked.with({ mut last => std.mem.take(mut last) }) != text { completion_event("onError",error.json()) }
-    }
+    fn retry_stream(_error: genai.SDKError) -> bool { fixture_flag(input,"recover") }
+    fn on_stream_error(error: genai.SDKError) { completion_event("onError",error.json()) }
+    fn on_replaced_error(error: genai.SDKError) { completion_event("onError",error.json()) }
     fn on_model_part(part: std.json.Value) { completion_event("part",part) }
     fn smooth_pause(ms: u64) { completion_event("pause",.Number(std.json.Number { text: "$ms" })) }
     fn on_event(event: genai.Event) fails { genai.Error } {
@@ -149,8 +219,10 @@ priv fn stream_run(input: std.json.Value) -> std.json.Value needs { std.sys.Stdi
     config.options.stream_transforms = stream_changes(input.get("transforms") ?? .Null)
     add_middleware(mut config.options,input)?
     config.options.stream_retries = (settings.get("streamRetries") ?? .Null).as_u64()
-    provide { AuditHost(input.get("tools") ?? .Null,.Null,""), RunReader(input,std.sync.Atomic.new<u64>(0)), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
+    let abort = input.get("abort") ?? .Null
+    provide { HaltAt(gap_text(abort,"at"),(abort.get("turn") ?? .Null).as_u64() ?? 0), AuditHost(input.get("tools") ?? .Null,.Null,""), HaltTools, RunReader(input,std.sync.Atomic.new<u64>(0)), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
         TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
+        if gap_text(abort,"at") == "before" { let _ = RunHalt.reach("before") }
         let run = if input.get_view("agent") is .Some(fixture) {
             agent_loop_agent(model,config.clone(),input).stream_call(prompt.finish(),agent_loop_call(fixture.to_owned())?)?
         } else { genai.stream_text_with_tools(model,prompt.finish(),config)? }
@@ -196,7 +268,7 @@ priv fn claude_call(input: std.json.Value) needs { std.sys.Stdio } fails { genai
     options.sdk_tool_choice = false
     add_middleware(mut options,input)?
     let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
-    provide { BlockReader, RunTape(input,std.sync.Atomic.new<u64>(0)) } {
+    provide { NoHalt, BlockReader, RunTape(input,std.sync.Atomic.new<u64>(0)) } {
         let step = genai.stream_text(text_model("anthropic"),messages,options)?
         if step.stream_error is .Some(issue) { return completion_event("failed",.Str(issue.name.clone())) }
         let content = step.response_text.map { item =>
@@ -239,6 +311,10 @@ priv fn test_stream_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.T
             completion_event("failed",genai.SDKError { name, kind, message, details }.json())
             return print_line("]")?
         },
+        genai.Error.Cancelled => {
+            completion_event("ended",.Str("Cancelled"))
+            return print_line("]")?
+        },
         err => {
             completion_event("blood-error",.Str("$err"))
             return print_line("]")?
@@ -246,4 +322,127 @@ priv fn test_stream_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.T
     }
     completion_event("result",result)
     print_line("]")?
+}
+
+// Runner side of testStreamTimeouts. Requests, rows, delays, tools and callbacks move one clock.
+priv layer SlowTape(clock: view std.sync.Shared<std.sync.Mutex<TimeoutState>>, input: view std.json.Value): genai.StreamTransport needs { genai.Observer } {
+    fn wall_ms() -> i64 { 1234 }
+    fn monotonic_ns() -> u64 { slow_now(clock) }
+    fn pause(ms: u64) { timeout_spend(clock,ms) }
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        timeout_note(clock,[.Str("post")])
+        let index = std.sync.Shared.with_mutex(clock) { mut state => state.sent += 1; state.sent - 1 }
+        let reply = (input.get("replies") ?? .Null).at(index) catch { _ => fail .InvalidInput("replies") }
+        // A blind transport only knows the time of the request. The others tell the stream the time while they wait.
+        let left = if fixture_flag(input,"blind") { Option<u64>.Some(request.timeouts.total_ms) } else { Option<u64>.None }
+        slow_wait(clock,(reply.get("ms") ?? .Null).as_u64() ?? 0,mut left,mut stream)?
+        let status = (reply.get("status") ?? .Null).as_u64() ?? 200
+        stream.begin(genai.Response { status, status_text: "", body: gap_text(reply,"body") })?
+        stream.advance_time(slow_now(clock))?
+        for row in audit_list(reply.get("rows") ?? .Null) {
+            slow_wait(clock,(row.at(0) ?? .Null).as_u64() ?? 0,mut left,mut stream)?
+            stream.feed_at((row.at(1) ?? .Null).as_str() ?? "",slow_now(clock))?
+        }
+    }
+}
+
+priv fn slow_now(clock: std.sync.Shared<std.sync.Mutex<TimeoutState>>) -> u64 { std.sync.Shared.with_mutex(clock) { mut state => state.time * 1000000 } }
+
+priv fn slow_wait(clock: std.sync.Shared<std.sync.Mutex<TimeoutState>>, ms: u64, mut left: Option<u64>, mut stream: genai.Stream) needs { genai.Observer } fails { genai.Error } {
+    if left is .Some(limit) {
+        timeout_spend(clock,std.num.min(ms,limit))
+        if ms >= limit { fail .Timeout }
+        left = .Some(limit-ms)
+        return
+    }
+    for _ in 0..ms/5 {
+        timeout_spend(clock,5)
+        stream.advance_time(slow_now(clock))?
+    }
+}
+
+priv layer SlowReader(parts: view std.sync.Mutex<Vec<std.json.Value>>, clock: view std.sync.Shared<std.sync.Mutex<TimeoutState>>): genai.Observer {
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: genai.Event) {}
+    fn on_stream_error(_error: genai.SDKError) { timeout_note(clock,[.Str("onError")]) }
+    fn on_model_part(part: std.json.Value) {
+        let kind = gap_text(part,"type")
+        let row: Vec<std.json.Value> = [.Str(kind.clone())]
+        if kind == "abort" { row.push(part.get("reason") ?? .Null) }
+        else { row.push(abort_number(std.sync.Shared.with_mutex(clock) { mut state => state.time })) }
+        if kind == "tool-error" { row.push(part.get("error") ?? .Null) }
+        parts.with { mut held => held.push(.List(row.clone().items)) }
+    }
+}
+
+priv layer SlowHost(clock: view std.sync.Shared<std.sync.Mutex<TimeoutState>>, input: view std.json.Value): genai.Middleware {
+    fn run_events() -> bool { true }
+    fn prepare(_step: u64, mut _history: Vec<genai.Message>, mut _options: genai.Options) { timeout_spend(clock,(input.get("ready") ?? .Null).as_u64() ?? 0) }
+    fn on_run_event(callback: genai.RunCallback, event: std.json.Value) {
+        if callback == .Warning { return }
+        let row: Vec<std.json.Value> = [.Str(callback.sdk_name())]
+        if callback == .StepEnd { row.push(event.get("stepNumber") ?? .Null) }
+        if callback == .Abort {
+            row.push(abort_number(audit_list(event.get("steps") ?? .Null).len()))
+            row.push(event.get("reason") ?? .Null)
+        }
+        timeout_note(clock,row)
+        if callback == .StepEnd { timeout_spend(clock,(input.get("pause") ?? .Null).as_u64() ?? 0) }
+    }
+}
+
+// The host keeps the time of its tools.
+priv layer SlowTools(move clock: std.sync.Shared<std.sync.Mutex<TimeoutState>>, move limits: std.json.Value): genai.Tools {
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
+        timeout_note(clock,[.Str("tool"),.Str(call.id.clone())])
+        let input = std.json.Value.parse(call.arguments) catch { _ => fail .InvalidInput("arguments") }
+        let ms = (input.get("ms") ?? .Null).as_u64() ?? 0
+        let limit = genai.get_tool_timeout_ms(limits,call.name) ?? ms + 1
+        timeout_spend(clock,std.num.min(ms,limit))
+        if ms >= limit { fail .Timeout }
+        "\"ok\""
+    }
+    fn execution_error(_call: genai.ToolCall, issue: genai.Error) -> Option<std.json.Value> {
+        if issue != .Timeout { return .None }
+        .Some(.Str("TimeoutError: The operation was aborted due to timeout"))
+    }
+}
+
+priv fn drop_parts(move parts: std.sync.Mutex<Vec<std.json.Value>>) { let _ = std.sync.Mutex.into_inner(move parts) }
+
+priv fn test_stream_timeout(text: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError } {
+    let input = std.json.Value.parse(text.as_str() ?? "") catch { std.json.Bad { .. } => fail .InvalidInput("json text") }
+    let clock: std.sync.Shared<std.sync.Mutex<TimeoutState>> = std.sync.Shared.new_mutex<TimeoutState>(TimeoutState {})
+    let parts: std.sync.Mutex<Vec<std.json.Value>> = std.sync.Mutex.new<Vec<std.json.Value>>([])
+    defer drop_parts(move parts)
+    let config = genai.AgentOptions { options: genai.Options.sdk(), max_steps: 4, stop_when: [.StepCount(4)] }
+    config.options.tools = [genai.Tool { name: "work", schema: r#"{"type":"object"}"# }]
+    config.options.max_retries = (input.get("retries") ?? .Null).as_u64() ?? 0
+    let limits = input.get("timeout") ?? .Null
+    if !limits.is_null() { config.options.timeouts = genai.Timeouts.from_json(limits) }
+    let model = text_model(gap_text(input,"provider"))
+    let prompt = std.json.object()
+    prompt.push("prompt",.Str("Hi"))
+    let last: Vec<std.json.Value> = try {
+        provide { SlowReader(parts,clock), SlowTape(clock,input), SlowHost(clock,input), SlowTools(clock.share(),limits) } {
+            let run = if fixture_flag(input,"agent") {
+                let call = genai.AgentCall { prepare: .Some(agent_loop_prepare), timeout: input.get("call") ?? .Null }
+                if input.get_view("prepared") is .Some(given) { call.options = .Some(agent_loop_script("timeout",given.to_owned())) }
+                genai.Agent { model, options: config }.stream_call(prompt.finish(),call)?
+            } else { genai.stream_text_with_tools(model,prompt.finish(),config)? }
+            let steps = run.completed_steps()?
+            [.Str("done"),.Str(steps[steps.len()-1].text.clone()),abort_number(steps.len())]
+        }
+    } catch {
+        genai.SDKError { name, .. } => [.Str("failed"),.Str(name)],
+        genai.Error.Timeout => [.Str("failed"),.Str("TimeoutError")],
+        genai.Error.Cancelled => [.Str("failed"),.Str("AbortError")],
+        err => [.Str("blood-error"),.Str("$err")],
+    }
+    let result = std.json.object()
+    result.push("notes",.List(std.sync.Shared.with_mutex(clock) { mut state => state.notes.clone() }.items))
+    result.push("parts",.List(parts.with { held => held.clone() }.items))
+    result.push("last",.List(last.items))
+    std.sync.Shared.release_mutex(move clock)
+    print_line(result.finish().encode())?
 }

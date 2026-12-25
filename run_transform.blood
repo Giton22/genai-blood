@@ -117,6 +117,8 @@ priv service RunTransforms {
     fn pass(_part: std.json.Value) fails { Error } {}
     /// The stream ends here.
     fn finish() fails { Error } {}
+    /// The last part of a run that the caller aborted. What the transforms still hold comes too.
+    fn abort(_part: std.json.Value) fails { Error } {}
     /// The state goes with the stream while a transport reads it.
     fn lend() -> RouteState { RouteState {} }
     fn restore(_state: RouteState) {}
@@ -148,6 +150,7 @@ priv layer RunChanges(transforms: view Vec<StreamTransform>, output: view Option
     fn active() -> bool { !transforms.is_empty() }
     fn pass(part: std.json.Value) fails { Error } { pass_part(state, transforms, output, part)? }
     fn finish() fails { Error } { if !transforms.is_empty() { end_parts(state, transforms, output)? } }
+    fn abort(part: std.json.Value) fails { Error } { abort_route(state, transforms, output, part)? }
     fn lend() -> RouteState { state.with { mut held => std.mem.replace(mut held, RouteState {}) } }
     fn restore(next: RouteState) { state.with { mut held => held = next.clone() } }
     fn retried() { state.with { mut held => if held.accepted { held.renewed = true } } }
@@ -232,18 +235,34 @@ priv fn settle_route(state: std.sync.Mutex<RouteState>, step: Generation) needs 
     deliver_items(items)?
 }
 
+// The caller cancelled the run, but the abort part still goes through the transforms.
+priv fn abort_route(state: std.sync.Mutex<RouteState>, transforms: Vec<StreamTransform>, output: Option<Output>, part: std.json.Value) needs { Observer } fails { Error } {
+    let items = state.with { mut held =>
+        let made = route_part(mut held, transforms, output, part, held.accepted)
+        for item in end_route(mut held, transforms, output) { made.push(item.clone()) }
+        let all = std.mem.take(mut held.waiting)
+        for item in made { all.push(item.clone()) }
+        all
+    }
+    for item in items { deliver_item(item)? }
+}
+
 priv fn deliver_items(items: Vec<RouteItem>) needs { Observer } fails { Error } {
     for item in items {
         if Observer.cancelled() { fail .Cancelled }
-        match item {
-            .Part(part) => Observer.on_model_part(part)?,
-            .Pause(ms) => Observer.smooth_pause(ms),
-            .Partial(json) => Observer.on_event(.Partial(json.clone()))?,
-            .Element(value) => Observer.on_element(value)?,
-            .ElementError(issue) => Observer.on_element_error(issue)?,
-            .Issue(issue) => Observer.on_stream_error(issue)?,
-            .Generated(step) => Observer.on_model_finish(step, true)?,
-        }
+        deliver_item(item)?
+    }
+}
+
+priv fn deliver_item(item: RouteItem) needs { Observer } fails { Error } {
+    match item {
+        .Part(part) => Observer.on_model_part(part)?,
+        .Pause(ms) => Observer.smooth_pause(ms),
+        .Partial(json) => Observer.on_event(.Partial(json.clone()))?,
+        .Element(value) => Observer.on_element(value)?,
+        .ElementError(issue) => Observer.on_element_error(issue)?,
+        .Issue(issue) => Observer.on_stream_error(issue)?,
+        .Generated(step) => Observer.on_model_finish(step, true)?,
     }
 }
 
