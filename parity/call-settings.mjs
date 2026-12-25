@@ -306,8 +306,7 @@ function choiceCases() {
 
 /** The same calls through Blood's functions that take prepared messages. */
 function directCases(cases) {
-  // stream_text reports neither prompt warnings nor a violated tool choice yet. Its change belongs in stream.blood.
-  const names = { agent: 'agent-history', 'agent-stream': 'agent-stream-history', 'text-plain': 'text-direct' };
+  const names = { agent: 'agent-history', 'agent-stream': 'agent-stream-history', 'text-plain': 'text-direct', 'stream-plain': 'stream-direct' };
   // Saved approvals in the prompt run only through the prompt functions. Agent.generate fails with Blood's own error type, so it takes only the cases that end with an answer.
   return cases.filter(input => names[input.mode] && !(input.mode === 'agent' && (input.toolChoice || input.activeTools)) &&
     !input.messages?.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'tool-approval-response'))).map(input => ({ ...input, mode: names[input.mode] }));
