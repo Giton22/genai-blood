@@ -326,8 +326,6 @@ export async function testDoneEvents(compare){
     const frames=[...wire.open,...(wire.before??[]),...wire.text('Hi'),...(wire.after??[]),...(tools?wire.call:[]),...wire.close(tools)];
     const base={provider,id:models[provider],second:{attempts:[answers(provider)]}};
     for(let at=0;at<=frames.length;at++)for(const extra of [['[DONE]'],['[DONE]','[DONE]'],[' [DONE]'],['[DONE] '],['"[DONE]"']]){
-      // Not covered: an unreadable event after the last one. The native stream has ended by then, except in Chat and for Claude.
-      if(at===frames.length&&extra[0]!=='[DONE]'&&(provider==='responses'||provider==='gemini'))continue;
       const row={...base,first:{attempts:[lines([...frames.slice(0,at),...extra,...frames.slice(at)])]}};
       ui.push({...row,noReplay:true});
       if(extra.length===1&&extra[0]==='[DONE]')parts.push(row,{...row,include:{rawChunks:true}});
@@ -363,6 +361,22 @@ export async function testToolRoutes(compare){
       return [...trace,{name:error.name,message:error.message,parameter:error.parameter??null,value:error.value??null}];
     }
   });
+}
+
+/** Events after the last one of a reply, for every provider except Claude, which testLateClaudeTools covers. */
+export async function testLateFrames(compare){
+  const failures={responses:{type:'error',code:'x',message:'busy',param:null,sequence_number:9},gemini:{error:{code:400,message:'busy',status:'INVALID_ARGUMENT'}},chat:{error:{message:'busy',type:'server_error',code:'x',param:null}}};
+  failures.compatible=failures.chat;
+  const rows=[];
+  for(const [provider,wire] of Object.entries(wires))if(provider!=='anthropic')for(const tools of [false,true]){
+    const frames=[...wire.open,...(wire.before??[]),...wire.text('Hi'),...(wire.after??[]),...(tools?wire.call:[]),...wire.close(tools)];
+    const said=[...(wire.before??[]),...wire.text('late'),...(wire.after??[])],bad='{bad',odd={x:1},error=failures[provider];
+    const failed={type:'response.failed',response:{id:'r',error:null,incomplete_details:null,usage:{input_tokens:1,output_tokens:1}}};
+    for(const late of [[error],[bad],[odd],[bad,error],[error,bad],[error,...wire.close(tools)],[bad,...wire.close(tools)],said,[...said,...wire.close(false)],wire.close(tools),['[DONE]',error],...(tools?[]:[[...wire.call],[...wire.call,...wire.close(true)]]),...(provider==='responses'?[[failed]]:[])])
+      rows.push({note:`${provider} ${tools} ${JSON.stringify(late).slice(0,60)}`,provider,id:models[provider],first:{attempts:[lines([...frames,...late])]},second:{attempts:[answers(provider)]}});
+  }
+  await inPages(compare,'replay-agent',rows.map(row=>({...row,noReplay:true})));
+  await compare('agent-parts',rows,capture,partsOnly);
 }
 
 /** Text and reasoning deltas that are empty, for every provider. */
@@ -458,6 +472,7 @@ export async function testWireGaps(compare){
   await testCompatibleQuery(compare);
   await testNesting(compare);
   await testDoneEvents(compare);
+  await testLateFrames(compare);
   await testEmptyDeltas(compare);
   await testUndeclaredCalls(compare);
   await testLateClaudeTools(compare);

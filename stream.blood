@@ -156,7 +156,17 @@ pub struct Stream {
     priv message_started: bool = false,
     /// Claude's last complete message. The connection can carry more events.
     priv stopped: Option<StoppedMessage> = .None,
-    priv chat_ended: bool = false,
+    /// The SDK mode reads on after the last event of a reply, until the server closes the stream.
+    priv ended: bool = false,
+    /// Whether the last event came after a call for the host. A later call does not change its finish reason.
+    priv ended_calls: bool = false,
+    priv choice: Option<StreamChoice> = .None,
+    /// Tool choice none hides every tool part, also those of a live stream.
+    priv withholds: bool = false,
+    /// The last message broke the choice. The error is told once more output follows.
+    priv untold: Option<SDKError> = .None,
+    priv broken: Option<SDKError> = .None,
+    priv broken_first: bool = false,
     priv claude: ClaudeReply = ClaudeReply {},
     /// Claude text blocks that started and did not end.
     priv open_texts: Vec<u64> = [],
@@ -246,7 +256,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
     let format = wire(model.provider)?
     if Observer.cancelled() { fail .Cancelled }
     let parts = !object_api && request.capture_headers && (previews.agent_parts || Observer.model_parts())
-    if !previews.agent && !(options.tool_choice is .None) && Observer.input_previews() {
+    let withheld = previews.choice is .Some(given) && given.choice is .None
+    if !previews.agent && !withheld && !(options.tool_choice is .None) && Observer.input_previews() {
         previews.allowed = filter_active_tools(options.tools, options.active_tools)
     }
     let started_step = false
@@ -286,7 +297,9 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             stream.agent_start = .Some(agent_step_start(request,metadata))
         }
         if previews.agent_parts || previews.agent { stream.input_tools = options.tools.clone() }
-        if !previews.allowed.is_empty() {
+        stream.choice = previews.choice.clone()
+        stream.withholds = withheld
+        if !previews.allowed.is_empty() && !withheld {
             stream.previews.agent = previews.agent
             stream.previews.history = messages.clone()
             stream.previews.allowed = previews.allowed.clone()
@@ -335,8 +348,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let opened_ms = if previews.agent_parts { StreamTransport.wall_ms() } else { 0 }
         if previews.agent_parts { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
-        if stream.chat_ended && stream.result.finish_reason.is_some() { stream.done = true }
-        let complete = settle_stopped(mut stream) || (stream.sdk && format == .Chat && stream.done)
+        if reply_ended(stream) { stream.done = true }
+        let complete = settle_stopped(mut stream) || (stream.sdk && format != .Anthropic && stream.done)
         // A server that keeps the connection open does not undo a complete message.
         if complete && outcome is .Err(.Timeout) { outcome = .Ok(()) }
         if outcome.is_ok() { stream.release_frames()? }
@@ -518,8 +531,10 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         // A visible proposal cannot turn a failed step into a tool finish.
         if proposals && !result.calls.is_empty() && result.stream_error.is_some() { result.finish = .Error }
         if stream.sdk && !incomplete { result = sdk_finish(model.provider, move result) }
+        if stream.ended && format != .Chat && !stream.ended_calls && result.finish == .ToolCalls { result.finish = .Stop }
         if failed_late(stream) { result.finish = .Error }
         settle_stages(mut result, incomplete)
+        settle_choice(mut result, stream)
         result.request_metadata = metadata.clone()
         if stream.output_from_tool && result.finish == .ToolCalls && (format == .Anthropic || result.calls.is_empty()) {
             result.finish = .Stop
@@ -622,6 +637,15 @@ pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { E
     }
 }
 
+priv fn end_reply(mut stream: Stream) {
+    stream.ended = true
+    stream.ended_calls = stream.pending.any({ entry => !entry.call.provider_executed }) || stream.result.calls.any({ call => !call.provider_executed })
+}
+
+priv fn reply_ended(stream: Stream) -> bool {
+    stream.ended && (stream.format != .Chat || stream.result.finish_reason.is_some())
+}
+
 // Whether another attempt can replace this one after the error.
 priv fn Stream.may_replay(mut stream: Stream, issue: SDKError) -> bool needs { Observer } {
     if !stream.replayable { return false }
@@ -646,16 +670,21 @@ priv fn Stream.invalid_event(mut stream: Stream, move issue: SDKError) needs { O
     }
     stream.invalid_frame = true
     mark_stopped(mut stream, true)
+    // An error after the last event of a reply takes its finish back. Gemini keeps it after an unreadable event.
+    let keeps = stream.format == .Gemini && stream.ended && issue.kind != .Some(.StreamProvider)
+    let unread = stream.format == .Responses && issue.kind != .Some(.StreamProvider)
+    if stream.format != .Chat && !keeps { stream.ended = false }
     if stream.may_replay(issue) {
         stream.result.stream_error = .Some(move issue)
         fail .StreamFailed
     }
     stream.end_replay()?
     stream.begin_step()?
+    tell_choice(mut stream)?
     report_stream_error(mut stream,issue)?
     stream.result.stream_error = .Some(issue)
-    stream.result.finish = .Error
-    if stream.sdk && stream.format == .Chat { stream.result.finish_reason = .None }
+    if !keeps { stream.result.finish = .Error }
+    if stream.sdk && (stream.format == .Chat || unread || (stream.format == .Gemini && !keeps)) { stream.result.finish_reason = .None }
     stream.emitted = true
 }
 
@@ -706,7 +735,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     }
     if data == "[DONE]" && (stream.format == .Chat || stream.sdk) {
         // The SDK skips this event and reads on, for example to usage that a server sends later.
-        if stream.sdk { stream.chat_ended = stream.format == .Chat } else { stream.done = true }
+        if stream.sdk { if stream.format == .Chat { stream.ended = true } } else { stream.done = true }
         return
     }
     let parsed: Result<std.json.Value,SDKError> = if stream.event_provider.is_some() || stream.raw_chunks {
@@ -870,7 +899,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
 priv enum TextBoundary { None, Start, End }
 
 priv enum DeferredPart {
-    Stopped,
+    Stopped { reason: Option<str> }, Tell,
     Raw { part: std.json.Value },
     Custom { block: ResponseText },
     ReasonStart { id: str, metadata: std.json.Value },
@@ -1014,7 +1043,8 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                 if fresh && empty { stream.close_text()? }
             },
             .InputEnd => stream.closed_inputs += 1,
-            .Stopped => add_call_stage(mut stream),
+            .Stopped(reason) => stop_message(mut stream, reason),
+            .Tell => tell_choice(mut stream)?,
             .Boundary { boundary, id, phase, annotations, metadata } => {
                 if boundary == .Start && stream.format == .Gemini {
                     stream.google.signature = google_text_field(metadata.get("google") ?? .Null, "thoughtSignature")
@@ -1301,7 +1331,7 @@ priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observe
 }
 
 priv fn report_error_in_order(mut stream: Stream, issue: SDKError, after_inputs: bool) needs { Observer } fails { Error } {
-    let deferred = after_inputs && stream.closed_inputs > 0 && Observer.ordered_errors() && stream.sdk
+    let deferred = after_inputs && stream.closed_inputs > 0 && !stream.withholds && Observer.ordered_errors() && stream.sdk
     if !deferred { Observer.on_stream_error(issue)? }
     if stream.agent_start.is_some() || deferred {
         if Observer.cancelled() { fail .Cancelled }
@@ -1319,7 +1349,8 @@ priv fn emit_provider_part(mut stream: Stream, move part: std.json.Value) {
 }
 
 priv fn Stream.emit_part(mut stream: Stream, move part: std.json.Value) needs { Observer } fails { Error } {
-    if stream.closed_inputs > 0 && (stream.agent_start.is_some() || Observer.ordered_inputs()) {
+    if stream.withholds && withheld_part(part) { return }
+    if stream.closed_inputs > 0 && !stream.withholds && (stream.agent_start.is_some() || Observer.ordered_inputs()) {
         stream.result.following_inputs.push(AfterInput { count: stream.closed_inputs, part: move part })
     } else { Observer.on_model_part(part)? }
 }
@@ -1361,6 +1392,7 @@ priv fn Stream.preview_part(mut stream: Stream, part: std.json.Value) needs { Ob
 priv fn Stream.output_arguments(mut stream: Stream, fragment: Fragment) needs { Observer } fails { Error } {
     if stream.output_progress.object_api { return }
     if !fragment.delta.is_empty() || fragment.complete { stream.saw_output = true }
+    if stream.withholds { return }
     if !stream.previews.allowed.is_empty() {
         notify_tool_input(mut stream.previews, fragment, stream.closed_inputs, mut stream.result.following_previews)?
         if !stream.parts && fragment.delta.is_empty() { return }

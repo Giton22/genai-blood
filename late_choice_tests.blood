@@ -1,0 +1,153 @@
+namespace genai
+
+// Checks and late events: a tool choice is judged each time that a message stops.
+
+priv layer Tape(move body: str): StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        stream.feed(if request.body.contains("tool_result") { claude_frames_text(claude_frames(claude_says("ok"), ends_stop, [])) } else { body })?
+    }
+}
+
+priv layer LatePartsLog(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Observer {
+    fn model_parts() -> bool { true }
+    fn agent_parts() -> bool { true }
+    fn on_event(_event: Event) {}
+    fn on_model_part(part: std.json.Value) {
+        let row = json_text(part, "type")
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+    }
+}
+
+// The first repair turns an unknown name into the lookup tool.
+priv layer MendingTools(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Tools {
+    fn execute(call: ToolCall) -> str {
+        let row = "ran ${call.name} ${call.id}"
+        std.sync.Shared.with_mutex(log) { mut rows => rows.push(move row) }
+        r#""ok""#
+    }
+    fn repair_call(call: ToolCall, _issue: SDKError, _history: Vec<Message>) -> ToolRepair {
+        if call.name != "ghost" { return .Default }
+        .Replace { name: "lookup", arguments: call.arguments.clone() }
+    }
+}
+
+priv fn use_block(index: i64, id: str, name: str) -> Vec<str> {
+    ["{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Rome\\\"}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":$index}"]
+}
+
+priv struct ChoiceRun { run: AgentRun, ran: Vec<str>, parts: Vec<str> }
+
+priv fn choice_run(frames: Vec<str>, choice: ToolChoice) -> ChoiceRun needs { std.tasks.Tasks } fails { Error, std.json.Bad } {
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let config = choice_options(choice)
+    config.options.max_retries = 0
+    let input = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#)?
+    let log = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let seen = log.share()
+    let used = log.share()
+    let outcome: Option<AgentRun> = provide { LatePartsLog(seen), Tape(claude_frames_text(frames)), MendingTools(used), DefaultMiddleware } {
+        try stream_text_with_tools(model, input, config)
+    }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut items => rows = std.mem.take(mut items) }
+    std.sync.Shared.release_mutex(move log)
+    let .Some(run) = outcome else { fail Error.InvalidOutput }
+    let ran = rows.filter { row => row.starts_with("ran ") }
+    let parts = rows.filter { row => !row.starts_with("ran ") }
+    ChoiceRun { run, ran, parts }
+}
+
+test "a stream withholds the live parts of tools that choice none forbids" {
+    provide { std.tasks.PoolTasks } {
+        let blocks = claude_says("Hm")
+        for block in use_block(1, "a", "lookup") { blocks.push(block.clone()) }
+        let hidden = choice_run(claude_frames(blocks, uses_stop, []), .None)?
+        assert !hidden.parts.any({ kind => kind.starts_with("tool-") }) && hidden.parts.contains("text-delta")
+        assert hidden.ran.is_empty() && hidden.run.steps.len() == 1
+        // The other choices still show them.
+        let shown = choice_run(claude_frames(blocks, uses_stop, []), .Named("lookup"))?
+        assert shown.parts.contains("tool-input-start") && shown.ran == ["ran lookup a"]
+    }
+}
+
+test "a message that breaks the choice runs nothing, whatever a later message does" {
+    provide { std.tasks.PoolTasks } {
+        let second: Vec<str> = ["{\"type\":\"message_start\",\"message\":{\"id\":\"n\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}"]
+        for block in use_block(0, "b", "lookup") { second.push(block.clone()) }
+        second.push(uses_stop.clone())
+        second.push(r#"{"type":"message_stop"}"#)
+        for late in [second, claude_says("late")] {
+            let seen = choice_run(claude_frames(use_block(0, "a", "other"), uses_stop, late), .Named("lookup"))?
+            assert seen.ran.is_empty() && seen.run.steps.len() == 1 && seen.run.steps[0].tool_outputs.is_empty()
+            assert seen.parts.contains("error")
+            let .Some(issue) = seen.run.steps[0].stream_error else { fail Error.InvalidOutput }
+            // The error describes the message that broke the choice, not the last one.
+            assert issue.kind == .Some(.ToolChoiceViolation) && json_text(issue.details, "finishReason") == "tool-calls"
+        }
+    }
+}
+
+test "a repair into the named tool satisfies the choice before late events" {
+    provide { std.tasks.PoolTasks } {
+        let mended = choice_run(claude_frames(use_block(0, "a", "ghost"), uses_stop, claude_says("late")), .Named("lookup"))?
+        assert mended.ran == ["ran lookup a"]
+        let wrong = choice_run(claude_frames(use_block(0, "a", "ghost"), uses_stop, claude_says("late")), .Named("other"))?
+        assert wrong.ran.is_empty()
+    }
+}
+
+test "both calls of an early message run once when the choice holds" {
+    provide { std.tasks.PoolTasks } {
+        let blocks = use_block(0, "a", "lookup")
+        for block in use_block(1, "b", "other") { blocks.push(block.clone()) }
+        let seen = choice_run(claude_frames(blocks, uses_stop, claude_says("late")), .Required)?
+        assert seen.ran.len() == 2 && seen.ran.contains("ran lookup a") && seen.ran.contains("ran other b")
+        let refused = choice_run(claude_frames(blocks, uses_stop, claude_says("late")), .None)?
+        assert refused.ran.is_empty()
+    }
+}
+
+priv fn after(frames: Vec<str>, late: str) -> Vec<str> {
+    let all = frames.clone()
+    all.push(late.clone())
+    all
+}
+
+priv fn late_reply(model: Model, frames: Vec<str>) -> Generation fails { Error } {
+    let options = Options.sdk()
+    options.max_retries = 0
+    options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+    provide { Tape(claude_frames_text(frames)), Silent } { stream_text(model, [Message { role: .User, text: "hi" }], options)? }
+}
+
+test "errors and calls after the last event of a reply are still read" {
+    let responses = Model { provider: .Responses, id: "gpt-test", api_key: "test" }
+    let google = Model { provider: .Gemini, id: "gemini-test", api_key: "test" }
+    let said: Vec<str> = [
+        r#"{"type":"response.created","response":{"id":"r","created_at":1,"model":"m"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m"}}"#,
+        r#"{"type":"response.output_text.delta","item_id":"m","delta":"Hi"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m"}}"#,
+        r#"{"type":"response.completed","response":{"id":"r","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+    ]
+    let answered: Vec<str> = [r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Hi"}]},"finishReason":"STOP"}]}"#]
+    let busy = r#"{"type":"error","code":"x","message":"busy","param":null,"sequence_number":9}"#
+    let refused = r#"{"error":{"code":400,"message":"busy","status":"INVALID_ARGUMENT"}}"#
+
+    let failed = late_reply(responses, after(said, busy))?
+    assert failed.text == "Hi" && failed.finish == .Error && failed.finish_reason == .Some("error") && failed.stream_error.is_some()
+    let unread = late_reply(responses, after(after(said, busy), "{oops"))?
+    assert unread.finish == .Error && unread.finish_reason.is_none() && unread.stream_error.is_some()
+    let stopped = late_reply(google, after(answered, refused))?
+    assert stopped.text == "Hi" && stopped.finish == .Error && stopped.stream_error.is_some()
+    // Gemini keeps its finish after an event that cannot be read.
+    let kept = late_reply(google, after(answered, "{oops"))?
+    assert kept.finish == .Stop && kept.finish_reason == .Some("STOP") && kept.stream_error.is_some()
+    // A call after the last event does not change the finish reason.
+    let called = late_reply(google, after(answered, r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}}}]}}]}"#))?
+    assert called.calls.len() == 1 && called.finish == .Stop
+    // Without anything late, a reply ends as before.
+    assert late_reply(responses, said)?.finish == .Stop && late_reply(google, answered)?.stream_error.is_none()
+}

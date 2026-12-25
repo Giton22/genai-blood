@@ -5,6 +5,8 @@ import { buffered, claude, events, google, responses } from './replay-agent.mjs'
 import { diagnostic, withRetryClock } from './retry.mjs';
 
 const failure = error => ({ name: error.name, ...diagnostic(error) });
+// The SDK keeps adding later parts to the content array of an error that it has already reported. The trace shows the error as reported.
+const reported = error => JSON.parse(JSON.stringify(error));
 const lookupSchema = { $schema: 'http://json-schema.org/draft-07/schema#', type: 'object',
   properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false };
 
@@ -14,6 +16,15 @@ function sentHeaders(init) {
   headers['user-agent'] = headers['user-agent'].replace(/ ?ai-sdk-(?!agent)[^ ]*\/.*$/, '');
   if (!headers['user-agent']) delete headers['user-agent'];
   return headers;
+}
+
+// Events that come one by one, so that the reader sees each part before the next event arrives.
+function paced(body) {
+  const frames = body.split(/(?<=\n\n)/), encoder = new TextEncoder();
+  return new ReadableStream({ async pull(controller) {
+    for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+    if (frames.length) controller.enqueue(encoder.encode(frames.shift())); else controller.close();
+  } }, { highWaterMark: 0 });
 }
 
 /**
@@ -28,7 +39,7 @@ export async function callSettings(input) {
       const reply = input.replies[sent++];
       if (!reply) throw new Error('unexpected request');
       trace.push(['post', input.bodies ? { headers: sentHeaders(init), body: JSON.parse(init.body) } : sentHeaders(init)]);
-      return new Response(reply.body, reply);
+      return new Response(input.paced ? paced(reply.body) : reply.body, reply);
     });
     const lookup = tool({ inputSchema: jsonSchema(lookupSchema, { validate: value => typeof value?.city === 'string'
       ? { success: true, value } : { success: false, error: new Error('no city') } }),
@@ -70,10 +81,10 @@ export async function callSettings(input) {
           if (part.type === 'start-step') first = true;
           if (part.type === 'error' && first) {
             first = false;
-            if (ai.ToolChoiceViolationError.isInstance(part.error)) violations.push(failure(part.error));
+            if (ai.ToolChoiceViolationError.isInstance(part.error)) violations.push(reported(failure(part.error)));
           }
           if (input.mode === 'stream-plain') continue;
-          if (part.type === 'error') trace.push(['stream-error', part.error]);
+          if (part.type === 'error') trace.push(['stream-error', reported(part.error)]);
           if (part.type.startsWith('tool-') && !(input.untracedInputs && part.type.startsWith('tool-input-'))) trace.push([part.type, part.toolCallId ?? part.id]);
           if (part.type === 'start-step') trace.push(['start-step', part.warnings]);
           if (part.type === 'finish-step' || part.type === 'finish') trace.push([part.type, part.finishReason]);
@@ -205,6 +216,11 @@ const streamErrors = {
   gemini: { error: { code: 400, message: 'busy', status: 'INVALID_ARGUMENT' } },
 };
 
+const lateStart = { type: 'message_start', message: { id: 'm2', type: 'message', role: 'assistant', model: 'claude', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 7, output_tokens: 0 } } };
+const lateEnd = [{ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 9 } }, { type: 'message_stop' }];
+const lateText = index => [{ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index, delta: { type: 'text_delta', text: 'late' } }, { type: 'content_block_stop', index }];
+const lateClaude = [lateEnd, lateText(5), [lateStart, ...lateText(0), ...lateEnd]];
+
 // An answer that breaks the tool choice is an error with the raw content. None of its tools run.
 function choiceCases() {
   const cases = [];
@@ -213,9 +229,7 @@ function choiceCases() {
   const history = [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'h', toolName: 'lookup', input: { city: 'Rome' } }] },
     { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'h', toolName: 'lookup', output: { type: 'text', value: 'sunny' } }] }];
   for (const [provider, id] of Object.entries(ids)) for (const mode of modes) {
-    // Blood's stream still shows live tool inputs that choice none forbids, so those cases compare everything else.
     const add = (blocks, toolChoice, extra = {}) => cases.push({ op: 'call-settings', provider, id, mode, tools: ['lookup', 'other'], toolChoice, maxSteps: mode.endsWith('plain') ? 1 : 2,
-      ...(toolChoice === 'none' && isStream(mode) ? { untracedInputs: true } : {}),
       replies: [answer(provider, mode, blocks), answer(provider, mode, ['later'])], ...extra });
     for (const toolChoice of ['none', 'required', named('lookup'), named('other')]) {
       for (const blocks of [['words'], ['words', call], [call], [other], ...(toolChoice === 'none' ? [[call, other], ['words', call, other]] : [])]) {
@@ -244,19 +258,26 @@ function choiceCases() {
         { replies: [answer(provider, mode, [call], reason), answer(provider, mode, ['later'])] });
       add(['words'], 'required', { replies: [answer(provider, mode, ['words'], 'length')] });
     }
+    // Claude can send more events after a message has stopped with calls.
+    if (provider === 'anthropic' && isStream(mode) && mode !== 'stream-plain') for (const toolChoice of ['none', 'required', named('lookup'), named('other')]) {
+      const lateAnswer = (blocks, late, extra) => {
+        const reply = answer(provider, mode, blocks);
+        add(blocks, toolChoice, { ...extra, paced: true, replies: [{ ...reply, body: reply.body + late.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') }, answer(provider, mode, ['later'])] });
+      };
+      // Two calls that run start in any order in Blood, also without late events, so only choice none has them.
+      for (const blocks of [['words'], [call], ['words', call], ...(toolChoice === 'none' ? [[call, other]] : [])]) for (const late of lateClaude) lateAnswer(blocks, late);
+      // A repair can turn the call of an early message into the named tool.
+      for (const block of [{ ...bad, id: 'mend' }, { id: 'mend', name: 'ghost' }, { id: 'mend', name: 'other', city: 3 }, { id: 'a', name: 'ghost' }]) for (const late of lateClaude) lateAnswer([block], late, { hooks: true });
+    }
     // A single call drops the unfinished calls of a cut stream.
     if (!isStream(mode) || mode === 'stream-plain') continue;
     // A cut stream is interrupted, which only choice none still rejects.
     const cut = (blocks, drop) => { const reply = answer(provider, mode, blocks); return { ...reply, body: reply.body.split('\n\n').filter(Boolean).slice(0, -drop).join('\n\n') + '\n\n' }; };
     for (const toolChoice of ['none', 'required', named('other')]) for (const drop of [1, 2]) for (const blocks of [['words'], ['words', call]]) {
-      // Blood's UI stream reports a missing finish before the call it closes, with every tool choice.
-      if (provider === 'compatible' && mode === 'agent-ui' && drop === 1 && blocks.length > 1 && toolChoice !== 'none') continue;
       add(blocks, toolChoice, { replies: [cut(blocks, drop)] });
     }
     // A provider error after some output.
     for (const toolChoice of ['none', 'required', named('other')]) for (const blocks of [['words'], ['words', call]]) for (const drop of [0, 1]) {
-      // After the last frame of these three providers, Blood reads no error frame. Its stream reader decides that, not the tool choice.
-      if (!drop && ['responses', 'anthropic', 'gemini'].includes(provider)) continue;
       const reply = answer(provider, mode, blocks);
       const frames = reply.body.split('\n\n').filter(Boolean);
       frames.splice(frames.length - drop, 0, `data: ${JSON.stringify(streamErrors[provider])}`);

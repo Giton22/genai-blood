@@ -1,13 +1,29 @@
 namespace genai
 
 /// The calls and held parts that came before a completed message.
-@derive(Copy)
-pub struct CallStage { pub calls: u64, pub parts: u64, pub previews: u64 }
+pub struct CallStage {
+    pub calls: u64,
+    pub parts: u64,
+    pub previews: u64,
+    /// Set if the calls only run when they match a named tool choice after repairs.
+    pub violation: Option<SDKError> = .None,
+    /// Whether the message stopped for a reason that runs its calls.
+    pub runs: bool = true,
+}
 
 // The SDK runs the calls so far when a message stops for one of these reasons.
 priv fn runs_calls(reason: Option<str>) -> bool {
     let ended = finish_endpoint("anthropic", Generation { text: "", finish_reason: reason.clone() })
     ended.finish is .Stop | .ToolCalls
+}
+
+priv fn stop_message(mut stream: Stream, reason: Option<str>) {
+    note_choice(mut stream, reason)
+    let runs = runs_calls(reason)
+    if stream.choice is .Some(given) && given.agent && given.choice is .Named(_) && stream.closed_inputs > 0 {
+        stream.result.call_stages.push(CallStage { calls: stream.closed_inputs, parts: stream.result.following_inputs.len(),
+            previews: stream.result.following_previews.len(), runs, violation: .Some(stopped_violation(stream, given, reason)) })
+    } else if runs { add_call_stage(mut stream) }
 }
 
 priv fn add_call_stage(mut stream: Stream) {
@@ -20,17 +36,10 @@ priv fn add_call_stage(mut stream: Stream) {
 // A reply that ends with its only stop needs no stages.
 priv fn settle_stages(mut result: Generation, incomplete: bool) {
     if result.call_stages.is_empty() { return }
-    let last = result.call_stages[result.call_stages.len() - 1]
+    let last = result.call_stages[result.call_stages.len() - 1].clone()
     let plain = result.call_stages.len() == 1 && !incomplete && (result.finish is .Stop | .ToolCalls) && last.calls == result.calls.len() &&
         last.parts == result.following_inputs.len() && last.previews == result.following_previews.len()
     if plain || last.calls > result.calls.len() || !result.calls.any({ call => !call.provider_executed }) { result.call_stages.clear() }
-}
-
-// A message that breaks a named choice runs nothing.
-priv fn starts_choice(step: Generation, options: Options) -> bool {
-    if !(options.sdk_tool_choice && options.tool_choice is .Named(_)) || step.call_stages.is_empty() { return true }
-    let names = step.calls[0..step.call_stages[0].calls].to_vec().map { call => call.name.clone() }
-    choice_matches(options.tool_choice, names, false)
 }
 
 /// Calls that ran before the last events of their step arrived.
@@ -39,6 +48,8 @@ priv struct StagedCalls {
     priv delivery: StepDelivery = StepDelivery {},
     priv ran: bool = false,
     priv held: bool = false,
+    /// A message broke the named choice, so no more calls run in this step.
+    priv broken: Option<SDKError> = .None,
 }
 
 // Removes the first calls and held parts of a step and counts the rest from there.
@@ -72,19 +83,41 @@ priv fn run_stages(mut step: Generation, mut session: ToolSession, mut tools: Ag
     let staged = StagedCalls {}
     let choice: ToolChoice = if options.sdk_tool_choice { .Auto } else { options.tool_choice.clone() }
     let taken = CallStage { calls: 0, parts: 0, previews: 0 }
-    if !starts_choice(step, options) { step.call_stages.clear() }
+    let waiting: Vec<ToolCall> = []
     for stage in std.mem.take(mut step.call_stages) {
         let part = take_stage(mut step, stage, taken)
-        taken = stage
+        taken = stage.clone()
         let batch = agent_batch(mut session, tools.authorized, part.calls, history, config.approvals, config.recover_invalid_tools,
-            choice, true, part.following_previews, context, bindings)?
+            choice, true, part.following_previews, context, bindings, tools.declared)?
+        if stage.violation is .Some(issue) {
+            let names = joined(staged.batch.calls, batch.calls).map { call => call.name.clone() }
+            if !choice_matches(options.tool_choice, names, false) {
+                if staged.broken.is_none() { staged.broken = .Some(issue.clone()) }
+                part.calls = batch.calls.clone()
+                let _ = AgentDriver.violated(mut part, issue)?
+            }
+        }
         AgentDriver.inputs(batch.calls, batch.approvals, config.redact_tool_errors, part.following_inputs)?
+        if staged.broken.is_some() {
+            batch.execute.clear()
+            batch.pending.clear()
+            staged.ran = true
+            staged.join(move batch, StepDelivery {})
+            continue
+        }
+        batch.execute = joined(waiting, batch.execute)
+        waiting = if stage.runs { [] } else { std.mem.take(mut batch.execute) }
         if hold_unexecuted(mut batch.execute, tools.authorized) { staged.held = true }
         bind_execution_contexts(mut batch.execute, tools.authorized, context)?
         tools.execution.messages = history.clone()
         let delivery = step_execution(mut background, mut steering, batch.execute, part, tools, config, options.descriptions, index)?
         staged.ran = true
         staged.join(move batch, move delivery)
+    }
+    if staged.broken is .Some(issue) {
+        step.stream_error = .Some(issue.clone())
+        step.stream_recovered = false
+        if !step.interrupted { step.finish = .Error }
     }
     staged
 }

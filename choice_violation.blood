@@ -4,6 +4,15 @@ namespace genai
 // answer that breaks the choice is an error with the raw model content.
 priv fn reads_choice(options: Options) -> bool { options.sdk_tool_choice && !(options.tool_choice is .Auto) }
 
+/// The tool choice that the answer of a stream must keep.
+priv struct StreamChoice {
+    choice: ToolChoice,
+    provider: str,
+    model_id: str,
+    /// The agent can still repair a call into the named tool, so it checks named choices itself.
+    agent: bool,
+}
+
 // A repair can still rename the calls of an agent, so a named choice waits for it.
 priv fn choice_violation(step: Generation, choice: ToolChoice, provider: str, model_id: str, agent: bool) -> Option<SDKError> {
     // An error ends a response of Claude without a finish to check. The others still finish.
@@ -19,6 +28,63 @@ priv fn named_violation(step: Generation, calls: Vec<ToolCall>, options: Options
     let names = calls.map { call => call.name.clone() }
     if choice_matches(options.tool_choice,names,step.interrupted) { return .None }
     .Some(SDKError.tool_choice_violation(options.tool_choice,raw_content(step),step.finish_reason_label(),object_provider(model,options),model.id))
+}
+
+// The SDK checks the choice each time that a message of Claude stops. The
+// error describes the reply up to that stop.
+priv fn stopped_violation(stream: Stream, given: StreamChoice, reason: Option<str>) -> SDKError {
+    let step = finish_endpoint("anthropic", Generation { text: stream.result.text.clone(), finish_reason: reason.clone(),
+        response_text: stream.result.response_text.clone(), custom_content: stream.result.custom_content.clone(), sources: stream.result.sources.clone(),
+        provider_results: stream.result.provider_results.clone(), calls: stopped_calls(stream) })
+    SDKError.tool_choice_violation(given.choice,raw_content(step),step.finish_reason_label(),given.provider,given.model_id)
+}
+
+priv fn stopped_calls(stream: Stream) -> Vec<ToolCall> {
+    let calls = stream.result.calls.clone()
+    for entry in stream.pending {
+        if entry.closed && !entry.held && calls.len() < stream.closed_inputs { calls.push(entry.call.clone()) }
+    }
+    calls
+}
+
+// Every choice that the stream can judge by itself.
+priv fn note_choice(mut stream: Stream, reason: Option<str>) {
+    let .Some(given) = stream.choice else { return }
+    let calls = stopped_calls(stream)
+    stream.untold = .None
+    if given.agent && given.choice is .Named(_) && !calls.is_empty() { return }
+    if choice_matches(given.choice,calls.map { call => call.name.clone() },false) { return }
+    stream.untold = .Some(stopped_violation(stream,given,reason))
+}
+
+// More output follows a message that broke the choice, so its error comes first.
+priv fn tell_choice(mut stream: Stream) needs { Observer } fails { Error } {
+    let .Some(issue) = std.mem.take(mut stream.untold) else { return }
+    if stream.broken.is_none() {
+        stream.broken = .Some(issue.clone())
+        stream.broken_first = stream.result.stream_error.is_none()
+    }
+    report_stream_error(mut stream,issue)?
+}
+
+// A reply with a broken message keeps its first error and runs nothing.
+priv fn settle_choice(mut result: Generation, stream: Stream) {
+    let .Some(issue) = stream.broken else { return }
+    let .Some(given) = stream.choice else { return }
+    if stream.broken_first { result.stream_error = .Some(issue.clone()) }
+    result.call_stages.clear()
+    // The last message still has to be checked. A cut stream finishes too, and choice none rejects it as well.
+    result.stream_recovered = stream.untold.is_some() || (given.choice is .None && result.interrupted)
+    if result.stream_recovered { return }
+    if !result.interrupted { result.finish = .Error }
+    if given.choice is .None { hide_calls(mut result) }
+}
+
+priv fn end_recheck(mut step: Generation) {
+    if step.stream_error is .Some(issue) && issue.kind == .Some(.ToolChoiceViolation) && step.stream_recovered {
+        step.stream_recovered = false
+        step.finish = .Error
+    }
 }
 
 /// The answer as the provider returned it, before tools are parsed.
@@ -94,16 +160,18 @@ priv fn end_violated(mut step: Generation, choice: ToolChoice, issue: SDKError) 
     if step.stream_error.is_none() { step.stream_error = .Some(issue.clone()) }
     step.stream_recovered = false
     step.interrupted = false
-    if choice is .None {
-        step.calls.clear()
-        step.call_stages.clear()
-        step.provider_results.clear()
-        step.provider_approval_requests.clear()
-        step.following_inputs = step.following_inputs.filter { item => !withheld_part(item.part) }
-    }
+    if choice is .None { hide_calls(mut step) }
     if !step.calls.is_empty() {
         step.following_inputs.push(AfterInput { count: step.calls.len(), part: compatible_block("error","error",issue.fields()) })
     }
+}
+
+priv fn hide_calls(mut step: Generation) {
+    step.calls.clear()
+    step.call_stages.clear()
+    step.provider_results.clear()
+    step.provider_approval_requests.clear()
+    step.following_inputs = step.following_inputs.filter { item => !withheld_part(item.part) }
 }
 
 priv fn withheld_part(part: std.json.Value) -> bool { json_text(part,"type").starts_with("tool-") }
@@ -128,6 +196,7 @@ priv layer ChoiceView(move choice: ToolChoice, move provider: str, move model_id
                 end_violated(mut ended,choice,issue)
                 report_violation(mut ended,issue)?
             }
+            end_recheck(mut ended)
             Observer.on_event(.Finish(move ended))?
             return
         }
@@ -143,6 +212,7 @@ priv layer ChoiceView(move choice: ToolChoice, move provider: str, move model_id
             end_violated(mut ended,choice,issue)
             report_violation(mut ended,issue)?
         }
+        end_recheck(mut ended)
         Observer.on_model_finish(ended,started_step)?
     }
     fn on_element(element: std.json.Value) fails { Error } { Observer.on_element(element)? }
@@ -187,9 +257,11 @@ priv fn stream_choice(model: Model, history: Vec<Message>, options: Options, mut
     let provider = object_provider(model,options)
     let reading = options.clone()
     reading.tool_choice = .Auto
+    previews.choice = .Some(StreamChoice { choice: options.tool_choice.clone(), provider: provider.clone(), model_id: model.id.clone(), agent: previews.agent })
     let step = provide { ChoiceView(options.tool_choice.clone(),provider.clone(),model.id.clone(),previews.agent) } {
         prepared_stream(model,history,reading,true,mut ids,mut previews,steering,move request,false)?
     }
+    previews.choice = .None
     if !step.step_started { return step }
     if choice_violation(step,options.tool_choice,provider,model.id,previews.agent) is .Some(issue) {
         end_violated(mut step,options.tool_choice,issue)
@@ -197,6 +269,7 @@ priv fn stream_choice(model: Model, history: Vec<Message>, options: Options, mut
         if previews.agent_parts { report_violation(mut step,issue)? }
         if step.calls.is_empty() { step.following_inputs.clear() }
     }
+    end_recheck(mut step)
     step
 }
 
