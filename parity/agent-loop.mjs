@@ -39,7 +39,7 @@ export async function testGatewayAgents(compare, count = 500, seed = 107) {
 
 /** Streamed agents that start with a Gateway model. */
 export async function testGatewayAgentStreams(compare, count = 500, seed = 109) {
-  const rows = agentRows(streamRows(count, seed, ...gatewayStarts), seed);
+  const rows = agentRows(streamRows(count, seed, undefined, ...gatewayStarts), seed);
   for (let i = 0; i < rows.length; i += 100) await compare('stream-run', rows.slice(i, i + 100), streamRun, streamView);
 }
 

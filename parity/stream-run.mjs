@@ -11,6 +11,7 @@ import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
 import { agentRun, answers, direct, downloads, gatewayRequest, names, onClock, textRows } from './text-result.mjs';
 import { gatewayLogin, problem as failure } from './provider-jobs.mjs';
+import { lowMemoryNames, readAll, readOnce } from './stream-views.mjs';
 
 const wall = 1234, OriginalDate = Date;
 class FixedDate extends OriginalDate {
@@ -98,18 +99,35 @@ export async function streamRun(text, transforms, wrap = model => model) {
         [name, async value => { waits(); trace.push([name, event(name, value)]); if (!due(name)) return; if (input.abort.late) await settled(); stop(); }]));
       const stops = input.stopWhen.map(({ steps, calls, text }) => steps ? ai.isStepCount(steps) : calls ? ai.hasToolCall(...calls) : text !== undefined ? ({ steps }) => steps.at(-1).text === text : ai.isLoopFinished());
       if (input.abort?.at === 'before') stop();
-      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: { ...input.prompt, abortSignal: settings.abortSignal } }, 'stream') : settings => ai.streamText({ ...settings, ...input.prompt });
+      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: { ...input.prompt, abortSignal: settings.abortSignal } }, 'stream') : settings => (input.low ? ai.experimental_streamTextLowMemory : ai.streamText)({ ...settings, ...input.prompt });
       let run;
       try {
         run = await start({ ...input.settings, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
-          ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks, ...(input.abort && { abortSignal: caller.signal }),
-          ...(!input.quiet && { onChunk: ({ chunk }) => note('chunk', shown(chunk)) }), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
+          ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...(!input.silent && callbacks), ...(input.abort && { abortSignal: caller.signal }),
+          ...(!input.quiet && !input.silent && { onChunk: ({ chunk }) => note('chunk', shown(chunk)) }), onError: ({ error }) => { if (!input.silent) trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
           ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
           ...(transforms && { experimental_transform: transforms(input.transforms, note) }),
           ...(input.files && { experimental_download: downloads(input.files, note) }),
           _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
         // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
       } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
+      if (input.low) {
+        const parts = input.low === 'parts';
+        if (parts) for await (const part of run.stream) note('part', shown(part));
+        const refusal = !parts && await readOnce(run, input, note);
+        if (input.abort) await settled();
+        // The SDK starts the run before it refuses the view. Blood refuses first.
+        if (refusal) return ['run', [input.low, refusal], ['kept', null]];
+        waits();
+        const kept = {};
+        for (const name of ['finishReason', 'rawFinishReason', 'usage', 'totalUsage']) try { kept[name] = plain(await run[name]); } catch (error) { kept[name] = { rejected: plain(problem(error)) }; }
+        assert.deepEqual(Object.keys(run).sort(), lowMemoryNames);
+        if (caller.signal.aborted && Object.values(kept).every(value => value?.rejected !== undefined)) {
+          assert.ok(Object.values(kept).every(({ rejected }) => JSON.stringify(rejected) === JSON.stringify(plain(problem(caller.signal.reason)))));
+          note('ended', 'Cancelled');
+        } else note('kept', kept);
+        return trace;
+      }
       // An event that cannot be read breaks the stream, and no result ever comes.
       try { for await (const part of run.fullStream) note('part', shown(part)); } catch (error) { note('broken', { ...error, name: error.name, message: error.message }); note('ended'); return trace; }
       // Whatever an aborted run still does after its stream counts too.
@@ -129,6 +147,7 @@ export async function streamRun(text, transforms, wrap = model => model) {
         assert.ok(Object.entries(result).every(([name, { rejected }]) => name === 'output' || name === 'responseMessages' || JSON.stringify(rejected) === JSON.stringify(plain(problem(caller.signal.reason)))));
         note('ended', 'Cancelled');
       } else note('result', result);
+      if (input.views) await readAll(run, input, note);
       return trace;
     } finally { globalThis.Date = OriginalDate; delete performance.now; }
   });
@@ -150,7 +169,8 @@ export function streamView(trace) {
   // onChunk gets each part of the stream, and also an error that a retry then hides.
   const seen = groups.other.filter(([kind]) => kind === 'chunk').map(([, value]) => ['part', value]);
   groups.other = groups.other.filter(([kind]) => kind !== 'chunk');
-  if (seen.length) assert.deepEqual(seen.filter(([, part]) => part.type !== 'error'), groups.stream.filter(([, part]) => part.type !== 'error'));
+  const low = groups.other.some(([kind]) => kind === 'kept');
+  if (seen.length && !low) assert.deepEqual(seen.filter(([, part]) => part.type !== 'error'), groups.stream.filter(([, part]) => part.type !== 'error'));
   const made = new Map();
   const numbered = value => Array.isArray(value) ? value.map(numbered) : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, numbered(value[key])]))
@@ -218,9 +238,11 @@ export function streamed(body, provider, pieces = 2) {
 const wire = body => { try { const row = JSON.parse(body); return Array.isArray(row.content) && row.finishReason ? 'gateway' : row.candidates ? 'google' : row.output ? 'responses' : row.type === 'message' ? 'anthropic' : row.choices ? 'chat' : undefined; } catch { return undefined; } };
 
 /** The runs of generateText's comparison, with streamed answers. */
-export function streamRows(count, seed, starts, models) {
+export function streamRows(count, seed, change, starts, models) {
   return textRows(count, seed, starts, models).map((text, at) => {
-    const row = JSON.parse(text), pieces = 1 + at % 3;
+    const row = JSON.parse(text);
+    change?.(row);
+    const { pieces = 1 + at % 3 } = row;
     for (const reply of row.replies) { const provider = wire(reply.body); if (provider) reply.body = streamed(reply.body, provider, pieces); }
     if (row.settings.include) { const { responseBody, ...include } = row.settings.include; row.settings.include = { ...include, rawChunks: at % 4 === 0 }; }
     // The compatible adapter reads the frames of Chat Completions.
@@ -239,7 +261,7 @@ export const gatewayStarts = [['gateway'], ['gateway', ...direct]];
 
 /** Runs that start with a Gateway model. A prepared step can choose the model of another provider. */
 export async function testGatewayStreams(compare, count = 1200, seed = 89) {
-  const rows = streamRows(count, seed, ...gatewayStarts);
+  const rows = streamRows(count, seed, undefined, ...gatewayStarts);
   for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
 }
 
@@ -269,10 +291,7 @@ export async function testStreamAborts(compare, count = 1200, seed = 89, runs = 
     if (at === 'rows') {
       // Blood runs tools when the reply has ended, so these replies stop before a call is complete. The first frame of a search call completes it.
       const reply = replies[turn].body.split('\n\n').slice(0, -1), call = reply.findIndex(line => /tool_use|tool_calls|function_call|functionCall|_call"/.test(line));
-      // Missing: an abort between message_stop of Claude and the end of its reply. The SDK then has already reported the end of the call.
-      // A Chat answer ends with [DONE] in Blood and with its connection in the SDK, so no abort comes between them.
-      const whole = /message_stop|\[DONE\]/.test(reply.at(-1)) ? 1 : 0;
-      row.abort.rows = Math.floor((call < 0 ? reply.length - whole : call + /tool_use|"function_call"/.test(reply[call])) * pick([0, 0.3, 0.6, 1]));
+      row.abort.rows = Math.floor((call < 0 ? reply.length : call + /tool_use|"function_call"/.test(reply[call])) * pick([0, 0.3, 0.6, 1]));
     }
     rows.push(JSON.stringify(row));
   }
@@ -293,12 +312,12 @@ export const streamTimeoutRun = text => onClock(async ({ now, work }) => {
   const fetch = async (_, { signal }) => {
     if (signal?.aborted) throw signal.reason;
     note('post');
-    const { ms, status = 200, body, rows = [], headers } = input.replies[sent++];
+    const { ms, status = 200, body, rows = [], tail = 0, headers } = input.replies[sent++];
     await work(ms, signal);
     if (status !== 200) return new Response(body, { status, headers: { 'content-type': 'application/json', ...headers } });
     let at = 0;
     return new Response(new ReadableStream({ async pull(reply) {
-      if (at === rows.length) return reply.close();
+      if (at === rows.length) { try { if (tail) await work(tail, signal); return reply.close(); } catch (error) { return reply.error(error); } }
       const [wait, row] = rows[at++];
       try { if (wait) await work(wait, signal); reply.enqueue(encoder.encode(row)); } catch (error) { reply.error(error); }
     } }), { headers: { 'content-type': 'text/event-stream' } });
@@ -333,8 +352,8 @@ export async function testStreamTimeouts(compare, count = 1200, seed = 97, agent
       const body = answers[provider === 'compatible' ? 'chat' : provider]({ id: `r${turn}`, text: pick(['Done now', 'Some more words', '']), calls, usage: [1, 1, 0, 0] });
       const lines = streamed(JSON.stringify(body), provider === 'compatible' ? 'chat' : provider, pick([1, 3])).split('\n\n').slice(0, -1), first = lines.findIndex(line => /tool_use|tool_calls|function_call|functionCall/.test(line));
       // Blood runs tools when the reply has ended, so nothing waits after the first call.
-      // Missing: a wait after Claude's message_stop. The SDK reports the end of the call before it, and no limit for output runs.
-      replies.push({ ms: pick([0, 0, 10, 50, 100, 240]), rows: lines.map((line, at) => [first >= 0 && at > first ? 0 : pick([0, 0, 10, 60, 120, 240]), `${line}\n\n`]) });
+      // Without calls the connection can stay open after the last row.
+      replies.push({ ms: pick([0, 0, 10, 50, 100, 240]), rows: lines.map((line, at) => [first >= 0 && at > first ? 0 : pick([0, 0, 10, 60, 120, 240]), `${line}\n\n`]), tail: first >= 0 ? 0 : pick([0, 0, 60, 240, 900]) });
     }
     const blind = chance(0.2), limits = () => ({ ...(chance(0.4) && { totalMs: limit() }), ...(chance(0.4) && { stepMs: limit() }), ...(!blind && chance(0.4) && { firstChunkMs: pick([55, 105, 255]) }), ...(!blind && chance(0.4) && { chunkMs: pick([55, 105, 205]) }),
       ...(tool && (chance(0.5) ? { toolMs: tool } : { tools: { workMs: tool } })) });
@@ -349,24 +368,79 @@ const broken = { chat: { error: { message: 'Overloaded', type: 'server_error' } 
 
 /**
  * Attempts that a provider error ends, with streamRetries and with a retry that onError asks for.
- * Missing: an error of Claude after message_stop. The SDK then has already reported the end of the model call.
+ * The error can also follow the end of a message of Claude, or the [DONE] of a chat.
  */
 export async function testStreamRetries(compare, count = 1200, seed = 103) {
-  const { pick, chance } = randoms(seed), rows = streamRows(count, seed).map(text => {
+  const rows = retryRows(count, seed);
+  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
+}
+
+export function retryRows(count, seed, change) {
+  const { pick, chance } = randoms(seed);
+  return streamRows(count, seed, change).map(text => {
     const row = JSON.parse(text);
     row.replies = row.replies.flatMap(reply => {
       const family = reply.body.includes('"candidates"') ? 'google' : reply.body.includes('message_start') ? 'anthropic' : reply.body.includes('response.created') ? 'responses' : 'chat';
       const tries = reply.status ? 0 : pick([0, 0, 1, 1, 2, 3]);
       return [...Array.from({ length: tries }, () => {
-        const lines = reply.body.split('\n\n').slice(0, -1), kept = lines.slice(0, Math.floor(lines.length * pick([0, 0.2, 0.5, 0.8, 1])) - (family === 'chat' || family === 'anthropic' ? 1 : 0));
+        const lines = reply.body.split('\n\n').slice(0, -1), kept = lines.slice(0, Math.floor(lines.length * pick([0, 0.2, 0.5, 0.8, 1])));
         return { ...reply, body: [...kept, `data: ${JSON.stringify(broken[family])}`, ...(chance(0.2) ? lines.slice(kept.length) : [])].join('\n\n') + '\n\n' };
       }), reply];
     });
     if (chance(0.8)) row.settings.streamRetries = pick([0, 1, 2]);
     if (chance(0.5)) row.recover = true;
+    // The SDK starts the tools of a complete message at once, also of an attempt that a later error replaces.
+    // Blood shows the calls of a reply once no other attempt can replace it, and runs no tool before the reply has ended.
+    if (row.recover || row.settings.streamRetries) row.replies = row.replies.map(reply => /tool_use"/.test(reply.body) && /"message_stop"[^]*"type":"error"/.test(reply.body)
+      ? { ...reply, body: reply.body.replace(/data: \{"type":"message_stop"\}\n\n(?=[^]*"type":"error")/g, '') } : reply);
     // Waiting for onChunk lets the SDK read ahead, so that even an attempt that is replaced can report its end.
     row.quiet = true;
     return JSON.stringify(row);
   });
-  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
+}
+
+/** A request that the provider refuses for good, as the first one, as the next attempt or in a later step. */
+export async function testRefusedRetries(compare, count = 1200, seed = 2) {
+  const { pick } = randoms(seed);
+  const types = { 400: 'invalid_request_error', 401: 'authentication_error', 404: 'not_found_error', 422: 'invalid_request_error', 500: 'api_error' };
+  const refuse = text => {
+    const row = JSON.parse(text), status = pick([400, 400, 401, 404, 422, 500]), error = { type: types[status], message: 'Refused' };
+    const body = row.provider === 'google' ? { error: { code: status, message: 'Refused', status: 'INVALID_ARGUMENT' } } : row.provider === 'anthropic' ? { type: 'error', error } : { error };
+    row.replies.splice(pick([0, 1, 1, 1, 2, 3]), 0, { status, body: JSON.stringify(body) });
+    return JSON.stringify(row);
+  };
+  await testStreamRetries((operation, rows, run, view) => compare(operation, rows.map(refuse), run, view), count, seed);
+}
+
+/** Replies without a part or metadata. Their step starts with the end of the model call, so after its callback, and an abort in the callback leaves no step. */
+export async function testSilentReplies(compare, count = 600, seed = 44) {
+  const { pick, chance } = randoms(seed), rows = [], told = [];
+  const silent = (provider, named) => {
+    // Some of them tell who answers. That already starts the step.
+    const head = !named ? {} : provider === 'google' ? pick([{ responseId: 'r9' }, { modelVersion: 'gemini-answer' }]) : pick([{ id: 'r9' }, { model: 'gpt-answer' }, { created: 1700000002 }]);
+    if (provider === 'google') return sse([{ ...head, candidates: [{ ...(chance(0.5) && { content: { role: 'model', parts: [] } }), finishReason: pick(['STOP', 'MAX_TOKENS', 'SAFETY']) }], ...(chance(0.5) && { usageMetadata: { promptTokenCount: 3, totalTokenCount: 3 } }) }]);
+    if (provider === 'responses') return sse([...(named ? [{ type: 'response.created', response: { id: 'r9', created_at: 1700000002, model: 'gpt-answer' } }] : []), { type: pick(['response.completed', 'response.incomplete']), response: { usage: { input_tokens: 3, output_tokens: 0 }, ...(chance(0.3) && { incomplete_details: { reason: 'max_output_tokens' } }) } }]);
+    const row = (delta, end = null) => ({ ...head, choices: [{ index: 0, delta, finish_reason: end }] });
+    return sse([...(chance(0.7) ? [row({ role: 'assistant', content: '' })] : []), row({}, pick(['stop', 'length', 'content_filter'])), ...(chance(0.5) ? [{ ...head, choices: [], usage: { prompt_tokens: 3, completion_tokens: 0, total_tokens: 3 } }] : [])]) + 'data: [DONE]\n\n';
+  };
+  for (const text of streamRows(count * 5, seed)) {
+    const row = JSON.parse(text), good = row.replies.map((reply, at) => reply.status === undefined || reply.status === 200 ? at : -1).filter(at => at >= 0 && at < 3);
+    if (rows.length + told.length === count || row.provider === 'anthropic' || !good.length) continue;
+    // Waiting for onChunk keeps the first part back, so its place among the callbacks would not be fixed.
+    row.quiet = true;
+    const named = chance(0.3);
+    const at = pick(good);
+    row.replies[at] = { body: silent(row.provider, named) };
+    const trace = (await streamRun(JSON.stringify(row))).slice(1), ends = trace.filter(([kind]) => kind === 'onLanguageModelCallEnd');
+    // The run can end before this reply.
+    if (trace.filter(([kind]) => kind === 'post').length <= at) continue;
+    const places = ends.flatMap(([, { content }], at) => content.length ? [] : [at]);
+    if (!places.length) continue;
+    if (chance(0.6)) row.abort = { at: 'onLanguageModelCallEnd', turn: pick(places), late: true, ...pick(abortReasons) };
+    // A raw part or metadata is on its way when the callback comes, so only the other steps have a fixed place among the callbacks.
+    (named || row.settings.include?.rawChunks || places.length > 1 ? told : rows).push(JSON.stringify(row));
+  }
+  const view = trace => ({ ...streamView(trace), starts: trace.slice(1).flatMap(([kind, value]) => kind === 'onLanguageModelCallEnd' && !value.content.length ? ['end'] : kind === 'part' && value.type === 'start-step' ? ['start'] : []) });
+  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, view);
+  for (let i = 0; i < told.length; i += 200) await compare('stream-run', told.slice(i, i + 200), streamRun, streamView);
 }

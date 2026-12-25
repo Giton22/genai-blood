@@ -1,0 +1,166 @@
+namespace genai
+
+// The end of Claude's model call, for a reply that the server keeps open after its message.
+priv layer OpenTape: StreamTransport needs { Script, Observer } {
+    fn monotonic_ns() -> u64 { Script.time() * 1000000 }
+    fn pause(ms: u64) { Script.event("wait$ms") }
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let (body, ms) = Script.next(request)
+        stream.begin(Response { status: 200, body: "" })?
+        let rows = body.split("#open#")
+        stream.feed(rows[0])?
+        Script.event("open")
+        Script.spend(ms)
+        if rows.len() > 1 { stream.feed(rows[1])? }
+        if Observer.cancelled() { fail .Cancelled }
+    }
+}
+
+priv layer EndReader(early: bool, cancels: bool): Observer needs { Script, Middleware } {
+    fn on_event(_event: Event) {}
+    fn agent_parts() -> bool { true }
+    fn on_stream_error(error: SDKError) { Script.event("onError ${error.name}") }
+    fn on_replaced_error(_error: SDKError) { Script.event("onRetry") }
+    fn on_model_call_end(report: ModelCallEnd) -> bool {
+        if early { report.send() }
+        early
+    }
+    fn cancelled() -> bool { cancels && Script.events().contains("open") }
+}
+
+priv layer EndPolicy: Middleware needs { Script } {
+    fn run_events() -> bool { true }
+    fn integrations() -> Vec<str> { ["a"] }
+    fn telemetry(_target: str, name: str, event: std.json.Value) {
+        if name == "onLanguageModelCallEnd" { Script.event("told ${json_text(event, "callId")} ${json_text(event, "finishReason")}") }
+    }
+    fn on_run_event(callback: RunCallback, event: std.json.Value) {
+        if callback is .ModelCallEnd { Script.event("ended ${json_text(event, "callId")} ${json_text(event, "finishReason")} ${(event.get("content") ?? .Null).len()}") }
+        if callback is .StepEnd | .Abort { Script.event(callback.sdk_name()) }
+    }
+}
+
+priv const LATE_ERROR: str = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+
+priv fn end_text(text: str) -> str {
+    claude_events("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$text\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}", "end_turn")
+}
+
+priv fn end_call_reply() -> str {
+    claude_events("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"lookup\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}", "tool_use")
+}
+
+priv fn end_order(replies: Vec<str>, early: bool, cancels: bool = false, retries: bool = false) -> Vec<str>
+    needs { std.tasks.Tasks }
+{
+    let config = script_config()
+    config.call_id = .Some("run")
+    config.max_steps = 1
+    if retries {
+        config.options.stream_retries = .Some(1)
+        config.options.sdk_tool_choice = true
+        config.options.tool_choice = .Required
+    }
+    provide { Scripted(replies.map { reply => (reply.clone(), 900) }, script_state()), EndPolicy, EndReader(early, cancels), OpenTape, ScriptTools } {
+        let _run: Option<AgentRun> = try stream_text_with_tools(Model { provider: .Anthropic, id: "claude", api_key: "test" }, abort_prompt(), config)
+        Script.events()
+    }
+}
+
+test "a call of Claude ends with its message, and its report comes once" {
+    provide { std.tasks.PoolTasks } {
+        assert end_order([end_text("Hi")], true) == ["ended run stop 2", "told run stop", "open", "onStepEnd"]
+        // Without on_model_call_end the run reports it after the reply.
+        assert end_order([end_text("Hi")], false) == ["open", "ended run stop 2", "told run stop", "onStepEnd"]
+    }
+}
+
+test "a call of Claude has ended before an abort or an error that follows its message" {
+    provide { std.tasks.PoolTasks } {
+        for early in [true, false] {
+            let events = end_order([end_text("Hi")], early, true)
+            let end = events.index_of("ended run stop 2") ?? 99
+            assert end < (events.index_of("onAbort") ?? 0)
+            assert events.filter({ name => name.starts_with("told") }).len() == 1
+        }
+        let events = end_order(["${end_text("Hi")}#open#$LATE_ERROR"], true)
+        assert events == ["ended run stop 2", "told run stop", "open", "onError AI_StreamProviderError", "onStepEnd"]
+    }
+}
+
+test "an error after a message with calls waits for the end of the call" {
+    provide { std.tasks.PoolTasks } {
+        let events = end_order(["${end_call_reply()}#open#$LATE_ERROR"], true)
+        let end = events.index_of("ended run tool-calls 2") ?? 99
+        assert end < (events.index_of("onError AI_StreamProviderError") ?? 0)
+    }
+}
+
+test "a replaced attempt reports its end and its broken tool choice" {
+    provide { std.tasks.PoolTasks } {
+        for early in [true, false] {
+            let events = end_order(["${end_text("Hi")}#open#$LATE_ERROR", end_text("Hello")], early, false, true)
+            assert events.filter({ name => name == "ended run stop 2" }).len() == 2
+            assert events.filter({ name => name == "onError AI_ToolChoiceViolationError" }).len() == 2
+            assert (events.index_of("onError AI_ToolChoiceViolationError") ?? 99) < (events.index_of("onRetry") ?? 0)
+        }
+    }
+}
+
+test "chat frames without output wait past the end marker and keep their response ID" {
+    let reply = "data: {\"id\":\"r7\",\"created\":1,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"r7\",\"created\":1,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    provide { Scripted([(reply, 5)], script_state()), FrameReader, OpenTape, IdPolicy, ScriptTools, std.tasks.PoolTasks } {
+        let _ = stream_text_with_tools(script_model(), abort_prompt(), script_config())?
+        assert Script.events() == ["open", "start-step", "ended r7"]
+    }
+}
+
+priv layer FrameReader: Observer needs { Script } {
+    fn on_event(_event: Event) {}
+    fn agent_parts() -> bool { true }
+    fn on_model_part(part: std.json.Value) { if json_text(part, "type") == "start-step" { Script.event("start-step") } }
+}
+
+priv layer IdPolicy: Middleware needs { Script } {
+    fn run_events() -> bool { true }
+    fn on_run_event(callback: RunCallback, event: std.json.Value) { if callback is .ModelCallEnd { Script.event("ended ${json_text(event, "responseId")}") } }
+}
+
+test "a refused new attempt keeps the end of the complete message before it" {
+    let config = script_config()
+    config.max_steps = 1
+    config.options.stream_retries = .Some(1)
+    provide { Scripted([("${end_text("Hi")}$LATE_ERROR", 0), ("refused", 0)], script_state()), EndPolicy, EndReader(false, false), RefusingTape, ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(Model { provider: .Anthropic, id: "claude", api_key: "test" }, abort_prompt(), config)?
+        let step = run.steps[0]
+        assert step.finish == .Error && step.finish_reason == .Some("end_turn")
+        assert step.output_tokens == .Some(1) && step.provider_metadata.get_view("anthropic").is_some()
+        assert step.stream_error is .Some(issue) && issue.name == "AI_APICallError"
+    }
+}
+
+priv layer RefusingTape: StreamTransport needs { Script, Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let (body, _) = Script.next(request)
+        if body == "refused" { return stream.begin(Response { status: 400, body: r#"{"type":"error","error":{"type":"invalid_request_error","message":"Refused"}}"# })? }
+        stream.begin(Response { status: 200, body: "" })?
+        stream.feed(body)?
+    }
+}
+
+test "text that Gemini sends beside its output tool is no output of an attempt" {
+    let config = script_config()
+    config.max_steps = 1
+    config.options.max_retries = 1
+    config.options.output = .Some(Output.object_schema(std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"number"}}}"#)?))
+    config.options.sdk_tool_choice = true
+    config.options.tool_choice = .Required
+    let lost = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"text\"}]}}]}\n\ndata: {\"error\":{\"code\":503,\"message\":\"Overloaded\",\"status\":\"UNAVAILABLE\"}}\n\n"
+    let last = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n"
+    provide { Scripted([(lost, 0), (last, 0)], script_state()), EndPolicy, EndReader(false, false), RefusingTape, ScriptTools, std.tasks.PoolTasks } {
+        let _run: Option<AgentRun> = try stream_text_with_tools(Model { provider: .Gemini, id: "gemini-3-pro-preview", api_key: "test" }, abort_prompt(), config)
+        // The model call repeats itself, so neither a retry nor an error is reported.
+        assert !Script.events().contains("onRetry") && !Script.events().any { name => name.starts_with("onError AI_StreamProviderError") }
+        assert Script.bodies().len() == 2
+    }
+}

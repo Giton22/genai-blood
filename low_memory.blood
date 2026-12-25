@@ -1,0 +1,49 @@
+namespace genai
+
+/// The one part of a streamed run that the application reads: every part, the text, or the values of its output.
+@derive(Copy, Eq)
+pub enum StreamView { Parts, Text, PartialOutput, Elements }
+
+/// Fails as the SDK does if a run with this output has nothing for the view. The observer would then get no values.
+pub fn StreamView.check(view: StreamView, output: Option<Output>, low_memory: bool = false) fails { SDKError } {
+    let mode = if output is .Some(spec) { spec.mode_name() } else { "text" }
+    if view == .PartialOutput && low_memory && output.is_none() {
+        fail SDKError.unsupported_functionality("partialOutputStream without an explicit output specification with experimental_streamTextLowMemory")
+    }
+    if view == .Elements && mode != "array" { fail SDKError.unsupported_functionality("element streams in $mode mode") }
+}
+
+/// What stays of a low-memory run. Its content went to the observer and to the callbacks.
+pub struct LowMemoryRun {
+    /// None if no step ended.
+    pub finish_reason: Option<str> = .None,
+    pub raw_finish_reason: Option<str> = .None,
+    /// The usage of all steps, in the SDK's form.
+    pub usage: std.json.Value = .Null,
+    pub start_error: Option<SDKError> = .None,
+}
+
+/// Streams a run with tools and steps for one reader, like experimental_streamTextLowMemory. The observer gets each
+/// part once. Without tools, an output, transforms and run events nothing collects the text.
+pub fn stream_text_low_memory_with_tools(model: Model, input: std.json.Value, settings: AgentOptions, view: StreamView = .Parts,
+    allow_system_in_messages: bool = false) -> LowMemoryRun
+    needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+{
+    view.check(settings.options.output,true)?
+    let given = settings.options
+    let dropped = given.tools.is_empty() && given.tool_choice is .Auto && given.output.is_none() && given.output_schema.is_empty() &&
+        given.transforms.is_empty() && given.stream_transforms.is_empty() && !Middleware.run_events() && !tells_run(given)
+    let run = streamed_run(model,input,settings,allow_system_in_messages,true,Retention { text: !dropped, direct: given.output.is_none() })?
+    let kept = LowMemoryRun { start_error: run.start_error.clone() }
+    if run.steps.is_empty() { return kept }
+    let last = run.steps[run.steps.len()-1]
+    // A run that a later request ended has no finish of its own.
+    if run.start_error.is_some() { kept.finish_reason = .Some("other"); kept.usage = no_usage() } else {
+        let told = run.changed_finish
+        // The result takes its reason from the finish part, which a transform can change.
+        kept.finish_reason = .Some(if told.is_null() { last.finish_reason_label() } else { (told.get("finishReason") ?? .Null).as_str() ?? "other" })
+        kept.raw_finish_reason = if told.is_null() { last.finish_reason.clone() } else { (told.get("rawFinishReason") ?? .Null).as_str() }
+        kept.usage = run.sdk_total_usage(model.provider)?
+    }
+    kept
+}

@@ -69,6 +69,9 @@ pub service Observer {
     fn settle_step(_step: Generation) fails { Error } {}
     /// The run's finish part, if a transform changed it.
     fn changed_finish() -> std.json.Value { .Null }
+    /// Claude ends a model call before its server closes the reply. The run reports that end after the reply, unless
+    /// you call report.send() here and return true. The reply is still open then.
+    fn on_model_call_end(_report: ModelCallEnd) -> bool { false }
     /// The delay of StreamTransform.Smooth after each word. Sleep here to pace the text as the SDK does.
     fn smooth_pause(_ms: u64) {}
     /// Fetch a file that the reply gives by its address. See Transport.reply_file.
@@ -257,8 +260,15 @@ pub struct Stream {
     priv kept_parts: Vec<std.json.Value> = [],
     /// The number of kept parts at the end of a Gateway model's reply. More can follow.
     priv kept_end: Option<u64> = .None,
-    /// Errors after that end. The run tells the end first.
+    /// What the reports of the ended model calls need, and the reports that the run still has to send.
+    priv end_plan: CallEndPlan = CallEndPlan {},
+    priv call_ends: Vec<ModelCallEnd> = [],
+    /// The end of a message whose content is not known yet.
+    priv call_stop: std.json.Value = .Null,
+    /// Errors after a complete message whose end is not reported yet. A Gateway model's reply can have them too.
     priv late_errors: Vec<SDKError> = [],
+    /// The made ID of a call that the model gave none.
+    priv call_name: str = "",
     priv route: PartRoute = PartRoute {},
     // Parts for the steering messages in this request.
     priv steering: Vec<std.json.Value> = [],
@@ -364,6 +374,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.gateway.withholds = format == .Gateway && (withheld || options.tool_choice is .None)
         stream.keeps_chunks = model.provider is .Compatible { .. } && options.compatible_hooks.stream_metadata.is_some()
         stream.check_early_error = model.provider is .OpenAI | .Responses | .Anthropic
+        stream.end_plan = CallEndPlan { provider: object_provider(model,options), model: model.id.clone(), url: metadata.get("url") ?? .Null }
         if previews.agent_parts {
             stream.agent_start = .Some(agent_step_start(request,metadata))
         }
@@ -427,6 +438,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             stream.result.stream_error = .Some(gateway_issue(issue))
         }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
+        // Nothing else reports the broken choice of a complete message that an abort or another attempt follows.
+        if outcome.is_err() && between_messages(stream) && !has_calls(stream) && !Observer.cancelled() { tell_choice(mut stream)? }
         // An accepted request tells its messages even if no output follows.
         if stream.accepted && !stream.check_early_error { stream.emit_steering()? }
         previews.elements_ended = stream.output_progress.overflow
@@ -511,7 +524,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             stream.emit_steering()?
             stream.flush_responses_sources()?
             stream.flush_parallel_inputs()?
-            if !stream.response_failed {
+            if !stream.response_failed && !(stream.reopened && stream.stopped.is_some()) {
                 stream.result.finish_reason = if format == .Responses && terminal.kind == .Some(.StreamProvider) { .Some("error") } else { .None }
             }
             stream.result.stream_error = .Some(move terminal)
@@ -534,6 +547,11 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.result.stream_error = .Some(move issue)
                 stream.result.finish = .Error
                 return move stream.result
+            }
+            if silent_reply(stream) {
+                stream.emit_steering()?
+                previews.late_start = stream.agent_start.clone() ?? .Null
+                stream.started_step = true
             }
             stream.begin_step()?
             stream.flush_deferred()?
@@ -763,7 +781,7 @@ pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { E
         if stream.done { return }
         if event_byte(mut stream.events, b)? is .Some(data) {
             stream.accept_data(data)?
-            close_stopped(mut stream)
+            close_stopped(mut stream)?
         }
     }
 }
@@ -898,6 +916,8 @@ priv fn Stream.release_frames(mut stream: Stream) needs { Observer } fails { Err
 priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fails { Error } {
     if Observer.cancelled() { fail .Cancelled }
     if stream.check_early_error && stream.event_provider is .Some(.OpenAI) {
+        // The SDK skips this event, so the held frames wait on.
+        if data == "[DONE]" { stream.ended = true; return }
         if holds_chat_frame(stream, data) { return stream.held_frames.push(data.clone()) }
         if !chat_error_frame(stream, data) { stream.release_frames()? }
     }
@@ -1357,6 +1377,7 @@ priv fn Stream.tell_block(mut stream: Stream, part: std.json.Value) needs { Obse
     // Structured text can wait for the text after it, but it has arrived.
     stream.note_arrival(told)
     if thought || stream.output_progress.spec.is_none() { return stream.show_block(key, told)? }
+    if kind == "text-delta" && json_text(told, "text").is_empty() && told.get_view("providerMetadata").is_none() { return }
     let items = output_items(mut stream.block_output, mut stream.output_progress.overflow, stream.output_progress.spec, told)
     stream.show_output(key, items)?
 }
@@ -1537,6 +1558,8 @@ priv fn Stream.structured_delta(mut stream: Stream, move delta: str) needs { Obs
     if stream.output_progress.object_api {
         return object_delta(mut stream.output_progress,stream.result.text,move delta)?
     }
+    // A delta without text is no part of a run, so it cannot publish an empty text.
+    if delta.is_empty() { return }
     let .Some(spec) = stream.output_progress.spec else { fail .InvalidOutput }
     let snapshot = output_snapshot(mut stream.output_progress.parser, spec, stream.result.text, delta)
     stream.output_progress.delta.push(delta)
@@ -1669,6 +1692,7 @@ priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observe
 priv fn report_error_in_order(mut stream: Stream, issue: SDKError, after_inputs: bool) needs { Observer } fails { Error } {
     stream.awaits_output = false
     pause_limits(mut stream.limits)
+    if stream.keeps_parts && stream.end_plan.calls_back && !stream.call_stop.is_null() && between_messages(stream) { return stream.late_errors.push(issue.clone()) }
     let deferred = after_inputs && stream.closed_inputs > 0 && !stream.withholds && Observer.ordered_errors() && stream.sdk
     if !deferred { report_open_error(mut stream,issue)? }
     if stream.agent_start.is_some() || deferred {
@@ -1814,6 +1838,16 @@ priv fn local_part_id(serial: u64) -> str {
 // Delivered steering messages follow the request that contains them.
 priv fn Stream.emit_steering(mut stream: Stream) needs { Observer } fails { Error } {
     for part in std.mem.take(mut stream.steering) { stream.show(part)? }
+}
+
+// The step of a reply without a part or metadata starts with the end of the model call, which the SDK sends after its callback.
+priv fn silent_reply(stream: Stream) -> bool {
+    let tells = stream.event_provider is .Some(.Compatible { .. } | .Gemini)
+    stream.parts && !stream.started_step && stream.end_plan.calls_back && stream.agent_start.is_some() && !stream.route.on &&
+        stream.raw_prefix.is_empty() && stream.deferred.is_empty() && stream.pending.is_empty() && stream.result.calls.is_empty() &&
+        stream.result.sources.is_empty() && stream.result.text.is_empty() && stream.result.stream_error.is_none() &&
+        // The other adapters started the step when they read who answers.
+        (tells || (stream.result.response_id.is_none() && stream.result.model_id.is_none() && stream.result.response_timestamp.is_none()))
 }
 
 priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error } {

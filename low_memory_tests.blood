@@ -1,0 +1,115 @@
+namespace genai
+
+/// Logs the parts, the elements and their errors. `parts` is false for a reader of plain events.
+priv layer ViewReader(parts: bool): Observer needs { Script } {
+    fn agent_parts() -> bool { parts }
+    fn model_parts() -> bool { parts }
+    fn on_event(_event: Event) {}
+    fn on_model_part(part: std.json.Value) {
+        let text = if json_text(part, "type") == "text-delta" { ":${json_text(part, "text")}" } else { "" }
+        Script.event("${json_text(part, "type")}$text")
+    }
+    fn on_element(element: std.json.Value) { Script.event(element.encode()) }
+    fn on_element_error(error: SDKError) { Script.event(error.name) }
+    fn on_stream_error(error: SDKError) { Script.event("${error.name} ${error.message}") }
+}
+
+/// The messages of the preparation hold a call without a result.
+priv layer OpenMessages: Middleware {
+    fn prepare(_step: u64, mut messages: Vec<Message>, mut _options: Options) {
+        messages = [Message { role: .User, text: "Hi" }, Message { role: .Assistant, calls: [ToolCall { id: "late", name: "lookup", arguments: "{}" }] }, Message { role: .User, text: "More" }]
+    }
+}
+
+priv fn view_refused(output: Option<Output>, view: StreamView, low_memory: bool) -> str {
+    view.check(output, low_memory) catch { SDKError { message, .. } => return message }
+    ""
+}
+
+test "a low-memory run keeps only the finish and the usage of its steps" {
+    let usage = r#""usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6},"choices":[]"#
+    let count = "data: {\"id\":\"r\",\"created\":1,\"model\":\"demo\",$usage}\n\n"
+    let replies: Vec<(str,u64)> = [("$count${stream_answer("", true)}", 0), ("$count${stream_answer("Done", false)}", 0)]
+    provide { Scripted(replies, script_state()), ViewReader(true), ScriptStream, DefaultMiddleware, ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_low_memory_with_tools(script_model(), abort_prompt(), script_config())?
+        assert run.finish_reason == .Some("stop") && run.raw_finish_reason == .Some("stop") && run.start_error.is_none()
+        assert (run.usage.get("inputTokens")?).as_u64() == .Some(10)
+        let texts = Script.events().filter { name => name.starts_with("text-") }
+        assert texts == ["text-start", "text-end", "text-start", "text-delta:Done", "text-end"]
+        let steps = Script.events().filter { name => name == "tool-result" || name.contains("step") }
+        assert steps == ["start-step", "tool-result", "finish-step", "start-step", "finish-step"]
+    }
+}
+
+test "a view that the output cannot give is refused before the request" {
+    assert view_refused(.None, .PartialOutput, false).is_empty() && view_refused(.Some(Output.text()), .PartialOutput, true).is_empty()
+    assert view_refused(.Some(Output.array_schema(std.json.Value.parse("{\"type\":\"string\"}")?)), .Elements, true).is_empty()
+    assert view_refused(.Some(Output.json()), .Elements, false).contains("element streams in json mode")
+    provide { Scripted([], script_state()), ViewReader(true), ScriptStream, DefaultMiddleware, ScriptTools, std.tasks.PoolTasks } {
+        for view in [StreamView.PartialOutput, StreamView.Elements] {
+            let refused = false
+            let _ = stream_text_low_memory_with_tools(script_model(), abort_prompt(), script_config(), view) catch {
+                SDKError { name, .. } => { refused = name == "AI_UnsupportedFunctionalityError"; LowMemoryRun {} },
+                err => fail err,
+            }
+            assert refused && Script.bodies().is_empty()
+        }
+    }
+}
+
+test "the growing text starts again with each step and counts one block" {
+    let state = PartialText.new()
+    let seen: Vec<str> = []
+    for row in [r#"{"type":"start-step"}"#, r#"{"type":"text-start","id":"0"}"#, r#"{"type":"text-delta","id":"0","text":"A"}"#, r#"{"type":"text-delta","id":"1","text":"x"}"#,
+        r#"{"type":"text-delta","id":"0","text":"b"}"#, r#"{"type":"text-delta","id":"0","text":""}"#, r#"{"type":"finish-step"}"#, r#"{"type":"start-step"}"#, r#"{"type":"text-delta","id":"0","text":"C"}"#] {
+        if state.push(std.json.Value.parse(row)?) is .Some(text) { seen.push(text) }
+    }
+    state.retry()
+    if state.push(std.json.Value.parse(r#"{"type":"text-delta","id":"2","text":"D"}"#)?) is .Some(text) { seen.push(text) }
+    assert seen == ["A", "Ab", "C", "D"]
+}
+
+test "elements before the limit arrive although one chunk holds more" {
+    let config = script_config()
+    config.options.tools = []
+    let output = Output.array_schema(std.json.Value.parse("{\"type\":\"string\"}")?)
+    output.maximum = .Number(std.json.Number { text: "2" })
+    config.options.output = .Some(output)
+    let body = stream_answer(r#"{\"elements\":[\"a\",\"b\",\"c\"]}"#, false)
+    provide { Scripted([(body, 0)], script_state()), ViewReader(false), ScriptStream, DefaultMiddleware, ScriptTools, std.tasks.PoolTasks } {
+        let _ = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert Script.events() == ["\"a\"", "\"b\"", "AI_TypeValidationError"]
+    }
+}
+
+test "a refused step names the calls of the prepared messages" {
+    provide { Scripted([], script_state()), ViewReader(false), ScriptStream, OpenMessages, ScriptTools, std.tasks.PoolTasks } {
+        let shown = ""
+        let _ = stream_text_with_tools(script_model(), abort_prompt(), script_config()) catch {
+            SDKError { message, .. } => { shown = message; AgentRun { history: [] } },
+            err => fail err,
+        }
+        assert shown == "Tool result is missing for tool call late." && Script.bodies().is_empty()
+    }
+}
+
+test "an empty text of Claude is no part and no partial output" {
+    let config = script_config()
+    config.options.tools = []
+    config.options.output = .Some(Output.text())
+    let start = r#"data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"claude","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}"#
+    let open = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+    let empty = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#
+    let text = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done"}}"#
+    let close = r#"data: {"type":"content_block_stop","index":0}"#
+    let end = r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}"#
+    let body = "$start\n\n$open\n\n$empty\n\n$text\n\n$close\n\n$end\n\ndata: {\"type\":\"message_stop\"}\n\n"
+    for raw in [false, true] {
+        config.options.include.raw_chunks = raw
+        provide { Scripted([(body.clone(), 0)], script_state()), ViewReader(true), ScriptStream, DefaultMiddleware, ScriptTools, std.tasks.PoolTasks } {
+            let _ = stream_text_with_tools(Model { provider: .Anthropic, id: "claude", api_key: "test" }, abort_prompt(), config)?
+            let texts = Script.events().filter { name => name.starts_with("text-") }
+            assert texts == ["text-start", "text-delta:Done", "text-end"]
+        }
+    }
+}

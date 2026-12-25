@@ -41,7 +41,7 @@ priv fn mark_stopped(mut stream: Stream, failed: bool) {
 }
 
 // Text held for the stop event belongs to the message that it ends.
-priv fn close_stopped(mut stream: Stream) needs { Observer } {
+priv fn close_stopped(mut stream: Stream) needs { Observer } fails { Error } {
     let .Some(stop) = std.mem.take(mut stream.stopped) else { return }
     if !stop.settled {
         stop.settled = true
@@ -57,8 +57,75 @@ priv fn close_stopped(mut stream: Stream) needs { Observer } {
         else { stream.deferred.push(.Stopped(stop.finish_reason.clone())) }
         stop.deferred = stream.deferred.len()
         stream.saw_output = false
+        let told = end_call_early(mut stream, stop)
+        stream.stopped = .Some(move stop)
+        // The error of a broken tool choice follows the end of its call.
+        if told && !Observer.cancelled() { tell_choice(mut stream)? }
+        return
     }
     stream.stopped = .Some(move stop)
+}
+
+/// The end of a model call whose reply can still be open.
+pub struct ModelCallEnd {
+    /// The event of the callback, with the content of the reply.
+    pub event: std.json.Value,
+    priv call_id: Option<str> = .None,
+    priv calls_back: bool = false,
+    priv telemetry: TelemetrySettings = TelemetrySettings {},
+    priv sent: bool = false,
+}
+
+/// Reports the end to on_run_event and to the telemetry integrations of the run.
+pub fn ModelCallEnd.send(report: ModelCallEnd) needs { Middleware } {
+    if report.calls_back { send_callback(.ModelCallEnd, report.event, report.call_id) }
+    let told = if report.call_id is .Some(id) { with_field(report.event, "callId", .Str(id.clone())) } else { report.event.clone() }
+    for target in telemetry_targets(report.telemetry) {
+        Middleware.telemetry(target, "onLanguageModelCallEnd", telemetry_view("onLanguageModelCallEnd", told, report.telemetry)) ?? ()
+    }
+}
+
+priv struct CallEndPlan {
+    on: bool = false,
+    calls_back: bool = false,
+    call_id: Option<str> = .None,
+    telemetry: TelemetrySettings = TelemetrySettings {},
+    provider: str = "",
+    model: str = "",
+    url: std.json.Value = .Null,
+}
+
+// The content of the event comes from the parts. Text transforms, and output in a block that never ends, hold text until the reply ends.
+priv fn content_known(stream: Stream) -> bool { stream.parts && stream.pipeline.stages.is_empty() && !stream.buffer_transform && stream.block_output.chunk.is_empty() }
+
+// The end of a message with calls waits, because its event has the checked calls. Returns whether the application has the report.
+priv fn end_call_early(mut stream: Stream, stop: StoppedMessage) -> bool needs { Observer } {
+    // The run reports the end of a Gateway model call itself.
+    if stream.format == .Gateway || !stream.end_plan.on || !stream.keeps_parts || !stream.timed { return false }
+    if stream.result.response_id.is_none() && stream.call_name.is_empty() { stream.call_name = Observer.new_part_id(0) ?? "" }
+    // Usage that cannot be read fails the whole reply later.
+    let built: Option<std.json.Value> = try stopped_event(stream, stop)
+    let .Some(event) = built else { return false }
+    if has_calls(stream) || !content_known(stream) { stream.call_stop = event.clone(); return false }
+    let plan = stream.end_plan
+    let report = ModelCallEnd { event, call_id: plan.call_id.clone(), calls_back: plan.calls_back, telemetry: plan.telemetry.clone() }
+    let sent = Observer.on_model_call_end(report)
+    report.sent = sent
+    stream.call_ends.push(move report)
+    sent
+}
+
+priv fn has_calls(stream: Stream) -> bool { !stream.pending.is_empty() || !stream.result.calls.is_empty() }
+
+priv fn stopped_event(stream: Stream, stop: StoppedMessage) -> std.json.Value fails { Error } {
+    let step = sdk_finish(.Anthropic, finalize(stream.result.clone(), true)?)
+    if stream.output_from_tool && step.finish == .ToolCalls { step.finish = .Stop }
+    let timing = stop.timing.clone()
+    step.performance = response_performance(mut timing, step, .Anthropic, stop.ended)?
+    let plan = stream.end_plan
+    let event = named_end_event(plan.provider, plan.model, .Anthropic, step, with_field(.Null, "url", plan.url))?
+    if !stream.call_name.is_empty() { event = with_field(event, "responseId", .Str(stream.call_name.clone())) }
+    with_field(event, "content", .List(call_content(stream.kept_parts, .Null).items))
 }
 
 priv fn has_late_output(stream: Stream, from: u64) -> bool {
