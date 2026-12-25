@@ -940,7 +940,9 @@ function gatewayTextCases() {
   for (const content of [[], [{ type: 'reasoning', text: 'r', providerMetadata: { p: { a: 1 } } }, { type: 'text', text: 'a' }, { type: 'text', text: 'b' }], [{ type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'aGk=' } }],
     [{ type: 'source', sourceType: 'url', id: 's', url: 'https://example.invalid', title: 't' }]]) add(ask, [answer(content)]);
   for (const unified of ['stop', 'length', 'content-filter', 'tool-calls', 'error', 'other']) add(ask, [answer([{ type: 'text', text: 'a' }], { finishReason: { unified, raw: unified } })]);
-  for (const fields of [{ providerMetadata: { gateway: { cost: '1' } } }, { warnings: [{ type: 'other', message: 'w' }] }, { usage: { inputTokens: { total: 1 }, outputTokens: {} } }, { usage: { inputTokens: {}, outputTokens: {} } }]) add(ask, [answer([{ type: 'text', text: 'a' }], fields)]);
+  for (const fields of [{ providerMetadata: { gateway: { cost: '1' } } }, { warnings: [{ type: 'other', message: 'w' }] }, { usage: { inputTokens: { total: 1 }, outputTokens: {} } }, { usage: { inputTokens: {}, outputTokens: {} } },
+    // Counts that are no whole numbers. Left out: a string, which the SDK joins to its sum (`'2'` becomes `'02'`).
+    ...[1.5, 0, -1, 1e21, null].map(total => ({ usage: { inputTokens: { total, noCache: total, cacheRead: total }, outputTokens: { total, text: total, reasoning: total } } }))]) add(ask, [answer([{ type: 'text', text: 'a' }], fields)]);
   const formats = [{ kind: 'text' }, { kind: 'json' }, { kind: 'object', schema, name: 'n', description: 'd' }, { kind: 'array', schema: { type: 'number' } }, { kind: 'choice', options: ['x', 'y'] }];
   for (const output of formats) for (const text of ['Hi', '{"a":1}', '{"elements":[1,2]}', '{"result":"x"}', '']) {
     add({ ...ask, output }, [answer([{ type: 'text', text }])]);
@@ -979,10 +981,21 @@ function gatewayModelCases() {
     const replies = sizes.map(size => reply({ embeddings: vectors(from, from += size), usage: { tokens: size }, warnings: [] }));
     both('embed', { values: texts(total), maxParallelCalls: 1, dimensions: 2 }, replies);
     if (sizes.length === 1) continue;
+    // The sum of counts that are no whole numbers, and of an unknown count.
+    for (const counts of [[1.5, 2], [1.5, 0.5], [0.1, 0.2], [-1, 3], [1.5, null], [null, 1.5], [null, 2]]) {
+      add('embed', { values: texts(total), maxParallelCalls: 1 }, replies.map((item, at) => {
+        const body = JSON.parse(item.body), tokens = counts[at % 2];
+        return reply({ ...body, usage: tokens === null ? null : { tokens } });
+      }), { model: true });
+    }
     both('embed', { values: texts(total), maxParallelCalls: 1 }, [replies[0], busy, ...replies.slice(1)]);
     both('embed', { values: texts(total), maxParallelCalls: 1 }, [replies[0], failure(400, 'invalid_request_error')]);
   }
   both('embed', { values: [] }, []);
+  // A token count is any JSON number. Left out: -0.0, which JSON.stringify writes as 0.
+  for (const tokens of ['1.5', '0', '-1', '2.0', '1e3', '1e21', '1e-7', '9007199254740993', '1e400', '"1"', 'null', '{}', 'true']) {
+    add('embed', { values: ['one'] }, [{ status: 200, body: `{"embeddings":[[0.5]],"usage":{"tokens":${tokens}},"warnings":[]}` }], { model: true });
+  }
 
   // Messages show an index as JavaScript prints the number, not as the reply writes it.
   // Left out: -0.0, which succeeds and which JSON.stringify writes as 0.
@@ -1043,7 +1056,7 @@ function gatewayModelCases() {
     ...[{}, { gateway: { order: ['a'] } }, { gateway: { experimental_streamingImageDecoding: false } }, { gateway: { experimental_streamingImageDecoding: null, order: ['a'] }, openai: { quality: 'low' } }].map(providerOptions => ({ providerOptions })),
     ...[{ 'X-Demo': 'a' }, { authorization: 'Bearer other' }, { 'ai-model-id': 'other' }].map(headers => ({ headers }))]) picture(payload);
   for (const extra of [{ images: [png, png] }, { images: ['AAEC'] }, { mediaTypes: ['image/webp'] }, { mediaTypes: [null] }, { mediaTypes: [''] }, { mediaTypes: [] }, { mediaTypes: ['application/octet-stream'] }, { images: [png, 'AAEC'], mediaTypes: [null, 'image/avif'] },
-    { warnings }, { usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 } }, { usage: { inputTokens: 3, outputTokens: null } }, { usage: {} }, { providerMetadata: { gateway: { cost: '0.1', images: [{ a: 1 }, null] }, openai: { images: [] } } },
+    { warnings }, { usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 } }, { usage: { inputTokens: 3, outputTokens: null } }, ...[1.5, 0, -1, 1e21, '2'].map(inputTokens => ({ usage: { inputTokens, outputTokens: 2, totalTokens: inputTokens } })), { usage: {} }, { providerMetadata: { gateway: { cost: '0.1', images: [{ a: 1 }, null] }, openai: { images: [] } } },
     { isRetryable: true }, { extra: 1 }, { images: [], isRetryable: false }]) picture({ n: 2 }, { images: [png], ...extra });
   for (const bad of [{}, { images: 'x' }, { images: [5] }, { images: [png], mediaTypes: 'x' }, { images: [png], mediaTypes: [5] }, { images: [png], warnings: null }, { images: [png], warnings: [{ type: 'future' }] }, { images: [png], usage: null },
     { images: [png], usage: { inputTokens: 'x' } }, { images: [png], isRetryable: 'x' }, { images: [png], providerMetadata: { a: 5 } }, { images: [png], providerMetadata: { a: { images: 5 } } }]) picture({}, bad);
