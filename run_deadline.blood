@@ -1,0 +1,94 @@
+namespace genai
+
+// The run and step limits of generateText. When one passes, the run ends as after an abort, with Error.Timeout.
+
+priv const NO_DEADLINE: u64 = 18446744073709551615
+
+/// The end of a limit that starts now. 0 sets no limit, and then nothing reads the clock.
+priv fn deadline_after(ms: u64) -> u64 needs { Transport } {
+    if ms == 0 { return NO_DEADLINE }
+    let now = Transport.monotonic_ns()
+    if ms >= (NO_DEADLINE - now) / 1000000 { NO_DEADLINE } else { now + ms * 1000000 }
+}
+
+/// Gives each request and each retry delay only the time that is left before `end`.
+priv layer Deadline(end: u64, move halted: std.sync.Atomic<u64>): Transport needs { Transport } {
+    fn new_response_id(serial: u64) -> str fails { Error } { Transport.new_response_id(serial)? }
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { Transport.new_tool_call_id(serial)? }
+    fn new_source_id(serial: u64) -> Option<str> fails { Error } { Transport.new_source_id(serial)? }
+    fn new_idempotency_key(body: str) -> Option<str> { Transport.new_idempotency_key(body) }
+    fn monotonic_ns() -> u64 { Transport.monotonic_ns() }
+    fn wall_ms() -> i64 { Transport.wall_ms() }
+    fn offset_seconds() -> i64 { Transport.offset_seconds() }
+    fn post_bytes(request: Request, bytes: [u8]) -> Response fails { Error } { Transport.post_bytes(request,bytes)? }
+    fn get(request: Request) -> Response fails { Error } { Transport.get(request)? }
+    // As in the SDK, a limit that passes during a delay cancels the delay.
+    fn cancelled() -> bool { halted.load(.Acquire) > 0 || Transport.cancelled() }
+    fn post(request: Request) -> Response fails { Error } {
+        if end == NO_DEADLINE { return Transport.post(request)? }
+        let now = Transport.monotonic_ns()
+        if now >= end { fail .Timeout }
+        let limited = request.clone()
+        limited.timeouts.total_ms = std.num.min(request.timeouts.total_ms,(end - now + 999999) / 1000000)
+        let response = Transport.post(limited)?
+        if Transport.monotonic_ns() >= end { fail .Timeout }
+        response
+    }
+    fn pause(ms: u64) {
+        if end == NO_DEADLINE { Transport.pause(ms); return }
+        let now = Transport.monotonic_ns()
+        let left = if now >= end { 0 } else { (end - now + 999999) / 1000000 }
+        if ms < left { Transport.pause(ms); return }
+        if left > 0 { Transport.pause(left) }
+        halted.store(1,.Release)
+    }
+}
+
+/// Runs one model call within the limits of its settings.
+priv fn call_deadline(limits: Timeouts) -> u64 needs { Transport } {
+    std.num.min(deadline_after(limits.run_ms),deadline_after(limits.step_ms))
+}
+
+// A limit that passed leaves one millisecond, because 0 sets no limit. RunLimits stops the call before that matters.
+priv fn left_ms(end: u64) -> u64 needs { Transport } {
+    if end == NO_DEADLINE { return 0 }
+    let now = Transport.monotonic_ns()
+    if now >= end { 1 } else { (end - now + 999999) / 1000000 }
+}
+
+priv fn no_deadline() -> std.sync.Atomic<u64> { std.sync.Atomic.new<u64>(NO_DEADLINE) }
+
+/// Keeps the limits of a whole run and of its current step.
+priv layer RunLimits(step_ms: u64, run_end: u64, move step_end: std.sync.Atomic<u64>): AgentDriver needs { AgentDriver, Transport } {
+    fn settles() -> bool { AgentDriver.settles() }
+    fn silent() -> bool { AgentDriver.silent() }
+    fn clock_ns() -> Option<u64> { AgentDriver.clock_ns() }
+    fn cancelled() -> bool { AgentDriver.cancelled() }
+    fn step_started() { step_end.store(deadline_after(step_ms),.Release) }
+    fn overdue() -> bool {
+        let end = std.num.min(run_end,step_end.load(.Acquire))
+        end != NO_DEADLINE && Transport.monotonic_ns() >= end
+    }
+    fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
+        let left = options.clone()
+        left.timeouts.run_ms = left_ms(run_end)
+        left.timeouts.step_ms = left_ms(step_end.load(.Acquire))
+        AgentDriver.generate(model,history,left,mut ids,steering,mut previews)?
+    }
+    fn finish_run(mut run: AgentRun, model: Model) fails { Error } { AgentDriver.finish_run(mut run,model)? }
+}
+
+/// Limits that a buffered call does not use.
+priv fn limit_warnings(limits: Timeouts) -> Vec<std.json.Value> {
+    let warnings: Vec<std.json.Value> = []
+    for (given,name) in [(limits.given_first_chunk,"firstChunkMs"),(limits.given_chunk,"chunkMs")] {
+        if given {
+            let entry = std.json.object()
+            entry.push("type",.Str("unsupported"))
+            entry.push("feature",.Str("timeout.$name"))
+            entry.push("details",.Str("The $name timeout is only supported by streaming functions."))
+            warnings.push(entry.finish())
+        }
+    }
+    warnings
+}
