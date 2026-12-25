@@ -138,7 +138,13 @@ export async function sdkRun(input) {
   } finally { globalThis.AI_SDK_LOG_WARNINGS = previous; }
   if (!input.bodies) delete result.detail;
   if (http) { await pause(0); result.copy = copied; }
-  if (steering) result.steering = result.error ? [] : await Promise.all(outcomes);
+  if (steering) {
+    // A call that fails before its run starts never settles a promise.
+    const settled = outcomes.map(()=>({type:'pending'}));
+    outcomes.forEach((outcome,at)=>outcome.then(value=>{ settled[at] = value; }));
+    await pause(5);
+    result.steering = settled;
+  }
   return {...result,events,requests,...(input.bodies ? {bodies,detail:result.detail ?? ''} : {})};
 }
 

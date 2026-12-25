@@ -211,6 +211,8 @@ pub struct Stream {
     priv previews: InputPreviews = InputPreviews {},
     // Parts for the steering messages in this request.
     priv steering: Vec<std.json.Value> = [],
+    /// The server answered with a success status.
+    priv accepted: bool = false,
     priv received: u64 = 0,
 }
 
@@ -275,9 +277,19 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         }
     }
     else if !previews.started { Observer.on_event(.Start)? }
+    let waiting: Vec<std.json.Value> = []
+    if parts {
+        for i in previews.steered..steering.len() {
+            let part = steering_part(steering[i])
+            if previews.agent_parts { part = with_field(part, "stepNumber", .Number(std.json.Number { text: "${previews.step}" })) }
+            // The first step tells them before its request.
+            if previews.step == 0 { Observer.on_model_part(part)? } else { waiting.push(move part) }
+        }
+    }
     loop (attempt: u64 = 0) {
         if Observer.cancelled() { fail .Cancelled }
         let stream = new_stream(format)
+        stream.steering = std.mem.take(mut waiting)
         stream.retain_text = collect
         stream.sdk = request.capture_headers
         if stream.sdk && format == .Anthropic {
@@ -321,13 +333,6 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
         }
         stream.started_step = started_step
-        if parts && attempt == 0 {
-            for item in steering {
-                let part = steering_part(item)
-                if previews.agent_parts { part = with_field(part, "stepNumber", .Number(std.json.Number { text: "${previews.step}" })) }
-                stream.steering.push(move part)
-            }
-        }
         if stream.parts {
             stream.used_ids = move ids
             ids = Set.new()
@@ -353,6 +358,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let opened_ms = if previews.agent_parts { StreamTransport.wall_ms() } else { 0 }
         if previews.agent_parts { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
+        // An accepted request tells its messages even if no output follows.
+        if stream.accepted && !stream.check_early_error { stream.emit_steering()? }
         previews.elements_ended = stream.output_progress.overflow
         if reply_ended(stream) { stream.done = true }
         let complete = settle_stopped(mut stream) || (stream.sdk && format != .Anthropic && stream.done)
@@ -382,7 +389,6 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         }
         if failure is .Some(issue) {
             let terminal = issue.clone()
-            stream.emit_steering()?
             if terminal.kind == .Some(.StreamProvider) || stream.invalid_frame || missing_finish {
                 stream.begin_step()?
             }
@@ -400,6 +406,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                     }
                     if Observer.cancelled() { fail .Cancelled }
                     Observer.on_event(.Retry(attempt + 1))?
+                    waiting = std.mem.take(mut stream.steering)
                     StreamTransport.pause(ms)
                     continue(attempt + 1)
                 }
@@ -413,6 +420,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 if previews.agent_parts || (stream.sdk && Observer.ordered_errors()) { stream.closed_inputs = stream.pending.len() }
             }
             report_error_in_order(mut stream,terminal,missing_finish || format != .Chat)?
+            // The error of a refused request comes before the messages it held.
+            stream.emit_steering()?
             stream.flush_responses_sources()?
             stream.flush_parallel_inputs()?
             if !stream.response_failed {

@@ -40,7 +40,8 @@ priv fn call_reply(log: std.sync.Channel<str>, first: str, stall: u64, request: 
         let limit = if first.is_empty() { request.timeouts.first_chunk_ms } else { request.timeouts.idle_ms }
         if waited + 1 >= std.num.min(limit, request.timeouts.total_ms) { fail .Timeout }
     }
-    stream.feed(call_end())?
+    // A complete reply needs no other end.
+    if !first.ends_with("[DONE]\n\n") { stream.feed(call_end())? }
 }
 
 priv layer CallHooks(log: view std.sync.Channel<str>, exact: bool): UIMessageHooks needs { CallClock } {
@@ -81,10 +82,35 @@ priv fn call_run(client: DirectChatTransport, first: str, stall: u64, exact: boo
     let time = std.sync.Atomic.new<u64>(0)
     let error = ""
     provide { CallTime(time), RunSink(log, seen, 0, false), CallHooks(log, exact), UIMessages(UIMessageStreamOptions { track: true }), UIMessageObserver,
-        CallReply(log, first.clone(), stall), RunTools, DefaultMiddleware } {
+        CallReply(log, first.clone(), stall), RunTools, CallInbox(log) } {
         error = run_outcome(client, call_request())
     }
     call_lines(move log, error)
+}
+
+priv layer CallInbox(log: view std.sync.Channel<str>): Middleware {
+    fn delivery(outcome: SteeringOutcome) {
+        let _ = log.try_send("told ${outcome.message.id} ${if outcome.step is .Some(_) { "delivered" } else { outcome.reason }}")
+    }
+}
+
+test "a run that fails or stops still tells what became of its steering messages" {
+    let refused = call_client(AgentCall {})
+    refused.agent.options.tool_call_concurrency = .Some(0)
+    refused.agent.options.steering = [SteeringMessage { id: "a", text: "More" }]
+    let late = call_client(AgentCall { timeout: std.json.Value.parse("{\"totalMs\":20}")? })
+    late.agent.options.steering = refused.agent.options.steering.clone()
+    let open = call_client(AgentCall {})
+    open.agent.options.steering = [SteeringMessage { id: "q", text: "Next", queued: true }]
+    provide { std.tasks.PoolTasks } {
+        assert call_run(refused, "", 0, true) == ["told a error", "result AI_InvalidArgumentError"]
+        // The first step tells its messages before it sends the request.
+        let lines = call_run(late, "", 50, true)
+        assert lines[0] == "told a delivered" && lines[1].contains("\"start\"") && lines[2].contains("steering-message") && lines[3].starts_with("request ")
+        // A reply without a finish reason ends the run, so the queued message waits in vain.
+        let cut = call_run(open, "${call_text("cut")}data: [DONE]\n\n", 0, true)
+        assert cut.contains("told q finished") && cut.filter({ line => line.starts_with("request ") }).len() == 1
+    }
 }
 
 priv fn call_plan(move call: PreparedAgentCall) -> Result<PreparedAgentCall, SDKError> {

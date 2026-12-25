@@ -115,6 +115,20 @@ function steeringCases() {
     {tools:['ask'],replies:[called('c1','ask'),answer,answer]},{messages:[user,earlier,{...user,id:'v'}],replies:[answer,answer,answer]}]) {
     cases.push({...base,...run,entry,steering,bodies:true});
   }
+  // Runs that fail or stop, before, during and after the steps that could deliver a message.
+  const cut = body => ({headers:{'content-type':'text/event-stream'},body,abort:true}), open = {headers:{'content-type':'text/event-stream'}};
+  const part = rows(delta({content:'par'})), late = [{after:20,body:rows(delta({tool_calls:[{index:0,id:'c9',type:'function',function:{arguments:'{}'}}]}))}], never = [{after:1500,body:''}];
+  const ends = [failure,broken,cut(''),cut(part),{...open,body:part,later:late},sse([])];
+  const stops = [...ends.map(end=>({replies:[end]})),...ends.map(end=>({tools:['work'],replies:[called('c1'),end]})),...ends.slice(0,4).map(end=>({replies:[answer,end]})),
+    ...['compatible','responses','anthropic','gemini'].flatMap(provider=>[{provider,replies:[cut('')]},{provider,replies:[failure]}]),...[cut(''),failure].map(end=>({provider:'compatible',tools:['work'],replies:[called('c1'),end]})),{provider:'compatible',replies:[answer,cut('')]},
+    {replies:[broken,answer,answer,answer],agent:{streamRetries:1,maxRetries:1}},{replies:[broken,failure],agent:{streamRetries:1,maxRetries:1}},{replies:[{...open,body:part,later:never}],timeout:{stepMs:120}},{replies:[{...open,body:'',later:never}],timeout:{totalMs:120}},
+    {tools:['work'],replies:[called('c1'),{...open,body:part,later:never}],timeout:{chunkMs:120}},{agent:{toolCallConcurrency:0}},{agent:{callers:['gone']},tools:['work']},{call:{prepare:'throw'}},{call:{prepare:'zero'}},{messages:[]}];
+  for (const steering of [[say('a')],[say('a',true)],[say('a'),say('b',true)],[say('a',true),say('b',true)],[say('a'),say('a')]]) {
+    stops.forEach((run,at)=>cases.push({...base,...run,entry:functions[at%3],steering,bodies:true}));
+    // After a client leaves, the SDK settles no waiting message, and it has sent the request before the client reads a frame. Blood
+    // sends none and calls the waiting messages aborted. Only messages that were delivered before can be compared.
+    if (!steering.some(({queued})=>queued)) for (const cancelAfter of [4,8]) cases.push({...base,tools:['work'],replies:[called('c1'),answer,answer],entry:'stream',steering,cancelAfter});
+  }
   return cases;
 }
 
