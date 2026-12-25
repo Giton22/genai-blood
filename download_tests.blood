@@ -65,3 +65,36 @@ test "download many stops after an abort" {
         assert issue.message == "Failed to download https://example.invalid/abort: AbortError: The operation was aborted."
     }
 }
+
+priv layer HopHost(location: str): DownloadHost needs { FetchAudit } {
+    fn fetch(url: str, mut buffer: DownloadBuffer) fails { SDKError } {
+        FetchAudit.record(url)
+        if url.ends_with("/end") {
+            buffer.start(200,"OK",.None,.None)?
+            let data: Vec<u8> = [65]
+            return buffer.write(data.view_of())?
+        }
+        buffer.start(302,"Found",.None,.Some(100),.Some(location.clone()))?
+        let body: Vec<u8> = [1,2,3,4,5,6,7,8,9]
+        buffer.write(body.view_of())?
+    }
+}
+
+priv fn hop_failure(url: str, location: str, fetches: u64) -> str {
+    provide { FetchCount(std.sync.Atomic.new<u64>(0)), HopHost(location.clone()) } {
+        let outcome = try (Download { max_bytes: 8 }).fetch(url)
+        assert FetchAudit.count() == fetches
+        match outcome { .Ok(_) => "", .Err(issue) => issue.message.clone() }
+    }
+}
+
+test "downloads refuse private addresses at every hop" {
+    assert hop_failure("https://example.com/a","/end",2) == ""
+    assert hop_failure("http://169.254.169.254/latest","",0) == "URL with IP address 169.254.169.254 is not allowed"
+    assert hop_failure("https://example.com/a","https://[::ffff:127.0.0.1]/end",1) == "URL with IPv6 address [::ffff:7f00:1] is not allowed"
+    assert hop_failure("https://example.com/a","http://example.com/end",1) == "Redirect from HTTPS to HTTP was blocked"
+    assert hop_failure("https://example.com/a","/a",11) == "Too many redirects (max 10)"
+    // Fullwidth digits name 127.0.0.1 in a browser. The SDK converts them; Blood refuses the host name.
+    assert hop_failure("https://１２７.0.0.1/","",0).ends_with("is not allowed")
+    assert hop_failure("https://example.com/a","https://[1:2]/",1).contains("Invalid URL")
+}

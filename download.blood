@@ -2,6 +2,8 @@ namespace genai
 
 /// Implement this service with a host that authorizes destinations and validates
 /// every redirect. No model credentials or ambient headers are passed to it.
+/// Fetch one checked address. Do not follow redirects: pass the status and the
+/// Location header to DownloadBuffer.start, and the download checks the next address.
 pub service DownloadHost {
     fn fetch(url: str, mut buffer: DownloadBuffer) fails { SDKError }
 }
@@ -25,6 +27,7 @@ pub struct DownloadBuffer {
     priv url: str,
     priv limit: u64,
     priv started: bool = false,
+    priv next: str = "",
     priv file: Downloaded = Downloaded {},
 }
 
@@ -32,9 +35,14 @@ priv fn download_error(url: str, message: str) -> SDKError {
     SDKError.download(url, .None, .None, .Some(message.clone()))
 }
 
-pub fn DownloadBuffer.start(mut buffer: DownloadBuffer, status: u64, status_text: str, content_type: Option<str>, length: Option<u64>) fails { SDKError } {
+pub fn DownloadBuffer.start(mut buffer: DownloadBuffer, status: u64, status_text: str, content_type: Option<str>, length: Option<u64>, location: Option<str> = .None) fails { SDKError } {
     let url = buffer.url
     if buffer.started { fail download_error(url, "Response already started.") }
+    if is_redirect(status) && location is .Some(target) && !target.is_empty() {
+        buffer.started = true
+        buffer.next = target.clone()
+        return
+    }
     if status < 200 || status >= 300 {
         fail SDKError.download(url, .Some(status), .Some(status_text.clone()))
     }
@@ -49,6 +57,8 @@ pub fn DownloadBuffer.start(mut buffer: DownloadBuffer, status: u64, status_text
 
 pub fn DownloadBuffer.write(mut buffer: DownloadBuffer, bytes: [u8]) fails { SDKError } {
     if !buffer.started { fail download_error(buffer.url, "Missing response headers.") }
+    // The body of a redirect is not part of the file.
+    if !buffer.next.is_empty() { return }
     if bytes.len > buffer.limit - buffer.file.data.len() {
         fail download_error(buffer.url, "Download of ${buffer.url} exceeded maximum size of ${buffer.limit} bytes.")
     }
@@ -56,10 +66,19 @@ pub fn DownloadBuffer.write(mut buffer: DownloadBuffer, bytes: [u8]) fails { SDK
 }
 
 priv fn download_file(download: Download, url: str) -> Downloaded needs { DownloadHost } fails { SDKError } {
-    let buffer = DownloadBuffer { url: url.clone(), limit: download.max_bytes }
-    DownloadHost.fetch(url, mut buffer)?
-    if !buffer.started { fail download_error(url, "Missing response headers.") }
-    buffer.file
+    let first = validate_download_url(url)?
+    let current = first.clone()
+    for _ in 0..11 {
+        current = validate_download_url(current)?
+        let buffer = DownloadBuffer { url: first.clone(), limit: download.max_bytes }
+        DownloadHost.fetch(current, mut buffer)?
+        if !buffer.started { fail download_error(first, "Missing response headers.") }
+        if buffer.next.is_empty() { return buffer.file }
+        let target = redirect_address(current, buffer.next)?
+        if current.starts_with("https:") && target.starts_with("http:") { fail download_error(first, "Redirect from HTTPS to HTTP was blocked") }
+        current = move target
+    }
+    fail download_error(first, "Too many redirects (max 10)")
 }
 
 // Any other failure of the host, such as an abort, becomes the cause of a download error.

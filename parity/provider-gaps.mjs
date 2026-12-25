@@ -540,6 +540,7 @@ async function runDownloadGap(input) {
     const script = input.scripts?.[String(url)] ?? input.script ?? {};
     const headers = {};
     if (script.mime !== undefined && script.mime !== null) headers['content-type'] = script.mime;
+    if (script.location !== undefined) headers.location = script.location;
     if (script.length !== undefined && script.length !== null) headers['content-length'] = String(script.length);
     const bytes = Buffer.concat((script.chunks ?? []).map(chunk => Buffer.from(chunk)));
     return new Response(bytes, {
@@ -705,6 +706,35 @@ async function testUploadDownloadGaps(compareAsync) {
     downloadCases.push({ kind: 'download', mode: 'fetch', url, max: 4,
       script: { ...baseScript, length, chunks: [[0, 1], [2]] } });
   }
+  const refusedHosts = ['localhost', 'LOCALHOST', 'localhost.', 'a.localhost', 'printer.local', 'db.internal', 'x.internal.', 'local', 'notlocalhost', 'internal', 'local.example.com', 'user:pw@localhost',
+    'localhost:8080', '0.0.0.0', '0.1.2.3', '10.0.0.1', '9.255.255.255', '11.0.0.1', '100.63.255.255', '100.64.0.1', '100.127.255.255', '100.128.0.0', '127.0.0.1', '127.1', '2130706433', '0x7f.1', '0177.0.0.1',
+    '128.0.0.1', '169.254.169.254', '169.253.0.1', '172.15.0.1', '172.16.0.1', '172.31.255.255', '172.32.0.1', '192.0.0.1', '192.0.1.1', '192.0.2.1', '192.0.3.1', '192.167.0.1', '192.168.1.1', '192.168.1.1.',
+    '198.17.0.1', '198.18.0.1', '198.19.0.1', '198.20.0.1', '198.51.100.1', '198.51.101.1', '203.0.113.9', '203.0.114.9', '223.255.255.255', '224.0.0.1', '255.255.255.255', '8.8.8.8', '1.2.3.4.example.com', '%31%32%37.0.0.1',
+    '[::]', '[::1]', '[::2]', '[0:0:0:0:0:0:0:1]', '[::1]:8080', '[fc00::1]', '[fdff::]', '[fe00::1]', '[fe80::1]', '[febf::1]', '[fec0::1]', '[feff::1]', '[ff02::1]', '[2001:db8::1]', '[2001:0DB8::1]', '[2001:db9::1]',
+    '[3fff::1]', '[3fff:0fff::1]', '[3fff:1000::1]', '[::ffff:127.0.0.1]', '[::ffff:8.8.8.8]', '[::ffff:7f00:1]', '[::127.0.0.1]', '[::8.8.8.8]', '[::ffff:0:10.0.0.1]', '[::ffff:0:8.8.8.8]', '[64:ff9b::10.0.0.1]', '[64:ff9b::8.8.8.8]',
+    '[64:ff9b:1::10.0.0.1]', '[64:ff9b:1::8.8.8.8]', '[64:ff9b:1:2:3:4:10.0.0.1]', '[64:ff9b:2::10.0.0.1]', '[2606:4700:4700::1111]', '[2606:0:0:1:0:0:0:1]', '[1:0:0:2:0:0:3:4]', '[1:0:2:3:4:5:6:7]'];
+  for (const host of refusedHosts) for (const start of ['https://', 'http://']) downloadCases.push({ kind: 'download', mode: 'fetch', url: `${start}${host}/a?b#c`, script: baseScript });
+  for (const other of ['ftp://example.com/a', 'file:///etc/passwd', 'blob:x', 'javascript:1', 'data:text/plain,hi', 'HTTPS://EXAMPLE.com/a/../b', 'https://example.com']) {
+    downloadCases.push({ kind: 'download', mode: 'fetch', url: other, script: baseScript });
+  }
+  const start = 'https://example.com/a/b?c=1#d';
+  const hop = (location, status = 302) => ({ ...baseScript, status, location, chunks: [[9, 9, 9, 9]] });
+  for (const status of [300, 301, 302, 303, 304, 305, 306, 307, 308, 200, 404]) for (const location of [undefined, '', 'https://example.org/n']) {
+    if ([304].includes(status)) continue;
+    downloadCases.push({ kind: 'download', mode: 'fetch', url: start, script: baseScript, scripts: { [start]: { ...hop(location, status), chunks: status === 200 ? [[1]] : [] } } });
+  }
+  for (const location of ['/x', 'x', './x', '../x', '../../x', '?q=2', '#e', '//example.org/z', '//localhost/z', 'http://example.com/a', 'https://127.0.0.1/', 'https://[::1]/', 'http://localhost/', 'ftp://example.com/', 'file:///a',
+    'data:text/plain,hi', 'https://user:pw@example.org/', 'x y', 'a:b', 'https://EXAMPLE.org:443/q', '\\\\example.org\\z', '/\\localhost/z', 'x/./y/../z', '//example.org']) {
+    downloadCases.push({ kind: 'download', mode: 'fetch', url: start, max: 4, script: baseScript, scripts: { [start]: hop(location) } });
+  }
+  for (const last of [9, 10, 11, 12]) {
+    const scripts = Object.fromEntries(Array.from({ length: last }, (_, i) => [`https://example.com/${i}`, hop(`/${i + 1}`)]));
+    downloadCases.push({ kind: 'download', mode: 'fetch', url: 'https://example.com/0', script: baseScript, scripts });
+  }
+  downloadCases.push({ kind: 'download', mode: 'fetch', url: start, max: 2, script: baseScript, scripts: { [start]: hop('/big') } });
+  downloadCases.push({ kind: 'download', mode: 'fetch', url: start, script: { ...baseScript, status: 404, statusText: 'Missing' }, scripts: { [start]: hop('/gone') } });
+  downloadCases.push({ kind: 'download', mode: 'fetch', url: 'http://example.com/a', script: baseScript, scripts: { 'http://example.com/a': hop('https://example.com/a'), 'https://example.com/a': hop('http://example.com/a') } });
+  downloadCases.push({ kind: 'download', mode: 'many', script: baseScript, scripts: {}, requests: [{ url: 'http://127.0.0.1/a', supported: true }, { url: 'https://example.com/ok' }, { url: 'http://127.0.0.1/a' }, { url: 'http://localhost/' }] });
   const manyBase = {
     kind: 'download', mode: 'many', max: 8,
     scripts: {

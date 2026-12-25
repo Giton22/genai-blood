@@ -1,0 +1,167 @@
+namespace genai
+
+// The SDK's checks before each hop of a download from an untrusted address.
+
+priv fn private_ipv4(a: u64, b: u64, c: u64) -> bool {
+    a == 0 || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b <= 127) || (a == 169 && b == 254) ||
+        (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 0 && (c == 0 || c == 2)) || (a == 192 && b == 168) ||
+        (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) || (a == 203 && b == 0 && c == 113)
+}
+
+// Four decimal parts without leading zeros.
+priv fn dotted_ipv4(text: str) -> Option<Vec<u64>> {
+    let parts: Vec<u64> = []
+    for part in text.split(".") {
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.byte(0) == '0') { return .None }
+        let value: u64 = 0
+        for i in 0..part.len() {
+            if !url_digit(part.byte(i)) { return .None }
+            value = value * 10 + (part.byte(i) - '0').to_u64()
+        }
+        if value > 255 { return .None }
+        parts.push(value)
+    }
+    if parts.len() == 4 { .Some(parts) } else { .None }
+}
+
+priv fn ipv6_part(text: str, last: bool) -> Option<Vec<u64>> {
+    let groups: Vec<u64> = []
+    if text.is_empty() { return .Some(groups) }
+    let parts = text.split(":")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.contains(".") {
+            if !last || i + 1 != parts.len() { return .None }
+            let .Some(bytes) = dotted_ipv4(part) else { return .None }
+            groups.push(bytes[0] * 256 + bytes[1])
+            groups.push(bytes[2] * 256 + bytes[3])
+            continue
+        }
+        if part.is_empty() || part.len() > 4 { return .None }
+        let value: u64 = 0
+        for j in 0..part.len() {
+            let .Some(digit) = url_hex(part.byte(j)) else { return .None }
+            value = value * 16 + digit
+        }
+        groups.push(value)
+    }
+    .Some(groups)
+}
+
+priv fn ipv6_groups(text: str) -> Option<Vec<u64>> {
+    let halves = text.split("::")
+    if halves.len() > 2 { return .None }
+    let .Some(groups) = ipv6_part(halves[0],halves.len() == 1) else { return .None }
+    if halves.len() == 1 { return if groups.len() == 8 { .Some(groups) } else { .None } }
+    let .Some(tail) = ipv6_part(halves[1],true) else { return .None }
+    if groups.len() + tail.len() > 7 { return .None }
+    while groups.len() + tail.len() < 8 { groups.push(0) }
+    for group in tail { groups.push(group) }
+    .Some(groups)
+}
+
+priv fn private_ipv6(groups: Vec<u64>) -> bool {
+    let zeros: u64 = 0
+    while zeros < 8 && groups[zeros] == 0 { zeros += 1 }
+    let first = groups[0]
+    if zeros == 8 || (zeros == 7 && groups[7] == 1) { return true }
+    if (first >= 64512 && first <= 65023) || (first >= 65152 && first <= 65279) || first >= 65280 { return true }
+    if (first == 8193 && groups[1] == 3512) || (first == 16383 && groups[1] < 4096) { return true }
+    let nat = first == 100 && groups[1] == 65435
+    let embedded = zeros >= 6 || (zeros == 5 && groups[5] == 65535) || (zeros == 4 && groups[4] == 65535 && groups[5] == 0) ||
+        (nat && groups[2] == 0 && groups[3] == 0 && groups[4] == 0 && groups[5] == 0) || (nat && groups[2] == 1)
+    embedded && private_ipv4(groups[6] / 256,groups[6] % 256,groups[7] / 256)
+}
+
+priv fn hex_group(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let text = ""
+    let rest = value
+    loop {
+        let digit = rest % 16
+        text = "${digits[digit..digit + 1]}$text"
+        rest = rest / 16
+        if rest == 0 { return text }
+    }
+}
+
+// The first longest run of at least two zero groups is shortened.
+priv fn ipv6_text(groups: Vec<u64>) -> str {
+    let best: u64 = 8
+    let width: u64 = 1
+    for start in 0..8 {
+        let end = start
+        while end < 8 && groups[end] == 0 { end += 1 }
+        if end - start > width { best = start; width = end - start }
+    }
+    let text = ""
+    let i: u64 = 0
+    while i < 8 {
+        if i == best {
+            text.push("::")
+            i += width
+            continue
+        }
+        if !text.is_empty() && !text.ends_with(":") { text.push(":") }
+        text.push(hex_group(groups[i]))
+        i += 1
+    }
+    text
+}
+
+/// Check a download address as the SDK does: only http, https and data, and no
+/// local or private host. Returns the address in its normal form. A host name
+/// that is not ASCII is refused, because a client can read it as another host.
+pub fn validate_download_url(url: str) -> str fails { SDKError } {
+    let address = ui_normalize_url(url) catch { _ => fail download_error(url,"Invalid URL: $url") }
+    let end = url_until(address,":")
+    let scheme = address[0..end].clone()
+    if scheme == "data" { return address }
+    if scheme != "http" && scheme != "https" { fail download_error(address,"URL scheme must be http, https, or data, got $scheme:") }
+    let start = end + 3
+    let stop = start + url_until(address[start..address.len()],"/")
+    let authority = address[start..stop].clone()
+    if url_find_last(authority,'@') is .Some(at) { start += at + 1 }
+    let host = address[start..stop].clone()
+    if host.starts_with("[") {
+        let close = url_until(host,"]")
+        let .Some(groups) = ipv6_groups(host[1..close]) else { fail download_error(url,"Invalid URL: $url") }
+        let literal = "[${ipv6_text(groups)}]"
+        address = "${address[0..start]}$literal${host[close + 1..host.len()]}${address[stop..address.len()]}"
+        if private_ipv6(groups) { fail download_error(address,"URL with IPv6 address $literal is not allowed") }
+        return address
+    }
+    host = host[0..url_until(host,":")].clone()
+    while host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    if host.is_empty() { fail download_error(address,"URL must have a hostname") }
+    for i in 0..host.len() { if host.byte(i) > 127 { fail download_error(address,"URL with hostname $host is not allowed") } }
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".localhost") || host.ends_with(".internal") {
+        fail download_error(address,"URL with hostname $host is not allowed")
+    }
+    if dotted_ipv4(host) is .Some(ip) && private_ipv4(ip[0],ip[1],ip[2]) { fail download_error(address,"URL with IP address $host is not allowed") }
+    address
+}
+
+// The address of a Location header, relative to the address that sent it.
+priv fn redirect_address(base: str, location: str) -> str fails { SDKError } {
+    let target = url_clean(location)
+    let joined = target.clone()
+    if url_scheme_end(target).is_none() {
+        target = target.replace("\\","/")
+        let scheme = base[0..url_until(base,":")].clone()
+        let origin = scheme.len() + 3 + url_until(base[scheme.len() + 3..base.len()],"/?#")
+        let path = origin + url_until(base[origin..base.len()],"?#")
+        let query = origin + url_until(base[origin..base.len()],"#")
+        if target.starts_with("//") { joined = "$scheme:$target" }
+        else if target.starts_with("/") { joined = "${base[0..origin]}$target" }
+        else if target.starts_with("?") { joined = "${base[0..path]}$target" }
+        else if target.is_empty() || target.starts_with("#") { joined = "${base[0..query]}$target" }
+        else {
+            let folder = origin + (url_find_last(base[origin..path],'/') ?? 0) + 1
+            joined = "${base[0..folder]}$target"
+        }
+    }
+    ui_normalize_url(joined) catch { _ => fail SDKError { name: "TypeError", message: "Invalid URL" } }
+}
+
+priv fn is_redirect(status: u64) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
