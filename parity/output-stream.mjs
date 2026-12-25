@@ -71,12 +71,9 @@ function stepCases(){
     // One chunk that passes the limit after its second element: the SDK drops the queued elements unless a reader took them.
     if(maxItems===2&&(first===lists[1]||last===lists[1]))continue;
     const base={key:'chat',id:'gpt-4.1-mini',kind:'array',maxItems};
-    // The SDK element stream ends when the array passes its limit. Blood starts again with the next step or replay,
-    // so only the last reply may pass it here.
-    const passed=list=>maxItems!==undefined&&(list===lists[0]?2:list===lists[1]?3:list===lists[3]?1:0)>maxItems;
-    if(!passed(first))cases.push({...base,replies:[reply(say(...first),call),reply(say(...last),end)]});
-    for(const retries of passed(first)?[undefined]:[undefined,1])cases.push({...base,retries,replies:[reply(say(...first),broken),reply(say(...last),end)]});
-    if(!passed(first)&&!passed(last))cases.push({...base,retries:1,replies:[reply(say(...first),broken),reply(say(...last),call),reply(say('{"elements":["z","y"]}'),end)]});
+    cases.push({...base,replies:[reply(say(...first),call),reply(say(...last),end)]});
+    for(const retries of [undefined,1])cases.push({...base,retries,replies:[reply(say(...first),broken),reply(say(...last),end)]});
+    cases.push({...base,retries:1,replies:[reply(say(...first),broken),reply(say(...last),call),reply(say('{"elements":["z","y"]}'),end)]});
   }
   return cases;
 }
