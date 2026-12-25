@@ -1,17 +1,26 @@
 import * as mocks from 'ai/test';
 import { testSampling } from './sampling.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ai from 'ai';
 import * as ui from 'ai/ui';
 
 const cwd = fileURLToPath(new URL('../',import.meta.url));
 const runner = process.platform === 'win32' ? 'parity/trace.exe' : 'parity/trace';
+const scratch = mkdtempSync(join(tmpdir(),'parity-'));
+process.on('exit',() => rmSync(scratch,{recursive:true,force:true}));
+let started = 0;
 function compare(operation, cases, reference, project = value => value) {
   const output = execFileSync(runner,['native',operation],{
     cwd,encoding:'utf8',input:JSON.stringify(cases),timeout:15000,maxBuffer:8*1024*1024,
   });
+  check(operation, cases, output, reference, project);
+}
+function check(operation, cases, output, reference, project = value => value) {
   const results = output.trim().split(/\r?\n/).map(line => JSON.parse(line));
   assert.equal(results.length,cases.length);
   cases.forEach((value,i) => {
@@ -214,10 +223,35 @@ assert.equal(final.parts.filter(p=>p.type==='text').map(p=>p.text).join(''),'Nic
 assert.ok(agentSnapshots.some(m=>m.parts.some(p=>p.text==='Nice ')));
 compare('reader',[agentChunks],()=>agentSnapshots);
 
+// Blood works while the SDK does. It uses files, because a busy event loop leaves pipes full.
+// The time limit covers the SDK as well.
+function start(op,body) {
+  const name = join(scratch,String(started++)), files = [name+'.in',name+'.out',name+'.err'];
+  writeFileSync(files[0],body);
+  const stdio = files.map((file,i) => openSync(file,i ? 'w' : 'r'));
+  const child = spawn(runner,['native',op],{cwd,stdio,timeout:60000});
+  stdio.forEach(file => closeSync(file));
+  return new Promise((resolve,reject) => {
+    child.on('error',reject);
+    child.on('close',(code,signal) => {
+      const [output,errors] = files.slice(1).map(file => readFileSync(file,'utf8'));
+      files.forEach(file => rmSync(file,{force:true}));
+      if (code === 0) resolve(output);
+      else reject(new Error(`${op} ended with ${signal ?? code}\n${errors}`));
+    });
+  });
+}
 async function compareAsync(op,inputs,fn,project) {
-  const values = new Map();
+  const values = new Map(), body = JSON.stringify(inputs);
+  const running = start(op,body);
+  running.catch(() => {});
   for (const input of inputs) values.set(input, JSON.parse(JSON.stringify(await fn(input))));
-  compare(op,inputs,i=>values.get(i),project);
+  // Some reference runs record replies in their case. Then the early run does not count, even if it failed.
+  if (JSON.stringify(inputs) !== body) {
+    await running.catch(() => {});
+    return compare(op,inputs,i=>values.get(i),project);
+  }
+  check(op,inputs,await running,i=>values.get(i),project);
 }
 const defaults = {providerOptions:{a:{width:42,compress:false}},headers:{x:'default'},values:['abc']};
 for(const factory of [ai.defaultSettingsMiddleware,ai.defaultEmbeddingSettingsMiddleware]) {

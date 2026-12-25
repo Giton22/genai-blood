@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createOpenAI } from '@ai-sdk/openai';
 import { InvalidToolInputError, tool, dynamicTool, ToolLoopAgent, jsonSchema, toolSearch } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
@@ -217,7 +218,9 @@ export async function testExecution(compareAsync,cwd,runner) {
     }
   }
   for(const options of mixedCalls()) streamed.push({...options,output:generators[4]});
-  for (const style of styles) for (const redact of [false,true]) for (const entry of streamed) {
+  const run=promisify(execFile), jobs=[];
+  for (const style of styles) for (const redact of [false,true]) for (const entry of streamed) jobs.push([style,redact,entry]);
+  const one = async ([style,redact,entry]) => {
     const {id,ids=[id],toolName,input,repair,output,parallel,toolCallConcurrency}=entry;
     const source=output??{...outputs[3],error:errors.at(-1)};
     const fixture = repair ? {...style,redact,repair} : {...style,redact,...source,parallel};
@@ -228,7 +231,7 @@ export async function testExecution(compareAsync,cwd,runner) {
     const calls=entry.calls??ids.map(key=>({...call(key),function:{name:toolName,arguments:input}}));
     const tool_calls=calls.map((item,index)=>({index,...item}));
     const first = {choices:[{index:0,delta:{tool_calls},finish_reason:'tool_calls'}]};
-    const frames = execFileSync(runner,['execution-ui',JSON.stringify({...fixture,first})],{cwd,encoding:'utf8',timeout:10000}).trim().split(/\r?\n\r?\n/);
+    const frames = (await run(runner,['execution-ui',JSON.stringify({...fixture,first})],{cwd,encoding:'utf8',timeout:10000})).stdout.trim().split(/\r?\n\r?\n/);
     assert.equal(frames.pop(),'data: [DONE]');
     const actual = frames.map(frame=>JSON.parse(frame.slice(6)));
     let step = 0;
@@ -257,6 +260,9 @@ export async function testExecution(compareAsync,cwd,runner) {
       return frames.map(frame=>frame.type.startsWith('tool-output-')?outputs.shift():frame);
     };
     assert.deepEqual(ordered(actual),ordered(JSON.parse(JSON.stringify(expected))),JSON.stringify(fixture));
-  }
+  };
+  // Four cases run at a time. The first failure ends the test.
+  let next=0;
+  await Promise.all(Array.from({length:4},async()=>{ while(next<jobs.length) await one(jobs[next++]); }));
   console.log('Tool execution UI',styles.length*2*streamed.length,'matched');
 }
