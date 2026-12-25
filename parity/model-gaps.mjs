@@ -158,7 +158,7 @@ function modelCallCases() {
     const add = (blocks, extra = {}) => cases.push({ provider, id, source: { prompt: 'Hi' }, tools: true, ...extra, attempts: [stream(provider, blocks)] });
     const own = provider === 'gemini' ? 'google' : provider === 'anthropic' ? provider : 'openai';
     for (const callHeaders of [{}, { 'x-a': '1' }, { 'X-A': '  padded\t' }, { 'User-Agent': 'mine/1' }, { Authorization: 'Bearer own' }, { 'x-api-key': 'own' }, { 'x-a': null, 'x-b': '' }]) add(['ok'], { callHeaders });
-    for (const extra of [{ topK: 3 }, { stopSequences: ['END', 'x'] }, { reasoning: 'low' }, { reasoning: 'provider-default' }, { callId: 'mine' }, { callId: '' },
+    for (const extra of [{ topK: 3 }, { stopSequences: ['END', 'x'] }, { stopSequences: [] }, { stopSequences: [''] }, { reasoning: 'low' }, { reasoning: 'provider-default' }, { callId: 'mine' }, { callId: '' },
       { temperature: 0, topP: 0, maxOutputTokens: 1, seed: 0 }, { providerOptions: {} }, { providerOptions: { [own]: {} } },
       { providerOptions: own === 'openai' ? { openai: { user: 'u' } } : own === 'google' ? { google: { responseModalities: ['TEXT'] } } : { anthropic: { effort: 'low' } } }]) add(['ok'], extra);
     const named = (name, extra = {}) => ({ name, ...extra });
