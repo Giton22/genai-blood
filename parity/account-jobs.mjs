@@ -40,6 +40,10 @@ const info = { id: 'gen_1', total_cost: 0.25, upstream_inference_cost: 0, usage:
   is_byok: false, provider_name: 'openai', streamed: true, finish_reason: 'stop', latency: 12, generation_time: 30.5, native_tokens_prompt: 1,
   native_tokens_completion: 2, native_tokens_reasoning: 3, native_tokens_cached: 4, native_tokens_cache_creation: 5, billable_web_search_calls: 0 };
 
+// The reason of a webhook failure. Its message ends with the one of JSON.parse.
+export const webhookCause = cause => cause === undefined ? null : { name: cause.name, message: cause.message,
+  ...(cause.text !== undefined && { text: cause.text }), ...(cause.code !== undefined && { code: cause.code }) };
+
 // Inputs that the older webhook cases leave out: no header, no body, refused limits and repeated names.
 export async function webhookReference(input) {
   const headers = { ...(input.signature !== undefined && { 'x-ai-gateway-signature': input.signature }), ...(input.length && { 'content-length': input.length }) };
@@ -51,7 +55,7 @@ export async function webhookReference(input) {
   } catch (error) {
     if (ai.InvalidArgumentError.isInstance(error)) return { name: error.name, message: error.message };
     if (!ai.GatewayWebhookVerificationError.isInstance(error)) throw error;
-    return { statusCode: error.statusCode, name: error.name, type: error.type, isRetryable: error.isRetryable, message: error.message };
+    return { statusCode: error.statusCode, name: error.name, type: error.type, isRetryable: error.isRetryable, message: error.message, cause: webhookCause(error.cause) };
   } finally { Date.now = now; }
 }
 // The error struct of Blood always has a status. The SDK has none for a refused option.
