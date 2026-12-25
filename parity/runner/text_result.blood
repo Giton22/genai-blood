@@ -136,6 +136,7 @@ priv fn text_model(provider: str) -> genai.Model {
         "responses" => genai.Model { provider: .Responses, id: "gpt-4.1-mini", api_key: "synthetic" },
         "anthropic" => genai.Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "synthetic" },
         "google" => genai.Model { provider: .Gemini, id: "gemini-3-pro-preview", api_key: "synthetic" },
+        "compatible" => genai.Model { provider: .Compatible { base_url: "https://api.test/v1" }, id: "demo", api_key: "synthetic" },
         _ => genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" },
     }
 }
@@ -222,8 +223,9 @@ priv fn text_run(input: std.json.Value) -> std.json.Value
     let given = input.get("prompt") ?? .Null
     for key in text_keys(given) { prompt.push(key,given.get(key) ?? .Null) }
     if (input.get("settings") ?? .Null).get_view("instructions") is .Some(text) { prompt.push("instructions",text.to_owned()) }
-    provide { AuditHost(input.get("tools") ?? .Null), TextTransport(std.sync.Atomic.new<u64>(0)), TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
-        let run = genai.generate_text_with_tools(model,prompt.finish(),text_config(input)?)?
+    provide { AuditHost(input.get("tools") ?? .Null,.Null,""), TextTransport(std.sync.Atomic.new<u64>(0)), TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
+        let run = if input.get_view("agent") is .Some(call) { agent_loop_run(model,prompt.finish(),text_config(input)?,input,call.to_owned())? }
+            else { genai.generate_text_with_tools(model,prompt.finish(),text_config(input)?)? }
         text_result(run,model,input.get_view("output").is_some())?
     }
 }
@@ -315,7 +317,11 @@ priv fn test_text_timeout(text: std.json.Value) needs { std.sys.Stdio, std.tasks
     prompt.push("prompt",.Str("Hi"))
     let last: Vec<std.json.Value> = try {
         provide { TimeoutTransport(clock,input), TimeoutHost(clock,input), TimeoutTools(clock.share()) } {
-            let run = genai.generate_text_with_tools(text_model("chat"),prompt.finish(),config)?
+            let run = if fixture_flag(input,"agent") {
+                let call = genai.AgentCall { prepare: .Some(agent_loop_prepare), timeout: input.get("call") ?? .Null }
+                if input.get_view("prepared") is .Some(limits) { call.options = .Some(agent_loop_script("timeout",limits.to_owned())) }
+                genai.Agent { model: text_model("chat"), options: config }.generate_call(prompt.finish(),call)?
+            } else { genai.generate_text_with_tools(text_model("chat"),prompt.finish(),config)? }
             [.Str("done"),.Str(run.steps[run.steps.len()-1].text.clone()),abort_number(run.steps.len())]
         }
     } catch {

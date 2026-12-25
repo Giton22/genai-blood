@@ -117,7 +117,7 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
             return
         }
         for call in calls {
-            if call.id != output.id { continue }
+            if !answers_call(output,call) { continue }
             Observer.on_model_part(approval_output_part(output,call)?)?
             return
         }
@@ -204,9 +204,10 @@ priv fn write_agent_chunk(chunk: std.json.Value) needs { UISink } fails { Error 
     UISink.write("data: ${chunk.encode()}\n\n")?
 }
 
-priv fn send_agent_output(result: ToolResult, redact: bool) needs { UISink } fails { Error } {
+priv fn send_agent_output(result: ToolResult, redact: bool, tools: std.json.Value) needs { UISink } fails { Error } {
     let part = std.json.object()
     part.push("toolCallId", .Str(result.id.clone()))
+    part.push("toolName", .Str(result.name.clone()))
     if result.dynamic { part.push("dynamic", .Bool(true)) }
     if !result.provider_metadata.is_null() { part.push("providerMetadata", result.provider_metadata) }
     if !result.tool_metadata.is_null() { part.push("toolMetadata", result.tool_metadata) }
@@ -217,12 +218,27 @@ priv fn send_agent_output(result: ToolResult, redact: bool) needs { UISink } fai
         part.push("type", .Str("tool-result"))
         part.push("output", result.value()?)
     }
-    write_agent_chunk(ui_tool_chunk(part.finish(), UIChunkOptions { redact_tool_errors: .Some(redact) }))?
+    write_agent_chunk(ui_tool_chunk(part.finish(), UIChunkOptions { redact_tool_errors: .Some(redact), tools: tools.clone() }))?
+}
+
+priv fn drop_kinds(move kinds: std.sync.Mutex<std.json.Value>) { let _ = std.sync.Mutex.into_inner(move kinds) }
+
+// UI chunks take the kind of a declared tool from its definition.
+priv fn tool_kinds(tools: Vec<Tool>) -> std.json.Value {
+    let kinds = std.json.object()
+    for tool in tools { kinds.push(tool.name,with_field(.Null,"type",.Str(if tool.dynamic { "dynamic" } else { "function" }))) }
+    kinds.finish()
 }
 
 priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Middleware } {
     let sent: StepOutput = step_output()
+    let kinds: std.sync.Mutex<std.json.Value> = std.sync.Mutex.new<std.json.Value>(.Null)
+    defer drop_kinds(move kinds)
     fn silent() -> bool { is_silent(sent) }
+    fn prepared(options: Options, _context: AgentContext) {
+        let named = tool_kinds(options.tools)
+        kinds.with { mut value => value = named.clone() }
+    }
     fn operation() -> str { "streamText" }
     fn input_previews() -> bool { Observer.input_previews() }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
@@ -246,7 +262,7 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
             part = with_field(part, "error", .Str(issue.text()))
             if !call.dynamic { part = without_fields(part, ["dynamic"]) }
         }
-        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { redact_tool_errors: .Some(redact) }))?
+        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { redact_tool_errors: .Some(redact), tools: kinds.with { value => value.clone() } }))?
     }
     fn input_approval(event: ApprovalEvent, call: ToolCall) fails { Error } {
         write_agent_chunk(event.request_chunk())?
@@ -263,7 +279,7 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
 
     fn progress(part: std.json.Value) fails { Error } {
         Observer.on_preliminary_tool_result(part)?
-        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions {}))?
+        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { tools: kinds.with { value => value.clone() } }))?
     }
 
     fn result(output: ToolResult, redact: bool, _calls: Vec<ToolCall>) fails { Error } {
@@ -271,7 +287,7 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
             let denied = with_field(.Null, "type", .Str("tool-output-denied"))
             write_agent_chunk(with_field(denied, "toolCallId", .Str(output.id.clone())))?
         } else {
-            send_agent_output(output, redact)?
+            send_agent_output(output, redact, kinds.with { value => value.clone() })?
         }
     }
 

@@ -21,7 +21,7 @@ priv fn audit_stop(tools: std.json.Value, name: str, place: str) fails { genai.E
     if gap_text(tools.get(name) ?? .Null,"stops") == place { fail .ConsumerFailed }
 }
 
-priv layer AuditHost(move tools: std.json.Value): genai.Tools needs { std.sys.Stdio } {
+priv layer AuditHost(move tools: std.json.Value, move mend: std.json.Value, move first: str): genai.Tools needs { std.sys.Stdio } {
     fn rank_tools(name: str, query: str, candidates: Vec<genai.ToolSummary>) -> Vec<str> fails { genai.Error } {
         let ranking = (tools.get(name) ?? .Null).get("ranking") ?? .Null
         let items = candidates.map { item =>
@@ -33,6 +33,27 @@ priv layer AuditHost(move tools: std.json.Value): genai.Tools needs { std.sys.St
         audit_event("rank",[.Str(name.clone()),.Str(query.clone()),.List(items.items)])
         if ranking.is_str() { fail .InvalidOutput }
         audit_list(ranking).map { item => (item.as_str() ?? "").clone() }
+    }
+    fn repair_call(call: genai.ToolCall, issue: genai.SDKError, history: Vec<genai.Message>) -> genai.ToolRepair {
+        let repair = gap_text(mend,"repair")
+        if repair.is_empty() { return .Default }
+        audit_event("repair",[.Str(call.id.clone()),.Str(call.name.clone()),.Str(call.arguments.clone()),.Str(issue.name.clone()),abort_number(history.len())])
+        match repair {
+            "same" => .Replace { name: call.name.clone(), arguments: call.arguments.clone() },
+            "input" => .Replace { name: call.name.clone(), arguments: "{\"x\":7}" },
+            "name" => .Replace { name: first.clone(), arguments: call.arguments.clone() },
+            "ghost" => .Replace { name: "ghost", arguments: call.arguments.clone() },
+            "broken" => .Replace { name: call.name.clone(), arguments: "{oops" },
+            "throw" => .Failed(.Exception { name: "Error", message: "no repair" }),
+            _ => .Default,
+        }
+    }
+    fn refine_input(name: str, input: std.json.Value) -> Option<std.json.Value> fails { genai.SDKError } {
+        let refine = mend.get("refine") ?? .Null
+        let .Some(change) = refine.get_view(name) else { return .None }
+        audit_event("refine",[.Str(name.clone()),input.clone()])
+        if change.as_str() == .Some("throw") { fail genai.SDKError { name: "Error", message: "no refinement" } }
+        .Some(change.to_owned())
     }
     fn on_input_preview(name: str, id: str, delta: Option<str>, _history: Vec<genai.Message>, context: Option<std.json.Value>) fails { genai.Error } {
         if !fixture_flag(tools.get(name) ?? .Null,"hooks") { return }
@@ -79,6 +100,13 @@ priv layer AuditHost(move tools: std.json.Value): genai.Tools needs { std.sys.St
     fn execute(_call: genai.ToolCall) -> str { assert false; "null" }
 }
 
+priv layer AuditSink: genai.UISink needs { std.sys.Stdio } {
+    fn write(bytes: str) fails { genai.Error } {
+        if bytes == "data: [DONE]\n\n" { return }
+        completion_event("ui",std.json.Value.parse(bytes[6..bytes.len()]) catch { _ => fail .InvalidResponse })
+    }
+}
+
 priv layer AuditObserver: genai.Observer { fn on_event(_event: genai.Event) {} }
 
 priv fn audit_description(context: Option<std.json.Value>) -> str { if context is .Some(value) { "About ${value.encode()}" } else { "About nothing" } }
@@ -120,9 +148,14 @@ priv fn audit_config(input: std.json.Value) -> genai.AgentOptions {
     let options = genai.Options.sdk()
     options.active_tools = audit_names(input.get("activeTools") ?? .Null)
     options.tool_order = audit_names(input.get("toolOrder") ?? .Null)
+    if input.get_view("toolChoice") is .Some(choice) {
+        options.tool_choice = text_choice(choice.to_owned())
+        options.sdk_tool_choice = true
+    }
     let config = genai.AgentOptions.for_text(options)
     config.max_steps = (input.get("maxSteps") ?? .Null).as_u64() ?? 1
     config.tool_call_concurrency = .Some(1)
+    config.execute_prompt_approvals = true
     config.tools_context = input.get("contexts") ?? .Null
     let tools = input.get("tools") ?? .Null
     for name in audit_names(input.get("order") ?? .Null) ?? [] {
@@ -164,8 +197,19 @@ priv fn audit_run(input: std.json.Value) -> Vec<std.json.Value>
         "google" => genai.Model { provider: .Gemini, id: "gemini-3-pro-preview", api_key: "synthetic" },
         _ => genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" },
     }
-    provide { AuditHost(input.get("tools") ?? .Null), AuditObserver, genai.ToolInputObserver, SettingsTransport, SettingsStream, genai.DefaultMiddleware } {
+    let first = (input.get("order") ?? .Null).at(0) ?? .Null
+    provide { AuditHost(input.get("tools") ?? .Null,input.get("mend") ?? .Null,(first.as_str() ?? "").clone()), AuditObserver, genai.ToolInputObserver, SettingsTransport, SettingsStream, genai.DefaultMiddleware } {
         let config = audit_config(input)
+        if fixture_flag(input,"ui") {
+            let prepared = genai.prepare_prompt(model,prompt.finish(),config.options.clone())?
+            config.options = prepared.options.clone()
+            config.options.sdk_defaults = true
+            provide { AuditSink, genai.AgentUI, genai.ToolInputObserver, SettingsStream } {
+                let run = try genai.stream_agent_ui("r",model,prepared.messages,config)
+                completion_event("ended",.Bool(run.is_ok()))
+            }
+            return []
+        }
         let run = if fixture_flag(input,"stream") { genai.stream_text_with_tools(model,prompt.finish(),config)? }
             else { genai.generate_text_with_tools(model,prompt.finish(),config)? }
         for step in run.completed_steps()? { steps.push(audit_step(step)?) }
@@ -192,7 +236,7 @@ priv fn test_audit_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.Ta
                 return print_line("]")?
             },
         }
-        completion_event("steps",.List(steps.items))
+        if !fixture_flag(input,"ui") { completion_event("steps",.List(steps.items)) }
     }
     print_line("]")?
 }

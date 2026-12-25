@@ -1,0 +1,92 @@
+namespace parity
+
+// Runner side of parity/stream-run.mjs. Blood sends the callbacks of streamText as events, its parts and its results.
+
+priv layer RunTape(input: view std.json.Value, move sent: std.sync.Atomic<u64>): genai.StreamTransport needs { genai.Observer, std.sys.Stdio } {
+    fn wall_ms() -> i64 { 1234 }
+    fn pause(ms: u64) { completion_event("wait",.Number(std.json.Number { text: "$ms" })) }
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        completion_event("post",std.json.Value.parse(request.body) catch { _ => fail .InvalidOutput })
+        let reply = (input.get("replies") ?? .Null).at(sent.fetch_add(1,.AcqRel)) catch { _ => fail .InvalidInput("replies") }
+        let status = (reply.get("status") ?? .Null).as_u64() ?? 200
+        let headers = std.json.object()
+        headers.push("content-type",.Str(if status == 200 { "text/event-stream" } else { "application/json" }))
+        let extra = reply.get("headers") ?? .Null
+        for name in text_keys(extra) { headers.push(name,extra.get(name) ?? .Null) }
+        stream.begin(genai.Response { status, status_text: "", body: if status == 200 { "" } else { gap_text(reply,"body") }, headers: headers.finish() })?
+        stream.feed(gap_text(reply,"body"))?
+    }
+}
+
+priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>): genai.Observer needs { std.sys.Stdio } {
+    fn agent_parts() -> bool { true }
+    fn agent_clock_ns() -> Option<u64> { .Some(0) }
+    fn new_part_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
+    fn new_tool_call_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
+    fn new_source_id(_serial: u64) -> Option<str> { .Some("made-${made.fetch_add(1,.AcqRel)}") }
+    fn retry_stream(_error: genai.SDKError) -> bool { fixture_flag(input,"recover") }
+    fn on_stream_error(error: genai.SDKError) { completion_event("onError",error.json()) }
+    fn on_model_part(part: std.json.Value) { completion_event("part",part) }
+    fn on_event(_event: genai.Event) {}
+}
+
+priv fn output_result(run: genai.AgentRun) -> std.json.Value {
+    let parsed = try { run.completed_steps()?[run.steps.len()-1].checked_output()? }
+    match parsed {
+        .Ok(value) => value.clone(),
+        .Err(genai.SDKError { name, .. }) => {
+            let row = std.json.object()
+            row.push("rejected",.Str(name.clone()))
+            row.finish()
+        },
+    }
+}
+
+priv fn rejected_result(issue: genai.SDKError) -> std.json.Value {
+    let row = std.json.object()
+    row.push("rejected",issue.json())
+    row.finish()
+}
+
+priv fn stream_run(input: std.json.Value) -> std.json.Value needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, genai.SDKError } {
+    let model = text_model(gap_text(input,"provider"))
+    let prompt = std.json.object()
+    let given = input.get("prompt") ?? .Null
+    for key in text_keys(given) { prompt.push(key,given.get(key) ?? .Null) }
+    let settings = input.get("settings") ?? .Null
+    if settings.get_view("instructions") is .Some(text) { prompt.push("instructions",text.to_owned()) }
+    let config = text_config(input)?
+    config.options.include.raw_chunks = fixture_flag(settings.get("include") ?? .Null,"rawChunks")
+    if gap_text(input,"provider") == "compatible" { config.options.compatible_name = "test" }
+    config.options.stream_retries = (settings.get("streamRetries") ?? .Null).as_u64()
+    provide { AuditHost(input.get("tools") ?? .Null,.Null,""), RunReader(input,std.sync.Atomic.new<u64>(0)), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
+        TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
+        let run = genai.stream_text_with_tools(model,prompt.finish(),config)?
+        let result = std.json.object()
+        for name in ["text","reasoningText","reasoning","content","finishReason","rawFinishReason","usage","totalUsage","responseMessages","sources","files","toolCalls","staticToolCalls",
+            "dynamicToolCalls","toolResults","staticToolResults","dynamicToolResults","warnings","request","response","providerMetadata","stoppedBy","steps","finalStep"] {
+            // The messages of the prompt's approvals fail with the error itself.
+            if name == "responseMessages" && run.steps.is_empty() && run.start_error is .Some(issue) { result.push(name,rejected_result(issue)) }
+            else if (try run.completed_steps()) is .Err(issue) { result.push(name,rejected_result(issue)) } else { result.push(name,run.report.get(name) ?? .Null) }
+        }
+        if input.get_view("output").is_some() { result.push("output",output_result(run)) }
+        result.finish()
+    }
+}
+
+priv fn test_stream_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError } {
+    let input = std.json.Value.parse(text.as_str() ?? "") catch { std.json.Bad { .. } => fail .InvalidInput("json text") }
+    std.sys.Stdio.write_out("[\"run\"")?
+    let result = stream_run(input) catch {
+        genai.SDKError { name, kind, message, details } => {
+            completion_event("failed",genai.SDKError { name, kind, message, details }.json())
+            return print_line("]")?
+        },
+        err => {
+            completion_event("blood-error",.Str("$err"))
+            return print_line("]")?
+        },
+    }
+    completion_event("result",result)
+    print_line("]")?
+}

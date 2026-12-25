@@ -365,7 +365,11 @@ test "a JSON prompt keeps odd tool histories that native messages refuse" {
             let _ = prepare(model, history.messages, history.options)?
             let native = history.messages.clone()
             for i in 0..native.len() { native[i].from_prompt = false }
-            assert (try prepare(model, native, history.options)).err() == .Some(Error.InvalidInput(refusal.clone()))
+            // A run in the SDK's mode sends its own calls that share an ID.
+            let options = history.options.clone()
+            assert (try prepare(model, native, options)).is_ok() == (refusal == "tool call" && turns.starts_with(twice))
+            options.sdk_defaults = false
+            assert (try prepare(model, native, options)).err() == .Some(Error.InvalidInput(refusal.clone()))
         }
         let name = try { let _ = prepare_prompt(model, odd_history(one)?)?; "" } catch { SDKError { name, .. } => name, _ => ? }
         assert name == "AI_MissingToolResultsError"
@@ -379,13 +383,12 @@ test "a lone saved result joins the user turns around it for Claude" {
     assert sent.len() == 1 && sent.at(0)?.get("content")?.len() == 3
 }
 
-test "a saved history with a repeated call never runs an approved tool" {
+test "an ambiguous call or a stray result in a saved history never runs an approved tool" {
     let approval = r#"{"type":"tool-approval-request","toolCallId":"b","approvalId":"req-b"}"#
     let approved = r#"{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"req-b","approved":true}]}"#
     let repeated = [
-        // The approved call itself is repeated, or another call is.
+        // The approved call itself is repeated, or a result has no call.
         "${odd_calls([odd_call("b"), odd_call("b"), approval.clone()])},$approved",
-        "${odd_calls([odd_call("a"), odd_call("a")])},${odd_result("a")},${odd_calls([odd_call("b"), approval.clone()])},$approved",
         "${odd_calls([odd_call("a")])},${odd_result("a")},${odd_result("a")},${odd_calls([odd_call("b"), approval.clone()])},$approved",
         "${odd_result("c")},${odd_calls([odd_call("b"), approval.clone()])},$approved",
     ]
@@ -398,11 +401,13 @@ test "a saved history with a repeated call never runs an approved tool" {
             assert refused.is_none()
         }
     }
-    // Without the repeated call the same approval runs the tool.
+    // Another call can be repeated, as in the SDK.
     provide { TwoSteps, ApprovedHost, DefaultMiddleware, std.tasks.PoolTasks } {
-        let plain = "${odd_calls([odd_call("a")])},${odd_result("a")},${odd_calls([odd_call("b"), approval.clone()])},$approved"
-        let run = agent.generate_prompt(std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$plain]}")?)?
-        assert run.history[4].results.len() == 1 && run.history[4].results[0].value()? == .Str("sunny b")
+        for first in [odd_calls([odd_call("a")]), odd_calls([odd_call("a"), odd_call("a")])] {
+            let plain = "$first,${odd_result("a")},${odd_calls([odd_call("b"), approval.clone()])},$approved"
+            let run = agent.generate_prompt(std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$plain]}")?)?
+            assert run.history[4].results.len() == 1 && run.history[4].results[0].value()? == .Str("sunny b")
+        }
     }
 }
 
