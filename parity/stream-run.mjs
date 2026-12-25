@@ -89,11 +89,16 @@ export async function streamRun(text) {
         [name, async value => { waits(); trace.push([name, event(name, value)]); if (!due(name)) return; if (input.abort.late) await settled(); stop(); }]));
       const stops = input.stopWhen.map(({ steps, calls, text }) => steps ? ai.isStepCount(steps) : calls ? ai.hasToolCall(...calls) : text !== undefined ? ({ steps }) => steps.at(-1).text === text : ai.isLoopFinished());
       if (input.abort?.at === 'before') stop();
-      const run = ai.streamText({ ...input.settings, ...input.prompt, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
-        ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks, ...(input.abort && { abortSignal: caller.signal }),
-        ...(!input.quiet && { onChunk: ({ chunk }) => note('chunk', shown(chunk)) }), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
-        ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
-        _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
+      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: input.prompt }, 'stream') : settings => ai.streamText({ ...settings, ...input.prompt });
+      let run;
+      try {
+        run = await start({ ...input.settings, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
+          ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks, ...(input.abort && { abortSignal: caller.signal }),
+          ...(!input.quiet && { onChunk: ({ chunk }) => note('chunk', shown(chunk)) }), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
+          ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
+          _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
+        // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
+      } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
       for await (const part of run.fullStream) note('part', shown(part));
       // Whatever an aborted run still does after its stream counts too.
       if (input.abort) await settled();
@@ -264,7 +269,7 @@ export const streamTimeoutRun = text => onClock(async ({ now, work }) => {
     // A tool or a callback of Blood runs to its end, so the run notices its own limit then.
     onAbort: ({ steps, reason }) => notes.push(['onAbort', steps.length, plain(problem(reason)), Math.max(now(), busy)]) };
   const prepared = input.prepared !== undefined && { options: { script: { timeout: input.prepared } } };
-  const run = input.agent ? await agentRun(settings, { method: 'stream', prepare: true, fields: { prompt: 'Hi' }, call: { ...prepared, ...(input.call !== undefined && { timeout: input.call }) } }) : ai.streamText({ ...settings, prompt: 'Hi' });
+  const run = input.agent ? await agentRun(settings, { prepare: true, fields: { prompt: 'Hi' }, call: { ...prepared, ...(input.call !== undefined && { timeout: input.call }) } }, 'stream') : ai.streamText({ ...settings, prompt: 'Hi' });
   for await (const part of run.fullStream) parts.push([part.type, ...(part.type === 'abort' ? [part.reason] : [now()]), ...(part.type === 'tool-error' ? [String(part.error)] : [])]);
   let last;
   try { last = ['done', await run.text, (await run.steps).length]; } catch (error) { last = ['failed', error.name]; }

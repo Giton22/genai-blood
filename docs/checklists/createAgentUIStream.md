@@ -2,7 +2,7 @@
 
 Verdict: VERIFIED. Every line has a comparison or a reason that comes from the language, the host, a library or a stricter check.
 
-SDK `ai@7.1.20`. 39 items: 32 compared, 7 without a comparison for the reason given, 0 open.
+SDK `ai@7.1.20`. 39 items: 33 compared, 6 without a comparison for the reason given, 0 open.
 Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
 
 - `ai/src/agent/create-agent-ui-stream.ts:81` option `agent`: the tools of the agent — `parity/ui-stream-options.mjs` (agentHistoryCases, sdkRun); `parity/ui-stream-options.mjs` (streamOptionCases, sdkRun)
@@ -43,4 +43,4 @@ Paths are below `bridge/node_modules/`; comparisons run the SDK function and the
 - `ai/src/agent/create-agent-ui-stream.ts:118` a route for an unknown tool, and `toolCallConcurrency` 0: `AI_InvalidArgumentError` before the first write — `parity/ui-agent-call.mjs` (callCases, sdkRun)
 - `ai/src/agent/create-agent-ui-stream.ts:145` `start-step` with the first frame that has metadata, before any output, for five providers — `parity/ui-agent-call.mjs` (startCases, sdkRun)
 - `ai/src/agent/create-agent-ui-stream.ts:145` tool call deltas without a name, an ID, an index or a function: the thrown error or the error part, and the end of the stream — `parity/ui-agent-call.mjs` (malformedCases, sdkRun)
-- `ai/src/agent/create-agent-ui-stream.ts:145` a model that repeats a tool call ID in a later step — none. Reason: stricter check of the agent loop (`agent_approval.blood`): the run ends with an error, because a result must belong to one call
+- `ai/src/agent/create-agent-ui-stream.ts:145` a model that repeats a tool call ID in the same or a later step — `parity/core-audit.mjs` (testRepeatedCalls, UI frames)

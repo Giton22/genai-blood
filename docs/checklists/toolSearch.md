@@ -1,5 +1,6 @@
 # toolSearch
 
+Verdict: VERIFIED. What has no comparison comes from the language, the form of the API or a stricter check.
 SDK `ai@7.1.20`. 35 items: 31 compared, 4 without a comparison for the reason given, 0 open.
 Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
 
