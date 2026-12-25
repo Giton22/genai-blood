@@ -66,7 +66,7 @@ let reply = genai.generate_text_prompt(model,input)?
 
 Files are prepared for the selected adapter. Use the original prompt when switching providers. Supported media vary by adapter. For example, OpenAI Chat accepts inline PDFs, Responses accepts PDF URLs, and Anthropic uses document blocks with optional titles, context and citations. Prompt conversion itself never fetches a URL.
 
-To inline remote files, provide a `genai.DownloadHost` that authorizes the target and each redirect. The example below runs inside that service binding and the usual `Transport` binding. The resolver fetches only URLs the selected model cannot use directly. The limit applies to each file.
+To inline remote files, provide a `genai.DownloadHost` that performs one request and does not follow redirects. Pass the status and `Location` header to `DownloadBuffer.start`. `Download` accepts only http, https and data URLs. It refuses local names and private addresses, checks every redirect, blocks https to http and stops after 10 redirects. It does not resolve host names, so the host must still refuse names that resolve to private addresses. The example below runs inside that service binding and the usual `Transport` binding. The resolver fetches only URLs the selected model cannot use directly. The limit applies to each file.
 
 ```blood
 let input = std.json.Value.parse(r#"{"prompt":[{"role":"user","content":[{"type":"file","mediaType":"application/pdf","data":"https://cdn.example.com/doc.pdf"}]}]}"#)?
@@ -316,6 +316,8 @@ let reply = genai.generate_text_checked(model,"List three cities along the Danub
 let cities = reply.checked_output()?
 ```
 
+`Shape.describe` adds a description, `Shape.constant` allows one value and `Shape.bounded` limits a number or the length of an array.
+
 | Specification | What the application receives |
 | --- | --- |
 | `Output.text()` | The text as a JSON string |
@@ -364,7 +366,7 @@ Set `Options.headers` to a JSON object of extra HTTP headers for one call. Text,
 
 ### Single model calls
 
-`genai.stream_model_call(model,input,options)?` sends one streamed request without retries and without running tools, like the SDK's `experimental_streamLanguageModelCall`. Provide a `ModelCallHost` layer for the parts and `genai.ModelCallParts` as the observer. Tool inputs are parsed, repaired and checked. A rejected request fails, and later errors arrive as `error` parts.
+`genai.stream_model_call(model,input,options)?` sends one streamed request without retries and without running tools, like the SDK's `experimental_streamLanguageModelCall`. Provide a `ModelCallHost` layer for the parts and `genai.ModelCallParts` as the observer. Tool inputs are parsed, repaired and checked. A rejected request fails, and later errors arrive as `error` parts. `ModelCallHost.on_call_start` receives the start event, and `ModelCallHost.call_id` can set the call ID.
 
 ### Existing schema option
 
@@ -912,7 +914,8 @@ The [backend](../backend.blood) launches one worker per invocation and exchanges
 - For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. For typed Gateway errors, retries, a base URL or extra headers, use `gateway_request`, `gateway_embed` or `gateway_rerank` with `GatewaySettings`. The `GatewayEmbedding(settings, key)` and `GatewayReranking(settings, key)` layers let the checked embedding and reranking calls use the Gateway, with parallel requests and usage. `GatewaySettings.observability` sends the Vercel deployment that you name; Blood does not read the environment. The base URL receives your API key and must use HTTPS, except on localhost. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.
 - [Embedding and ranking](../families.blood) calls include `embed`, `embed_many` and `rerank(endpoint, query, documents, top)`. Batches preserve input order and check row counts and dimensions. Ranked rows contain the original index and score.
 - `generate_image`, `generate_speech` and `generate_video` return `Media` with a MIME type and bytes. `transcribe` and `translate_speech` return buffered text. Media input is limited to 24,000,000 bytes and crosses the worker boundary as base64. `upload_file` and `upload_skill` return provider result JSON.
-- `generate_speech_checked`, `transcribe_checked` and `upload_skill_checked` add the SDK's retries, media type rules, metadata and errors. Provide a `genai.MediaModel` layer that makes the provider call and returns its V4 result as JSON, with audio as base64.
+- `generate_speech_checked`, `transcribe_checked` and `upload_skill_checked` add the SDK's retries, media type rules, metadata and errors. Provide a `genai.MediaModel` layer that makes the provider call and returns its V4 result as JSON, with audio as base64. [native_media.blood](../native_media.blood) has ready layers: `NativeGatewayMedia` for Gateway speech and transcription, and `NativeUploads` for OpenAI, Anthropic and xAI uploads.
+- [stream_speech, stream_transcription and stream_speech_translation](../media_run.blood) run a `StreamingMediaModel` that you supply and send each part to a `MediaSink`. No provider is included, and the text for speech must be complete at the start.
 
 ### Preview operations
 
