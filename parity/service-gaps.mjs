@@ -9,6 +9,7 @@ import { Experimental_DecisionMockModelV4, Experimental_ExtractionMockModelV4, M
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
 import { accountCases, accountReference, projectWebhook, webhookCases, webhookClockCases, webhookClockReference, webhookReference } from './account-jobs.mjs';
+import { providerResultsCases, providerResultsReference } from './batch-results.mjs';
 import { providerStartCases, providerStartReference } from './provider-batches.mjs';
 import { gatewayLogin, numberTexts, oidcToken, withOidc, batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
 
@@ -1616,6 +1617,7 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', batchJobCases(), batchJobReference, projectJob);
     await compareAsync('service-gap', providerStartCases(), providerStartReference, projectJob);
+    await compareAsync('service-gap', providerResultsCases(), providerResultsReference, projectJob);
     await compareAsync('webhook-full', webhookCases(), webhookReference, projectWebhook);
     await compareAsync('service-gap', webhookClockCases(), webhookClockReference);
     await compareAsync('service-gap', accountCases(), accountReference, projectJob);

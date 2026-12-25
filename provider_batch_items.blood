@@ -1,0 +1,770 @@
+namespace genai
+
+// Turns the lines of a provider's batch into the rows that finished_item reads: content of the
+// model, finish reason, usage, response and metadata, or the reason of a failure.
+
+priv fn item_row(id: str, status: str, kind: str = "text") -> std.json.Value {
+    with_field(with_field(with_field(.Null, "type", .Str(kind.clone())), "id", .Str(id.clone())), "status", .Str(status.clone()))
+}
+
+priv fn item_failure(id: str, message: str, code: str) -> std.json.Value { failed_row(item_row(id, "failed"), message, code) }
+
+priv fn failed_row(row: std.json.Value, message: str, code: str) -> std.json.Value {
+    let error = with_field(.Null, "message", .Str(message.clone()))
+    if !code.is_empty() { error = with_field(error, "code", .Str(code.clone())) }
+    with_field(row, "error", error)
+}
+
+priv fn item_success(id: str, content: Vec<std.json.Value>, finish: str, raw: std.json.Value, usage: std.json.Value, response: std.json.Value,
+    metadata: std.json.Value) -> std.json.Value
+{
+    let reason = with_field(.Null, "unified", .Str(finish.clone()))
+    if !raw.is_null() { reason = with_field(reason, "raw", raw) }
+    let result = with_field(with_field(.Null, "content", .List(content.clone().items)), "finishReason", reason)
+    result = with_field(with_field(result, "usage", usage), "response", response)
+    if !metadata.is_null() { result = with_field(result, "providerMetadata", metadata) }
+    with_field(item_row(id, "succeeded"), "result", result)
+}
+
+priv fn item_part(kind: str) -> std.json.Value { with_field(.Null, "type", .Str(kind.clone())) }
+
+priv fn item_call(id: std.json.Value, name: str, input: str, hosted: bool = false, dynamic: bool = false) -> std.json.Value {
+    let part = with_field(with_field(item_part("tool-call"), "toolCallId", id), "toolName", .Str(name.clone()))
+    part = with_field(part, "input", .Str(input.clone()))
+    if hosted { part = with_field(part, "providerExecuted", .Bool(true)) }
+    if dynamic { part = with_field(part, "dynamic", .Bool(true)) }
+    part
+}
+
+priv fn item_result(id: std.json.Value, name: str, result: std.json.Value, dynamic: bool = false, failed: bool = false) -> std.json.Value {
+    let part = with_field(with_field(item_part("tool-result"), "toolCallId", id), "toolName", .Str(name.clone()))
+    if failed { part = with_field(part, "isError", .Bool(true)) }
+    part = with_field(part, "result", result)
+    if dynamic { with_field(part, "dynamic", .Bool(true)) } else { part }
+}
+
+/// The counts of a reply. A count that is not known is left out.
+priv fn item_usage(input: Option<f64>, fresh: Option<f64>, read: Option<f64>, written: Option<f64>, output: Option<f64>, text: Option<f64>,
+    reasoning: Option<f64>, raw: std.json.Value) -> std.json.Value
+{
+    let asked = std.json.object()
+    for (name, count) in [("total", input), ("noCache", fresh), ("cacheRead", read), ("cacheWrite", written)] {
+        if count is .Some(n) { asked.push(name, json_number(n)) }
+    }
+    let given = std.json.object()
+    for (name, count) in [("total", output), ("text", text), ("reasoning", reasoning)] {
+        if count is .Some(n) { given.push(name, json_number(n)) }
+    }
+    let out = with_field(with_field(.Null, "inputTokens", asked.finish()), "outputTokens", given.finish())
+    if raw.is_null() { out } else { with_field(out, "raw", raw) }
+}
+
+priv fn no_item_usage() -> std.json.Value { item_usage(.None, .None, .None, .None, .None, .None, .None, .Null) }
+
+/// The reason of a finished reply without tool calls.
+priv fn item_finish(provider: str, raw: std.json.Value) -> str {
+    finish_label(finish_endpoint(provider, Generation { text: "", finish_reason: raw.as_str() }).finish)
+}
+
+/// A checked reply without the fields that the schema does not know, or none if it does not follow it.
+priv fn known_reply(value: std.json.Value, schema: std.json.Value) -> Option<std.json.Value> {
+    if invalid_wire(schema, value).is_some() { return .None }
+    .Some(projected_wire(schema, schema.len() - 1, value))
+}
+
+priv fn openai_item_error(body: std.json.Value, status: std.json.Value) -> std.json.Value {
+    let nodes = wire_nodes(r#"["string"],["number"],["nullable",0],["optional",2],["union",[0,1]],["nullable",4],["optional",5],["loose",{"message":0,"type":3,"code":6}],["loose",{"error":7}]"#)
+    if invalid_wire(nodes, body).is_some() {
+        return with_field(with_field(.Null, "message", .Str("OpenAI batch request failed with status code ${ui_js_string(status)}.")), "statusCode", status)
+    }
+    let given = body.get("error") ?? .Null
+    let out = with_field(.Null, "message", given.get("message") ?? .Null)
+    mapped_field(mut out, given, "type", "type")
+    let code = given.get("code") ?? .Null
+    if !code.is_null() { out = with_field(out, "code", .Str(ui_js_string(code))) }
+    with_field(out, "statusCode", status)
+}
+
+priv fn openai_item(line: std.json.Value) -> std.json.Value fails { SDKError } {
+    let id = json_text(line, "custom_id")
+    let issue = line.get("error") ?? .Null
+    if !issue.is_null() {
+        let status = match json_text(issue, "code") { "batch_cancelled" => "cancelled", "batch_expired" => "expired", _ => "failed" }
+        return with_field(item_row(id, status), "error", project_fields(issue, ["message", "code"]))
+    }
+    let reply = line.get("response") ?? .Null
+    if reply.is_null() { return item_failure(id, "OpenAI returned a batch result without a response or error.", "invalid_batch_result") }
+    let status = reply.get("status_code") ?? .Null
+    let code = json_number_f64(status) ?? 0.0
+    if code < 200.0 || code >= 300.0 { return with_field(item_row(id, "failed"), "error", openai_item_error(reply.get("body") ?? .Null, status)) }
+    let schema = std.json.Value.parse(responses_response_schema()) ?? .Null
+    let .Some(body) = known_reply(reply.get("body") ?? .Null, schema) else {
+        return item_failure(id, "OpenAI returned an invalid Responses batch result.", "invalid_response")
+    }
+    openai_item_reply(id, body)?
+}
+
+priv fn openai_item_reply(id: str, body: std.json.Value) -> std.json.Value fails { SDKError } {
+    let refused = body.get("error") ?? .Null
+    if !refused.is_null() { return with_field(item_row(id, "failed"), "error", project_fields(refused, ["message", "type", "code"])) }
+    let raw = (body.get("incomplete_details") ?? .Null).get("reason") ?? .Null
+    let output = body.get("output") ?? .Null
+    if output.is_null() {
+        let detail = if raw.is_null() { "" } else { " (${ui_js_string(raw)})" }
+        return item_failure(id, "OpenAI Responses returned no output$detail.", "invalid_response")
+    }
+    let content: Vec<std.json.Value> = []
+    let logprobs: Vec<std.json.Value> = []
+    let called = false
+    let declined = false
+    for i in 0..output.len() {
+        let part = output.at(i) ?? .Null
+        let kind = json_text(part, "type")
+        let own = part.get("id") ?? .Null
+        match kind {
+            "reasoning" => {
+                let detail = with_field(.Null, "itemId", own)
+                detail = with_field(detail, "reasoningEncryptedContent", part.get("encrypted_content") ?? .Null)
+                let summary = part.get("summary") ?? .Null
+                for j in 0..std.num.max(summary.len(), 1) {
+                    let text = json_text(summary.at(j) ?? .Null, "text")
+                    content.push(with_field(with_field(item_part("reasoning"), "text", .Str(text)), "providerMetadata", with_field(.Null, "openai", detail)))
+                }
+            },
+            "message" => {
+                let pieces = part.get("content") ?? .Null
+                for j in 0..pieces.len() {
+                    let piece = pieces.at(j) ?? .Null
+                    let refusal = json_text(piece, "type") == "refusal"
+                    if refusal { declined = true }
+                    content.push(with_field(item_part("text"), "text", piece.get(if refusal { "refusal" } else { "text" }) ?? .Null))
+                    let chances = piece.get("logprobs") ?? .Null
+                    if !refusal && !chances.is_null() { logprobs.push(chances) }
+                }
+            },
+            "function_call" => {
+                called = true
+                let detail = with_field(.Null, "itemId", own)
+                mapped_field(mut detail, part, "namespace", "namespace")
+                let caller = part.get("caller") ?? .Null
+                if json_text(caller, "type") == "program" { caller = renamed_fields(caller, [("type", "type"), ("caller_id", "callerId")]) }
+                if !caller.is_null() { detail = with_field(detail, "caller", caller) }
+                let call = item_call(part.get("call_id") ?? .Null, json_text(part, "name"), json_text(part, "arguments"))
+                content.push(with_field(call, "providerMetadata", with_field(.Null, "openai", detail)))
+            },
+            "custom_tool_call" => {
+                called = true
+                let call = item_call(part.get("call_id") ?? .Null, json_text(part, "name"), js_json(part.get("input") ?? .Null))
+                content.push(with_field(call, "providerMetadata", with_field(.Null, "openai", with_field(.Null, "itemId", own))))
+            },
+            "web_search_call" => {
+                content.push(item_call(own, "web_search", "{}", true, true))
+                let done = json_text(part, "status") == "completed"
+                let result = if done { responses_web_output(part) } else { project_fields(part, ["status"]) }
+                content.push(item_result(own, "web_search", result, true, !done))
+            },
+            "file_search_call" => {
+                content.push(item_call(own, "file_search", "{}", true, true))
+                let found = part.get("results") ?? .Null
+                let rows = if found.is_null() { std.json.Value.Null } else {
+                    each_item(found, { row => renamed_row(row, [("attributes", "attributes"), ("file_id", "fileId"), ("filename", "filename"), ("score", "score"), ("text", "text")]) })
+                }
+                content.push(item_result(own, "file_search", with_field(project_fields(part, ["queries"]), "results", rows), true))
+            },
+            "code_interpreter_call" => {
+                let input = renamed_row(part, [("code", "code"), ("container_id", "containerId")])
+                content.push(item_call(own, "code_interpreter", js_json(input), true, true))
+                content.push(item_result(own, "code_interpreter", project_fields(part, ["outputs"]), true))
+            },
+            _ => return item_failure(id, "OpenAI returned an unsupported \"$kind\" output item in an AI SDK text batch.", "unsupported_content"),
+        }
+    }
+    let detail = std.json.object().finish()
+    copy_named(mut detail, body, "id", "responseId")
+    if !logprobs.is_empty() { detail = with_field(detail, "logprobs", .List(logprobs.items)) }
+    if (body.get("service_tier") ?? .Null).is_str() { copy_named(mut detail, body, "service_tier", "serviceTier") }
+    mapped_field(mut detail, body.get("reasoning") ?? .Null, "context", "reasoningContext")
+    mapped_field(mut detail, body, "prompt_cache_diagnostics", "promptCacheDiagnostics")
+    mapped_field(mut detail, body, "input_transformations", "inputTransformations")
+    let finish = item_finish("openai", raw)
+    if called && (finish == "stop" || finish == "other") { finish = "tool-calls" }
+    if declined && !called && raw.is_null() { finish = "content-filter" }
+    let response = item_response(body.get("id") ?? .Null, body.get("model") ?? .Null, body.get("created_at") ?? .Null)?
+    item_success(id, content, finish, raw, openai_item_usage(body.get("usage") ?? .Null), response, with_field(.Null, "openai", detail))
+}
+
+/// Like renamed_fields, and keeps a null.
+priv fn renamed_row(value: std.json.Value, names: Vec<(str, str)>) -> std.json.Value {
+    let out = std.json.object().finish()
+    for (from, to) in names { copy_named(mut out, value, from, to) }
+    out
+}
+
+priv fn item_response(id: std.json.Value, model: std.json.Value, created: std.json.Value) -> std.json.Value fails { SDKError } {
+    let out = std.json.object().finish()
+    if !id.is_null() { out = with_field(out, "id", id) }
+    if json_number_f64(created) is .Some(seconds) {
+        // The SDK cannot write a time that is out of range either.
+        let .Some(iso) = unix_timestamp_iso(seconds) else { fail batch_damage(created) }
+        out = with_field(out, "timestamp", .Str(iso))
+    }
+    if model.is_null() { out } else { with_field(out, "modelId", model) }
+}
+
+priv fn openai_item_usage(raw: std.json.Value) -> std.json.Value {
+    if raw.is_null() { return no_item_usage() }
+    let input = count_field(raw, "input_tokens") ?? 0.0
+    let output = count_field(raw, "output_tokens") ?? 0.0
+    let details = raw.get("input_tokens_details") ?? .Null
+    let read = count_field(details, "cached_tokens") ?? 0.0
+    let written = count_field(details, "cache_write_tokens")
+    let thought = count_field(raw.get("output_tokens_details") ?? .Null, "reasoning_tokens") ?? 0.0
+    item_usage(.Some(input), .Some(input - read - (written ?? 0.0)), .Some(read), written, .Some(output), .Some(output - thought), .Some(thought), raw)
+}
+
+priv fn xai_item_status(code: std.json.Value) -> str {
+    match ui_js_string(code).lower() { "1" | "cancelled" | "batch_cancelled" => "cancelled", _ => "failed" }
+}
+
+priv fn xai_batch_item(line: std.json.Value) -> std.json.Value needs { Transport, BatchFiles } fails { SDKError } {
+    let id = json_text(line, "batch_request_id")
+    let found = line.get("batch_result") ?? .Null
+    let issue = found.get("error") ?? .Null
+    let code = issue.get("code") ?? .Null
+    let coded = !code.is_null() && ui_js_string(code) != "0"
+    let reason = json_text(line, "error_message")
+    let detail = json_text(issue, "message")
+    if !reason.is_empty() || coded || (code.is_null() && !detail.is_empty()) {
+        let message = if !reason.is_empty() { reason } else if !detail.is_empty() { detail } else { "xAI batch request failed." }
+        let error = with_field(.Null, "message", .Str(message))
+        if coded { error = with_field(error, "code", .Str(ui_js_string(code))) }
+        return with_field(item_row(id, xai_item_status(code)), "error", error)
+    }
+    let reply = found.get("response") ?? .Null
+    let chat = reply.get("chat_get_completion") ?? .Null
+    if !chat.is_null() { return xai_chat_item(id, chat)? }
+    let pictures = reply.get("image_generation") ?? .Null
+    if !pictures.is_null() { return xai_image_item(id, pictures)? }
+    item_failure(id, "xAI returned an invalid Responses batch result.", "invalid_response")
+}
+
+priv fn xai_chat_nodes() -> std.json.Value {
+    wire_nodes(r#"["string"],["number"],["nullable",0],["optional",2],["nullable",1],["optional",4],["values",["assistant","tool"]],["values",["function"]],["object",{"name":0,"arguments":0}],["object",{"id":0,"type":7,"function":8}],["array",9],["nullable",10],["optional",11],["object",{"role":6,"content":3,"reasoning_content":3,"tool_calls":12}],["object",{"message":13,"index":1,"finish_reason":3}],["array",14],["nullable",15],["optional",16],["object",{"cached_tokens":5}],["nullable",18],["optional",19],["object",{"reasoning_tokens":5}],["nullable",21],["optional",22],["object",{"prompt_tokens":1,"completion_tokens":1,"total_tokens":1,"cost_in_usd_ticks":5,"prompt_tokens_details":20,"completion_tokens_details":23}],["nullable",24],["optional",25],["array",0],["nullable",27],["optional",28],["object",{"id":3,"created":5,"model":3,"choices":17,"usage":26,"citations":29,"service_tier":3,"code":3,"error":3}]"#)
+}
+
+priv fn xai_chat_item(id: str, given: std.json.Value) -> std.json.Value fails { SDKError } {
+    let invalid = item_failure(id, "xAI returned an invalid Responses batch result.", "invalid_response")
+    let .Some(body) = known_reply(given, xai_chat_nodes()) else { return invalid }
+    let links: Vec<str> = []
+    let citations = body.get("citations") ?? .Null
+    for i in 0..citations.len() {
+        // The check of the SDK also trims the address.
+        let link = ui_js_string(citations.at(i) ?? .Null).trim().clone()
+        if (try ui_normalize_url(link)).is_err() { return invalid }
+        links.push(link)
+    }
+    let refused = body.get("error") ?? .Null
+    if !refused.is_null() {
+        let error = with_field(.Null, "message", refused)
+        mapped_field(mut error, body, "code", "code")
+        return with_field(item_row(id, "failed"), "error", error)
+    }
+    let choices = body.get("choices") ?? .Null
+    if choices.len() == 0 { return item_failure(id, "xAI returned a batch response without any choices.", "invalid_response") }
+    let hosted: Set<str> = Set.new()
+    for i in 0..choices.len() {
+        let message = (choices.at(i) ?? .Null).get("message") ?? .Null
+        if json_text(message, "role") != "tool" { continue }
+        let calls = message.get("tool_calls") ?? .Null
+        for j in 0..calls.len() { hosted.insert(json_text(calls.at(j) ?? .Null, "id")) }
+    }
+    let content: Vec<std.json.Value> = []
+    let raw: std.json.Value = .Null
+    for i in 0..choices.len() {
+        let choice = choices.at(i) ?? .Null
+        let message = choice.get("message") ?? .Null
+        let text = message.get("content") ?? .Null
+        let calls = message.get("tool_calls") ?? .Null
+        if json_text(message, "role") == "tool" {
+            if text.is_null() { continue }
+            for j in 0..calls.len() {
+                let call = calls.at(j) ?? .Null
+                content.push(item_result(call.get("id") ?? .Null, json_text(call.get("function") ?? .Null, "name"), text, true))
+            }
+            continue
+        }
+        raw = choice.get("finish_reason") ?? .Null
+        if !json_text(message, "content").is_empty() { content.push(with_field(item_part("text"), "text", text)) }
+        let thought = json_text(message, "reasoning_content")
+        if !thought.is_empty() { content.push(with_field(item_part("reasoning"), "text", .Str(thought))) }
+        for j in 0..calls.len() {
+            let call = calls.at(j) ?? .Null
+            let target = call.get("function") ?? .Null
+            let own = hosted.contains(json_text(call, "id"))
+            content.push(item_call(call.get("id") ?? .Null, json_text(target, "name"), json_text(target, "arguments"), own, own))
+        }
+    }
+    for link in links {
+        content.push(with_field(with_field(with_field(item_part("source"), "sourceType", .Str("url")), "id", .Str(link.clone())), "url", .Str(link.clone())))
+    }
+    let finish = match raw.as_str() ?? "" {
+        "stop" => "stop", "length" => "length", "tool_calls" | "function_call" => "tool-calls", "content_filter" => "content-filter", _ => "other",
+    }
+    let usage = body.get("usage") ?? .Null
+    let detail: std.json.Value = .Null
+    mapped_field(mut detail, usage, "cost_in_usd_ticks", "costInUsdTicks")
+    mapped_field(mut detail, body, "service_tier", "serviceTier")
+    let response = item_response(body.get("id") ?? .Null, body.get("model") ?? .Null, body.get("created") ?? .Null)?
+    item_success(id, content, finish, raw, xai_item_usage(usage), response, if detail.is_null() { .Null } else { with_field(.Null, "xai", detail) })
+}
+
+priv fn xai_item_usage(raw: std.json.Value) -> std.json.Value {
+    if raw.is_null() { return no_item_usage() }
+    let prompt = count_field(raw, "prompt_tokens") ?? 0.0
+    let answer = count_field(raw, "completion_tokens") ?? 0.0
+    let read = count_field(raw.get("prompt_tokens_details") ?? .Null, "cached_tokens") ?? 0.0
+    let thought = count_field(raw.get("completion_tokens_details") ?? .Null, "reasoning_tokens") ?? 0.0
+    // Some models count cached tokens apart from the prompt.
+    let inside = read <= prompt
+    item_usage(.Some(if inside { prompt } else { prompt + read }), .Some(if inside { prompt - read } else { prompt }), .Some(read), .None,
+        .Some(answer + thought), .Some(answer), .Some(thought), raw)
+}
+
+/// The images of one request as the SDK returns them.
+priv fn image_item(id: str, images: Vec<str>, metadata: std.json.Value, provider: str, usage: std.json.Value) -> std.json.Value needs { Transport } {
+    let files: Vec<std.json.Value> = []
+    let details = (metadata.get(provider) ?? .Null).get("images") ?? .Null
+    for i in 0..images.len() {
+        let found: Option<str> = (try sniff_media(images[i], "image")).ok() ?? .None
+        let file = with_field(with_field(.Null, "base64Data", .Str(images[i].clone())), "mediaType", .Str(found ?? "image/png"))
+        files.push(with_field(file, "providerMetadata", with_field(.Null, provider, details.at(i) ?? .Null)))
+    }
+    let warnings: Vec<std.json.Value> = []
+    let row = with_field(with_field(item_row(id, "succeeded", "image"), "images", .List(files.items)), "warnings", .List(warnings.items))
+    row = with_field(row, "response", with_field(with_field(.Null, "timestamp", .Str(format_utc_iso(Transport.wall_ms()))), "modelId", .Str("")))
+    row = with_field(row, "providerMetadata", metadata)
+    if usage.is_null() { row } else { with_field(row, "usage", usage) }
+}
+
+priv fn xai_image_item(id: str, given: std.json.Value) -> std.json.Value needs { Transport, BatchFiles } fails { SDKError } {
+    let nodes = wire_nodes(r#"["string"],["number"],["boolean"],["nullable",0],["optional",3],["nullable",1],["optional",5],["nullable",2],["optional",7],["object",{"url":4,"b64_json":4,"revised_prompt":4,"respect_moderation":8}],["array",9],["object",{"cost_in_usd_ticks":6}],["nullable",11],["optional",12],["object",{"data":10,"usage":13}]"#)
+    let .Some(body) = known_reply(given, nodes) else { return failed_row(item_row(id, "failed", "image"), "xAI returned an invalid image batch result.", "invalid_response") }
+    let data = body.get("data") ?? .Null
+    for i in 0..data.len() {
+        let allowed = (data.at(i) ?? .Null).get("respect_moderation") ?? .Null
+        if allowed.as_bool() == .Some(false) {
+            return failed_row(item_row(id, "failed", "image"), "Image generation was blocked due to a content policy violation.", "")
+        }
+    }
+    let images: Vec<str> = []
+    let details: Vec<std.json.Value> = []
+    for i in 0..data.len() {
+        let entry = data.at(i) ?? .Null
+        let encoded = entry.get("b64_json") ?? .Null
+        let url = entry.get("url") ?? .Null
+        if !encoded.is_null() { images.push(ui_js_string(encoded)) }
+        else if url.is_null() {
+            fail SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError", message: "xAI returned an image without data or a URL.",
+                details: with_field(.Null, "argument", .Str("batchResult")) }
+        } else { images.push(BatchFiles.fetch(ui_js_string(url))?) }
+        details.push(renamed_fields(entry, [("revised_prompt", "revisedPrompt")]))
+    }
+    let own = with_field(.Null, "images", .List(details.items))
+    mapped_field(mut own, body.get("usage") ?? .Null, "cost_in_usd_ticks", "costInUsdTicks")
+    image_item(id, images, with_field(.Null, "xai", own), "xai", .Null)
+}
+
+/// The next ID of a call or source in this set of results.
+priv fn item_id(mut serial: u64, source: bool) -> str needs { Transport } fails { SDKError } {
+    let at = serial
+    serial += 1
+    let made: Result<str, Error> = if source { try { Transport.new_source_id(at)? ?? "source-$at" } } else { try Transport.new_tool_call_id(at) }
+    match move made {
+        .Ok(text) => text,
+        .Err(_) => fail SDKError { name: "Error", message: "The host made no ID." },
+    }
+}
+
+priv fn known_claude_part(kind: str) -> bool {
+    match kind {
+        "advisor_tool_result" | "bash_code_execution_tool_result" | "code_execution_tool_result" | "compaction" | "container_upload" |
+        "fallback" | "mcp_tool_result" | "mcp_tool_use" | "redacted_thinking" | "server_tool_use" | "text" |
+        "text_editor_code_execution_tool_result" | "thinking" | "tool_search_tool_result" | "tool_use" | "web_fetch_tool_result" |
+        "web_search_tool_result" => true,
+        _ => false,
+    }
+}
+
+/// A Claude message without the content of unknown types. A known type with a wrong shape is an invalid message.
+priv fn claude_item_reply(message: std.json.Value) -> Option<std.json.Value> {
+    let schema = std.json.Value.parse(anthropic_response_schema()) ?? .Null
+    if known_reply(message, schema) is .Some(body) { return .Some(body) }
+    let given = message.get("content") ?? .Null
+    if !message.is_object() || !given.is_array() { return .None }
+    let kept: Vec<std.json.Value> = []
+    for i in 0..given.len() {
+        let part = given.at(i) ?? .Null
+        let one: Vec<std.json.Value> = [part.clone()]
+        if invalid_wire(schema, with_field(message, "content", .List(one.items))).is_none() { kept.push(part); continue }
+        let .Some(kind) = (part.get("type") ?? .Null).as_str() else { return .None }
+        if known_claude_part(kind) { return .None }
+    }
+    known_reply(with_field(message, "content", .List(kept.items)), schema)
+}
+
+priv fn anthropic_item(line: std.json.Value, mut serial: u64) -> std.json.Value needs { Transport } fails { SDKError } {
+    let id = json_text(line, "custom_id")
+    let found = line.get("result") ?? .Null
+    let invalid = item_failure(id, "Anthropic returned an invalid Message batch result.", "invalid_response")
+    match json_text(found, "type") {
+        "canceled" => return item_row(id, "cancelled"),
+        "expired" => return item_row(id, "expired"),
+        "errored" => {
+            let nodes = wire_nodes(r#"["string"],["nullable",0],["optional",1],["values",["error"]],["object",{"type":0,"message":0}],["object",{"type":3,"error":4,"request_id":2}]"#)
+            let .Some(issue) = known_reply(found.get("error") ?? .Null, nodes) else { return invalid }
+            let row = with_field(item_row(id, "failed"), "error", project_fields(issue.get("error") ?? .Null, ["message", "type"]))
+            let request = issue.get("request_id") ?? .Null
+            if request.is_null() { return row }
+            return with_field(row, "providerMetadata", with_field(.Null, "anthropic", with_field(.Null, "requestId", request)))
+        },
+        "succeeded" => {},
+        _ => return invalid,
+    }
+    let .Some(body) = claude_item_reply(found.get("message") ?? .Null) else { return invalid }
+    let content = claude_item_content(body, mut serial)?
+    let raw = body.get("stop_reason") ?? .Null
+    let usage = body.get("usage") ?? .Null
+    let response = item_response(body.get("id") ?? .Null, body.get("model") ?? .Null, .Null)?
+    item_success(id, content, item_finish("anthropic", raw), raw, claude_item_usage(usage), response, claude_body_metadata(body, usage))
+}
+
+priv fn claude_item_usage(raw: std.json.Value) -> std.json.Value {
+    let input = count_field(raw, "input_tokens") ?? 0.0
+    let output = count_field(raw, "output_tokens") ?? 0.0
+    let rounds = raw.get("iterations") ?? .Null
+    let fallback = false
+    let executed = false
+    let asked: f64 = 0.0
+    let given: f64 = 0.0
+    for i in 0..rounds.len() {
+        let round = rounds.at(i) ?? .Null
+        match json_text(round, "type") {
+            "fallback_message" => fallback = true,
+            "compaction" | "message" => {
+                executed = true
+                asked += count_field(round, "input_tokens") ?? 0.0
+                given += count_field(round, "output_tokens") ?? 0.0
+            },
+            _ => {},
+        }
+    }
+    // The totals of Claude leave out compaction, but have the answer of a fallback model.
+    if executed && !fallback { input = asked; output = given }
+    let written = count_field(raw, "cache_creation_input_tokens") ?? 0.0
+    let read = count_field(raw, "cache_read_input_tokens") ?? 0.0
+    let thought = count_field(raw.get("output_tokens_details") ?? .Null, "thinking_tokens")
+    let text: Option<f64> = if thought is .Some(n) { .Some(output - n) } else { .None }
+    item_usage(.Some(input + written + read), .Some(input), .Some(read), .Some(written), .Some(output), text, thought, raw)
+}
+
+/// JSON.stringify of a field. A missing field has no text.
+priv fn with_input(call: std.json.Value, source: std.json.Value, name: str) -> std.json.Value {
+    if source.get_view(name) is .Some(value) { with_field(call, "input", .Str(js_json(value))) } else { without_fields(call, ["input"]) }
+}
+
+priv fn with_claude_caller(part: std.json.Value, source: std.json.Value) -> std.json.Value {
+    let caller = source.get("caller") ?? .Null
+    if caller.is_null() { return part.clone() }
+    let own = renamed_fields(caller, [("type", "type"), ("tool_id", "toolId")])
+    with_field(part, "providerMetadata", with_field(.Null, "anthropic", with_field(.Null, "caller", own)))
+}
+
+priv fn claude_result(part: std.json.Value, name: str, result: std.json.Value, failed: bool = false) -> std.json.Value {
+    item_result(part.get("tool_use_id") ?? .Null, name, result, false, failed)
+}
+
+/// The result of a hosted tool that failed.
+priv fn claude_failure(part: std.json.Value, name: str) -> std.json.Value {
+    claude_result(part, name, renamed_row(part.get("content") ?? .Null, [("error_code", "errorCode"), ("type", "type")]), true)
+}
+
+priv fn claude_item_content(body: std.json.Value, mut serial: u64) -> Vec<std.json.Value> needs { Transport } fails { SDKError } {
+    let parts = body.get("content") ?? .Null
+    let refused = json_text(body, "stop_reason") == "schema_enforcement_failed"
+    let searched = false
+    for i in 0..parts.len() {
+        let part = parts.at(i) ?? .Null
+        let found = part.get("content") ?? .Null
+        if json_text(part, "type") == "web_search_tool_result" && found.is_array() && found.len() > 0 { searched = true }
+    }
+    let content: Vec<std.json.Value> = []
+    let servers: Map<str, std.json.Value> = Map.new()
+    let searches: Map<str, str> = Map.new()
+    for i in 0..parts.len() {
+        let part = parts.at(i) ?? .Null
+        let kind = json_text(part, "type")
+        if refused && (kind == "tool_use" || kind == "text") { continue }
+        let own = part.get("id") ?? .Null
+        let inner = part.get("content") ?? .Null
+        let shape = json_text(inner, "type")
+        match kind {
+            "text" => {
+                let row = with_field(item_part("text"), "text", part.get("text") ?? .Null)
+                let citations = part.get("citations") ?? .Null
+                if citations.len() > 0 {
+                    row = with_field(row, "citations", each_item(citations, { citation => anthropic_mapped_citation(js_ordered(citation), []) }))
+                    row = with_field(row, "providerMetadata", with_field(.Null, "anthropic", with_field(.Null, "citations", citations)))
+                }
+                content.push(row)
+                for j in 0..citations.len() {
+                    let citation = citations.at(j) ?? .Null
+                    if searched || json_text(citation, "type") != "web_search_result_location" { continue }
+                    if anthropic_citation_source(citation, []) is .Some(source) {
+                        content.push(with_field(source, "id", .Str(item_id(mut serial, true)?)))
+                    }
+                }
+            },
+            "thinking" | "redacted_thinking" => {
+                let open = kind == "thinking"
+                let detail = with_field(.Null, if open { "signature" } else { "redactedData" }, part.get(if open { "signature" } else { "data" }) ?? .Null)
+                let row = with_field(item_part("reasoning"), "text", .Str(json_text(part, "thinking")))
+                content.push(with_field(row, "providerMetadata", with_field(.Null, "anthropic", detail)))
+            },
+            "container_upload" => {
+                let detail = with_field(.Null, "fileId", part.get("file_id") ?? .Null)
+                let row = with_field(item_part("custom"), "kind", .Str("anthropic.container_upload"))
+                content.push(with_field(row, "providerMetadata", with_field(.Null, "anthropic", detail)))
+            },
+            "compaction" => {
+                if json_text(part, "content").is_empty() { continue }
+                let detail = item_part("compaction")
+                mapped_field(mut detail, part, "signature", "signature")
+                content.push(with_field(with_field(item_part("text"), "text", inner), "providerMetadata", with_field(.Null, "anthropic", detail)))
+            },
+            "tool_use" => content.push(with_claude_caller(with_input(item_call(own, json_text(part, "name"), ""), part, "input"), part)),
+            "server_tool_use" => {
+                let name = json_text(part, "name")
+                let input = part.get("input") ?? .Null
+                let alias = name == "bash_code_execution" || name == "text_editor_code_execution"
+                if name == "tool_search_tool_bm25" || name == "tool_search_tool_regex" { searches.insert(json_text(part, "id"), name.clone()) }
+                let runs = alias || name == "code_execution"
+                if alias { input = js_spread(item_part(name), input) }
+                else if runs && input.get_view("code").is_some() && input.get_view("type").is_none() {
+                    input = js_spread(item_part("programmatic-tool-call"), input)
+                }
+                let source = if alias || part.get_view("input").is_some() { with_field(.Null, "input", input) } else { std.json.Value.Null }
+                let call = item_call(own, if alias { "code_execution" } else { name }, "", true, runs)
+                content.push(with_claude_caller(with_input(call, source, "input"), part))
+            },
+            "mcp_tool_use" => {
+                let detail = with_field(with_field(.Null, "serverName", part.get("server_name") ?? .Null), "type", .Str("mcp-tool-use"))
+                let call = with_input(item_call(own, json_text(part, "name"), "", true, true), part, "input")
+                call = with_field(call, "providerMetadata", with_field(.Null, "anthropic", detail))
+                servers.insert(json_text(part, "id"), call.clone())
+                content.push(call)
+            },
+            "mcp_tool_result" => {
+                let call = (try servers.get(json_text(part, "tool_use_id"))).ok()
+                let row = item_result(part.get("tool_use_id") ?? .Null, "mcp", inner, true)
+                row = with_field(row, "isError", part.get("is_error") ?? .Null)
+                if call is .Some(source) { for name in ["toolName", "providerMetadata"] { copy_json_field(mut row, source, name) } }
+                content.push(row)
+            },
+            "web_fetch_tool_result" => {
+                if shape == "web_fetch_tool_result_error" { content.push(with_claude_caller(claude_failure(part, "web_fetch"), part)); continue }
+                let page = inner.get("content") ?? .Null
+                let source = renamed_row(page.get("source") ?? .Null, [("data", "data"), ("media_type", "mediaType"), ("type", "type")])
+                let file = with_field(renamed_row(page, [("citations", "citations"), ("title", "title"), ("type", "type")]), "source", source)
+                let result = with_field(renamed_row(inner, [("retrieved_at", "retrievedAt"), ("type", "type"), ("url", "url")]), "content", file)
+                content.push(with_claude_caller(claude_result(part, "web_fetch", result), part))
+            },
+            "web_search_tool_result" => {
+                if !inner.is_array() { content.push(with_claude_caller(claude_failure(part, "web_search"), part)); continue }
+                let rows = each_item(inner, { found =>
+                    let row = renamed_row(found, [("encrypted_content", "encryptedContent"), ("type", "type"), ("url", "url")])
+                    mapped_field(mut row, found, "title", "title")
+                    with_field(row, "pageAge", found.get("page_age") ?? .Null)
+                })
+                content.push(with_claude_caller(claude_result(part, "web_search", rows), part))
+                for j in 0..inner.len() {
+                    let found = inner.at(j) ?? .Null
+                    let source = with_field(with_field(item_part("source"), "sourceType", .Str("url")), "id", .Str(item_id(mut serial, true)?))
+                    source = with_field(source, "url", found.get("url") ?? .Null)
+                    mapped_field(mut source, found, "title", "title")
+                    let age = with_field(.Null, "pageAge", found.get("page_age") ?? .Null)
+                    content.push(with_field(source, "providerMetadata", with_field(.Null, "anthropic", age)))
+                }
+            },
+            "code_execution_tool_result" =>
+                content.push(if shape == "code_execution_tool_result_error" { claude_failure(part, "code_execution") } else { claude_result(part, "code_execution", inner) }),
+            "bash_code_execution_tool_result" | "text_editor_code_execution_tool_result" => content.push(claude_result(part, "code_execution", inner)),
+            "tool_search_tool_result" => {
+                let name = searches.get(json_text(part, "tool_use_id")) ?? "tool_search_tool_regex"
+                if shape == "tool_search_tool_result_error" { content.push(claude_failure(part, name)); continue }
+                let names = each_item(inner.get("tool_references") ?? .Null, { row => renamed_row(row, [("tool_name", "toolName"), ("type", "type")]) })
+                content.push(claude_result(part, name, names))
+            },
+            "advisor_tool_result" => {
+                if shape != "advisor_result" && shape != "advisor_redacted_result" { content.push(claude_failure(part, "advisor")); continue }
+                let advice = renamed_row(inner, [("type", "type"), ("text", "text"), ("encrypted_content", "encryptedContent")])
+                mapped_field(mut advice, inner, "stop_reason", "stopReason")
+                content.push(claude_result(part, "advisor", advice))
+            },
+            "fallback" => {
+                let row = with_field(item_part("custom"), "kind", .Str("anthropic.fallback"))
+                content.push(with_field(row, "providerMetadata", with_field(.Null, "anthropic", project_fields(part, ["type", "from", "to"]))))
+            },
+            _ => {},
+        }
+    }
+    content
+}
+
+priv fn google_item_error(issue: std.json.Value) -> std.json.Value {
+    let error = with_field(.Null, "message", .Str((issue.get("message") ?? .Null).as_str() ?? "Google batch request failed."))
+    mapped_field(mut error, issue, "status", "type")
+    let code = issue.get("code") ?? .Null
+    if code.is_null() { error } else { with_field(error, "code", .Str(ui_js_string(code))) }
+}
+
+priv fn google_item(id: str, line: std.json.Value, mut serial: u64) -> std.json.Value needs { Transport } fails { SDKError } {
+    let issue = line.get("error") ?? .Null
+    if !issue.is_null() {
+        let stopped = json_text(issue, "status") == "CANCELLED" || ui_js_string(issue.get("code") ?? .Null) == "1"
+        return with_field(item_row(id, if stopped { "cancelled" } else { "failed" }), "error", google_item_error(issue))
+    }
+    let given = line.get("response") ?? .Null
+    if given.is_null() { return item_failure(id, "Google returned a batch result without a response or error.", "invalid_batch_result") }
+    let nodes = wire_nodes(r#"["string"],["nullable",0],["optional",1],["any"],["array",3],["nullable",4],["optional",5],["object",{"blockReason":2}],["nullable",7],["optional",8],["object",{"candidates":6,"promptFeedback":9}]"#)
+    if known_reply(given, nodes) is .Some(preview) && (preview.get("candidates") ?? .Null).len() == 0 {
+        let feedback = preview.get("promptFeedback") ?? .Null
+        let reason = feedback.get("blockReason") ?? .Null
+        let row = if reason.is_null() { item_failure(id, "Google returned a batch response without any candidates.", "invalid_response") } else {
+            let blocked = item_failure(id, "Google blocked the batch request (${ui_js_string(reason)}).", "prompt_blocked")
+            with_field(blocked, "error", with_field(blocked.get("error") ?? .Null, "type", reason))
+        }
+        if feedback.is_null() { return row }
+        let kept = with_field(.Null, "promptFeedback", with_field(.Null, "blockReason", reason))
+        return with_field(row, "providerMetadata", with_field(.Null, "google", kept))
+    }
+    let .Some(body) = known_reply(given, std.json.Value.parse(gemini_response_schema()) ?? .Null) else {
+        return item_failure(id, "Google returned an invalid GenerateContent batch result.", "invalid_response")
+    }
+    google_item_reply(id, body, mut serial)?
+}
+
+priv fn google_item_usage(raw: std.json.Value) -> std.json.Value {
+    if raw.is_null() { return no_item_usage() }
+    let input = (count_field(raw, "promptTokenCount") ?? 0.0) + (count_field(raw, "toolUsePromptTokenCount") ?? 0.0)
+    let read = count_field(raw, "cachedContentTokenCount") ?? 0.0
+    let text = count_field(raw, "candidatesTokenCount") ?? 0.0
+    let thought = count_field(raw, "thoughtsTokenCount") ?? 0.0
+    item_usage(.Some(input), .Some(input - read), .Some(read), .None, .Some(text + thought), .Some(text), .Some(thought), raw)
+}
+
+priv fn google_item_reply(id: str, body: std.json.Value, mut serial: u64) -> std.json.Value needs { Transport } fails { SDKError } {
+    let candidate = (body.get("candidates") ?? .Null).at(0) ?? .Null
+    let content = google_item_content(candidate, mut serial)?
+    let raw = candidate.get("finishReason") ?? .Null
+    let blocked = (body.get("promptFeedback") ?? .Null).get("blockReason") ?? .Null
+    let confirmed = match blocked.as_str() ?? "" { "" | "BLOCK_REASON_UNSPECIFIED" | "BLOCKED_REASON_UNSPECIFIED" => false, _ => true }
+    let finish = item_finish("google", raw)
+    if finish == "stop" && content.any({ part => json_text(part, "type") == "tool-call" && !json_flag(part, "providerExecuted") }) { finish = "tool-calls" }
+    if raw.is_null() && confirmed { finish = "content-filter"; raw = blocked }
+    let counts = body.get("usageMetadata") ?? .Null
+    let detail = with_field(.Null, "promptFeedback", body.get("promptFeedback") ?? .Null)
+    for name in ["groundingMetadata", "urlContextMetadata", "safetyRatings", "finishMessage"] { detail = with_field(detail, name, candidate.get(name) ?? .Null) }
+    detail = with_field(with_field(detail, "usageMetadata", counts), "serviceTier", counts.get("serviceTier") ?? .Null)
+    mapped_field(mut detail, candidate, "continuationToken", "continuationToken")
+    let usage = google_item_usage(counts)
+    let images: Vec<str> = []
+    let unknown = ""
+    for part in content {
+        let kind = json_text(part, "type")
+        if kind == "file" && json_text(part, "mediaType").starts_with("image/") { images.push(json_text(part.get("data") ?? .Null, "data")) }
+        if unknown.is_empty() && (kind == "file" || kind == "reasoning-file") { unknown = kind }
+    }
+    if !images.is_empty() {
+        let rows: Vec<std.json.Value> = []
+        for _ in 0..images.len() { rows.push(std.json.object().finish()) }
+        let input = count_field(usage.get("inputTokens") ?? .Null, "total")
+        let output = count_field(usage.get("outputTokens") ?? .Null, "total")
+        let totals = std.json.object()
+        if input is .Some(n) { totals.push("inputTokens", json_number(n)) }
+        if output is .Some(n) { totals.push("outputTokens", json_number(n)) }
+        totals.push("totalTokens", json_number((input ?? 0.0) + (output ?? 0.0)))
+        return image_item(id, images, with_field(.Null, "google", with_field(detail, "images", .List(rows.items))), "google", totals.finish())
+    }
+    if !unknown.is_empty() {
+        return item_failure(id, "Google returned a \"$unknown\" content block, but that content is not supported in AI SDK text batches.", "unsupported_content")
+    }
+    let response = item_response(body.get("responseId") ?? .Null, .Null, .Null)?
+    item_success(id, content, finish, raw, usage, response, with_field(.Null, "google", detail))
+}
+
+priv fn google_item_content(candidate: std.json.Value, mut serial: u64) -> Vec<std.json.Value> needs { Transport } fails { SDKError } {
+    let parts = (candidate.get("content") ?? .Null).get("parts") ?? .Null
+    let content: Vec<std.json.Value> = []
+    let run: Option<str> = .None
+    for i in 0..parts.len() {
+        let part = parts.at(i) ?? .Null
+        let signature = part.get("thoughtSignature") ?? .Null
+        let signed = !json_text(part, "thoughtSignature").is_empty()
+        let detail = if signed { with_field(.Null, "thoughtSignature", signature) } else { std.json.Value.Null }
+        let row: std.json.Value = .Null
+        let code = part.get("executableCode") ?? .Null
+        let ran = part.get("codeExecutionResult") ?? .Null
+        let call = part.get("functionCall") ?? .Null
+        let file = part.get("inlineData") ?? .Null
+        let hosted = part.get("toolCall") ?? .Null
+        let answer = part.get("toolResponse") ?? .Null
+        if !json_text(code, "code").is_empty() {
+            let id = item_id(mut serial, false)?
+            run = .Some(id.clone())
+            content.push(item_call(.Str(id), "code_execution", js_json(code), true))
+            continue
+        } else if !ran.is_null() {
+            let result = with_field(project_fields(ran, ["outcome"]), "output", .Str(json_text(ran, "output")))
+            row = item_result(.Str((run ?? "").clone()), "code_execution", result)
+            content.push(if run.is_none() { without_fields(row, ["toolCallId"]) } else { row })
+            continue
+        } else if (part.get("text") ?? .Null).as_str() is .Some(text) {
+            if text.is_empty() {
+                // A signature without text belongs to the part before it.
+                if signed && !content.is_empty() {
+                    let last = content.len() - 1
+                    content[last] = with_field(content[last], "providerMetadata", with_field(.Null, "google", detail))
+                }
+                continue
+            }
+            row = with_field(item_part(if json_flag(part, "thought") { "reasoning" } else { "text" }), "text", .Str(text))
+        } else if call.get_view("name") is .Some(name) && !name.is_null() {
+            let id = json_text(call, "id")
+            if id.is_empty() { id = item_id(mut serial, false)? }
+            let args = call.get("args") ?? .Null
+            row = item_call(.Str(id), ui_js_string(name), if args.is_null() { "{}" } else { js_json(args) })
+        } else if !file.is_null() {
+            row = with_field(item_part(if json_flag(part, "thought") { "reasoning-file" } else { "file" }), "data",
+                with_field(with_field(.Null, "type", .Str("data")), "data", file.get("data") ?? .Null))
+            row = with_field(row, "mediaType", file.get("mimeType") ?? .Null)
+        } else if !hosted.is_null() || !answer.is_null() {
+            let source = if hosted.is_null() { answer.clone() } else { hosted.clone() }
+            let id = source.get("id") ?? .Null
+            let name = "server:${json_text(source, "toolType")}"
+            detail = with_field(with_field(detail, "serverToolCallId", id), "serverToolType", source.get("toolType") ?? .Null)
+            if hosted.is_null() {
+                let value = source.get("response") ?? .Null
+                row = item_result(id, name, if value.is_null() { std.json.object().finish() } else { value })
+            } else {
+                let args = source.get("args") ?? .Null
+                row = item_call(id, name, if args.is_null() { "{}" } else { js_json(args) }, true, true)
+            }
+        } else { continue }
+        content.push(if detail.is_null() { row } else { with_field(row, "providerMetadata", with_field(.Null, "google", detail)) })
+    }
+    let sources: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    google_sources(mut sources, candidate, mut seen, false)
+    for source in sources { content.push(with_field(source, "id", .Str(item_id(mut serial, true)?))) }
+    content
+}

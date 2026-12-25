@@ -90,6 +90,9 @@ export async function provided(input, run, options = {}) {
   let index = 0;
   const fetch = async (url, init) => {
     if (init.signal?.aborted) throw init.signal.reason;
+    // The host of Blood downloads a file. The trace has only the requests to the provider.
+    const kept = input.operation === 'results' && input.files?.[url];
+    if (kept) return new Response(Buffer.from(kept.data, 'base64'), { headers: { 'content-type': kept.mediaType } });
     const headers = Object.fromEntries(new Headers(init.headers));
     // The user agent names the runtime, so it differs by design.
     delete headers['user-agent'];
@@ -97,7 +100,7 @@ export async function provided(input, run, options = {}) {
       assert.match(headers['idempotency-key'], /^aisdk_vid_\w+$/);
       headers['idempotency-key'] = 'aisdk_vid_token';
     }
-    trace.push({ method: init.method, url: String(url), headers, ...await sentBody(init.body) });
+    trace.push({ method: init.method ?? 'GET', url: String(url), headers, ...await sentBody(init.body) });
     const reply = input.replies[index++];
     if (input.abort === 'request') abort.abort();
     if (reply.status === 0) throw new TypeError('fetch failed', { cause: new Error('transport failed') });

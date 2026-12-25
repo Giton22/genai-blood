@@ -1,0 +1,84 @@
+namespace genai
+
+// Replies in this order. The log has the address and headers of each request.
+priv layer ResultTape(replies: Vec<str>, seen: view std.sync.Shared<std.sync.Mutex<Vec<str>>>): Transport {
+    fn get(request: Request) -> Response fails { Error } {
+        let at: u64 = 0
+        std.sync.Shared.with_mutex(seen) { mut rows => at = rows.len(); rows.push("${request.url} ${std.text.join(request.headers, "|")}") }
+        if at >= replies.len() { fail .Timeout }
+        Response { status: 200, body: replies[at].clone() }
+    }
+    fn post(_request: Request) -> Response fails { Error } { fail .Timeout }
+    fn wall_ms() -> i64 { 1767225600000 }
+}
+
+priv layer ResultHost(): DownloadHost {
+    fn fetch(_url: str, mut buffer: DownloadBuffer) fails { SDKError } {
+        buffer.start(200, "OK", .None, .None)?
+        buffer.write(std.bytes.of_str("GIF89a").view_of())?
+    }
+}
+
+priv fn read_results(host: BatchVendor, id: str, replies: Vec<str>, files: bool = false) -> (BatchResults, Vec<str>) {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let service = BatchService { host, api_key: "key", max_retries: 0 }
+    let batch = with_field(with_field(.Null, "id", .Str(id.clone())), "provider", .Str(batch_provider(host)))
+    let found: Option<BatchResults> = provide { ResultTape(replies, seen) } {
+        if files { provide { ResultHost() } { try read_batch_results_with_files(service, batch) } } else { try read_batch_results(service, batch) }
+    }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(seen) { mut items => rows = std.mem.take(mut items) }
+    std.sync.Shared.release_mutex(move seen)
+    // Without results the call itself failed.
+    (found ?? BatchResults { failure: .Some(SDKError { name: "Refused", message: "" }) }, rows)
+}
+
+priv fn ended_claude(url: str) -> str {
+    let text = r#"{"id":"m","type":"message_batch","processing_status":"ended","created_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-02T00:00:00Z","request_counts":{"processing":0,"succeeded":1,"errored":0,"canceled":0,"expired":0}}"#
+    with_field(start_rows(text), "results_url", .Str(url.clone())).encode()
+}
+
+test "the results of Claude come only from the origin of the service" {
+    let line = r#"{"custom_id":"r","result":{"type":"expired"}}"#
+    let (good, asked) = read_results(.Anthropic, "m", [ended_claude("https://api.anthropic.com/v1/r"), line.clone()])
+    assert good.failure.is_none() && good.rows.len() == 1
+    assert json_text(good.rows[0], "status") == "expired"
+    assert asked.len() == 2 && asked[1].starts_with("https://api.anthropic.com/v1/r ") && asked[1].contains("x-api-key: key")
+    for url in ["https://other.example.test/r", "http://api.anthropic.com/r", "https://api.anthropic.com.example.test/r", "https://api.anthropic.com@example.test/r", "file:///etc/passwd", ""] {
+        let (refused, calls) = read_results(.Anthropic, "m", [ended_claude(url), line.clone()])
+        assert refused.failure.is_some() && refused.rows.is_empty()
+        assert calls.len() == 1
+    }
+}
+
+test "a file name of the provider stays below its download path" {
+    for name in ["..", "files/../../v1/x", "files/."] {
+        let state = r#"{"name":"batches/a","done":true,"response":{"responsesFile":"@name"}}"#.replace("@name", name)
+        let (refused, calls) = read_results(.Google, "batches/a", [state, ""])
+        assert refused.failure.is_some() && calls.len() == 1
+    }
+    let (_, asked) = read_results(.Google, "batches/a", [r#"{"name":"batches/a","done":true,"response":{"responsesFile":"files/a?b#c%2F"}}"#, ""])
+    assert asked[1].starts_with("https://generativelanguage.googleapis.com/download/v1beta/files/a%3Fb%23c%252F:download?alt=media ")
+    let (refused, calls) = read_results(.OpenAI, "b", [r#"{"id":"b","status":"completed","output_file_id":".."}"#, ""])
+    assert refused.failure.is_some() && calls.len() == 1
+}
+
+test "an image URL in a batch is read only by a download host" {
+    let state = r#"{"batch_id":"b","state":{"num_requests":2,"num_pending":0,"num_success":2,"num_error":0,"num_cancelled":0}}"#
+    let page = r#"{"results":[{"batch_request_id":"a","error_message":"no"},{"batch_request_id":"b","batch_result":{"response":{"image_generation":{"data":[{"url":"https://images.example.test/a"}]}}}}]}"#
+    let (kept, _) = read_results(.XAI, "b", [state.clone(), page.clone()])
+    assert kept.rows.len() == 1
+    let .Some(issue) = kept.failure else { assert false; return }
+    assert issue.kind == .Some(.UnsupportedFunctionality)
+    let (whole, _) = read_results(.XAI, "b", [state, page], true)
+    assert whole.failure.is_none() && whole.rows.len() == 2
+    let image = (whole.rows[1].get("images") ?? .Null).at(0) ?? .Null
+    assert json_text(image, "mediaType") == "image/gif" && json_text(image, "base64Data") == "R0lGODlh"
+}
+
+test "a failure after the first page keeps the rows before it" {
+    let state = r#"{"batch_id":"b","state":{"num_requests":2,"num_pending":0,"num_success":2,"num_error":0,"num_cancelled":0}}"#
+    let (kept, asked) = read_results(.XAI, "b", [state, r#"{"results":[{"batch_request_id":"a","error_message":"no"}],"pagination_token":"p+2"}"#])
+    assert kept.rows.len() == 1 && kept.failure.is_some()
+    assert asked.len() == 3 && asked[2].contains("/results?limit=1000&pagination_token=p%2B2 ")
+}

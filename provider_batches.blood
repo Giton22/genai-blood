@@ -129,20 +129,24 @@ priv fn batch_get(service: BatchService, url: str, page: bool) -> std.json.Value
 
 /// Waits before the next attempt, or fails with the final error of a job request.
 priv fn job_retry(mut retry: RetryState, issue: SDKError) needs { Transport } fails { SDKError } {
-    let known = issue.clone()
-    // A GET has no body, for which the SDK reports empty values.
-    if known.name == "AI_APICallError" && known.details.get_view("requestBodyValues").is_none() {
-        known.details = with_field(known.details, "requestBodyValues", std.json.object().finish())
-    }
-    let delay = retry.failed_at(known, Transport.wall_ms(), Transport.offset_seconds())?
+    let delay = retry.failed_at(read_failure(issue), Transport.wall_ms(), Transport.offset_seconds())?
     if Transport.cancelled() { fail SDKError.abort("Delay was aborted") }
     // The reference Node timer clamps overlarge delays to a millisecond.
     Transport.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
 }
 
+/// A GET has no body, for which the SDK reports empty values.
+priv fn read_failure(issue: SDKError) -> SDKError {
+    let known = issue.clone()
+    if known.name == "AI_APICallError" && known.details.get_view("requestBodyValues").is_none() {
+        known.details = with_field(known.details, "requestBodyValues", std.json.object().finish())
+    }
+    known
+}
+
 priv fn job_reply(request: Request, move result: Result<Response,Error>) -> Response fails { SDKError } {
     match move result {
-        .Ok(reply) => move reply,
+        .Ok(reply) => { reply.body = plain_text(reply.body); move reply },
         .Err(err) => fail job_failure(request, err),
     }
 }
@@ -160,15 +164,19 @@ priv fn job_failure(request: Request, err: Error) -> SDKError {
 }
 
 priv fn batch_reply_json(host: BatchVendor, request: Request, reply: Response, nodes: std.json.Value) -> std.json.Value fails { SDKError } {
-    if reply.status < 200 || reply.status >= 300 {
-        match host {
-            .OpenAI => fail http_failure(.OpenAI, request, reply),
-            .Anthropic => fail http_failure(.Anthropic, request, reply),
-            .Google => fail http_failure(.Gemini, request, reply),
-            .XAI => fail xai_failure(request, reply),
-        }
-    }
+    accept_reply(host, request, reply)?
     checked_reply(request, reply, nodes)?
+}
+
+/// Fails with the error of the provider if the status is not a success.
+priv fn accept_reply(host: BatchVendor, request: Request, reply: Response) fails { SDKError } {
+    if reply.status >= 200 && reply.status < 300 { return }
+    match host {
+        .OpenAI => fail http_failure(.OpenAI, request, reply),
+        .Anthropic => fail http_failure(.Anthropic, request, reply),
+        .Google => fail http_failure(.Gemini, request, reply),
+        .XAI => fail xai_failure(request, reply),
+    }
 }
 
 /// A successful reply that follows the wire schema.
@@ -197,17 +205,17 @@ priv fn wire_nodes(text: str) -> std.json.Value { std.json.Value.parse("[$text]"
 priv fn batch_nodes(host: BatchVendor, page: bool) -> std.json.Value {
     let text = r#"["string"],["number"],["boolean"],["nullable",0],["optional",3],["nullable",1],["optional",5],["nullable",2],["optional",7],"#
     text.push(match host {
-        .OpenAI => r#"["loose",{"total":6,"completed":6,"failed":6}],["nullable",9],["optional",10],["loose",{"code":4,"message":4}],["array",12],["nullable",13],["optional",14],["loose",{"data":15}],["nullable",16],["optional",17],["loose",{"id":0,"status":0,"output_file_id":4,"error_file_id":4,"created_at":6,"expires_at":6,"request_counts":11,"errors":18}]"#,
-        .Anthropic => r#"["loose",{"processing":1,"succeeded":1,"errored":1,"canceled":1,"expired":1}],["values",["message_batch"]],["loose",{"id":0,"type":10,"processing_status":0,"request_counts":9,"created_at":0,"expires_at":0,"archived_at":4,"cancel_initiated_at":4,"ended_at":4,"results_url":4}]"#,
-        .Google => r#"["union",[1,0]],["nullable",9],["optional",10],["loose",{"code":11,"message":4,"status":4}],["nullable",12],["optional",13],["union",[0,1]],["nullable",15],["optional",16],["loose",{"requestCount":17,"successfulRequestCount":17,"failedRequestCount":17,"pendingRequestCount":17}],["nullable",18],["optional",19],["loose",{"key":0}],["loose",{"metadata":21,"error":14}],["array",22],["loose",{"inlinedResponses":23}],["nullable",24],["optional",25],["loose",{"responsesFile":4,"inlinedResponses":26}],["nullable",27],["optional",28],["loose",{"state":4,"createTime":4,"batchStats":20,"output":29}],["nullable",30],["optional",31],["loose",{"name":0,"metadata":32,"done":8,"error":14,"response":29}]"#,
-        .XAI => r#"["loose",{"num_requests":6,"num_pending":6,"num_success":6,"num_error":6,"num_cancelled":6}],["nullable",9],["optional",10],["loose",{"batch_id":0,"name":4,"create_time":4,"expire_time":4,"cancel_time":4,"cancel_by_xai_message":4,"state":11}]"#,
+        .OpenAI => r#"["object",{"total":6,"completed":6,"failed":6}],["nullable",9],["optional",10],["object",{"code":4,"message":4}],["array",12],["nullable",13],["optional",14],["object",{"data":15}],["nullable",16],["optional",17],["object",{"id":0,"status":0,"output_file_id":4,"error_file_id":4,"created_at":6,"expires_at":6,"request_counts":11,"errors":18}]"#,
+        .Anthropic => r#"["object",{"processing":1,"succeeded":1,"errored":1,"canceled":1,"expired":1}],["values",["message_batch"]],["object",{"id":0,"type":10,"processing_status":0,"request_counts":9,"created_at":0,"expires_at":0,"archived_at":4,"cancel_initiated_at":4,"ended_at":4,"results_url":4}]"#,
+        .Google => r#"["union",[1,0]],["nullable",9],["optional",10],["object",{"code":11,"message":4,"status":4}],["nullable",12],["optional",13],["union",[0,1]],["nullable",15],["optional",16],["object",{"requestCount":17,"successfulRequestCount":17,"failedRequestCount":17,"pendingRequestCount":17}],["nullable",18],["optional",19],["object",{"key":0}],["loose",{"metadata":21,"error":14}],["array",22],["object",{"inlinedResponses":23}],["nullable",24],["optional",25],["object",{"responsesFile":4,"inlinedResponses":26}],["nullable",27],["optional",28],["object",{"state":4,"createTime":4,"batchStats":20,"output":29}],["nullable",30],["optional",31],["object",{"name":0,"metadata":32,"done":8,"error":14,"response":29}]"#,
+        .XAI => r#"["object",{"num_requests":6,"num_pending":6,"num_success":6,"num_error":6,"num_cancelled":6}],["nullable",9],["optional",10],["object",{"batch_id":0,"name":4,"create_time":4,"expire_time":4,"cancel_time":4,"cancel_by_xai_message":4,"state":11}]"#,
     })
     if page {
         text.push(match host {
-            .OpenAI => r#",["array",19],["loose",{"data":20,"has_more":2,"last_id":4}]"#,
-            .Anthropic => r#",["array",11],["loose",{"data":12,"has_more":2,"last_id":4}]"#,
-            .Google => r#",["array",33],["nullable",34],["optional",35],["loose",{"operations":36,"nextPageToken":4}]"#,
-            .XAI => r#",["array",12],["loose",{"batches":13,"pagination_token":4}]"#,
+            .OpenAI => r#",["array",19],["object",{"data":20,"has_more":2,"last_id":4}]"#,
+            .Anthropic => r#",["array",11],["object",{"data":12,"has_more":2,"last_id":4}]"#,
+            .Google => r#",["array",33],["nullable",34],["optional",35],["object",{"operations":36,"nextPageToken":4}]"#,
+            .XAI => r#",["array",12],["object",{"batches":13,"pagination_token":4}]"#,
         })
     }
     wire_nodes(text)
