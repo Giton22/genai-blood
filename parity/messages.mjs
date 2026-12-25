@@ -16,6 +16,8 @@ export function testSchemas(compare) {
     {type:'tool-approval-response',approvalId:'p',approved:true,reason:'r'},
     ...['text','json','error-text','error-json','execution-denied','content','other'].flatMap(type=>
       ['hi',false,null,{},[],[text]].map(value=>result({type,value}))),
+    ...['text','json','error-text','error-json','execution-denied','content'].flatMap(type=>
+      [{a:{b:1}},{a:1},null,'x'].map(providerOptions=>result({type,value:type === 'content' ? [text] : 'v',reason:'r',providerOptions,extra:1}))),
     ...['text','file','file-data','file-url','file-id','image-data','image-url','image-file-id',
       'image-file-reference','file-reference','custom','unrecognized'].flatMap(type=>
       [file.data,{type:'text',text:'xyz'}].map(data=>result({type:'content',value:[{...file,data,type,
