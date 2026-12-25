@@ -1,0 +1,188 @@
+namespace genai
+
+/// The parts of the open step, for the callbacks of a streamed run.
+priv shareable service RunRecord {
+    fn streamed() -> bool { false }
+    /// The start event of the next model call. A retry repeats it.
+    fn opened(_call: std.json.Value) {}
+    fn opening() -> std.json.Value { .Null }
+    fn sent(_part: std.json.Value) {}
+    fn received(_part: std.json.Value) {}
+    fn sent_parts() -> Vec<std.json.Value> { [] }
+    /// The start event of the step, until the step ends or fails.
+    fn step_opened(_event: std.json.Value) {}
+    fn step_closed() -> std.json.Value { .Null }
+    fn first_step() -> bool { false }
+    /// The model gave no ID. The SDK then makes one for the call and another one for the step.
+    fn name_call(_id: str) {}
+    fn call_name() -> str { "" }
+    fn received_parts() -> Vec<std.json.Value> { [] }
+    /// The SDK reports the end of the model call before the error of a broken tool choice.
+    fn await_end(_waiting: bool) {}
+    fn awaits_end() -> bool { false }
+    fn hold(_report: HeldReport) {}
+    fn held() -> Vec<HeldReport> { [] }
+}
+
+priv layer NoRecord: RunRecord {}
+
+priv enum HeldReport { Issue(SDKError), Part(std.json.Value) }
+
+/// Reports the errors that waited for the end of the model call.
+priv service LateErrors { fn tell() fails { Error } {} }
+
+priv layer NoLateErrors: LateErrors {}
+
+priv layer ToldErrors: LateErrors needs { Observer, RunRecord } {
+    fn tell() fails { Error } {
+        RunRecord.await_end(false)
+        for report in RunRecord.held() {
+            match report {
+                .Issue(issue) => Observer.on_stream_error(issue)?,
+                .Part(part) => Observer.on_model_part(part)?,
+            }
+        }
+    }
+}
+
+priv struct PartLog {
+    priv call: std.json.Value = .Null,
+    priv open: std.json.Value = .Null,
+    priv name: str = "",
+    priv sent: Vec<std.json.Value> = [],
+    priv received: Vec<std.json.Value> = [],
+    priv waiting: bool = false,
+    priv held: Vec<HeldReport> = [],
+}
+
+priv fn release_parts(move log: std.sync.Mutex<PartLog>) { let _ = std.sync.Mutex.into_inner(move log) }
+
+priv layer StreamRecord: RunRecord {
+    let log: std.sync.Mutex<PartLog> = std.sync.Mutex.new<PartLog>(PartLog {})
+    defer release_parts(move log)
+    fn streamed() -> bool { true }
+    fn opened(call: std.json.Value) { log.with { mut state => state.call = call.clone() } }
+    // A repeated model call replaces the content of the call before it.
+    fn opening() -> std.json.Value {
+        log.with { mut state =>
+            state.sent.clear()
+            state.received.clear()
+            state.name = ""
+            state.call.clone()
+        }
+    }
+    fn step_opened(event: std.json.Value) { log.with { mut state => state.open = event.clone() } }
+    fn step_closed() -> std.json.Value { log.with { mut state => std.mem.replace(mut state.open,std.json.Value.Null) } }
+    fn first_step() -> bool { log.with { state => (state.open.get("stepNumber") ?? .Null).as_u64() == .Some(0) } }
+    fn name_call(id: str) { log.with { mut state => state.name = id.clone() } }
+    fn call_name() -> str { log.with { state => state.name.clone() } }
+    fn sent(part: std.json.Value) { log.with { mut state => state.sent.push(part.clone()) } }
+    fn received(part: std.json.Value) { log.with { mut state => state.received.push(part.clone()) } }
+    fn sent_parts() -> Vec<std.json.Value> { log.with { state => state.sent.clone() } }
+    fn received_parts() -> Vec<std.json.Value> { log.with { state => state.received.clone() } }
+    fn await_end(waiting: bool) { log.with { mut state => state.waiting = waiting } }
+    fn awaits_end() -> bool { log.with { state => state.waiting } }
+    fn hold(report: HeldReport) { log.with { mut state => state.held.push(report.clone()) } }
+    fn held() -> Vec<HeldReport> { log.with { mut state => std.mem.take(mut state.held) } }
+}
+
+/// Keeps the parts that go to the application.
+priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord } {
+    fn on_event(event: Event) fails { Error } { Observer.on_event(event)? }
+    fn on_model_finish(step: Generation, started_step: bool) fails { Error } { Observer.on_model_finish(step,started_step)? }
+    fn on_element(element: std.json.Value) fails { Error } { Observer.on_element(element)? }
+    fn object_clock_ms() -> Option<u64> { Observer.object_clock_ms() }
+    fn on_element_error(issue: SDKError) fails { Error } { Observer.on_element_error(issue)? }
+    fn model_parts() -> bool { Observer.model_parts() }
+    fn agent_parts() -> bool { Observer.agent_parts() }
+    fn agent_clock_ns() -> Option<u64> { Observer.agent_clock_ns() }
+    fn ordered_inputs() -> bool { Observer.ordered_inputs() }
+    fn ordered_errors() -> bool { Observer.ordered_errors() }
+    fn input_previews() -> bool { Observer.input_previews() }
+    fn bind_input_context(tool: Tool, raw: Option<std.json.Value>) -> Option<std.json.Value> fails { Error } {
+        Observer.bind_input_context(tool,raw)?
+    }
+    fn on_context_preview(name: str, id: str, delta: str, start: bool, history: Vec<Message>,
+        context: Option<std.json.Value>) fails { Error } {
+        Observer.on_context_preview(name,id,delta,start,history,context)?
+    }
+    fn on_input_preview(name: str, id: str, delta: str, start: bool, history: Vec<Message>) fails { Error } {
+        Observer.on_input_preview(name,id,delta,start,history)?
+    }
+    fn new_part_id(serial: u64) -> str fails { Error } { Observer.new_part_id(serial)? }
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { Observer.new_tool_call_id(serial)? }
+    fn new_source_id(serial: u64) -> Option<str> fails { Error } { Observer.new_source_id(serial)? }
+    fn on_preliminary_tool_result(part: std.json.Value) fails { Error } { Observer.on_preliminary_tool_result(part)? }
+    fn on_model_start() fails { Error } { Observer.on_model_start()? }
+    fn on_text_start() fails { Error } { Observer.on_text_start()? }
+    fn on_text_end() fails { Error } { Observer.on_text_end()? }
+    fn on_reasoning(part: std.json.Value) fails { Error } { Observer.on_reasoning(part)? }
+    fn on_source(source: std.json.Value) fails { Error } { Observer.on_source(source)? }
+    fn retry_stream(error: SDKError) -> bool { Observer.retry_stream(error) }
+    // The SDK reports a step that never started to onStepError before the error itself.
+    fn on_stream_error(error: SDKError) fails { Error } {
+        if RunRecord.received_parts().is_empty() && RunRecord.first_step() { step_failed(error.json()) }
+        if RunRecord.awaits_end() && error.kind == .Some(.ToolChoiceViolation) { return RunRecord.hold(.Issue(error.clone())) }
+        Observer.on_stream_error(error)?
+    }
+    fn on_broken_stream(error: SDKError) fails { Error } { Observer.on_broken_stream(error)? }
+    fn cancelled() -> bool { Observer.cancelled() }
+    fn on_model_part(part: std.json.Value) fails { Error } {
+        if RunRecord.awaits_end() && json_text(part,"type") == "error" && json_text(part.get("error") ?? .Null,"name") == "AI_ToolChoiceViolationError" {
+            return RunRecord.hold(.Part(part.clone()))
+        }
+        RunRecord.received(part)
+        RunRecord.sent(part)
+        Observer.on_model_part(part)?
+    }
+}
+
+/// Each attempt of a streamed model call has its own start event.
+priv layer AnnouncedCalls(call_id: view Option<str>): StreamTransport needs { StreamTransport, Observer, Middleware, RunRecord } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        send_callback(.ModelCallStart,RunRecord.opening(),call_id)
+        stream.keeps_parts = true
+        let sent = try StreamTransport.send(request,mut stream)
+        stream.keeps_parts = false
+        for part in std.mem.take(mut stream.kept_parts) { RunRecord.received(part); RunRecord.sent(part) }
+        if stream.result.response_id.is_none() { RunRecord.name_call(Observer.new_part_id(0)?) }
+        sent?
+    }
+    fn pause(ms: u64) { StreamTransport.pause(ms) }
+    fn wall_ms() -> i64 { StreamTransport.wall_ms() }
+    fn monotonic_ns() -> u64 { StreamTransport.monotonic_ns() }
+    fn offset_seconds() -> i64 { StreamTransport.offset_seconds() }
+}
+
+/// The content of a streamed step comes from the parts that the application got, in their order.
+priv fn recorded_content(parts: Vec<std.json.Value>) -> Vec<std.json.Value> { block_content(parts,.Null,true) }
+
+/// Reports the open step as failed. A step that ended or failed before is not reported again.
+priv fn step_failed(error: std.json.Value) needs { Middleware, RunRecord } {
+    let open = RunRecord.step_closed()
+    if !open.is_null() { Middleware.on_run_event(.StepError,with_field(open,"error",error)) }
+}
+
+/// Reports an error that ends the run before its first step.
+priv fn refused_run(issue: SDKError) -> AgentRun needs { Observer, RunRecord } fails { Error } {
+    if !RunRecord.sent_parts().any({ part => json_text(part,"type") == "start" }) { start_agent_parts()? }
+    Observer.on_stream_error(issue)?
+    emit_agent_part(compatible_block("error","error",issue.fields()))?
+    AgentRun { history: [], start_error: .Some(issue.clone()) }
+}
+
+/// The properties of the SDK result. Its reasoning keeps the metadata of the parts, and a run that a later request
+/// ended has no finish of its own.
+priv fn run_report(event: std.json.Value, failed: bool) -> std.json.Value {
+    let last = event.get("finalStep") ?? .Null
+    let reasoning = json_items(last.get("content") ?? .Null).filter { part => json_text(part,"type").starts_with("reasoning") }
+    let report = with_field(without_fields(event,["output","callId"]),"reasoning",.List(reasoning.items))
+    if !failed { return report }
+    with_field(without_fields(report,["rawFinishReason"]),"finishReason",.Str("other"))
+}
+
+// The SDK's usage before any step has only names without values.
+priv fn no_usage() -> std.json.Value {
+    let empty = std.json.object().finish()
+    with_field(with_field(.Null,"inputTokenDetails",empty),"outputTokenDetails",empty)
+}

@@ -652,3 +652,4 @@ await (await import('./core-audit.mjs')).testCoreAudit(compare, compareAsync);
 await (await import('./core-audit.mjs')).testToolAborts(compareAsync);
 await (await import('./text-result.mjs')).testTextResults(compareAsync);
 await (await import('./text-result.mjs')).testTextTimeouts(compareAsync);
+await (await import('./stream-run.mjs')).testStreamRuns(compareAsync);
