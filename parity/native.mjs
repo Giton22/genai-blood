@@ -643,6 +643,7 @@ await (await import('./ui-socket-audit.mjs')).testUISocketAudit(compareAsync);
 await (await import('./structured-gaps.mjs')).testStructuredGaps(compare, compareAsync);
 await (await import('./schema-audit.mjs')).testSchemaAudit(compareAsync);
 await (await import('./tool-schemas.mjs')).testToolSchemas(compareAsync);
+(await import('./url-hosts.mjs')).testURLHosts(compare);
 await (await import('./gateway-gaps.mjs')).testGatewayGaps(compare, compareAsync);
 await (await import('./model-gaps.mjs')).testModelGaps(compare, compareAsync);
 await (await import('./wire-gaps.mjs')).testWireGaps(compareAsync);
