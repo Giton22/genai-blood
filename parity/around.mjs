@@ -19,10 +19,10 @@ async function run({op,fail,rules}) {
     const hook = {
       specificationVersion:'v4',
       overrideModelId:()=>rules[i-1]??'visible',
-      transformParams:({type,params,model})=>{
+      ...rule==='bare'?{}:{transformParams:({type,params,model})=>{
         if(rule==='torn') throw failure;
         return {...params,path:params.path+'/'+model.modelId+'@'+(language?(type==='generate'?'text':'stream'):op)};
-      },
+      }},
     };
     for(const name of operations) {
       hook[method(name).replace('do','wrap')] = async args=>{
@@ -52,7 +52,7 @@ export async function testAround(compare) {
   const cases=[];
   for(const op of ['text','stream','embed','image']) {
     const language=op==='text'||op==='stream';
-    const choices=['pass','twice','catch','skip',...(language?['switch']:[])];
+    const choices=['pass','bare','twice','catch','skip',...(language?['switch']:[])];
     for(const first of choices) for(const second of choices) {
       for(const fail of language?['','text','stream']:['',op]) {
         cases.push({op,fail,rules:['pass',first,second,'pass']});

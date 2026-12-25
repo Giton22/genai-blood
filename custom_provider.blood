@@ -32,16 +32,21 @@ pub fn ModelFamily.from_method(method: str) -> Option<ModelFamily> {
     }
 }
 
-priv fn check_alias_version(alias: ModelAlias) fails { SDKError } {
-    let v = alias.version
+priv fn check_family_version(endpoint: Endpoint, family: ModelFamily) fails { SDKError } {
+    let v = endpoint.specification_version
     if v == "v4" { return }
-    let valid = match alias.family {
+    let valid = match family {
         .Language | .Image | .Embedding | .Transcription | .Speech => v == "v2" || v == "v3",
         .Reranking | .Video => v == "v3",
         .Decision | .Extraction => false,
         .Files | .Skills => true,
     }
-    if !valid { fail SDKError.unsupported_model_version(alias.endpoint, v) }
+    if !valid { fail SDKError.unsupported_model_version(endpoint, v) }
+}
+
+/// Decision and extraction models exist only in the current version, whoever provides them.
+priv fn check_provided_version(endpoint: Endpoint, family: ModelFamily) fails { SDKError } {
+    if family == .Decision || family == .Extraction { check_family_version(endpoint, family)? }
 }
 
 priv fn alias_endpoint(alias: ModelAlias) -> Endpoint {
@@ -58,12 +63,27 @@ priv fn provider_endpoint(entry: ProviderEntry, family: ModelFamily, id: str) ->
         if alias.family == family && alias.id == id { return .Some(alias_endpoint(alias)) }
     }
     if !entry.fallback.contains(family) { return .None }
-    .Some(Endpoint { provider: entry.provider.clone(), specification_version: entry.version.clone(), model: if resource { family.method() } else { id.clone() } })
+    let version = match family {
+        .Decision | .Extraction => "v4",
+        .Video if entry.version == "v2" => "v3",
+        _ => entry.version.clone(),
+    }
+    .Some(Endpoint { provider: entry.provider.clone(), specification_version: version, model: if resource { family.method() } else { id.clone() } })
+}
+
+// Whether the provider has a factory for the family, which then reports unknown IDs itself.
+priv fn refuses_models(entry: ProviderEntry, family: ModelFamily) -> bool {
+    if family == .Files || family == .Skills || (family == .Reranking && entry.version == "v2") { return false }
+    entry.refuses.contains(family) || entry.aliases.any { alias => alias.family == family }
 }
 
 priv fn default_endpoint(provider: CustomProvider, family: ModelFamily, id: str) -> Option<Endpoint> fails { SDKError } {
     let .Some(entry) = provider.default_provider else { return .Some(Endpoint { provider: "gateway", model: id.clone() }) }
-    if provider_endpoint(entry, family, id) is .Some(endpoint) { return .Some(endpoint.clone()) }
+    if provider_endpoint(entry, family, id) is .Some(endpoint) {
+        check_provided_version(endpoint, family)?
+        return .Some(endpoint.clone())
+    }
+    if refuses_models(entry, family) { fail SDKError.no_such_model(id, family.method()) }
     if family == .Transcription || family == .Speech { return .None }
     if family == .Decision || family == .Extraction {
         let kind = if family == .Decision { "decision" } else { "extraction" }
@@ -83,8 +103,9 @@ priv fn default_endpoint(provider: CustomProvider, family: ModelFamily, id: str)
 priv fn custom_endpoint(provider: CustomProvider, family: ModelFamily, id: str) -> Option<Endpoint> fails { SDKError } {
     for alias in provider.aliases {
         if alias.family == family && alias.id == id {
-            check_alias_version(alias)?
-            return .Some(alias_endpoint(alias))
+            let endpoint = alias_endpoint(alias)
+            check_family_version(endpoint, family)?
+            return .Some(move endpoint)
         }
     }
     if family != .Files && family != .Skills {
@@ -95,7 +116,10 @@ priv fn custom_endpoint(provider: CustomProvider, family: ModelFamily, id: str) 
             }
         }
     }
-    if provider.fallback is .Some(entry) { return provider_endpoint(entry, family, id) }
+    if provider.fallback is .Some(entry) && provider_endpoint(entry, family, id) is .Some(endpoint) {
+        if family == .Video { check_family_version(endpoint, family)? } else { check_provided_version(endpoint, family)? }
+        return .Some(endpoint.clone())
+    }
     .None
 }
 
