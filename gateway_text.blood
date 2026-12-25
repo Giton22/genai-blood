@@ -1,0 +1,95 @@
+namespace genai
+
+/// One call of a Gateway language model with SDK text options: prompt or messages, instructions, tools,
+/// toolOrder, toolChoice, call settings and providerOptions. The endpoint names the model.
+/// Tool calls are returned and not run, and the reply is not streamed. The result has the fields of a batch result.
+/// The response has a new ID, the time of the reply and the requested model, as the SDK's Gateway model reports them.
+/// A structured output that cannot be read is a failure. A reply without an output has the reason as outputError.
+/// A file with a URL in the reply is refused.
+pub fn gateway_generate_text(settings: GatewaySettings, endpoint: Endpoint, key: str, request: std.json.Value,
+    options: BatchStartOptions = BatchStartOptions {}) -> std.json.Value needs { Transport } fails { Error, GatewayError, SDKError }
+{
+    if endpoint.model.is_empty() || !is_visible(endpoint.model) { fail Error.InvalidInput("model") }
+    let format = if options.output is .Some(spec) { spec.response_format() } else { std.json.Value.Null }
+    let definitions = std.json.object().finish()
+    let input = request.clone()
+    if input.get_view("providerOptions").is_none() {
+        let chosen = std.json.Value.parse(endpoint.provider_options) catch { std.json.Bad { .. } => fail Error.InvalidInput("provider_options") }
+        if chosen.len() > 0 { input = with_field(input, "providerOptions", chosen) }
+    }
+    let call = plan_batch_row(input, options, format, mut definitions)?.get("options") ?? .Null
+    let sent: Map<str,str> = Map.new()
+    let named = with_field(.Null, "user-agent", .Str("genai-blood/0.1.0"))
+    for line in settings.call_headers {
+        let name = header_name(line)
+        if !name.is_empty() { named = with_field(named, name, .Str(line[line.find(":") ?? 0..line.len()][1..].trim())) }
+    }
+    normalized_headers(mut sent, named)?
+    let shown = std.json.object()
+    for name in sent.keys_view() { shown.push(name, .Str(sent.lookup(name) ?? "")) }
+    call = with_field(call, "headers", shown.finish())
+    let resolved = gateway_login(settings, key)?
+    let own: Vec<str> = [
+        "ai-language-model-specification-version: 4", "ai-language-model-id: ${endpoint.model}", "ai-language-model-streaming: false",
+    ]
+    let headers = gateway_merge_headers(gateway_merge_headers(resolved, settings.call_headers)?, own)?
+    let post = Request { url: "${gateway_base_url(settings)?}/language-model", headers: gateway_observed(headers, settings.observability)?,
+        body: call.encode() }
+    let body = gateway_attempts(post, gateway_auth_method(resolved), settings.max_retries, "text", .Null, .None)?
+    let reply = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail Error.InvalidResponse }
+    let row = std.json.object()
+    row.push("type", .Str("text"))
+    row.push("id", .Str("text"))
+    row.push("status", .Str("succeeded"))
+    row.push("result", reply)
+    let tools = request.get("tools") ?? .Null
+    let raw = reply.get("content") ?? .Null
+    let content: Vec<std.json.Value> = []
+    let refused: Vec<std.json.Value> = []
+    for i in 0..raw.len() {
+        let part = raw.at(i) ?? .Null
+        content.push(part.clone())
+        if json_text(part, "type") != "tool-call" { continue }
+        let (parsed, issue) = checked_batch_call(part, tools)
+        let .Some(reason) = issue else { continue }
+        let problem = with_field(project_fields(parsed, ["toolCallId", "toolName", "input"]), "type", .Str("tool-error"))
+        refused.push(with_field(with_field(problem, "error", .Str(reason.text())), "dynamic", .Bool(true)))
+    }
+    let choice = sent_choice(call.get("toolChoice") ?? .Null)
+    choice.check(content, json_text(reply.get("finishReason") ?? .Null, "unified"), "gateway", endpoint.model)?
+    let limits = BatchResultOptions { tools }
+    let found = provide { NoBatchFiles } { batch_item(row.finish().encode(), batch_line_nodes(), limits)? }
+    let .Some(item) = found else { fail Error.InvalidResponse }
+    let warnings = reply.get("warnings") ?? .Null
+    let none: Vec<std.json.Value> = []
+    if !warnings.is_array() { warnings = .List(none.items) }
+    let answer = with_field(without_fields(item, ["type", "id", "status"]), "warnings", warnings)
+    // The model sees why each refused call did not run.
+    if !refused.is_empty() {
+        let parts = answer.get("content") ?? .Null
+        let all: Vec<std.json.Value> = []
+        for i in 0..parts.len() { all.push(parts.at(i) ?? .Null) }
+        for problem in refused { all.push(problem.clone()) }
+        answer = with_field(answer, "content", .List(all.items))
+    }
+    let response = with_field(.Null, "id", .Str(Transport.new_response_id(0)?))
+    response = with_field(response, "timestamp", .Str(format_utc_iso(Transport.wall_ms())))
+    answer = with_field(answer, "response", with_field(response, "modelId", .Str(endpoint.model.clone())))
+    let .Some(spec) = options.output else { return answer }
+    let finish = json_text(answer, "finishReason")
+    let text = json_text(answer, "text")
+    if finish != "stop" && (finish == "tool-calls" || text.is_empty()) {
+        let issue = SDKError.no_output_generated()
+        let reason = with_field(with_field(.Null, "type", .Str(issue.name.clone())), "message", .Str(issue.message.clone()))
+        return with_field(answer, "outputError", reason)
+    }
+    let structured = reply.get("structuredOutputText") ?? .Null
+    if spec.mode_name() != "text" && !structured.is_null() { text = ui_js_string(structured) }
+    with_field(answer, "output", spec.parse_complete(text, answer)?)
+}
+
+priv fn sent_choice(choice: std.json.Value) -> ToolChoice {
+    match json_text(choice, "type") {
+        "none" => .None, "required" => .Required, "tool" => .Named(json_text(choice, "toolName")), _ => .Auto,
+    }
+}

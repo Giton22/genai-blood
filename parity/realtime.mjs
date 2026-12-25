@@ -32,8 +32,9 @@ export async function testRealtime(compare,compareAsync) {
     const {url}=await model.getServerWebSocketConfig(options);
     try { return [url,await model.serializeClientEvent(event,options)]; }
     catch(error) {
-      if(!error.message.includes('transcription sessions do not support')) throw error;
-      return [url,null];
+      const refused=/transcription sessions do not support '(.+)'\.$/.exec(error.message);
+      if(!refused) throw error;
+      return {unsupported:refused[1]};
     }
   });
 }

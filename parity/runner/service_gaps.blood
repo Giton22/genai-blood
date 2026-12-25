@@ -347,7 +347,14 @@ priv fn gateway_settings(input: std.json.Value) -> genai.GatewaySettings {
     settings
 }
 
-// GatewayEmbedding and GatewayReranking under the checked operations.
+priv fn with_retries(payload: std.json.Value, retries: u64) -> std.json.Value {
+    let out = std.json.object()
+    if payload is .Object { keys, values } { for i in 0..keys.len() { out.push(keys[i], values[i].clone()) } }
+    out.push("maxRetries", .Number(std.json.Number { text: "$retries" }))
+    out.finish()
+}
+
+// GatewayEmbedding, GatewayReranking and GatewayImage under the checked operations.
 priv fn gateway_model(input: std.json.Value) -> std.json.Value
     needs { genai.ParallelTransport, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { genai.SDKError, genai.Error }
 {
@@ -362,6 +369,12 @@ priv fn gateway_model(input: std.json.Value) -> std.json.Value
             headers: payload.get("headers") ?? .Null, provider_options: payload.get("providerOptions") ?? .Null }
         return provide { genai.GatewayReranking(gateway_settings(input), gateway_key(input)) } {
             genai.rerank_checked(endpoint, service_text(payload, "query"), documents, options)?.json()
+        }
+    }
+    if service_text(input, "operation") == "image" {
+        let options = genai.ImageOptions.parse(with_retries(payload, retries))?
+        return provide { genai.GatewayImage(gateway_settings(input), gateway_key(input)) } {
+            genai.generate_image_checked(endpoint, options)?.json()
         }
     }
     let options = genai.EmbeddingOptions.parse(payload)?
@@ -471,12 +484,17 @@ priv fn gateway_attempt(input: std.json.Value) -> std.json.Value
                 allow_system_in_messages: (payload.get("trusted") ?? .Null).as_bool() ?? false }
             return genai.gateway_start_batch(settings, endpoint, gateway_key(input), payload.get("requests") ?? .Null, options)?
         },
+        "text" => {
+            let options = genai.BatchStartOptions { output: format, allow_system_in_messages: (payload.get("trusted") ?? .Null).as_bool() ?? false }
+            return genai.gateway_generate_text(settings, endpoint, gateway_key(input), payload, options)?
+        },
         "batch-status" => return genai.gateway_batch_status(settings, gateway_key(input), payload.get("batch") ?? .Null)?,
         "batch-cancel" => return genai.gateway_cancel_batch(settings, gateway_key(input), payload.get("batch") ?? .Null)?,
         _ => {},
     }
     if service_text(input, "operation") == "batch-results" {
         let options = genai.BatchResultOptions { tools: payload.get("tools") ?? .Null, output: format }
+        if (input.get("maxLineBytes") ?? .Null).as_u64() is .Some(size) { options.max_line_bytes = size }
         let results = genai.gateway_batch_results(settings, endpoint, gateway_key(input), payload.get("batch") ?? .Null, options)?
         let out = std.json.object()
         out.push("rows", .List(results.rows.items))
@@ -517,7 +535,7 @@ priv fn service_gateway(input: std.json.Value) needs { std.sys.Stdio, std.sys.Ra
             genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
                 let issue = genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry }
                 let known = if issue.retry is .Some(wrapped) { wrapped.json() } else { issue.json() }
-                if service_text(input, "operation").starts_with("batch-") {
+                if service_text(input, "operation").starts_with("batch-") || service_text(input, "operation") == "text" {
                     let live = (input.get("production") ?? .Null).as_bool() ?? false
                     if issue.setup_help(live) is .Some(help) { known = help.json() }
                 }

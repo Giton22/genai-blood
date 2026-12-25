@@ -289,6 +289,9 @@ const headerLines = lines => Object.fromEntries(lines.map(line => {
   return [line.slice(0, at).trim().toLowerCase(), line.slice(at + 1).trim()];
 }));
 
+// The text of every number in a JSON body, which JSON.parse would hide: 3.0 is not what the SDK sends for 3.
+const numberTexts = text => (text.match(/"(?:\\.|[^"\\])*"|-?\d[\d.eE+-]*/g) ?? []).filter(part => part[0] !== '"').sort();
+
 // Header lines and serialized bodies become objects. Every value stays as sent.
 // As in the reference, the user agent (it names the runtime) and the clock time of a response are left out.
 const projectBloodGateway = value => {
@@ -296,10 +299,24 @@ const projectBloodGateway = value => {
   const trace = value.trace.map(entry => {
     if (!Array.isArray(entry.headers)) return entry;
     const { 'user-agent': _agent, ...headers } = headerLines(entry.headers);
-    return { ...entry, headers, body: JSON.parse(entry.body) };
+    const body = JSON.parse(entry.body);
+    if (body.headers) delete body.headers['user-agent'];
+    return { ...entry, headers, body, numbers: numberTexts(entry.body) };
   });
+  // The cause of an error is compared by its own units.
+  if (value.error?.response) {
+    const { cause: _cause, ...error } = value.error;
+    return { ...value, trace, error: { ...error, response: { modelId: error.response.modelId } } };
+  }
+  // As in the reference, the clock times of image responses are left out.
+  for (const field of ['result', 'error']) if (value[field]?.calls) {
+    const untimed = ({ timestamp, ...response }) => { assert.ok(timestamp === undefined || !Number.isNaN(Date.parse(timestamp))); return response; };
+    return { ...value, trace, [field]: { ...value[field], responses: value[field].responses.map(untimed), calls: value[field].calls.map(call => ({ ...call, response: untimed(call.response) })) } };
+  }
   if (value.result?.response?.timestamp === undefined) return { ...value, trace };
   const { timestamp, ...response } = value.result.response;
+  // The ID of a Gateway text response is new for each call.
+  if (value.result.finishReason !== undefined) { assert.match(response.id, /./); delete response.id; }
   assert.ok(!Number.isNaN(Date.parse(timestamp)));
   return { ...value, trace, result: { ...value.result, response } };
 };
@@ -391,6 +408,11 @@ function gatewayBatchCases() {
   const text = id => JSON.stringify({ type: 'text', id, status: 'succeeded', result: { content: [{ type: 'text', text: id }],
     finishReason: { unified: 'stop', raw: 'stop' }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 2 } } } });
 
+  // The largest line of the results, in bytes, with and without a line end and with wide characters.
+  for (const lines of [[text('a')], [text('é😀')], [text('a'), text('bb'), text('c')]]) for (const end of ['', '\n', '\r\n']) {
+    const size = Math.max(...lines.map(line => Buffer.byteLength(line)));
+    for (const maxLineBytes of [1, size - 1, size, size + 1, size + 2]) add('results', { batch }, [lines.join(end || '\n') + end], { maxLineBytes });
+  }
   // Failures, retries, delays and aborts of every operation.
   const calls = { start: [{ requests: [row] }, started], status: [{ batch }, pending], cancel: [{ batch }, pending], results: [{ batch }, text('a')], list: [{}, pending] };
   for (const [operation, [payload, good]] of Object.entries(calls)) {
@@ -591,7 +613,9 @@ async function gatewayCall(input) {
         headers['idempotency-key'] = 'aisdk_vid_token';
       }
     }
-    trace.push({ url: String(url), headers, body: JSON.parse(init.body) });
+    const body = JSON.parse(init.body);
+    if (input.operation === 'text') delete body.headers['user-agent'];
+    trace.push({ url: String(url), headers, body, numbers: numberTexts(init.body) });
     const reply = input.replies[index++];
     if (input.abort === 'request') abort.abort();
     if (reply.status === 0) {
@@ -605,6 +629,7 @@ async function gatewayCall(input) {
     timers.push = ms => { trace.push({ wait: ms }); return push.call(timers, ms); };
     try {
       const api = createGateway({ ...gatewayLogin(input), fetch, baseURL: input.baseURL,
+        ...(input.maxLineBytes !== undefined && { batchResultDownloads: { maxLineBytes: input.maxLineBytes } }),
         headers: input.headers && Object.fromEntries(input.headers.map(line => {
           const at = line.indexOf(':');
           return [line.slice(0, at).trim(), line.slice(at + 1).trim()];
@@ -618,11 +643,42 @@ async function gatewayCall(input) {
         const { values, embeddings, usage, warnings, providerMetadata, responses } = result;
         return { trace, result: { values, embeddings, usage, warnings, providerMetadata, responses } };
       }
+      if (input.operation === 'image' && input.model) {
+        const untimed = ({ timestamp, ...response }) => { assert.ok(timestamp instanceof Date); return response; };
+        let result;
+        try { result = await ai.generateImage({ ...settings, model: api.image('openai/demo'), ...input.payload }); } catch (error) {
+          if (!ai.NoImageGeneratedError.isInstance(error)) throw error;
+          return { trace, error: JSON.parse(JSON.stringify({ name: error.name, message: error.message, responses: error.responses.map(untimed), calls: error.calls.map(call => ({ ...call, response: untimed(call.response) })) })) };
+        }
+        const file = ({ base64, mediaType, providerMetadata }) => ({ base64, mediaType, providerMetadata });
+        return { trace, result: JSON.parse(JSON.stringify({ images: result.images.map(file), warnings: result.warnings, usage: result.usage, providerMetadata: result.providerMetadata,
+          responses: result.responses.map(untimed), calls: result.calls.map(call => ({ ...call, images: call.images.map(file), response: untimed(call.response) })) })) };
+      }
       if (input.operation === 'image') {
         const { image } = await ai.generateImage({ ...settings, model: api.image('openai/demo'), prompt: 'Hi' });
         return { trace, result: { data: image.base64, mediaType: image.mediaType } };
       }
       const plain = value => JSON.parse(JSON.stringify(value));
+      if (input.operation === 'text') {
+        const { tools, output, trusted, ...request } = input.payload;
+        const spec = output && batchOutput(output);
+        let result;
+        try {
+          result = await ai.generateText({ ...settings, ...request, model: api('openai/demo'), output: spec,
+            ...(trusted && { allowSystemInMessages: true }), ...(tools && { tools: batchToolSet(tools) }), ...(input.providerOptions && { providerOptions: input.providerOptions }) });
+        } catch (error) {
+          if (GatewayError.isInstance(error) || ai.RetryError.isInstance(error) || error.name === 'AbortError') throw error;
+          // The setup help of the SDK is a plain error with a Gateway name.
+          assert(ai.AISDKError.isInstance(error) || ['GatewayAuthenticationError', 'GatewayError'].includes(error.name), error);
+          const { cause: _cause, response, ...fields } = error;
+          return { trace, error: plain({ ...fields, name: error.name, message: error.message, ...(response && { response: { modelId: response.modelId } }) }) };
+        }
+        const { content, text, finishReason, rawFinishReason, usage, response: { id, timestamp, modelId }, providerMetadata, warnings } = result;
+        let parsed;
+        // As in the batch results, a refused output is a field of the result.
+        if (spec) try { parsed = { output: result.output }; } catch (error) { parsed = { outputError: { type: error.name, message: error.message } }; }
+        return { trace, result: plain({ content, text, finishReason, rawFinishReason, usage, response: { id, timestamp, modelId }, providerMetadata, warnings, ...parsed }) };
+      }
       if (input.operation === 'speech') {
         const { audio } = await ai.generateSpeech({ ...settings, model: api.speech('openai/demo'), ...input.payload });
         return { trace, result: { data: audio.base64, mediaType: audio.mediaType } };
@@ -832,6 +888,62 @@ function gatewayCases() {
 
 const gatewayAbout = { deploymentId: 'dpl_1', environment: 'preview', region: 'fra1', requestId: 'fra1::demo-1', projectId: 'prj_1' };
 
+// One generateText call through the Gateway.
+function gatewayTextCases() {
+  const cases = [];
+  const response = { id: 'resp_1', timestamp: '2026-01-02T03:04:05.000Z', modelId: 'demo-1' };
+  const answer = (content, fields = {}) => JSON.stringify({ content, finishReason: { unified: 'stop', raw: 'end' },
+    usage: { inputTokens: { total: 3, noCache: 2, cacheRead: 1 }, outputTokens: { total: 5, text: 4, reasoning: 1 } }, response, warnings: [], ...fields });
+  const hi = answer([{ type: 'text', text: 'Hi' }]);
+  const add = (payload, replies = [hi], fields = {}) => cases.push({ kind: 'gateway', operation: 'text', payload,
+    replies: replies.map(reply => typeof reply === 'string' ? { status: 200, body: reply } : reply), ...fields });
+  const ask = { prompt: 'Hello' };
+  const failure = (status, type, extra) => ({ status, body: JSON.stringify({ error: { message: type, type }, generationId: 'gen-1' }), ...extra });
+  const busy = failure(503, 'internal_server_error');
+  for (const settings of [{}, { maxOutputTokens: 5, temperature: 0.5, topP: 0.9, topK: 4, presencePenalty: 0.1, frequencyPenalty: 0.2, stopSequences: ['a', 'b'], seed: 7 },
+    { temperature: 0 }, { stopSequences: [] }, { maxOutputTokens: 0 }, { maxOutputTokens: 1.5 }, { seed: 0.5 }, { reasoning: 'high' }, { reasoning: 'none' }, { instructions: 'Be brief' }]) add({ ...ask, ...settings });
+  for (const messages of [[{ role: 'user', content: 'a' }], [{ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'file', data: 'aGk=', mediaType: 'image/png' }, { type: 'file', data: new URL('https://example.invalid/a.png'), mediaType: 'image/png' }] }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }],
+    [{ role: 'user', content: 'a' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'c', toolName: 't', input: { a: 1 } }] }, { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c', toolName: 't', output: { type: 'text', value: 'r' } }] }],
+    [{ role: 'system', content: 's' }, { role: 'user', content: 'a' }], []]) for (const trusted of [undefined, true]) add({ messages, trusted });
+  const schema = { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] };
+  const tools = { t: { description: 'T', inputSchema: schema }, u: { inputSchema: { type: 'object' }, strict: true } };
+  for (const toolChoice of [undefined, 'auto', 'none', 'required', { type: 'tool', toolName: 't' }]) add({ ...ask, tools, toolChoice });
+  for (const id of ['perplexity_search', 'exa_search', 'parallel_search', 'browserbase_fetch', 'browserbase_search', 'deepseek_fetch', 'deepseek_search', 'tako_contents', 'tako_search']) {
+    for (const args of [{}, { maxResults: 3 }]) add({ ...ask, tools: { search: { type: 'provider', id: `gateway.${id}`, args, isProviderExecuted: true, inputSchema: { type: 'object' } } } });
+  }
+  const call = (fields = {}) => ({ type: 'tool-call', toolCallId: 'c', toolName: 't', input: '{"a":1}', ...fields });
+  const calls = { finishReason: { unified: 'tool-calls', raw: 'tool_calls' } };
+  add({ ...ask, tools }, [answer([call()], calls)]);
+  add({ ...ask, tools }, [answer([{ type: 'text', text: 'x' }, call(), call({ toolCallId: 'd', toolName: 'u', input: '' })], calls)]);
+  for (const wrong of [{ input: '{bad' }, { input: '{}' }, { toolName: 'other' }]) add({ ...ask, tools }, [answer([call(wrong)], calls)]);
+  add({ ...ask }, [answer([call()], calls)]);
+  add({ ...ask, tools }, [answer([call({ input: '{bad' }), { type: 'text', text: 'x' }, call({ toolCallId: 'd', toolName: 'u', input: '{}' })], calls)]);
+  for (const toolChoice of ['none', 'required', { type: 'tool', toolName: 'u' }]) for (const unified of ['tool-calls', 'interrupted', 'stop']) add({ ...ask, tools, toolChoice }, [answer([call()], { finishReason: { unified, raw: 'x' } })]);
+  const hosted = { search: { type: 'provider', id: 'gateway.exa_search', args: {}, isProviderExecuted: true, inputSchema: { type: 'object' } } };
+  for (const isError of [undefined, true]) add({ ...ask, tools: hosted }, [answer([call({ toolName: 'search', input: '{}', providerExecuted: true }), { type: 'tool-result', toolCallId: 'c', toolName: 'search', result: { ok: 1 }, isError }, { type: 'text', text: 'x' }])]);
+  for (const content of [[], [{ type: 'reasoning', text: 'r', providerMetadata: { p: { a: 1 } } }, { type: 'text', text: 'a' }, { type: 'text', text: 'b' }], [{ type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'aGk=' } }],
+    [{ type: 'source', sourceType: 'url', id: 's', url: 'https://example.invalid', title: 't' }]]) add(ask, [answer(content)]);
+  for (const unified of ['stop', 'length', 'content-filter', 'tool-calls', 'error', 'other']) add(ask, [answer([{ type: 'text', text: 'a' }], { finishReason: { unified, raw: unified } })]);
+  for (const fields of [{ providerMetadata: { gateway: { cost: '1' } } }, { warnings: [{ type: 'other', message: 'w' }] }, { usage: { inputTokens: { total: 1 }, outputTokens: {} } }, { usage: { inputTokens: {}, outputTokens: {} } }]) add(ask, [answer([{ type: 'text', text: 'a' }], fields)]);
+  const formats = [{ kind: 'text' }, { kind: 'json' }, { kind: 'object', schema, name: 'n', description: 'd' }, { kind: 'array', schema: { type: 'number' } }, { kind: 'choice', options: ['x', 'y'] }];
+  for (const output of formats) for (const text of ['Hi', '{"a":1}', '{"elements":[1,2]}', '{"result":"x"}', '']) {
+    add({ ...ask, output }, [answer([{ type: 'text', text }])]);
+    add({ ...ask, output }, [answer([{ type: 'text', text }], { finishReason: { unified: 'length', raw: 'l' } })]);
+  }
+  for (const maxRetries of [undefined, 0, 1]) add(ask, [busy, busy, hi], { maxRetries });
+  add(ask, [{ ...busy, headers: { 'retry-after': '3' } }, hi]);
+  add(ask, [busy, failure(400, 'invalid_request_error')]);
+  for (const type of ['authentication_error', 'forbidden', 'model_not_found', 'rate_limit_exceeded', 'future_type']) for (const production of [undefined, true]) add(ask, [failure(type === 'authentication_error' ? 401 : 400, type)], { maxRetries: 0, production });
+  for (const network of ['refused', 'timeout']) add(ask, [{ status: 0 }, { status: 0 }, hi], { network });
+  for (const reply of [hi, busy]) add(ask, [reply, hi], { abort: 'request' });
+  for (const body of ['', '{']) add(ask, [body], { maxRetries: 0 });
+  for (const login of [{ key: '' }, { key: '', oidc: oidcToken }, { oidc: oidcToken, team: 'team_1' }, { oidc: oidcToken, baseURL: 'https://gateway.example.test/v1/' }]) add(ask, [hi], login);
+  add(ask, [hi], { headers: ['X-Team: demo', 'ai-language-model-id: other'], callHeaders: ['X-Call: 1', 'x-team: call'], observability: { deploymentId: 'd', environment: 'e', region: 'r', requestId: 'q', projectId: 'p' } });
+  add(ask, [hi], { providerOptions: { gateway: { order: ['a'] } } });
+  for (const providerOptions of [{ openai: { user: 'u' } }, {}]) add({ ...ask, providerOptions });
+  return cases;
+}
+
 function gatewayModelCases() {
   const cases = [];
   const reply = (body, headers) => ({ status: 200, body: JSON.stringify(body), ...(headers && { headers }) });
@@ -905,6 +1017,25 @@ function gatewayModelCases() {
     for (const bad of ['', 'oops', '[]', 'null']) model([{ status: 200, body: bad }], { maxRetries: 0 });
   }
 
+  // The image layer: every request field, several images, files with a mask, usage and metadata.
+  const png = 'iVBORw0KGgo=';
+  const picture = (payload, body = { images: [png] }, fields = {}) => add('image', { prompt: 'Hi', ...payload }, [reply(body)], { model: true, maxRetries: 0, ...fields });
+  for (const payload of [{}, { n: 1 }, { n: 3 }, { n: 20 }, { n: 5, maxImagesPerCall: 5 }, { size: '1024x1024' }, { aspectRatio: '16:9' }, { size: '', aspectRatio: '' }, { seed: 0 }, { seed: -7 }, { size: '1x1', aspectRatio: '1:1', seed: 5, n: 2 },
+    { prompt: { text: 'Hi', images: [png] } }, { prompt: { text: 'Hi', images: [png, 'https://example.invalid/a.png'], mask: png } }, { prompt: { images: [`data:image/png;base64,${png}`] } },
+    ...[{}, { gateway: { order: ['a'] } }, { gateway: { experimental_streamingImageDecoding: false } }, { gateway: { experimental_streamingImageDecoding: null, order: ['a'] }, openai: { quality: 'low' } }].map(providerOptions => ({ providerOptions })),
+    ...[{ 'X-Demo': 'a' }, { authorization: 'Bearer other' }, { 'ai-model-id': 'other' }].map(headers => ({ headers }))]) picture(payload);
+  for (const extra of [{ images: [png, png] }, { images: ['AAEC'] }, { mediaTypes: ['image/webp'] }, { mediaTypes: [null] }, { mediaTypes: [''] }, { mediaTypes: [] }, { mediaTypes: ['application/octet-stream'] }, { images: [png, 'AAEC'], mediaTypes: [null, 'image/avif'] },
+    { warnings }, { usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 } }, { usage: { inputTokens: 3, outputTokens: null } }, { usage: {} }, { providerMetadata: { gateway: { cost: '0.1', images: [{ a: 1 }, null] }, openai: { images: [] } } },
+    { isRetryable: true }, { extra: 1 }, { images: [], isRetryable: false }]) picture({ n: 2 }, { images: [png], ...extra });
+  for (const bad of [{}, { images: 'x' }, { images: [5] }, { images: [png], mediaTypes: 'x' }, { images: [png], mediaTypes: [5] }, { images: [png], warnings: null }, { images: [png], warnings: [{ type: 'future' }] }, { images: [png], usage: null },
+    { images: [png], usage: { inputTokens: 'x' } }, { images: [png], isRetryable: 'x' }, { images: [png], providerMetadata: { a: 5 } }, { images: [png], providerMetadata: { a: { images: 5 } } }]) picture({}, bad);
+  for (const type of ['authentication_error', 'invalid_request_error', 'forbidden']) add('image', { prompt: 'Hi' }, [failure(type === 'authentication_error' ? 401 : 400, type)], { model: true });
+  for (const bad of ['', 'oops', '[]', 'null']) add('image', { prompt: 'Hi' }, [{ status: 200, body: bad }], { model: true, maxRetries: 0 });
+  // Metadata of a provider without its images list makes generateImage fail with a TypeError, so it is left out.
+  // A reply without images is asked for again. generate_image_checked does not retry Gateway failures yet, so those are left out.
+  add('image', { prompt: 'Hi', n: 2 }, [reply({ images: [] }), reply({ images: [png], usage: { totalTokens: 2 } })], { model: true });
+  picture({}, { images: [png] }, { observability: gatewayAbout, headers: ['X-Host: h'], callHeaders: ['X-Call: c'], team: 't' });
+
   // Each operation sends the headers of its deployment.
   const abouts = [gatewayAbout, { region: 'fra1' }, { requestId: 'r' }, { deploymentId: '', environment: 'production' }];
   const ready = [
@@ -921,6 +1052,14 @@ function gatewayModelCases() {
   ];
   const oneCall = [undefined, ['X-Demo: call', 'ai-o11y-region: call', 'AI-Model-Id: call', 'ai-image-model-specification-version: 1', 'Authorization: Bearer call'],
     ['ai-gateway-auth-method: oidc', 'content-type: text/plain']];
+  // Each operation uses the same credentials.
+  for (const login of [{ key: '' }, { key: '', oidc: oidcToken }, { oidc: oidcToken, team: 'team_1' }, { team: 'my-team', headers: ['X-Vercel-Ai-Gateway-Team: other'] }, { key: '', oidc: oidcToken, team: 't', baseURL: 'https://gateway.example.test/v1' }]) {
+    for (const [operation, payload, body] of ready) {
+      add(operation, payload, [typeof body === 'string' ? { status: 200, headers: { 'content-type': 'text/event-stream' }, body } : reply(body)], login);
+      if (login.key !== '' || login.oidc) add(operation, payload, [{ status: 401, body: '{"error":{"message":"m","type":"authentication_error"}}' }], login);
+    }
+    for (const [operation, payload, body] of [['embed', { values: ['a', 'b'] }, two], ['rerank', { query: 'q', documents: ['a', 'b'] }, ranking([1, 0.75])]]) add(operation, payload, [reply(body)], { model: true, ...login });
+  }
   for (const observability of abouts) {
     for (const callHeaders of oneCall) for (const [operation, payload, body] of ready) {
       const once = operation.startsWith('video') || operation.startsWith('batch') ? {} : { maxRetries: 0 };
@@ -1466,6 +1605,7 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', telemetryCases(), telemetryReference, projectTelemetry);
     await compareAsync('service-gap', spanCases(), spanReference);
     await compareAsync('service-gap', gatewayCases(), gatewayReference, projectBloodGateway);
+    await compareAsync('service-gap', gatewayTextCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayModelCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', batchJobCases(), batchJobReference, projectJob);

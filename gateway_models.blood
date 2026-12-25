@@ -81,7 +81,10 @@ priv fn gateway_model_call(settings: GatewaySettings, key: str, endpoint: Endpoi
     if reply.status >= 200 && reply.status < 300 {
         if (try gateway_model_reply(reply, valid)) is .Ok(answer) { return answer.clone() }
     }
-    fail gateway_failure(gateway_parse_http_error(reply.status, reply.body, post.auth_method), reply.headers)
+    let issue = gateway_parse_http_error(reply.status, reply.body, post.auth_method)
+    // Only the delay of another attempt needs the headers.
+    let kept: std.json.Value = if issue.is_retryable { reply.headers.clone() } else { .Null }
+    fail gateway_failure(issue, kept)
 }
 
 priv fn gateway_model_reply(reply: Response, valid: fn(std.json.Value) -> bool) -> GatewayAnswer fails { Error } {
@@ -161,6 +164,53 @@ pub layer GatewayReranking(move settings: GatewaySettings, move key: str): Reran
             provider_metadata: answer.body.get("providerMetadata") ?? .Null }
     }
 }
+
+/// The Gateway as the model of generate_image_checked, with files, a mask and several images in one request.
+pub layer GatewayImage(move settings: GatewaySettings, move key: str): ImageModel needs { ParallelTransport } {
+    // The Gateway splits large requests itself.
+    fn max_images_per_call(_endpoint: Endpoint) -> Option<u64> { .Some(9007199254740991) }
+    fn cancelled() -> bool { ParallelTransport.cancelled() }
+    fn pause(ms: u64) { ParallelTransport.pause(ms) }
+    fn wall_ms() -> i64 { ParallelTransport.wall_ms() }
+    fn offset_seconds() -> i64 { ParallelTransport.offset_seconds() }
+    fn do_generate(endpoint: Endpoint, call: ImageCall) -> std.json.Value fails { SDKError } {
+        let params = call.params
+        let body = project_fields(params, ["prompt"])
+        // The parameters hold a whole count as 3.0. JavaScript sends 3.
+        let count = params.get("n") ?? .Null
+        body = with_field(body, "n", if count.as_f64() is .Some(n) { .Number(std.json.Number { text: ui_js_number_string(n) }) } else { count })
+        for name in ["size", "aspectRatio"] {
+            if ui_json_truthy(params, name) { body = with_field(body, name, params.get(name) ?? .Null) }
+        }
+        let seed = params.get("seed") ?? .Null
+        if !seed.is_null() { body = with_field(body, "seed", seed) }
+        let options = params.get("providerOptions") ?? .Null
+        if !options.is_null() {
+            let sent = image_request_provider_options(options.encode()) catch {
+                _ => fail SDKError.invalid_argument("providerOptions", options, "Invalid provider options."),
+            }
+            if sent is .Some(value) { body = with_field(body, "providerOptions", value) }
+        }
+        body = overlay(body, project_fields(params, ["files", "mask"]))
+        let answer = gateway_model_call(settings, key, endpoint, "image", params.get("headers") ?? .Null, body, call.attempt, valid_gateway_image)?
+        let result = project_fields(answer.body, ["images", "mediaTypes", "isRetryable", "providerMetadata"])
+        result = with_field(result, "warnings", .List(answer.warnings.clone().items))
+        let response = with_field(.Null, "timestamp", .Str(format_utc_iso(ParallelTransport.wall_ms())))
+        response = with_field(response, "modelId", .Str(endpoint.model.clone()))
+        result = with_field(result, "response", with_field(response, "headers", answer.response.get("headers") ?? .Null))
+        if answer.body.get_view("usage") is .Some(usage) {
+            let counts = std.json.object().finish()
+            for name in ["inputTokens", "outputTokens", "totalTokens"] {
+                let count = usage.get(name) ?? .Null
+                if !count.is_null() { counts = with_field(counts, name, count) }
+            }
+            result = with_field(result, "usage", counts)
+        }
+        result
+    }
+}
+
+priv fn valid_gateway_image(body: std.json.Value) -> bool { (try validate_image_response(body)).is_ok() }
 
 priv fn is_gateway_failure(issue: SDKError) -> bool {
     issue.kind.is_none() && issue.name.starts_with("Gateway") && issue.details.get_view("statusCode").is_some()
