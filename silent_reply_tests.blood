@@ -1,0 +1,57 @@
+namespace genai
+
+// A reply without a part or metadata starts its step with the end of the model call, so after the callback.
+priv layer SilentReader: Observer needs { Script } {
+    fn on_event(_event: Event) {}
+    fn agent_parts() -> bool { true }
+    fn on_stream_error(error: SDKError) { Script.event("onError ${error.name}") }
+    fn on_model_part(part: std.json.Value) {
+        if json_text(part, "type") is "start-step" | "finish-step" | "abort" { Script.event(json_text(part, "type")) }
+    }
+    fn cancelled() -> bool { Script.events().contains("leave") }
+}
+
+priv layer SilentPolicy(leaves: bool): Middleware needs { Script } {
+    fn run_events() -> bool { true }
+    fn on_run_event(callback: RunCallback, _event: std.json.Value) {
+        if callback is .ModelCallEnd | .Abort { Script.event(callback.sdk_name()) }
+        if leaves && callback is .ModelCallEnd { Script.event("leave") }
+    }
+}
+
+priv fn silent_order(name: str, body: str, leaves: bool = false) -> Vec<str> needs { std.tasks.Tasks } {
+    let config = script_config()
+    config.max_steps = 1
+    let model = Model { provider: match name { "chat" => .OpenAI, "google" => .Gemini, _ => .Responses }, id: "demo", api_key: "test" }
+    provide { Scripted([(body.clone(), 0)], script_state()), SilentPolicy(leaves), SilentReader, OpenTape, ScriptTools } {
+        let _run: Option<AgentRun> = try stream_text_with_tools(model, abort_prompt(), config)
+        Script.events()
+    }
+}
+
+priv const SILENT_CHAT: str = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+test "the step of a silent reply starts after the end of its model call" {
+    provide { std.tasks.PoolTasks } {
+        for (name, body) in [("chat", SILENT_CHAT), ("google", "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n")] {
+            assert silent_order(name, body) == ["open", "onLanguageModelCallEnd", "start-step", "finish-step"]
+            // An abort in the callback leaves no step.
+            assert silent_order(name, body, true) == ["open", "onLanguageModelCallEnd", "leave", "onAbort", "abort"]
+        }
+    }
+}
+
+test "a reply that tells its ID starts the step at once" {
+    provide { std.tasks.PoolTasks } {
+        let named = "data: {\"responseId\":\"r\",\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"
+        assert silent_order("google", named, true) == ["start-step", "open", "onLanguageModelCallEnd", "leave", "onAbort", "abort"]
+    }
+}
+
+test "a model call of the Responses API that reads Chat frames has an end" {
+    provide { std.tasks.PoolTasks } {
+        let events = silent_order("responses", SILENT_CHAT)
+        assert events.contains("onError AI_APICallError") && events.contains("onLanguageModelCallEnd")
+        assert (events.index_of("onLanguageModelCallEnd") ?? 99) < (events.index_of("finish-step") ?? 0)
+    }
+}
