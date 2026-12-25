@@ -59,6 +59,8 @@ SG = parity/service-gaps.mjs, AJ = parity/account-jobs.mjs, PJ = parity/provider
 - A URL file in a text reply. [missing] none: Blood refuses it, the SDK downloads it.
 - P:773 experimental_batch: start, status, results, cancel. [match] SG gatewayBatchCases, batchResultsCases, EG testBatchGaps.
 - P:783, P:784, P:948 embedding models: 2,048 values for each call, dimensions, usage, warnings, metadata. [match] SG gatewayModelCases.
+- token counts that are no whole numbers (1.5, -1, 1e21), and null: embedding, text, image, decision and extraction replies. [match] SG gatewayModelCases, gatewayTextCases, DG (new; Blood refused 1.5 for embeddings, fixed). A string count in a text reply: the SDK joins it to its sum (`"2"` becomes `"02"`), Blood keeps `"2"`. (SDK defect)
+- an abort of a request under way, for every operation. [match] SG `network: aborted` (new).
 - Parallel embedding calls (supportsParallelCalls). [missing] compared with maxParallelCalls 1 only.
 - P:763, P:949 image model: n, size, aspectRatio, seed, files, mask, options, usage, metadata, media types. [match] SG gatewayModelCases, `picture` (new).
 - Image model: retry after a Gateway failure. [match] 32 cases in parity/service-gaps.mjs (added by the coordinator).

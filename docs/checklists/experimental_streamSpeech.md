@@ -1,0 +1,91 @@
+# experimental_streamSpeech
+
+Verdict: VERIFIED. SDK source: `ai/src/generate-speech/stream-speech.ts, is-streaming-speech-model.ts, model/resolve-model.ts`.
+83 lines: 68 [match], 15 without a comparison and with a reason. How many lines had no comparison before was not measured.
+
+Tags: [match] the named comparison fails if Blood differs. [host] the caller supplies the value in Blood, or no result shows it. [language] JavaScript only. [stricter] Blood refuses more. [unreachable] no input reaches the line. [internal] a hook that only the SDK itself uses. [telemetry] compared by the telemetry owner. [missing] a difference that is still open.
+Proof of each [match] line: the SDK behaviour of that line was changed in memory, and the comparison then failed. The number is the count of cases that failed.
+
+- stream-speech.ts:153 providerOptions is an empty object by default. [match] media-gaps.mjs testMediaGaps, operation model-gaps (63)
+- resolve-model.ts:132 a model name is resolved by the global provider. [language] none: A Blood Endpoint is always a value with a provider and a model. There is no global provider for a bare model name.
+- resolve-model.ts:136 a speech model of version v4 is accepted. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- resolve-model.ts:136 a speech model of version v3 is accepted. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- resolve-model.ts:136 a speech model of version v2 is accepted. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- resolve-model.ts:138 other versions are refused before anything else. [match] media-gaps.mjs testMediaGaps, operation model-gaps (4)
+- resolve-model.ts:139 that failure has the version. [match] media-gaps.mjs testMediaGaps, operation model-gaps (4)
+- resolve-model.ts:140 that failure has the provider. [match] media-gaps.mjs testMediaGaps, operation model-gaps (4)
+- resolve-model.ts:141 that failure has the model ID. [match] media-gaps.mjs testMediaGaps, operation model-gaps (4)
+- as-speech-model-v4.ts:22 a streaming model of version 2 or 3 gets the call as it is. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- stream-speech.ts:156 a provider without these models. [language] none: A Blood Endpoint is always a value with a provider and a model. There is no global provider for a bare model name.
+- stream-speech.ts:159 a model that cannot stream is refused, after its version. [match] media-gaps.mjs testMediaGaps, operation model-gaps (3)
+- stream-speech.ts:161 that failure names the function. [match] media-gaps.mjs testMediaGaps, operation model-gaps (3)
+- stream-speech.ts:163 that failure names the provider and the model. [match] media-gaps.mjs testMediaGaps, operation model-gaps (3)
+- stream-speech.ts:165 with a model name the message has more help. [language] none: A Blood Endpoint is always a value with a provider and a model. There is no global provider for a bare model name.
+- stream-speech.ts:175 the headers of the call are kept. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:176 the user agent ends with the SDK version. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- stream-speech.ts:541 text that arrives while the model speaks. [host] none: Blood gives the text as a list of parts. A host with live text gives it to its own StreamingMediaModel, as with live audio.
+- stream-speech.ts:517 one text is one part. [match] media-gaps.mjs testMediaGaps, operation model-gaps (63)
+- stream-speech.ts:565 a text in a list is one part. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:569 a part keeps its text. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:570 a part keeps its voice, also an empty one, and null is left out. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:571 a part keeps its provider options, and null is left out. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:399 the text source is cancelled after a failure. [host] none: The host owns the source of live text.
+- stream-speech.ts:363 the model gets voice. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- stream-speech.ts:364 the model gets outputFormat. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- stream-speech.ts:365 the model gets instructions. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- stream-speech.ts:366 the model gets speed. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- stream-speech.ts:367 the model gets language. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- stream-speech.ts:368 the model gets providerOptions. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- stream-speech.ts:371 the model gets the headers. [match] media-gaps.mjs testMediaGaps, operation model-gaps (65)
+- stream-speech.ts:372 the model gets includeRawChunks, and no key without it. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- stream-speech.ts:370 the model gets the abort signal. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:333 a reader that stops reading aborts the model. [host] none: A Blood host stops with MediaSink.cancelled, or with a failure of on_part. Both end the call.
+- stream-speech.ts:375 a stream that opens after that is cancelled. [host] none: The call of Blood runs in one task, so nothing opens after the stop.
+- stream-speech.ts:344 an abort ends the call at once, also when the model does not listen to it. [match] media-gaps.mjs testMediaGaps, operation model-gaps (5)
+- stream-speech.ts:250 stream-start gives the warnings, which stay valid when the call fails later. [match] media-gaps.mjs testMediaGaps, operation model-gaps (55)
+- stream-speech.ts:208 warnings are logged. [language] none: The SDK prints warnings to the console. Blood has no global logger; the warnings are in the result.
+- stream-speech.ts:256 response-metadata replaces timestamp, and keeps the earlier one without it. [match] media-gaps.mjs testMediaGaps, operation model-gaps (5)
+- stream-speech.ts:257 response-metadata replaces modelId, and keeps the earlier one without it. [match] media-gaps.mjs testMediaGaps, operation model-gaps (20)
+- stream-speech.ts:258 response-metadata replaces headers. [match] media-gaps.mjs testMediaGaps, operation model-gaps (5)
+- stream-speech.ts:258 response-metadata without headers keeps the earlier value. [match] media-gaps.mjs testMediaGaps, operation model-gaps (12)
+- stream-speech.ts:259 response-metadata replaces body. [match] media.mjs testMedia, operation media (8)
+- stream-speech.ts:259 response-metadata without body keeps the earlier value. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- stream-speech.ts:267 audio as base64 text becomes bytes. [match] media-gaps.mjs testMediaGaps, operation model-gaps (47)
+- stream-speech.ts:268 audio as bytes stays as it is. [match] media-gaps.mjs testMediaGaps, operation model-gaps (6)
+- stream-speech.ts:271 empty audio without metadata is left out. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- stream-speech.ts:271 empty audio with metadata is a part. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:274 empty audio is no speech. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:277 the part has the ID, and null is left out. [match] media-gaps.mjs testMediaGaps, operation model-gaps (47)
+- stream-speech.ts:279 the part has the format. [match] media-gaps.mjs testMediaGaps, operation model-gaps (51)
+- stream-speech.ts:280 the part has the provider metadata, and null is left out. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:287 a raw part is passed on. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:293 an error of the provider is the cause of a later failure. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- stream-speech.ts:292 an error part is passed on, and the stream goes on. [match] media-gaps.mjs testMediaGaps, operation model-gaps (7)
+- stream-speech.ts:295 onError gets the error. [match] media-gaps.mjs testMediaGaps, operation model-gaps (7)
+- stream-speech.ts:296 a failure of onError is ignored. [language] none: MediaSink.on_error cannot fail.
+- stream-speech.ts:71 without onError the error is printed. [language] none: The SDK prints warnings to the console. Blood has no global logger; the warnings are in the result.
+- stream-speech.ts:303 without stream-start the warnings are an empty list. [match] media-gaps.mjs testMediaGaps, operation model-gaps (5)
+- stream-speech.ts:302 finish does not replace earlier warnings. [match] media-gaps.mjs testMediaGaps, operation model-gaps (41)
+- stream-speech.ts:306 a finish without audio fails. [match] media-gaps.mjs testMediaGaps, operation model-gaps (4)
+- stream-speech.ts:308 that failure has the response. [match] media-gaps.mjs testMediaGaps, operation model-gaps (4)
+- stream-speech.ts:309 that failure has the last error as its cause. [match] media.mjs testMedia, operation media (1)
+- stream-speech.ts:313 the stream is complete after finish. [match] media-gaps.mjs testMediaGaps, operation model-gaps (42)
+- stream-speech.ts:314 the result has the usage, or an empty object. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- stream-speech.ts:232 a stream that ends after some audio fails with the last error. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:234 or with AI_StreamProviderError. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:236 without audio it fails with AI_NoSpeechGeneratedError and the response. [match] media-gaps.mjs testMediaGaps, operation model-gaps (8)
+- stream-speech.ts:238 and with the last error as its cause. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:324 the end of the stream without finish is a failure. [match] media-gaps.mjs testMediaGaps, operation model-gaps (26)
+- stream-speech.ts:315 the result has the response as it is at finish. [match] media-gaps.mjs testMediaGaps, operation model-gaps (45)
+- stream-speech.ts:316 the result has the provider metadata, or an empty object. [match] media-gaps.mjs testMediaGaps, operation model-gaps (2)
+- stream-speech.ts:383 the response has the timestamp of the provider, or the start of the call. [match] media-gaps.mjs testMediaGaps, operation model-gaps (3)
+- stream-speech.ts:201 the start of the call is the first timestamp. [match] media-gaps.mjs testMediaGaps, operation model-gaps (54)
+- stream-speech.ts:384 the response has the model ID of the provider, or that of the model. [match] media-gaps.mjs testMediaGaps, operation model-gaps (4)
+- stream-speech.ts:385 the response has the headers of the provider. [match] media-gaps.mjs testMediaGaps, operation model-gaps (6)
+- stream-speech.ts:386 the response has the body of the provider. [match] media-gaps.mjs testMediaGaps, operation model-gaps (6)
+- stream-speech.ts:347 a failure of the provider ends the call with that error, also after finish. [match] media-gaps.mjs testMediaGaps, operation model-gaps (1)
+- stream-speech.ts:395 an empty failure has a general message. [language] none: A failure in Blood is always a value.
+- stream-speech.ts:195 values that are not known are rejected with that error. [language] none: Blood gives one typed result when the call ends, not promises. MediaSink.on_warnings and MediaSink.on_finish give the values that are known earlier.
+- stream-speech.ts:413 reading a value starts the stream. [language] none: Blood gives one typed result when the call ends, not promises. MediaSink.on_warnings and MediaSink.on_finish give the values that are known earlier.
+- stream-speech.ts:414 a second reader is refused. [language] none: Blood gives the parts to one MediaSink, so there is no second reader and no order of access.
+- stream-speech.ts:473 audioStream has only the bytes of parts with audio. [language] none: MediaSink gets every part, and the bytes are the audio field of the audio parts, which are compared with fullStream.
