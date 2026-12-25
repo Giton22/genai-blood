@@ -52,6 +52,8 @@ pub struct ChatQueue {
     priv lost: Option<ChatReply> = .None,
     // A resume that waits for the server, and the resumed response.
     priv asking: Option<u64> = .None,
+    // Resume questions that `stop` aborted and that have no answer yet.
+    priv stopping: Vec<u64> = [],
     priv resume: Option<u64> = .None,
     // That response continues one that lost its connection.
     priv continued: bool = false,
@@ -72,7 +74,7 @@ pub fn ChatQueue.active(queue: ChatQueue) -> bool {
 /// transport.
 pub fn ChatQueue.is_current(queue: ChatQueue, generation: u64) -> bool {
     if generation == queue.slot && queue.state.running { return true }
-    if queue.asking == .Some(generation) { return true }
+    if queue.asking == .Some(generation) { return !queue.stopping.contains(generation) }
     queue.older.any({ reply => reply.generation == generation })
 }
 
@@ -214,11 +216,35 @@ priv fn ChatQueue.note_interrupted(mut queue: ChatQueue) -> bool {
     true
 }
 
-/// Stop the newest response, the resumed one and a resume that waits.
+/// Stop the newest response, the resumed one and a resume that waits. Abort
+/// the transport of such a resume and report its answer, or `resume_missing`
+/// when the transport ended without one. Until then the status stays as it is
+/// and no queued message is sent.
 pub fn ChatQueue.stop(mut queue: ChatQueue) {
-    queue.paused = true
-    queue.deferred = .None
+    if queue.asking is .Some(generation) {
+        if !queue.stopping.contains(generation) { queue.stopping.push(generation) }
+        if queue.state.running { queue.paused = true }
+    } else if queue.stopping.is_empty() { queue.paused = true }
+    queue.end_all()
+}
+
+// Stop everything before another request starts in the same step.
+priv fn ChatQueue.halt(mut queue: ChatQueue) {
     if queue.asking is .Some(generation) { queue.resume_missing(generation) }
+    queue.stopping.clear()
+    queue.paused = true
+    queue.end_all()
+}
+
+// A question that was stopped has its answer.
+priv fn ChatQueue.stopped(mut queue: ChatQueue, generation: u64) {
+    if !queue.stopping.contains(generation) { return }
+    queue.stopping = queue.stopping.filter({ waiting => waiting != generation })
+    queue.paused = true
+}
+
+priv fn ChatQueue.end_all(mut queue: ChatQueue) {
+    queue.deferred = .None
     if queue.resume is .Some(generation) {
         if generation != queue.slot {
             let prior = queue.enter(generation)
@@ -258,7 +284,7 @@ priv fn ChatQueue.rewrite(mut queue: ChatQueue) {
     queue.waiting.clear()
     queue.options = Map.new()
     queue.deferred = .None
-    if queue.active() { queue.stop() }
+    if queue.active() { queue.halt() }
 }
 
 pub fn ChatQueue.continue_chat(mut queue: ChatQueue, response_id: str, options: ChatRequestOptions = ChatRequestOptions {},
@@ -305,7 +331,10 @@ pub fn ChatQueue.start_resume(mut queue: ChatQueue, options: ChatRequestOptions 
 /// The server has a reply. False means that another request replaced this
 /// resume: cancel its stream.
 pub fn ChatQueue.resume_found(mut queue: ChatQueue, generation: u64, response_id: str, replay: bool = true) -> bool fails { Error } {
-    if queue.asking != .Some(generation) { return false }
+    if queue.asking != .Some(generation) || queue.stopping.contains(generation) {
+        queue.resume_missing(generation)
+        return false
+    }
     let _ = queue.park()
     if queue.lost is .Some(reply) {
         let _ = queue.exchange(reply)
@@ -322,6 +351,7 @@ pub fn ChatQueue.resume_found(mut queue: ChatQueue, generation: u64, response_id
 
 /// The server has no reply, or the application aborted the question.
 pub fn ChatQueue.resume_missing(mut queue: ChatQueue, generation: u64) {
+    queue.stopped(generation)
     if queue.asking != .Some(generation) { return }
     queue.asking = .None
     queue.lost = .None
@@ -333,7 +363,7 @@ pub fn ChatQueue.resume_missing(mut queue: ChatQueue, generation: u64) {
 
 /// The question failed. A lost reply can still be resumed later.
 pub fn ChatQueue.resume_failed(mut queue: ChatQueue, generation: u64, error: Error) {
-    if queue.asking != .Some(generation) { return }
+    if queue.asking != .Some(generation) || queue.stopping.contains(generation) { return queue.resume_missing(generation) }
     queue.asking = .None
     queue.state.status = .Error
     queue.state.error = .Some(error.clone())
@@ -343,7 +373,7 @@ pub fn ChatQueue.resume_failed(mut queue: ChatQueue, generation: u64, error: Err
 pub fn ChatQueue.can_resume(queue: ChatQueue) -> bool { queue.state.resumable || queue.lost.is_some() || queue.continued }
 
 priv fn ChatQueue.settle(mut queue: ChatQueue, response_id: str, skip_wait: bool) -> Option<ChatDispatch> fails { Error } {
-    if queue.active() || queue.paused { return .None }
+    if queue.active() || queue.paused || !queue.stopping.is_empty() { return .None }
     let waiting = queue.waiting_for()
     let deferred = move queue.deferred
     queue.deferred = .None
@@ -428,7 +458,7 @@ pub fn ChatQueue.send_queued_message_now(mut queue: ChatQueue, id: str, response
     }
     queue.waiting = move items
     let settings = queue.options.get(id) ?? ChatRequestOptions {}
-    queue.stop()
+    queue.halt()
     queue.resume_queue(response_id, settings, true)?
 }
 
@@ -492,6 +522,7 @@ pub fn ChatQueue.finish_event(queue: ChatQueue, generation: u64, end: ChatEnd) -
 
 priv fn ChatQueue.automatic(queue: ChatQueue, target: Option<str>) -> bool {
     let .Some(decide) = queue.send_automatically_when else { return false }
+    if !queue.stopping.is_empty() { return false }
     if target is .Some(id) { if queue.interrupted.contains(id) { return false } }
     if queue.last_id() is .Some(last) { if queue.interrupted.contains(last) { return false } }
     decide(.List(queue.state.messages.items.clone()))
