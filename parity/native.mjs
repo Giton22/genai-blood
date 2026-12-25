@@ -633,6 +633,7 @@ await (await import('./decide.mjs')).testDecide(compareAsync);
 await (await import('./telemetry-events.mjs')).testTelemetryMedia(compareAsync);
 await (await import('./telemetry-events.mjs')).testTelemetryObjects(compareAsync);
 await (await import('./telemetry-events.mjs')).testTelemetryText(compareAsync);
+await (await import('./telemetry-events.mjs')).testTelemetryChanges(compareAsync);
 await (await import('./scope-gaps.mjs')).testScopeGaps(compare, compareAsync);
 await (await import('./experimental-gaps.mjs')).testExperimentalGaps(compare, compareAsync);
 await (await import('./agent-ui-gaps.mjs')).testAgentUIGaps(compare, compareAsync);

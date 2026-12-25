@@ -10,6 +10,8 @@ import { claude, google, responses } from './replay-agent.mjs';
 import { outputModel } from './output-wire.mjs';
 import { specs } from './objects.mjs';
 import { outputFixture } from './output.mjs';
+import { layers, wrapped } from './claude-blocks.mjs';
+import { changes, made, several, stopCases } from './stream-transform.mjs';
 
 
 // The events that telemetry integrations receive: every payload, the order, which integrations get them, what the settings
@@ -192,7 +194,7 @@ async function textOptions(context, input) {
   const output = spec && outputFixture(spec);
   // The event holds the promise of the response format. Its value is what JSON can carry.
   if (output) output.responseFormat = await output.responseFormat;
-  return { ...context.options, ...prompt, ...(steering && { experimental_steering: steering }), model: provided(context, input), ...(!input.together && { toolCallConcurrency: 1 }), ...(steps && { stopWhen: ai.isStepCount(steps) }), ...(output && { output }),
+  return { ...context.options, ...prompt, ...(steering && { experimental_steering: steering }), model: wrapped(provided(context, input), input.middleware), ...(!input.together && { toolCallConcurrency: 1 }), ...(steps && { stopWhen: ai.isStepCount(steps) }), ...(output && { output }),
     ...(tools && { tools: Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, textTool(name, tool, context, input.together)])) }) };
 }
 calls.generateText = async (context, input) => {
@@ -203,7 +205,7 @@ calls.generateText = async (context, input) => {
   return { finishReason: result.finishReason, steps: result.steps.length };
 };
 calls.streamText = async (context, input) => {
-  const result = ai.streamText({ ...await textOptions(context, input), onError: () => {} });
+  const result = ai.streamText({ ...await textOptions(context, input), ...(input.transforms && { experimental_transform: made(input.transforms, () => {}) }), onError: () => {} });
   try { for await (const _part of result.fullStream); } catch { /* the events tell the error */ }
   for (const key of ['text', 'steps', 'finishReason', 'usage', 'output', 'response', 'request', 'finalStep']) Promise.resolve(result[key]).catch(() => {});
   return 'ended';
@@ -518,6 +520,38 @@ function textCases() {
     }
   }
   return list;
+}
+
+// Integrations receive the answer after the text middleware, and the steps as the stream transforms leave them. With `parts` the application of Blood reads the parts of the stream.
+function changedCases() {
+  const list = [], w = { description: 'Weather', output: { sunny: true } }, z = { output: 'z' }, call = (id, name = 'w') => ({ id, name, input: { city: 'Rome' } });
+  const transforms = [...changes, ...several.filter(rules => !JSON.stringify(rules).includes('"ms":') || JSON.stringify(rules).includes('"ms":null'))];
+  for (const key of used(true)) {
+    const say = (...blocks) => said(key, blocks, true), add = fields => list.push({ kind: 'streamText', model: { key, id: models[key] }, registered: ['a'], tools: { w, z }, steps: 5, ...((fields.transforms || list.length % 2) && { parts: true }), ...fields });
+    const thought = [say('<think>why</think>Let me see.', call('c1')), say(call('c2'), call('c3', 'z')), say('```json\n{"x":1}\n```')];
+    for (const middleware of [[], ...layers]) {
+      for (const replies of [thought, [rich(key, true)], [say('open <think>never closed')], [say('<think>only</think>')], [say('')], [refused], [crowded, say('<think>a</think>b')], [thought[0], refused]]) {
+        for (const telemetry of [undefined, hidden[1]]) add({ middleware, replies, ...(telemetry && { telemetry }) });
+      }
+      add({ middleware, spec: specs[0], replies: [say('<think>why</think>{"x":1}')] });
+      add({ middleware, replies: thought, transforms: changes[1] });
+    }
+    for (const rules of transforms) {
+      add({ transforms: rules, replies: [say('Let me see.', call('c1')), say('Done')] });
+      add({ transforms: rules, replies: [rich(key, true)], telemetry: { includeRuntimeContext: { trace: true } }, options: { runtimeContext: { trace: 'job', secret: 's' } } });
+    }
+    for (const { provider, transforms: rules, replies } of stopCases()) if (provider === key && !JSON.stringify(rules).includes('"ms":')) add({ tools: { work: w }, transforms: rules, replies: replies.map(({ body }) => ({ frames: body })) });
+    for (const rules of [changes[0], changes[10], changes[14]]) for (const replies of [[refused], [say(call('c1')), refused]]) add({ transforms: rules, replies });
+  }
+  return list;
+}
+
+export async function testTelemetryChanges(compareAsync) {
+  const old = globalThis.AI_SDK_LOG_WARNINGS;
+  try {
+    globalThis.AI_SDK_LOG_WARNINGS = false;
+    await compareAsync('telemetry-events', changedCases(), reference, project);
+  } finally { globalThis.AI_SDK_LOG_WARNINGS = old; }
 }
 
 export async function testTelemetryText(compareAsync) {
