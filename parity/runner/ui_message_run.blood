@@ -2,12 +2,13 @@ namespace parity
 
 // Runner side of parity/ui-stream-options.mjs.
 
-priv layer UimSink(frames: view std.sync.Channel<str>, seen: view std.sync.Atomic<u64>, move limit: u64): genai.UISink {
-    fn write(bytes: str) fails { genai.Error } { uim_write(frames, seen, bytes)? }
+priv layer UimSink(frames: view std.sync.Channel<str>, seen: view std.sync.Atomic<u64>, ended: view std.sync.Atomic<u64>, move limit: u64): genai.UISink {
+    fn write(bytes: str) fails { genai.Error } { uim_write(frames, seen, ended, bytes)? }
     fn cancelled() -> bool { uim_full(seen, limit) }
 }
 
-priv fn uim_write(frames: std.sync.Channel<str>, seen: std.sync.Atomic<u64>, bytes: str) fails { genai.Error } {
+priv fn uim_write(frames: std.sync.Channel<str>, seen: std.sync.Atomic<u64>, ended: std.sync.Atomic<u64>, bytes: str) fails { genai.Error } {
+    if bytes.starts_with("data: {\"type\":\"finish-step\"") { let _ = ended.fetch_add(1, .AcqRel) }
     let _ = seen.fetch_add(1, .AcqRel)
     if frames.send(bytes.clone()).is_err() { fail .ConsumerFailed }
 }
@@ -60,7 +61,7 @@ priv layer UimTools: genai.Tools {
     fn execution_error(_call: genai.ToolCall, _issue: genai.Error) -> Option<std.json.Value> { .Some(.Str("work failed")) }
 }
 
-priv layer UimHooks(events: view std.sync.Channel<str>, move mode: str): genai.UIMessageHooks {
+priv layer UimHooks(events: view std.sync.Channel<str>, ended: view std.sync.Atomic<u64>, steps: view std.sync.Atomic<u64>, move mode: str): genai.UIMessageHooks {
     fn metadata(part: std.json.Value) -> std.json.Value {
         let kind = uig_text(part, "type")
         let out = std.json.object()
@@ -72,8 +73,14 @@ priv layer UimHooks(events: view std.sync.Channel<str>, move mode: str): genai.U
         }
         .Null
     }
-    fn on_step_end(event: std.json.Value) { let _ = events.send("[\"step\",${event.encode()}]") }
-    fn on_end(event: std.json.Value) { let _ = events.send("[\"end\",${event.encode()}]") }
+    fn on_step_end(event: std.json.Value) { uim_step(events, ended, steps, event) }
+    fn on_end(event: std.json.Value) { let _ = events.send("[\"end\",${event.encode()},false]") }
+}
+
+// A step event must come before the client gets the frame that ends the step.
+priv fn uim_step(events: std.sync.Channel<str>, ended: std.sync.Atomic<u64>, steps: std.sync.Atomic<u64>, event: std.json.Value) {
+    let late = ended.load(.Acquire) > steps.fetch_add(1, .AcqRel)
+    let _ = events.send("[\"step\",${event.encode()},$late]")
 }
 
 priv fn uim_drain(channel: std.sync.Channel<str>) -> Vec<std.json.Value> {
@@ -125,9 +132,11 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks } {
     let bodies = std.sync.Channel.new<str>(64)
     let seen = std.sync.Atomic.new<u64>(0)
     let serial = std.sync.Atomic.new<u64>(0)
+    let ended = std.sync.Atomic.new<u64>(0)
+    let steps = std.sync.Atomic.new<u64>(0)
     let error = ""
     let detail = ""
-    provide { UimSink(frames, seen, (input.get("cancelAfter") ?? .Null).as_u64() ?? 0), UimHooks(events, uig_text(settings, "metadata")),
+    provide { UimSink(frames, seen, ended, (input.get("cancelAfter") ?? .Null).as_u64() ?? 0), UimHooks(events, ended, steps, uig_text(settings, "metadata")),
         genai.UIMessages(options), genai.UIMessageObserver, UimTape(input.get("replies") ?? .Null, serial, bodies), UimTools, genai.DefaultMiddleware } {
         let _ = client.stream(request) catch {
             genai.SDKError { name, message, .. } => { error = name.clone(); detail = message.clone(); fail_marker() },

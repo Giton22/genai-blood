@@ -64,11 +64,16 @@ async function pipe(input) {
       events.push(['copyEnd',null]);
     } catch (error) { events.push(['copyError',describe(error)]); }
   }
+  // After a failed write the SDK never clears its keep-alive timer. The idle
+  // 60 second timers must not keep this process open.
+  const timer = globalThis.setTimeout;
+  if (input.keepAliveMs === 60000) globalThis.setTimeout = (...args) => timer(...args).unref();
   const run = input.plain ? ai.pipeTextStreamToResponse : ai.pipeUIMessageStreamToResponse;
   try {
     await run({response,stream,status:input.status,statusText:input.statusText,headers:input.headers,
       keepAliveMs:input.keepAliveMs,consumeSseStream:input.copy ? ({stream})=>{copy=observeCopy(stream)} : undefined});
   } catch (error) { events.push(['failure',describe(error)]); }
+  finally { globalThis.setTimeout = timer; }
   await copy;
   await tick();
   assert.equal(response.listenerCount('close'),0);
@@ -99,6 +104,9 @@ export async function testPipe(compareAsync) {
           cases.push({pipe:true,plain,chunks,...init,copy:true,...mode});
         }
         for (const keepAliveMs of [0,2147483648,60000]) cases.push({pipe:true,plain,chunks,...init,keepAliveMs});
+        for (const copy of [false,true]) for (const mode of [{failure:'offline'},{failure:{code:'broken'}},{stall:true},{disconnect:0},{disconnect:1},{destroyed:true},{rejectWrite:true}]) {
+          cases.push({pipe:true,plain,chunks,...init,copy,keepAliveMs:60000,...mode});
+        }
       }
     }
   }

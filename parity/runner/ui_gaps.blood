@@ -109,7 +109,7 @@ priv fn uig_to_stream(input: std.json.Value) -> std.json.Value {
     }
     out.push("chunks", .List(chunks.items))
     out.push("steps", .List(steps.items))
-    out.push("warning", .Bool(stream.history_warning.is_some()))
+    out.push("warning", if stream.history_warning is .Some(id) { .Str(id.clone()) } else { .Null })
     if stream.finish((settings.get("cancel") ?? .Null).as_bool() ?? false) is .Some(event) {
         out.push("end", event)
     } else {
@@ -505,8 +505,15 @@ priv fn uig_writer(input: std.json.Value) -> str needs { std.sys.Random } fails 
     let steps: Vec<std.json.Value> = []
     let failure: std.json.Value = .Null
     let live: Vec<str> = []
+    let refused: Vec<std.json.Value> = []
+    let late = false
+    let gone = false
+    let end: std.json.Value = .Null
     let actions = input.get("actions") ?? .Null
-    let cancelled = for i in 0..actions.len() {
+    // An application can use one callback without the other.
+    let only = uig_text(input, "only")
+    if only == "end" { step_error = .Null }
+    for i in 0..actions.len() {
         let action = actions.at(i) ?? .Null
         let op = (action.get("op") ?? .Null).as_str() ?? ""
         let id = (action.get("id") ?? .Null).as_str() ?? ""
@@ -518,7 +525,7 @@ priv fn uig_writer(input: std.json.Value) -> str needs { std.sys.Random } fails 
                 match (try writer.write(chunk)) {
                     .Ok(sent) => {
                         if sent.is_some() && (chunk.get("type") ?? .Null).as_str() == .Some("finish-step") {
-                            if writer.snapshot() is .Some(step) { steps.push(step.clone()) }
+                            if writer.snapshot() is .Some(step) { if only != "end" { steps.push(step.clone()) } }
                             if !step_error.is_null() && !writer.step_failed(step_error) { continue }
                         }
                         uig_sent(mut frames, sent)
@@ -526,7 +533,10 @@ priv fn uig_writer(input: std.json.Value) -> str needs { std.sys.Random } fails 
                     .Err(_) => {},
                 }
             },
-            "merge" => if writer.merge() { live.push(id.clone()) },
+            "merge" => {
+                late = late || gone
+                if writer.merge() { live.push(id.clone()) } else { refused.push(.Str(id.clone())) }
+            },
             "close" | "return" => if op == "return" || live.contains(id) { writer.end_source() },
             "fail" | "throw" => if op == "throw" || live.contains(id) { uig_sent(mut frames, writer.fail_source(error)) },
             "outcome" => {
@@ -539,10 +549,15 @@ priv fn uig_writer(input: std.json.Value) -> str needs { std.sys.Random } fails 
                 }
                 writer.set_outcome(status, value.get("error") ?? .Null)
             },
-            "cancel" => break true,
+            "cancel" => {
+                // A stream that ended has nothing to cancel.
+                gone = writer.is_open()
+                end = writer.finish(true) ?? .Bool(false)
+                live.clear()
+            },
             _ => fail .InvalidInput("op"),
         }
-    } else { false }
+    }
     if writer.failure() is .Some(issue) { failure = issue.json() }
     let out = std.json.object()
     if input.get_view("ask") is .Some(error) {
@@ -553,8 +568,10 @@ priv fn uig_writer(input: std.json.Value) -> str needs { std.sys.Random } fails 
     }
     out.push("frames", std.json.Value.parse(std.json.encode(frames)) catch { _ => fail .InvalidOutput })
     out.push("steps", .List(steps.items))
-    out.push("end", writer.finish(cancelled) ?? .Null)
+    if end.is_null() { end = writer.finish(false) ?? .Null }
+    out.push("end", if only == "step" || end == .Bool(false) { .Null } else { move end })
     out.push("failure", failure)
+    if late { out.push("refused", .List(refused.items)) }
     out.finish().encode()
 }
 

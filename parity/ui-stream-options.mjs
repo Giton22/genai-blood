@@ -14,7 +14,9 @@ const frames = text => text.split('\n\n').filter(Boolean).map(part=>{
 
 async function sdkRun(input) {
   const events = [];
-  const record = (kind,event) => { events.push([kind,plain(event)]); };
+  // A step event must come before the client gets the frame that ends the step.
+  let ended = 0, steps = 0;
+  const record = (kind,event) => { events.push([kind,plain(event),kind === 'step' && ended > steps++]); };
   const bodies = [], abort = new AbortController();
   let requests = 0;
   const model = fixtureModel(input.provider,input.model ?? ids[input.provider],async (_,init) => {
@@ -32,7 +34,7 @@ async function sdkRun(input) {
   const inputSchema = z.object({city:z.string()}).strict();
   const execute = async (_,{toolCallId}) => { if (toolCallId.startsWith('bad')) throw 'work failed'; return {found:true}; };
   const outputSchema = z.object({found:z.boolean()});
-  const tools = Object.fromEntries((input.tools ?? []).map(name=>[name,name === 'wait' ? createAnthropic({apiKey:'synthetic'}).tools.wait_20261101({}) : (name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
+  const tools = input.noTools ? undefined : Object.fromEntries((input.tools ?? []).map(name=>[name,name === 'wait' ? createAnthropic({apiKey:'synthetic'}).tools.wait_20261101({}) : (name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
     ...(name === 'plain' ? {outputSchema} : {})})]));
   const shout = ({city}) => city === 'Oslo' ? {city} : {city:city+'!'};
   const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},experimental_refineToolInput:{'shout-ask':shout,shout},
@@ -60,6 +62,7 @@ async function sdkRun(input) {
       const {done,value} = await reader.read();
       if (done) break;
       chunks.push(value);
+      if (value.type === 'finish-step') ended++;
       if (input.cancelAfter === chunks.length) { await reader.cancel(); return chunks; }
     }
     return [...chunks,'[DONE]'];
@@ -109,9 +112,9 @@ function project(value) {
   };
   const list = value.frames.flatMap(frame=>typeof frame === 'string' && frame !== '[DONE]' ? frames(frame) : [frame]);
   // An SDK Error is compared by name and message; Blood also lists its fields.
-  const events = value.events.map(([kind,event])=>{
+  const events = value.events.map(([kind,event,late])=>{
     const error = event.outcome?.error;
-    return [kind,error?.name && error.message !== undefined ? {...event,outcome:{...event.outcome,error:{name:error.name,message:error.message}}} : event];
+    return [kind,error?.name && error.message !== undefined ? {...event,outcome:{...event.outcome,error:{name:error.name,message:error.message}}} : event,late];
   });
   // A schema library words its own reason. The place and the value must match.
   const extra = value.detail === undefined ? {} : {detail:value.detail.split('\nError message:')[0]};
@@ -237,7 +240,7 @@ export function agentHistoryCases(tools) {
     {state:'output-denied',approval:{id,approved:false,inputSchemaInput:{city:1}}},
   ];
   const forms = [];
-  for (const name of ['work','live','plain','gone']) {
+  for (const name of ['work','live','plain','gone','']) {
     forms.push([name,{type:'tool-'+name}],...[{},{dynamic:true},{dynamic:false}].map(extra=>[name,{type:'dynamic-tool',toolName:name,...extra}]));
   }
   forms.forEach(([name,form],at)=>{
@@ -250,7 +253,6 @@ export function agentHistoryCases(tools) {
       }
     }
   });
-  // Left out: Blood refuses an empty tool name before the provider call.
   const part = extra => [{id:'m',role:'assistant',parts:[extra]}], call = {type:'tool-work',toolCallId:'c1',state:'output-available',input:rome,output:1};
   const lists = [[],[{id:'u',role:'user',parts:[]}],[{role:'user',parts:[]}],[{id:'u',role:'tool',parts:user.parts}],[{id:'u',role:'user'}],
     [{...user,metadata:{a:1}}],[{...user,extra:1}],[{id:'s',role:'system',parts:user.parts},user],part({type:'unknown'}),part({type:'text'}),
@@ -269,4 +271,6 @@ export async function testUIStreamOptions(compareAsync) {
   await compareAsync('ui-gaps',streamOptionCases(),sdkRun,project);
   await compareAsync('ui-gaps',contentCases(),sdkRun,project);
   for (const tools of [['work','live','plain'],[]]) await compareAsync('ui-gaps',agentHistoryCases(tools),sdkRun,project);
+  // An agent that never had tools treats saved tool calls like one with an empty set.
+  await compareAsync('ui-gaps',agentHistoryCases([]).filter((_,n)=>n%4 < 2).map(item=>({...item,noTools:true})),sdkRun,project);
 }

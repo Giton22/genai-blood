@@ -1,7 +1,7 @@
 // Audit of the UI helper exports: inputs that the other suites leave out.
 import assert from 'node:assert/strict';
 import * as ai from 'ai';
-import {sdkWriter} from './ui-gaps.mjs';
+import {sdkWriter,warningCall} from './ui-gaps.mjs';
 
 const plain = value => JSON.parse(JSON.stringify(value,(key,item)=>item instanceof Error ? {...item,name:item.name,message:item.message} : item) ?? 'null');
 // The same sequence on every run (mulberry32).
@@ -99,8 +99,8 @@ async function sdkStream(input) {
     if (responseMessageId !== undefined) options.generateMessageId = () => responseMessageId;
     if (input.metas.length) options.messageMetadata = () => input.metas[at++];
     if (track) {
-      options.onStepEnd = event => { result.steps.push(plain(event)); };
-      options.onEnd = event => { result.end = plain(event); };
+      if (input.only !== 'end') options.onStepEnd = event => { result.steps.push(plain(event)); };
+      if (input.only !== 'step') options.onEnd = event => { result.end = plain(event); };
     }
     let sent = 0;
     const stream = new ReadableStream({pull(controller) {
@@ -121,7 +121,7 @@ async function sdkStream(input) {
       if (error instanceof TypeError || error instanceof RangeError) throw error;
       result.ok = false;
     }
-    result.warning = warnings.some(text=>text.includes('error text sent to the UI'));
+    result.warning = warningCall(warnings);
     return result;
   });
 }
@@ -271,11 +271,18 @@ export async function testUIAudit(compare,compareAsync) {
   const texts = partialCases(), parsed = new Map();
   for (const text of texts) { const {state,value} = await ai.parsePartialJson(text); parsed.set(text,value === undefined ? {state} : {state,value}); }
   compare('partial',texts,text=>parsed.get(text));
+  const {state} = await ai.parsePartialJson(undefined);
+  compare('partial',[null],()=>({state}));
   await compareAsync('equal-raw',equalTexts.flatMap(a=>equalTexts.map(b=>[a,b])),([a,b])=>ai.isDeepEqualData(JSON.parse(a),JSON.parse(b)));
   await compareAsync('ui-gaps',schemaCases.map(chunk=>({what:'chunk',chunk})),sdkSchema);
   await compareAsync('ui-gaps',chunkCases(),sdkChunk);
   await compareAsync('ui-gaps',responseCases(),sdkResponse);
-  await compareAsync('ui-gaps',writerCases(),sdkWriter);
+  const writers = writerCases();
+  await compareAsync('ui-gaps',writers,sdkWriter);
+  // One callback without the other, and work that goes on after the client left.
+  await compareAsync('ui-gaps',writers.filter(item=>item.track).slice(0,600).map((item,n)=>({...item,only:n%2 ? 'end' : 'step'})),sdkWriter);
+  await compareAsync('ui-gaps',writers.filter(item=>item.actions.at(-1).op === 'cancel').map(item=>({...item,actions:[...item.actions,{op:'write',chunk:{type:'start-step'}},{op:'merge',id:'z'},{op:'push',id:'z',chunk:{type:'start'}},
+    {op:'outcome',outcome:{status:'completed'}},{op:'close',id:'z'},{op:'return'}]})),sdkWriter);
   // The default ID is random. Both sides name it once, so its form and every use of it count.
   const named = value => { const text = JSON.stringify(value), id = /"messageId\\":\\"([0-9A-Za-z]{16})\\"/.exec(text)?.[1]; return JSON.parse(id ? text.replaceAll(id,'<id>') : text); };
   await compareAsync('ui-gaps',[undefined,[],[{id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}],[{id:'r',role:'assistant',parts:[]}]].flatMap(originalMessages=>[true,false].map(track=>({what:'writer',generate:'default',track,
@@ -283,4 +290,5 @@ export async function testUIAudit(compare,compareAsync) {
   // The SDK crashes when it merges metadata with items into a number, string or boolean.
   const cases = await usable(streamCases(),sdkStream,/^Cannot use 'in' operator to search for /,256);
   for (let at=0;at<cases.length;at+=2000) await compareAsync('ui-gaps',cases.slice(at,at+2000),sdkStream);
+  await compareAsync('ui-gaps',cases.filter(item=>item.settings.track).slice(0,800).map((item,n)=>({...item,only:n%2 ? 'end' : 'step'})),sdkStream);
 }
