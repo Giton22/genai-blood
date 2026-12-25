@@ -99,16 +99,53 @@ priv fn step_model(input: std.json.Value, model: genai.Model, step: u64) -> gena
     genai.Model { provider: model.provider.clone(), id: model.id.clone(), api_key: model.api_key.clone() }
 }
 
+// The events and the results show these messages as the application wrote them.
+priv fn kept_prompt(model: genai.Model, turn: std.json.Value) -> genai.PreparedPrompt fails { genai.Error, genai.SDKError } {
+    let keeping = genai.Options.sdk()
+    keeping.include.request_messages = true
+    genai.prepare_prompt(model,turn,move keeping)?
+}
+
+priv fn open_calls(model: genai.Model, turn: std.json.Value) -> Vec<std.json.Value> fails { genai.Error } {
+    let _ = kept_prompt(model,turn) catch {
+        genai.SDKError { name, details, .. } => { if name == "AI_MissingToolResultsError" { return audit_list(details.get("toolCallIds") ?? .Null) }; return [] },
+        _ => ?,
+    }
+    []
+}
+
+// prepare_prompt refuses calls without a result, but an application can also build such messages itself.
+priv fn edited_prompt(model: genai.Model, turn: std.json.Value) -> genai.PreparedPrompt fails { genai.Error } {
+    let open = open_calls(model,turn)?
+    let given = turn.clone()
+    if !open.is_empty() {
+        let results: Vec<std.json.Value> = []
+        for id in open {
+            let text = "{\"type\":\"tool-result\",\"toolCallId\":${id.encode()},\"toolName\":\"work\",\"output\":{\"type\":\"text\",\"value\":\"\"}}"
+            results.push(std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .InvalidInput("open call") })
+        }
+        let answer = std.json.object()
+        answer.push("role",.Str("tool"))
+        answer.push("content",.List(results.items))
+        let messages = audit_list(turn.get("messages") ?? .Null)
+        messages.push(answer.finish())
+        let closed = std.json.object()
+        closed.push("messages",.List(messages.items))
+        if turn.get_view("instructions") is .Some(text) { closed.push("instructions",text.to_owned()) }
+        given = closed.finish()
+    }
+    let prepared = kept_prompt(model,given) catch { genai.SDKError { .. } => fail .InvalidInput("edit"), _ => ? }
+    if !open.is_empty() { let _ = prepared.messages.pop() catch { std.NotFound { .. } => fail .InvalidInput("edit") } }
+    prepared
+}
+
 priv fn text_edit(edit: std.json.Value, model: genai.Model, mut history: Vec<genai.Message>, mut options: genai.Options) fails { genai.Error } {
     if edit.is_null() { return }
     text_settings(mut options,edit)
     let turn = std.json.object()
     if edit.get_view("messages") is .Some(messages) { turn.push("messages",messages.to_owned()) } else { turn.push("prompt",.Str("unused")) }
     if edit.get_view("instructions") is .Some(text) { turn.push("instructions",text.to_owned()) }
-    // The events and the results show these messages as the application wrote them.
-    let keeping = genai.Options.sdk()
-    keeping.include.request_messages = true
-    let prepared = genai.prepare_prompt(model,turn.finish(),keeping) catch { genai.SDKError { .. } => fail .InvalidInput("edit"), _ => ? }
+    let prepared = edited_prompt(model,turn.finish())?
     if edit.get_view("messages").is_some() { history = prepared.messages.clone() }
     if edit.get_view("instructions").is_some() {
         options.system = prepared.options.system.clone()
@@ -117,12 +154,13 @@ priv fn text_edit(edit: std.json.Value, model: genai.Model, mut history: Vec<gen
     }
 }
 
-priv layer TextPolicy(input: view std.json.Value, model: view genai.Model, move matched: std.sync.Atomic<bool>): genai.Middleware needs { std.sys.Stdio } {
+priv layer TextPolicy(input: view std.json.Value, model: view genai.Model, move matched: std.sync.Atomic<bool>): genai.Middleware needs { std.sys.Stdio, RunHalt } {
     fn run_events() -> bool { true }
     // The application's own stop condition reads the text of the last step.
     fn stop(_info: genai.StepInfo) -> bool { matched.load(.Acquire) }
     fn on_run_event(callback: genai.RunCallback, event: std.json.Value) {
         completion_event(callback.sdk_name(),event)
+        RunHalt.reach(callback.sdk_name())
         if callback != .StepEnd { return }
         let text = ""
         for part in audit_list(event.get("content") ?? .Null) { if gap_text(part,"type") == "text" { text.push(gap_text(part,"text")) } }
@@ -246,7 +284,7 @@ priv fn first_model(input: std.json.Value) -> genai.Model {
     genai.gateway_model(model.id,(given.get("key") ?? .Str("synthetic")).as_str() ?? "",settings)
 }
 
-priv fn text_run(input: std.json.Value) -> std.json.Value
+priv fn text_run(input: std.json.Value)
     needs { std.sys.Stdio, std.tasks.Tasks, SettingsScript } fails { genai.Error, genai.SDKError }
 {
     let model = first_model(input)
@@ -254,10 +292,44 @@ priv fn text_run(input: std.json.Value) -> std.json.Value
     let given = input.get("prompt") ?? .Null
     for key in text_keys(given) { prompt.push(key,given.get(key) ?? .Null) }
     if (input.get("settings") ?? .Null).get_view("instructions") is .Some(text) { prompt.push("instructions",text.to_owned()) }
-    provide { AuditHost(input.get("tools") ?? .Null,.Null,""), TextTransport(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
+    provide { NoHalt, AuditHost(input.get("tools") ?? .Null,.Null,""), TextTransport(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
         let run = if input.get_view("agent") is .Some(call) { agent_loop_run(model,prompt.finish(),text_config(input)?,input,call.to_owned())? }
             else { genai.generate_text_with_tools(model,prompt.finish(),text_config(input)?)? }
-        text_result(run,model,input.get_view("output").is_some())?
+        completion_event("result",text_result(run,model,input.get_view("output").is_some())?)
+        if input.get_view("again") is .Some(body) {
+            let history = run.history.clone()
+            history.push(genai.Message { role: .User, text: "Again" })
+            text_again(model,history,body.as_str() ?? "")
+        }
+    }
+}
+
+// The call that follows a run with its history.
+priv fn text_again(model: genai.Model, history: Vec<genai.Message>, body: str) needs { std.sys.Stdio } {
+    let options = genai.Options.sdk()
+    options.max_retries = 0
+    let reply = std.json.object()
+    reply.push("body",.Str(body.clone()))
+    let replies = std.json.object()
+    let rows: Vec<std.json.Value> = [reply.finish()]
+    replies.push("replies",.List(rows.items))
+    provide { TextReplies(replies.finish(),std.sync.Atomic.new<u64>(0)) } {
+        provide { TextTransport(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)) } {
+            let answer = genai.chat_checked(model,history,options) catch {
+                genai.SDKError { name, kind, message, details } => {
+                    completion_event("again",genai.SDKError { name, kind, message, details }.json())
+                    return
+                },
+                // The SDK's text of this error comes from its schema library.
+                genai.Error.InvalidInput { field } => {
+                    let shown = if field == "provider tool output" { "AI_TypeValidationError" } else { "refused $field" }
+                    completion_event("again",.Str(shown))
+                    return
+                },
+                err => { completion_event("again",.Str("blood error $err")); return },
+            }
+            completion_event("again",.Str(answer.text.clone()))
+        }
     }
 }
 
@@ -265,7 +337,7 @@ priv fn test_text_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.Tas
     let input = std.json.Value.parse(text.as_str() ?? "") catch { std.json.Bad { .. } => fail .InvalidInput("json text") }
     std.sys.Stdio.write_out("[\"run\"")?
     provide { TextReplies(input.clone(),std.sync.Atomic.new<u64>(0)) } {
-        let result = text_run(input) catch {
+        text_run(input) catch {
             genai.SDKError { name, kind, message, details } => {
                 completion_event("failed",genai.SDKError { name, kind, message, details }.json())
                 return print_line("]")?
@@ -275,7 +347,6 @@ priv fn test_text_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.Tas
                 return print_line("]")?
             },
         }
-        completion_event("result",result)
     }
     print_line("]")?
 }

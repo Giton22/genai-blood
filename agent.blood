@@ -272,7 +272,7 @@ priv service AgentDriver {
     /// The content that stream transforms made of the last step, and after the run, what steps got after their end.
     fn retold() -> Option<LateContent> { .None }
     /// True if a transform left messages that no request can carry. The step then never starts.
-    fn unready(_step: u64, _history: Vec<Message>) -> bool { false }
+    fn unready() -> bool { false }
     fn late_contents() -> Vec<LateContent> { [] }
     /// A step begins, after the checks between two steps.
     fn step_started() {}
@@ -286,6 +286,9 @@ priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentD
         if timed { .Some(Transport.monotonic_ns()) } else { .None }
     }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, _steering: Vec<SteeringMessage>, mut _previews: InputPreviews) -> Generation fails { Error } {
+        // A prompt without its tool results never becomes a model call.
+        let open = missing_results(history,options)
+        if !open.is_empty() { return failed_start(SDKError.missing_tool_results(open)) }
         let span = model_span(model, options)
         tell("onLanguageModelCallStart", call_event_start(model, options, history))
         open_span(span)
@@ -314,6 +317,9 @@ priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentD
         }
     }
 }
+
+/// Calls without a result, which end a step of the SDK's mode before its request.
+priv fn missing_results(history: Vec<Message>, options: Options) -> Vec<str> { if options.sdk_defaults { unanswered_calls(history) } else { [] } }
 
 priv fn buffered_step(model: Model, history: Vec<Message>, options: Options, output: Option<Output>, mut ids: Set<str>)
     -> Generation needs { Transport, Middleware } fails { Error }
@@ -389,7 +395,8 @@ priv fn spanned_loop(model: Model, history: Vec<Message>, config: AgentOptions, 
     match (try schedule_steps(model, history, config, mut steering)) {
         .Err(err) => {
             if err == .Cancelled && AgentDriver.halts() { return halted_run(model, config, mut steering)? }
-            note_failure(call_failure(err))
+            let open = steering.unanswered.clone()
+            note_failure(if err == .MissingToolResults && !open.is_empty() { SDKError.missing_tool_results(open) } else { call_failure(err) })
             let _ = steering_end(mut steering, if err == .Cancelled { "aborted" } else { "error" })
             fail err
         },
@@ -555,7 +562,8 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
     let chooses = Middleware.prepares_model()
     let last = given.clone()
     for i in 0..config.max_steps {
-        if i > 0 { check_cancel()? }
+        // The step of a stream reports the abort itself.
+        if i > 0 && AgentDriver.operation() != "streamText" { check_cancel()? }
         AgentDriver.step_started()
         let step_failed = true
         trace_event("step", .Start, .Some(i))
@@ -605,7 +613,9 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             history_start = run.history.len()
             step_start = AgentDriver.clock_ns()
             options.trace_call_id = config.call_id.clone()
-            if !AgentDriver.unready(i, run.history) { start_step(model, options, run.history, config, active, context, i, told) }
+            // A step with calls that have no result fails before its start.
+            steering.unanswered = missing_results(run.history, options)
+            if steering.unanswered.is_empty() && !AgentDriver.unready() { start_step(model, options, run.history, config, active, context, i, told) }
             told = true
             if redo.is_none() || !steering_interrupted(i, mut steering) {
                 called = true
@@ -664,10 +674,13 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             }
         }
         let staged = run_stages(mut step, mut session, mut tools, run.history, context, previews.bindings, mut background, mut steering, options, config, i)?
+        let parsed = if AgentDriver.operation() == "generateText" && config.recover_invalid_tools {
+            parse_together(tools.authorized, step.calls, run.history, tools.declared)
+        } else { [] }
         let batch = agent_batch(mut session, tools.authorized, step.calls, run.history, config.approvals,
             config.recover_invalid_tools, if options.sdk_tool_choice { .Auto } else { options.tool_choice.clone() },
             AgentDriver.operation() == "streamText", held_inputs(step), context, previews.bindings, tools.declared,
-            provider_approvals(step), config.redact_tool_errors, if options.sdk_tool_choice && !step.interrupted { options.tool_choice.clone() } else { .Auto })?
+            provider_approvals(step), config.redact_tool_errors, if options.sdk_tool_choice && !step.interrupted { options.tool_choice.clone() } else { .Auto }, parsed)?
         step.following_previews.clear()
         let answered = told_step.clone()
         if AgentDriver.operation() == "streamText" && told_step.response_id is .Some(id) && text_ids.contains("response/$id") {
@@ -809,6 +822,11 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
         run.steps.push(move step)
         // A message that arrives here has an outcome also when the run ends with this step.
         Middleware.steer(info, mut steering)
+        // As in the SDK, an abort drops the messages that wait, so they start no further step.
+        if streaming && !AgentDriver.halts() && (Middleware.cancelled() || AgentDriver.cancelled()) {
+            if !options.sdk_defaults { fail .Cancelled }
+            let _ = steering_end(mut steering, "aborted")
+        }
         // Tools ran for the model's own reason, but the loop goes on for the changed one.
         if changed && interrupted { return run }
         if ended {

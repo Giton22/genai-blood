@@ -1,8 +1,8 @@
 # ToolLoopAgent
 
-Verdict: PARTIAL.
+Verdict: VERIFIED. What has no comparison comes from the language or the form of the API.
 
-SDK `ai@7.1.20`. 20 items: 13 compared, 6 without a comparison for the reason given, 1 open.
+SDK `ai@7.1.20`. 23 items: 17 compared, 6 without a comparison for the reason given, 0 open.
 Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
 
 - `ai/src/agent/tool-loop-agent.ts:50` `version`, `id`, `settings`, `tools`: read back what the constructor got — none. Reason: language: `Agent` is a public struct whose fields the application reads
@@ -24,4 +24,7 @@ Paths are below `bridge/node_modules/`; comparisons run the SDK function and the
 - `ai/src/agent/tool-loop-agent-settings.ts:75` every setting that `generateText` has too: compared through the agent with the random settings, tools and callbacks of that comparison — `parity/agent-loop.mjs` (testAgentCalls); the lines are in [generateText](generateText.md)
 - `ai/src/agent/tool-loop-agent-settings.ts:85` `allowSystemInMessages` of the settings and of `prepareCall` — `parity/agent-loop.mjs` (testAgentCalls)
 - `ai/src/agent/tool-loop-agent-settings.ts:85` a step that replaces messages while the prompt holds system messages — none. Reason: Blood's step history leaves leading system messages in `Options.system_blocks`, where `Middleware.prepare` replaces them
-- `ai/src/agent/tool-loop-agent.ts:292` `stream`: OPEN — OPEN
+- `ai/src/agent/tool-loop-agent.ts:292` `stream`: call options, `prepareCall`, callbacks, parts and results with the random runs of the `streamText` comparison — `parity/agent-loop.mjs` (testAgentStreams)
+- `ai/src/agent/tool-loop-agent.ts:292` `stream`: the default limit and its warning — `parity/agent-loop.mjs` (testAgentStreamLimits)
+- `ai/src/agent/tool-loop-agent.ts:314` `abortSignal`, and `onAbort` and `onError` of the settings — `parity/agent-loop.mjs` (testAgentStreamAborts, testAgentStreams)
+- `ai/src/agent/tool-loop-agent.ts:314` `timeout` of the call, of `prepareCall` and of the settings, also between chunks — `parity/agent-loop.mjs` (testAgentStreamTimeouts)
