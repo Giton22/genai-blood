@@ -21,7 +21,7 @@ priv fn realtime_abort() -> SDKError { SDKError.abort("This operation was aborte
 
 priv fn realtime_failure(message: str) -> SDKError { SDKError { name: "Error", message: message.clone() } }
 
-/// None after a normal end. An end that the client asked for is always normal.
+/// None after a normal end. An end that the client asked for is normal, unless the server has to confirm it.
 priv fn realtime_close_failure(closing: bool) -> Option<SDKError> needs { RealtimeSocket } {
     let .Some(end) = RealtimeSocket.closed_with() else { return .None }
     if closing || end.code == .Some(1000) || end.code == .Some(1005) { return .None }
@@ -30,12 +30,12 @@ priv fn realtime_close_failure(closing: bool) -> Option<SDKError> needs { Realti
     .Some(realtime_failure("Realtime WebSocket closed with code $code$reason"))
 }
 
-/// Opens the socket and sends session-update with config, unless config is false.
+/// Opens the socket and sends session-update, or session-start, with config, unless config is false.
 /// The session names the model and the intent. Its own state does not change.
 pub fn connect_realtime(session: RealtimeSession, key: str, config: Option<std.json.Value> = .None) -> RealtimeConnection
     needs { RealtimeSocket } fails { SDKError }
 {
-    if key.is_empty() || !is_visible(key) { fail SDKError.load_api_key("Missing or invalid API key.") }
+    if session.protocol.headers.is_none() && (key.is_empty() || !is_visible(key)) { fail SDKError.load_api_key("Missing or invalid API key.") }
     if session.model.is_empty() { fail SDKError.invalid_argument("model", .Str(""), "Missing or invalid model ID.") }
     let initial = config ?? std.json.object().finish()
     let start = initial.as_bool() != .Some(false)
@@ -43,7 +43,8 @@ pub fn connect_realtime(session: RealtimeSession, key: str, config: Option<std.j
         fail SDKError.invalid_argument("sessionConfig", initial, "sessionConfig must be an object or false.")
     }
     if RealtimeSocket.cancelled() { fail realtime_abort() }
-    RealtimeSocket.open(session.url(), ["Authorization: Bearer $key"]) catch {
+    let headers: Vec<str> = if session.protocol.headers is .Some(own) { own.clone() } else { ["Authorization: Bearer $key"] }
+    RealtimeSocket.open(session.url(), headers) catch {
         err => {
             if err == .Cancelled || RealtimeSocket.cancelled() {
                 RealtimeSocket.close(1000)
@@ -57,9 +58,10 @@ pub fn connect_realtime(session: RealtimeSession, key: str, config: Option<std.j
         RealtimeSocket.close(1000)
         fail realtime_abort()
     }
-    let connection = RealtimeConnection { session: RealtimeSession.openai(session.model, session.transcription) }
+    let own = RealtimeSession { model: session.model.clone(), transcription: session.transcription, protocol: session.protocol.clone() }
+    let connection = RealtimeConnection { session: move own }
     if start {
-        connection.send(with_field(with_field(.Null, "type", .Str("session-update")), "config", initial)) catch {
+        connection.send(with_field(realtime_start_event(session.protocol), "config", initial)) catch {
             err => {
                 RealtimeSocket.close(1000)
                 fail err
@@ -89,13 +91,20 @@ pub fn RealtimeConnection.next(mut c: RealtimeConnection) -> Option<std.json.Val
     .None
 }
 
-/// Asks the server to end and waits for it. Events that still arrive stay available to next,
+/// Asks the server to end and waits for it. A model with session-close gets that event first. Events that still arrive stay available to next,
 /// which also reports a failure. The host's read limits the wait by failing with Timeout.
 pub fn RealtimeConnection.close(mut c: RealtimeConnection) needs { RealtimeSocket } {
     if c.closed { return }
     if !c.closing {
+        let asked = true
+        if c.session.protocol.closes_session {
+            c.send(with_field(.Null, "type", .Str("session-close"))) catch { issue => {
+                c.finish(.Some(issue), true)
+                asked = false
+            } }
+        } else { RealtimeSocket.close(1000) }
         c.closing = true
-        RealtimeSocket.close(1000)
+        if !asked { return }
     }
     while c.pull() is .Some(event) { c.waiting.push(event) }
 }
@@ -124,7 +133,7 @@ priv fn RealtimeConnection.pull(mut c: RealtimeConnection) -> Option<std.json.Va
     let read = RealtimeSocket.read() catch {
         err => {
             let issue: Option<SDKError> = if err == .Timeout && c.closing { .Some(realtime_failure("Realtime connection close timed out")) }
-                else if c.closing { .None }
+                else if c.closing && !c.session.protocol.closes_session { .None }
                 else if err == .Cancelled || RealtimeSocket.cancelled() { .Some(realtime_abort()) }
                 else if RealtimeSocket.closed_with().is_some() { realtime_close_failure(false) }
                 else { .Some(realtime_failure("Realtime WebSocket closed with code unknown")) }
@@ -133,7 +142,7 @@ priv fn RealtimeConnection.pull(mut c: RealtimeConnection) -> Option<std.json.Va
         },
     }
     let .Some(raw) = read else {
-        c.finish(realtime_close_failure(c.closing), false)
+        c.finish(realtime_close_failure(c.closing && !c.session.protocol.closes_session), false)
         return .None
     }
     let value = parse_json(raw) catch {
@@ -142,5 +151,5 @@ priv fn RealtimeConnection.pull(mut c: RealtimeConnection) -> Option<std.json.Va
             return .None
         },
     }
-    .Some(openai_realtime_event(value))
+    .Some(if c.session.protocol.normalized { value } else { openai_realtime_event(value) })
 }

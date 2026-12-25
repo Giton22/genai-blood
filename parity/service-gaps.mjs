@@ -424,6 +424,7 @@ function gatewayBatchCases() {
       add(operation, payload, [failure(status, type)], { maxRetries: 0 });
     }
     for (const network of ['refused', 'timeout']) add(operation, payload, [{ status: 0 }, { status: 0 }, good], { network });
+    add(operation, payload, [{ status: 0 }, good], { network: 'aborted', abort: 'request' });
     for (const maxRetries of [undefined, 0]) {
       add(operation, payload, [good], { abort: 'request', maxRetries });
       for (const reply of [busy, failure(400, 'invalid_request_error')]) add(operation, payload, [reply, good], { abort: 'request', maxRetries });
@@ -487,6 +488,10 @@ function gatewayBatchCases() {
     providerOptions: { openai: { x: 1 } } }, { maxOutputTokens: null, temperature: null, seed: null, stopSequences: null, reasoning: null }, { maxOutputTokens: 0 }, { maxOutputTokens: -1 },
     { maxOutputTokens: 1.5 }, { maxOutputTokens: '5' }, { seed: 1.5 }, { seed: 'x' }, { seed: 1.5, maxOutputTokens: 0 }, { seed: 1.5, messages: [], prompt: undefined },
     { temperature: 'warm', topK: 1.5 }, { headers: { a: 'b' }, maxRetries: 4 }]) start(fields);
+  for (const name of ['maxOutputTokens', 'temperature', 'topP', 'topK', 'presencePenalty', 'frequencyPenalty', 'seed', 'stopSequences', 'reasoning', 'providerOptions', 'toolChoice', 'tools', 'toolOrder']) {
+    start({ [name]: null }, { [name]: null, temperature: 0, reasoning: 'low' });
+  }
+  start({ stopSequences: [] }, { stopSequences: [''], topP: 1 });
   start({ maxOutputTokens: 0, tools: { t: plain } }, { tools: { t: rich } });
   start({}, { maxOutputTokens: 0 });
   start({}, { maxOutputTokens: 0, type: 'image' });
@@ -620,6 +625,8 @@ async function gatewayCall(input) {
     const reply = input.replies[index++];
     if (input.abort === 'request') abort.abort();
     if (reply.status === 0) {
+      // A fetch that is under way fails with the reason of the abort.
+      if (input.network === 'aborted') throw init.signal.reason;
       throw new TypeError('fetch failed', { cause: Object.assign(new Error('Request timed out'),
         { code: input.network === 'timeout' ? 'UND_ERR_HEADERS_TIMEOUT' : 'ECONNREFUSED' }) });
     }
@@ -879,6 +886,7 @@ function gatewayCases() {
       add([{ ...busy, headers }, busy, good[operation]]);
     }
     add([busy, good[operation]], { abort: 'request' });
+    add([{ status: 0 }, good[operation]], { network: 'aborted', abort: 'request' });
 
     for (const baseURL of ['https://example.test/api', 'https://example.test/api/', 'https://example.test/api///',
       'https://example.test', 'http://127.0.0.1:9/v4/ai']) add([good[operation]], { baseURL });
@@ -944,6 +952,7 @@ function gatewayTextCases() {
   for (const type of ['authentication_error', 'forbidden', 'model_not_found', 'rate_limit_exceeded', 'future_type']) for (const production of [undefined, true]) add(ask, [failure(type === 'authentication_error' ? 401 : 400, type)], { maxRetries: 0, production });
   for (const network of ['refused', 'timeout']) add(ask, [{ status: 0 }, { status: 0 }, hi], { network });
   for (const reply of [hi, busy]) add(ask, [reply, hi], { abort: 'request' });
+  add(ask, [{ status: 0 }, hi], { network: 'aborted', abort: 'request' });
   for (const body of ['', '{']) add(ask, [body], { maxRetries: 0 });
   for (const login of [{ key: '' }, { key: '', oidc: oidcToken }, { oidc: oidcToken, team: 'team_1' }, { oidc: oidcToken, baseURL: 'https://gateway.example.test/v1/' }]) add(ask, [hi], login);
   add(ask, [hi], { headers: ['X-Team: demo', 'ai-language-model-id: other'], callHeaders: ['X-Call: 1', 'x-team: call'], observability: { deploymentId: 'd', environment: 'e', region: 'r', requestId: 'q', projectId: 'p' } });
@@ -1018,6 +1027,7 @@ function gatewayModelCases() {
     model([{ status: 0 }, { status: 0 }, { status: 0 }], { network: 'refused' });
     model([busy, reply(body)], { abort: 'request' });
     model([reply(body)], { abort: 'request' });
+    model([{ status: 0 }, reply(body)], { network: 'aborted', abort: 'request' });
     for (const bad of [{}, { embeddings: 'x', ranking: 'x' }, { embeddings: [['x']], ranking: [{ index: 'x' }] },
       { ...body, warnings: 'x' }, { ...body, warnings: [{ type: 'future' }] }, { ...body, providerMetadata: 'x' }]) {
       model([reply(bad)], { maxRetries: 0 });
@@ -1125,13 +1135,16 @@ async function steeringReference(input) {
     return new Response(reply.body, { status: reply.status, headers: {
       'content-type': input.stream && reply.status === 200 ? 'text/event-stream' : 'application/json' } });
   };
-  const texts = [], failed = [];
+  const texts = [], failed = [], added = [];
+  const tools = input.tool && { lookup: ai.tool({ description: 'd', inputSchema: ai.jsonSchema({ type: 'object' }), ...(input.tool !== 'none' && { execute: async () => '42' }) }) };
   for (let run = 0; run < (input.reuse ? 2 : 1); run++) {
     const settings = {
       model: telemetryModels[input.provider](fetch), prompt: 'begin', maxRetries: 0,
       stopWhen: ai.isStepCount(input.limit ?? 1), experimental_steering: steering, abortSignal: caller.signal,
-      prepareStep: ({ stepNumber, messages }) => {
+      ...(tools && { tools, ...(input.tool === 'approval' && { toolApproval: { lookup: 'user-approval' } }) }),
+      prepareStep: ({ stepNumber, messages, experimental_steeringMessages: given }) => {
         current = stepNumber;
+        if (given) calls.push({ added: given });
         calls.push({ prepare: stepNumber });
         arrive(stepNumber, 'prepare');
         return stepNumber === input.removeStep
@@ -1144,7 +1157,12 @@ async function steeringReference(input) {
         const result = ai.streamText({ ...settings, onError: () => {} });
         for await (const part of result.stream) parts.push(part.type === 'steering-message' ? part : part.type);
         texts.push(await result.text);
-      } else texts.push((await ai.generateText(settings)).text);
+        added.push(...await result.steps);
+      } else {
+        const result = await ai.generateText(settings);
+        texts.push(result.text);
+        added.push(...result.steps);
+      }
       failed.push(false);
     } catch {
       failed.push(true);
@@ -1154,7 +1172,7 @@ async function steeringReference(input) {
   for (const entry of input.late ?? []) add(entry);
   await Promise.all(pending);
   // A cancelled Blood stream fails with Cancelled and has no abort part.
-  return { calls, ...(!caller.signal.aborted && { parts }), texts, failed, outcomes };
+  return { calls, ...(!caller.signal.aborted && { parts }), texts, failed, steps: added.map(step => step.experimental_steeringMessages ?? []), outcomes };
 }
 
 // A message that arrives while the agent waits for a background tool ends the wait.
@@ -1287,8 +1305,81 @@ function steeringCases() {
       add({ limit: 3, messages: [text, { id: 'q', text: 'later', queued: true }, { id: 'r', text: 'last', queued: true }],
         during: [...extra, { when, step, abort: true }], late: [{ id: 'l', text: 'late' }] }, 'chat', replies);
     }
+    // Messages wait for the results of the tools. A call without a result ends the run.
+    for (const tool of ['run', 'none', 'approval']) for (const limit of [1, 2, 3, 5]) for (const during of [[], [{ when: 'end', step: 0, id: 'e', text: 'more' }], [{ when: 'end', step: 1, id: 'e', ...contents[3] }]]) {
+      const use = id => stream ? chatStream({ tool_calls: [{ index: 0, ...chatCall(id, 'lookup') }] }, 'tool_calls') : chatReply({ content: null, tool_calls: [chatCall(id, 'lookup')] });
+      add({ tool, limit, messages: [text, { id: 'q', text: 'later', queued: true }], during, late: [{ id: 'l', text: 'late' }] }, 'chat', [use('c1'), use('c2'), done('chat'), done('chat'), done('chat')]);
+    }
     if (!stream) add({ messages: [text], reuse: true, late: [cut] });
     if (!stream) add({ limit: 2, messages: [{ id: 'q', text: 'later', queued: true }], late: [cut] }, 'chat', [refusal]);
+  }
+  return cases;
+}
+
+// A run in which a local caller executes the tools that the caller settings give it.
+async function callerRunReference(input) {
+  const calls = [], parts = [];
+  // The calls of one step take their turns, as in a run without parallel tools. A tool inside a caller does not wait.
+  let last = Promise.resolve();
+  const inTurn = async (options, run) => {
+    if (options.inside) return run();
+    const before = last;
+    let done;
+    last = new Promise(resolve => { done = resolve; });
+    await before;
+    try { return await run(); } finally { setTimeout(done); }
+  };
+  const make = name => ai.tool({ description: name, inputSchema: ai.jsonSchema({ type: 'object' }),
+    execute: (value, options) => inTurn(options, async () => { calls.push({ run: name, input: value }); return { ran: name }; }) });
+  const local = ai.experimental_toolCaller(make('local'), { type: 'local',
+    bind: targets => ({ ...make('local'), description: 'calls ' + Object.keys(targets), execute: (value, options) => inTurn(options, async () => {
+      calls.push({ caller: 'local', targets: Object.entries(targets).map(([name, target]) => [name, target.providerOptions ?? null]) });
+      if (!Object.hasOwn(targets, value.name ?? '')) throw new Error('no target');
+      return { from: 'local', got: await targets[value.name].execute(value.input, { ...options, inside: true }) };
+    }) }),
+    ...(input.announce && { prepareModelMessage: targets => input.announce === 'text' ? 'sees ' + Object.keys(targets) : undefined }) });
+  const remote = ai.experimental_toolCaller(make('remote'), { type: 'provider',
+    prepareProviderOptions: () => ({ anthropic: { allowedCallers: ['code_execution_20260120'] } }) });
+  let replies = 0;
+  const fetch = async (_url, init) => {
+    calls.push({ request: JSON.parse(init.body) });
+    const reply = input.replies[replies++];
+    return new Response(reply.body, { status: reply.status, headers: { 'content-type': input.stream ? 'text/event-stream' : 'application/json' } });
+  };
+  const settings = { model: telemetryModels[input.provider](fetch), prompt: input.prompt, maxRetries: 0, stopWhen: ai.isStepCount(input.limit),
+    tools: { local, remote, hidden: make('hidden'), other: make('other') }, activeTools: input.active, experimental_toolCallers: input.callers };
+  let result;
+  if (input.stream) {
+    result = ai.streamText({ ...settings, onError: () => {} });
+    for await (const part of result.stream) parts.push(part.type);
+  } else result = await ai.generateText(settings);
+  const steps = (await result.steps).map(step => [step.text, step.content.filter(part => part.type === 'tool-result' || part.type === 'tool-error')
+    .map(part => [part.type, part.toolName, part.output ?? null, part.type === 'tool-error' ? String(part.error) : null])]);
+  return { steps, calls, parts };
+}
+
+function callerRunCases() {
+  const cases = [], direct = 'AI_SDK_DIRECT_TOOL_CALL';
+  const call = (id, name, value) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(value) } });
+  const through = (id, name) => call(id, 'local', { name, input: { from: id } });
+  const turns = {
+    bound: [[through('a', 'hidden')]],
+    twice: [[through('a', 'hidden')], [through('b', 'hidden')]],
+    both: [[through('a', 'hidden'), through('b', 'other')]],
+    refused: [[through('a', 'nobody')], [through('b', 'hidden')]],
+    direct: [[call('a', 'hidden', { from: 'a' })]],
+    mixed: [[call('a', 'other', { from: 'a' }), through('b', 'other')]],
+    remote: [[call('a', 'remote', {})], [through('b', 'other')]],
+  };
+  const routes = [{ hidden: ['local'] }, { hidden: ['local'], other: ['local'] }, { hidden: ['local', direct] }, { hidden: ['remote', 'local'] },
+    { hidden: ['local', 'remote'] }, { hidden: [] }, { hidden: ['remote'], other: [direct, 'local'] }, { hidden: ['local'], local: [direct] }, { local: [], hidden: ['local'] }, {}];
+  for (const stream of [false, true]) for (const announce of [undefined, 'text', 'nothing']) for (const [name, script] of Object.entries(turns)) for (const callers of routes) {
+    const replies = [...script.map(items => stream ? chatStream({ tool_calls: items.map((item, index) => ({ index, ...item })) }, 'tool_calls')
+      : chatReply({ content: null, tool_calls: items })), stream ? chatStream({ content: 'done' }, 'stop') : chatReply({ content: 'done' })];
+    const base = { kind: 'caller-run', provider: 'chat', stream, announce, callers, prompt: 'Hi', limit: 5, replies };
+    cases.push(base);
+    if (name !== 'twice') continue;
+    cases.push({ ...base, prompt: 'sees hidden' }, { ...base, limit: 1 }, { ...base, active: ['local', 'hidden'] }, { ...base, active: ['local', 'other'] });
   }
   return cases;
 }
@@ -1372,32 +1463,62 @@ class ReferenceSession extends ai.Experimental_AbstractRealtimeSession {
   get view() { return this.state; }
 }
 
+// A model whose events already have the form of the SDK, with the abilities of the case.
+const scriptedRealtime = capabilities => ({ specificationVersion: 'v4', provider: 'mock', modelId: 'demo', capabilities,
+  parseServerEvent: raw => raw, serializeClientEvent: event => event, buildSessionConfig: config => config,
+  getWebSocketConfig: ({ url }) => ({ url }),
+  getServerWebSocketConfig: async () => ({ url: 'wss://example.invalid/live', headers: { 'x-key': 'synthetic' } }) });
+
 async function realtimeReference(input) {
   const saved = { WebSocket: globalThis.WebSocket, AudioContext: globalThis.AudioContext, fetch: globalThis.fetch };
-  const sent = [], calls = [], errors = [], refused = [], phases = [];
+  const sent = [], calls = [], errors = [], refused = [], views = [], returned = new Set();
   ScriptedSocket.log = sent;
   globalThis.WebSocket = ScriptedSocket;
-  globalThis.AudioContext = class { state = 'suspended'; close() { return Promise.resolve(); } };
+  const source = { connect() {}, disconnect() {}, start() {}, stop() {} };
+  globalThis.AudioContext = class {
+    state = 'suspended'; currentTime = 0; destination = {};
+    close() { return Promise.resolve(); }
+    resume() { this.state = 'running'; return Promise.resolve(); }
+    createBufferSource() { return { ...source }; }
+    createBuffer(_channels, length) { return { duration: length / 24000, getChannelData: () => new Float32Array(length), copyToChannel() {} }; }
+  };
   globalThis.fetch = async () => Response.json({ token: 'synthetic', url: 'wss://example.invalid/v1/realtime' });
   const settle = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)); };
+  // The time limits run out only in a step that waits for them.
+  const limit = input.steps.some(step => step.timeout) ? { startupTimeoutMs: 60, closeTimeoutMs: 60 } : {};
   const session = new ReferenceSession({
-    model: createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime'),
-    api: { token: 'https://example.invalid/setup' },
-    onToolCall: ({ toolCall }) => { calls.push(toolCall); },
-    onError: error => { errors.push(error.message); },
+    model: input.capabilities ? scriptedRealtime({ connections: ['client-secret-websocket'], ...input.capabilities })
+      : createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime'),
+    api: { token: 'https://example.invalid/setup' }, sessionConfig: input.sessionConfig, maxEvents: input.maxEvents, ...limit,
+    onToolCall: ({ toolCall }) => {
+      calls.push(toolCall);
+      const tool = input.tools?.[toolCall.toolName];
+      if (tool?.fail !== undefined) throw new Error(tool.fail);
+      return tool?.output;
+    },
+    // A refused command is also an error of the transport. It is the same object.
+    onError: error => { errors.push(error); },
   });
   const connect = async () => {
-    await session.connect();
+    await session.connect({ capture: false });
     ScriptedSocket.current.onopen?.();
     await settle();
   };
+  const view = () => views.push(plainJSON(session.view));
   try {
     await connect();
-    phases.push(session.view.status);
+    view();
     for (const [index, step] of input.steps.entries()) {
       const broken = session.view.status === 'error';
+      const refuse = error => { returned.add(error); refused.push([index, error.message]); };
       try {
-        if ('server' in step || 'raw' in step) ScriptedSocket.current.onmessage?.({ data: step.raw ?? JSON.stringify(step.server) });
+        const socket = ScriptedSocket.current;
+        if ('server' in step || 'raw' in step) socket.onmessage?.({ data: step.raw ?? JSON.stringify(step.server) });
+        else if (step.closed) socket.onclose?.({ reason: '', wasClean: true, ...step.closed });
+        else if (step.timeout) await new Promise(resolve => setTimeout(resolve, 90));
+        // The promise of session-close ends with the session, in a later step.
+        else if (step.event?.type === 'session-close') void session.sendEvent(step.event);
+        else if (step.event) await session.sendEvent(step.event);
         else if ('text' in step) session.sendTextMessage(step.text);
         else if ('output' in step) session.addToolOutput(step.callId, step.output);
         else if ('modalities' in step) session.requestResponse({ modalities: step.modalities });
@@ -1406,31 +1527,33 @@ async function realtimeReference(input) {
         else if (step.act === 'commit') session.commitAudio();
         else if (step.act === 'clear') session.clearAudioBuffer();
         else if (step.act === 'audio') session.sendAudio('AQI=');
-        else if (step.act === 'close') await session.close();
+        else if (step.act === 'close') session.disconnect();
+        else if (step.act === 'finish') void session.close({ eventId: step.id });
         else await connect();
       } catch (error) {
-        assert.match(error.message, /not accepting submissions|already active/);
-        refused.push(index);
+        assert(!(error instanceof TypeError || error instanceof RangeError), error);
+        refuse(error);
       }
       await settle();
-      if (!broken && session.view.status === 'error') {
-        assert.equal(errors.pop(), 'Invalid JSON in realtime server message');
-        refused.push(index);
-      }
-      phases.push(session.view.status);
+      if (!broken && session.view.status === 'error') refused.push([index, 'ended']);
+      view();
     }
-    const { messages, events, status } = session.view;
     // dispose() closes the socket again, so copy the log first.
-    return { sent: [...sent], messages, calls, errors, phases, refused, events: events.length, failed: status === 'error' };
+    return { sent: [...sent], views, calls, errors: errors.filter(error => !returned.has(error)).map(error => error.message), refused };
   } finally {
     session.dispose();
     Object.assign(globalThis, saved);
   }
 }
 
-// Message IDs hold a clock and random text in the SDK and a counter in Blood.
-const projectRealtime = value => ({ ...value, messages: value.messages.map(message => ({ ...message,
-  id: message.id.replace(/^user-(\d{13}|message-\d+)$/, 'user').replace(/^assistant-(\d{13}-\w+|message-\d+)$/, 'assistant') })) });
+const plainJSON = value => JSON.parse(JSON.stringify(value));
+
+// Message IDs hold a clock and random text in the SDK and a counter in Blood. So does the ID of a mute command.
+const projectRealtime = value => ({ ...value,
+  sent: value.sent.map(event => event.eventId === undefined ? event : { ...event, eventId: event.eventId.replace(/^([A-Za-z0-9]{16}|command-\d+)$/, 'generated') }),
+  // Whether the browser records or plays is not part of a Blood session.
+  views: value.views.map(({ isCapturing: _capturing, isPlaying: _playing, ...view }) => ({ ...view, messages: view.messages.map(message => ({ ...message,
+    id: message.id.replace(/^user-(\d{13}|message-\d+)$/, 'user').replace(/^assistant-(\d{13}-\w+|message-\d+)$/, 'assistant') })) })) });
 
 function realtimeCases() {
   const cases = [];
@@ -1500,6 +1623,76 @@ function realtimeCases() {
   bare({ raw: '{bad' }, ready);
   bare({ act: 'close' }, { act: 'connect' }, updated, { act: 'close' });
   bare(ready, { act: 'close' }, { act: 'connect' }, start, ready);
+
+  // The end of the socket, before and after the session is ready.
+  const ends = [{ code: 1000 }, { code: 1000, wasClean: true, reason: 'bye' }, { code: 1001 }, { code: 1006, reason: '' }, { code: 1011, reason: 'server é' }, { code: 4000, reason: 'own' }];
+  for (const closed of ends) { bare({ closed }, { text: 'late' }); add(...words('i'), { closed }, { text: 'late' }, { act: 'connect' }, ready); }
+  bare({ timeout: true }, { text: 'late' });
+  // The last events only.
+  for (const maxEvents of [1, 2, 3]) cases.push({ kind: 'realtime', maxEvents, steps: [ready, ...words('i'), done('i'), end] });
+  // Outputs that the handler returns, and handlers that give none or fail.
+  for (const tool of [{ output: { ok: 1 } }, { output: null }, { output: '' }, {}, { fail: 'no access' }]) {
+    const tools = { lookup: tool, other: { output: 2 } };
+    cases.push({ kind: 'realtime', tools, steps: [ready, start, args('c', '{}'), call('c'), end] });
+    cases.push({ kind: 'realtime', tools, steps: [ready, start, args('c', '{}'), args('d', '{}'), call('c'), call('d', { name: 'other' }), end, { callId: 'c', output: 5 }] });
+    cases.push({ kind: 'realtime', tools, steps: [start, args('c', '{}'), call('c'), end, ready] });
+  }
+
+  // Models that start with session-start, end with session-close, or have no turns.
+  const event = (type, extra = {}) => ({ server: { type, ...extra } });
+  const send = (type, extra = {}) => ({ event: { type, ...extra } });
+  const started = event('session-started', { sessionId: 's1', delegationMode: 'client' });
+  const both = { startup: 'session-start', finalization: 'session-close' };
+  const kinds = [{}, both, { startup: 'session-start' }, { finalization: 'session-close' }, { conversation: 'turn-based', ...both }, { conversation: 'continuous', ...both }, { conversation: 'continuous' }];
+  const closed = event('session-closed', { sessionId: 's2', usage: { seconds: 4 }, reason: 'done' });
+  for (const capabilities of kinds) {
+    const live = (steps, extra = {}) => cases.push({ kind: 'realtime', capabilities, steps, ...extra });
+    const open = capabilities.startup ? started : event('session-created', { sessionId: 's1' });
+    live([started, send('response-create')]);
+    live([event('session-created', { sessionId: 's' }), send('response-create'), started, send('response-create')]);
+    live([event('session-updated'), send('session-start', { config: {} })]);
+    live([event('session-started', { delegationMode: 'provider' }), send('response-create')]);
+    live([send('response-create'), open, send('response-create'), send('context-append', { text: 'a', eventId: 'e1' }), send('session-start', { config: {} })]);
+    // Usage, transcripts and delegations of the session, also after a reconnect.
+    const heardOnce = event('transcript-fragment', { role: 'user', text: 'hi', id: 1 });
+    const asked = event('delegation-created', { delegationId: 'd1', request: 'x' });
+    live([open, heardOnce, heardOnce, asked, asked, event('delegation-created', { delegationId: 'd2' }), event('session-usage', { usage: { seconds: 1 } }), event('session-usage', { usage: { seconds: 2 } }),
+      { act: 'close' }, { act: 'connect' }, open]);
+    live([started, heardOnce, heardOnce, heardOnce, asked, event('delegation-created', { delegationId: 'd2' }), event('delegation-created', { delegationId: 'd1' })], { maxEvents: 2 });
+    // Command IDs: once each, confirmed by the server or free after the send.
+    const mute = (eventId, on = true) => send(on ? 'input-audio-mute' : 'input-audio-unmute', eventId ? { eventId } : {});
+    const confirm = (clientEventId, extra = {}) => event('command-acknowledged', { clientEventId, ...extra });
+    live([open, mute('m1'), confirm('m1'), mute('m2', false), confirm('m2'), mute('m1'), confirm('m1'), confirm('x'), confirm(undefined)]);
+    live([open, mute('m1'), mute('m1'), event('error', { message: 'no', clientEventId: 'm1' }), mute('m1'), confirm('m1')]);
+    live([open, mute(), mute(undefined, false), send('response-create', { eventId: 'r1' }), send('response-create', { eventId: 'r1' }), send('session-update', { config: {}, eventId: 'u1' }), confirm('u1')]);
+    // The end: through the server, without an answer, and with events that still arrive.
+    live([open, { act: 'finish' }, event('session-usage', { usage: { seconds: 3 } }), send('response-create'), { text: 'late' }, { callId: 'c', output: 1 }, { act: 'finish' }, closed, { text: 'late' }]);
+    live([open, { act: 'finish', id: 'end' }, { act: 'connect' }, closed, { act: 'connect' }, open]);
+    live([open, mute('m1'), { act: 'finish', id: 'm1' }, { act: 'finish' }, closed]);
+    // 512 commands can wait for the server. One answer makes place for one more.
+    if (!capabilities.finalization) live([open, ...Array.from({ length: 513 }, (_, i) => mute(`m${i}`)), confirm('m0'), mute('m513'), mute('m514')]);
+    live([open, send('session-close', { eventId: 'z' }), closed]);
+    live([open, closed, send('response-create')]);
+    live([open, { act: 'finish' }, event('session-closed', { usage: { seconds: 0 } })]);
+    live([{ act: 'finish' }, open]);
+    live([open, { act: 'finish' }, { act: 'close' }]);
+    live([open, heardOnce, { act: 'close' }]);
+    for (const end of ends) { live([open, { act: 'finish' }, { closed: end }]); live([open, heardOnce, { closed: end }]); }
+    live([open, { act: 'finish' }, event('error', { message: 'late' }), { raw: '{bad' }]);
+    if (capabilities.finalization) live([open, { act: 'finish' }, { timeout: true }, { act: 'connect' }]);
+    live([{ timeout: true }]);
+    // Turns: text, tools and audio, which a continuous session refuses.
+    live([open, { text: 'hi' }, { act: 'commit' }, { act: 'clear' }, { act: 'audio' }, { act: 'respond' }, { act: 'cancel' }]);
+    live([open, event('response-created'), event('function-call-arguments-delta', { callId: 'c', delta: '{}' }), event('function-call-arguments-done', { callId: 'c', name: 'lookup', arguments: '{}' }), event('response-done'), { callId: 'c', output: 1 }],
+      {});
+    live([open, event('audio-delta', { itemId: 'i', delta: 'AQI=' }), event('text-delta', { itemId: 'i', delta: 'x' })]);
+    // The audio formats of the first event, and later changes of them.
+    for (const sessionConfig of [{ instructions: 'Be brief' }, { inputAudioFormat: { type: 'audio/pcm', rate: 16000 } }, { outputAudioFormat: { type: 'audio/pcm', rate: 48000 } }, { inputAudioFormat: { type: 'audio/pcm', rate: 16000 }, outputAudioFormat: { type: 'audio/pcm' } }]) {
+      live([open, send('session-update', { config: { instructions: 'x' } }), send('session-update', { config: { inputAudioFormat: { type: 'audio/pcm' } } }), send('session-update', { config: { inputAudioFormat: { type: 'audio/pcm', rate: 24000 } } }),
+        send('session-update', { config: { outputAudioFormat: { type: 'audio/pcmu' } } })], { sessionConfig });
+    }
+    for (const size of [131072, 131073]) live([open, send('context-append', { text: '.'.repeat(size - JSON.stringify({ type: 'context-append', text: '' }).length) })]);
+  }
   return cases;
 }
 
@@ -1522,9 +1715,16 @@ async function connectReference(input) {
         else this.onopen({});
       });
     }
-    send(text) { socket.push(JSON.parse(text)); }
+    send(text) {
+      socket.push(JSON.parse(text));
+      // A model with session-close ends after the answer of the server.
+      if (JSON.parse(text).type === 'session-close') this.end();
+    }
     close(code) {
       socket.push(`close ${code}`);
+      this.end();
+    }
+    end() {
       if (this.ending) return;
       this.ending = true;
       setImmediate(() => {
@@ -1533,7 +1733,7 @@ async function connectReference(input) {
       });
     }
   }
-  const model = createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime');
+  const model = input.capabilities ? scriptedRealtime(input.capabilities) : createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime');
   let connection;
   try {
     connection = await ai.experimental_connectRealtime({ model, webSocket: PlayedSocket, abortSignal: caller.signal,
@@ -1609,6 +1809,19 @@ function connectCases() {
   add([ready, { act: 'stop' }, again, say], { closing: { code: 1000 } });
   add([ready, { closed: { code: 1000 } }, { act: 'stop' }, { act: 'close' }]);
   add([ready, on('error', { error: { message: 'boom' } }), on('unrecognized'), delta]);
+  // Models with another first event, and with an end that the server confirms.
+  for (const capabilities of [{}, { startup: 'session-start' }, { finalization: 'session-close' }, { startup: 'session-start', finalization: 'session-close', connections: ['server-websocket'] }]) {
+    const own = (steps, extra = {}) => add(steps, { capabilities, ...extra });
+    const last = { type: 'session-closed', usage: { seconds: 4 }, reason: 'done' };
+    for (const sessionConfig of [undefined, false, {}, { voice: 'a', turnDetection: null }]) own([on('session-started', { sessionId: 's' }), { send: { type: 'response-create', options: { modalities: ['text'] } } }, on('own', { nested: { type: 1 } })], { sessionConfig });
+    for (const closed of ends) {
+      own([{ act: 'close', reads: 3 }, say], { closing: { ...closed, messages: [last] } });
+      own([{ closed }, { act: 'close' }]);
+    }
+    own([{ act: 'close', reads: 3 }], { closing: { never: true, messages: [last] } });
+    own([{ act: 'stop' }, again], { closing: { code: 1000 } });
+    own([{ act: 'abort' }, again]);
+  }
   return cases;
 }
 
@@ -1630,6 +1843,7 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', accountCases(), accountReference, projectJob);
     await compareAsync('service-gap', videoJobCases(), videoJobReference, projectJob);
     await compareAsync('service-gap', steeringCases(), steeringReference);
+    await compareAsync('service-gap', callerRunCases(), callerRunReference);
     await compareAsync('service-gap', heldCases(), heldReference, projectHeld);
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);
     await compareAsync('service-gap', connectCases(), connectReference, projectConnect);
