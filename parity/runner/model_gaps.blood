@@ -45,10 +45,16 @@ priv layer GapCall(move input: std.json.Value, move clock: std.sync.Atomic<u64>,
         let .Some(limit) = (input.get("cancelAfter") ?? .Null).as_u64() else { return false }
         parts.load(.Acquire) >= limit
     }
-    fn clock_ns() -> Option<u64> { .Some((clock.fetch_add(1,.AcqRel)+1)*4000000) }
+    fn clock_ns() -> Option<u64> {
+        let index = clock.fetch_add(1,.AcqRel)
+        if input.get_view("times") is .Some(times) { return .Some(((times.at(index) ?? .Null).as_u64() ?? 1000)*1000000) }
+        .Some((index+1)*4000000)
+    }
     fn new_part_id(_serial: u64) -> str { "generated" }
-    fn repair_call(call: genai.ToolCall, _issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
-        completion_event("repair",.Str(call.id.clone()))
+    fn repair_call(call: genai.ToolCall, issue: genai.SDKError, history: Vec<genai.Message>) -> genai.ToolRepair {
+        let roles = history.filter { turn => !turn.system }.map { turn => std.json.Value.Str(if turn.role == .User { "user" } else { "assistant" }) }
+        let row: Vec<std.json.Value> = [.Str(call.id.clone()),.Str(issue.name.clone()),.List(roles.items)]
+        completion_event("repair",.List(row.items))
         if call.id == "mend" { return .Replace { name: "lookup", arguments: r#"{"city":"Oslo"}"# } }
         if call.id == "tear" { return .Failed { cause: .Exception { name: "Error", message: "repair failed" } } }
         .Default
@@ -92,7 +98,11 @@ priv fn gap_model_call(input: std.json.Value) needs { std.sys.Stdio, std.sys.Ran
     options.frequency_penalty = (input.get("frequencyPenalty") ?? .Null).as_f64()
     options.seed = (input.get("seed") ?? .Null).as_i64()
     if fixture_flag(input,"tools") { options.tools = [replay_tool()] }
-    for spec in gap_items(input,"toolset") { options.tools.push(gap_tool(spec)) }
+    for spec in gap_items(input,"toolset") {
+        options.tools.push(gap_tool(spec))
+        if fixture_flag(spec,"describe") { options.descriptions.callbacks.push(genai.ToolDescription { name: gap_text(spec,"name"), describe: gap_description }) }
+    }
+    options.descriptions.contexts = input.get("toolsContext") ?? .Null
     hosted_fixture(mut options,input)
     if input.get_view("toolOrder").is_some() { options.tool_order = .Some(gap_items(input,"toolOrder").map { name => name.as_str() ?? "" }) }
     options.headers = input.get("callHeaders") ?? .Null
@@ -404,11 +414,16 @@ priv fn gap_object(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random 
             if input.get_view("messages") is .Some(messages) { prompt.push("messages",messages.to_owned()) }
             else { prompt.push("prompt",.Str("hello")) }
             let source = prompt.finish()
+            if input.get_view("remote").is_some() {
+                provide { PromptFetch(input.get("remote") ?? .Null) } {
+                    options.prompt_assets = .Some(genai.Download { max_bytes: 32 }.prompt_assets(model,source)?)
+                }
+            }
             let result = if fixture_flag(input,"stream") { genai.stream_object_prompt(model,source,spec,options)? }
                 else { genai.generate_object_prompt(model,source,spec,options)? }
             result.json()?
         } catch {
-            genai.Error.Cancelled => with_name(genai.SDKError.abort()),
+            genai.Error.Cancelled => std.json.Value.parse(r#"{"failed":{"name":"AbortError"}}"#) ?? .Null,
             genai.SDKError { name, message, details, kind } => with_name(genai.SDKError { name, message, details, kind }),
             _ => ?,
         }
@@ -440,4 +455,9 @@ pub fn test_model_gaps(input: std.json.Value) needs { std.sys.Stdio, std.sys.Ran
     if gap_text(input,"op") == "download-fail" { gap_download_fail(input)?; return }
     if kind == "mock-gap" { test_structured(input)?; return }
     fail .InvalidInput("kind")
+}
+
+priv fn gap_description(context: Option<std.json.Value>) -> str {
+    let user = gap_text(context ?? .Null,"user")
+    "for ${if user.is_empty() { "nobody" } else { user }}"
 }

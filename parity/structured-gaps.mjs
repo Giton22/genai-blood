@@ -346,12 +346,22 @@ async function captureStructuredObject(input) {
     } else {
       const result = await ai.generateObject({ model, ...config });
       trace.push(['result', result]);
-      const response = result.toJsonResponse({ status: input.responseStatus ?? 201, headers: input.headers });
+      const response = result.toJsonResponse(input.plainStatus ? undefined : { status: input.responseStatus ?? 201, headers: input.headers });
       trace.push(['status', response.status], ['headers', headerFields(response.headers)], ['body', await response.text()]);
     }
   } catch (e) { trace.push(['failed', { ...e, message: e.message }]); }
     if (input.textInit) {
-      const response = ai.streamObject({ model, ...settings(input, []), onError: () => {} }).toTextStreamResponse(input.textInit);
+      const streamed = ai.streamObject({ model, ...settings(input, []), onError: () => {} });
+      if (input.textInit.pipe) {
+        const sent = new Headers(), chunks = [];
+        await streamed.pipeTextStreamToResponse({
+          setHeaders: headers => headers.forEach((value, name) => sent.append(name, value)), once() {}, off() {}, removeListener() {}, end() {},
+          writeHead: (status, statusText = '') => trace.push(['text-response', [status, statusText, headerFields(sent)]]),
+          write: chunk => chunks.push(['text-chunk', new TextDecoder().decode(chunk)]),
+        }, input.textInit);
+        return trace.concat(chunks);
+      }
+      const response = streamed.toTextStreamResponse(input.textInit);
       trace.push(['text-response', [response.status, response.statusText, headerFields(response.headers)]]);
       for await (const chunk of response.body) trace.push(['text-chunk', new TextDecoder().decode(chunk)]);
     }
@@ -394,6 +404,7 @@ async function testObjectGaps(compare, compareAsync) {
   }
   const headerCases = [undefined, {}, { 'X-A': ' one ', 'Content-TYPE': 'text/custom' }, [['X-A', '1'], ['x-a', '2'], ['Set-Cookie', 'a=1'], ['Set-Cookie', 'b=2']], { 'x-empty': '' }];
   const base = { key: 'chat', id: 'gpt-4.1-mini' };
+  cases.push({ kind: 'choice', options: ['ok'], ...base, reply, plainStatus: true });
   for (const responseStatus of [undefined, 200, 299, 301, 404, 500, 599]) for (const headers of headerCases) {
     cases.push({ kind: 'choice', options: ['ok'], ...base, reply, responseStatus, headers });
   }
@@ -402,6 +413,7 @@ async function testObjectGaps(compare, compareAsync) {
     [{ kind: 'json' }, ['words']], [{ kind: 'json' }, ['']]];
   for (const [spec, chunks] of streams) for (const [i, headers] of headerCases.entries()) {
     cases.push({ ...spec, ...base, stream: true, frames: chatFrames(chunks), textInit: { ...(i ? { status: [200, 201, 202, 206, 404][i], statusText: ['', 'Fine', ' a b '][i % 3] } : {}), headers } });
+    cases.push({ ...cases.at(-1), textInit: { ...cases.at(-1).textInit, pipe: true } });
   }
   const inputs = cases.map(entry => ({ op: 'object', ...entry }));
   const expected = new Map();
