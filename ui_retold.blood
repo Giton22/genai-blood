@@ -23,22 +23,25 @@ priv struct StepContent {
 pub struct ToldStep {
     priv source: StepContent = StepContent {},
     priv told: StepContent = StepContent {},
-    /// Calls whose results had no unchanged part when the tools ended.
+    /// The calls of this step's results, if a transform changed one of them.
     priv unsettled: Vec<str> = [],
+}
+
+priv fn answer_part(part: std.json.Value) -> bool { json_text(part, "type") == "tool-result" || json_text(part, "type") == "tool-error" }
+
+// Does each result of `parts` stand unchanged in `others`?
+priv fn matches_answers(parts: Vec<ToldPart>, others: Vec<ToldPart>) -> bool {
+    parts.all { part => !answer_part(part.value) || others.any({ next => same_answer(part.value, next.value) }) }
 }
 
 // The SDK converts each output for the model once, as it leaves the
 // transforms. These outputs therefore wait for the end of the step.
 priv fn note_unsettled(mut step: ToldStep) -> Vec<str> {
     let ids: Vec<str> = []
-    // A changed result of the provider is converted first, so every output waits for it.
-    let source = step.source.parts.clone()
-    let behind = step.told.parts.any { next => json_text(next.value, "type") == "tool-result" && json_flag(next.value, "providerExecuted") &&
-        !source.any({ part => same_answer(part.value, next.value) }) }
-    for part in step.source.parts {
-        let kind = json_text(part.value, "type")
-        if (kind == "tool-result" || kind == "tool-error") && !json_flag(part.value, "providerExecuted") &&
-            (behind || !step.told.parts.any({ next => same_answer(part.value, next.value) })) { ids.push(json_text(part.value, "toolCallId")) }
+    // One changed, added or missing result can stand before the others, so all of them wait.
+    let settled = matches_answers(step.source.parts, step.told.parts) && matches_answers(step.told.parts, step.source.parts)
+    if !settled {
+        for part in step.source.parts { if answer_part(part.value) && !json_flag(part.value, "providerExecuted") { ids.push(json_text(part.value, "toolCallId")) } }
     }
     step.unsettled = ids.clone()
     ids
@@ -235,19 +238,12 @@ priv fn in_call_order(answers: Vec<std.json.Value>, order: Vec<str>) -> Vec<std.
     }
 }
 
-priv fn message_start_part(part: std.json.Value) -> bool { json_text(part, "kind") == "anthropic.message_start" }
-
 // The same conversion as for a saved prompt. The text of the last message
 // would lose its spaces, so another message follows during the conversion.
-// Claude never gets the part that names the start of its message, so a reply
-// needs more than that part.
 priv fn told_history(messages: Vec<std.json.Value>, model: Model, options: Options) -> Vec<Message> fails { Error, SDKError } {
     let items: Vec<std.json.Value> = []
     for message in messages {
         let parts = prompt_parts(json_text(message, "role"), message.get("content") ?? .Null, options.prompt_assets)?
-        if model.provider is .Anthropic && !parts.any({ part => !message_start_part(part) && json_text(part, "type") != "reasoning" }) {
-            parts = parts.filter { part => !message_start_part(part) }
-        }
         if !parts.is_empty() || json_text(message, "role") == "assistant" { items.push(with_field(message, "content", .List(parts.items))) }
     }
     items.push(model_message("user", [extracted_part("text", "-")]))

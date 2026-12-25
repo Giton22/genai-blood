@@ -15,7 +15,7 @@ priv fn uim_write(frames: std.sync.Channel<str>, seen: std.sync.Atomic<u64>, end
 
 priv fn uim_full(seen: std.sync.Atomic<u64>, limit: u64) -> bool { limit > 0 && seen.load(.Acquire) >= limit }
 
-priv layer UimTape(move replies: std.json.Value, serial: view std.sync.Atomic<u64>, bodies: view std.sync.Channel<str>): genai.StreamTransport needs { genai.Observer, UimClock } {
+priv layer UimTape(move replies: std.json.Value, serial: view std.sync.Atomic<u64>, bodies: view std.sync.Channel<str>): genai.StreamTransport needs { genai.Observer, UimClock, BackgroundGate } {
     fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
         let _ = bodies.send(request.body.clone())
         uim_answer(replies, serial, request.timeouts, mut stream)?
@@ -40,9 +40,11 @@ priv fn uim_now(ns: std.sync.Atomic<u64>) -> u64 { ns.load(.Acquire) }
 priv fn uim_wait(ns: std.sync.Atomic<u64>, ms: u64) { let _ = ns.fetch_add(ms * 1000000, .AcqRel) }
 
 priv fn uim_answer(replies: std.json.Value, serial: std.sync.Atomic<u64>, limits: genai.Timeouts, mut stream: genai.Stream)
-    needs { genai.Observer, UimClock } fails { genai.Error }
+    needs { genai.Observer, UimClock, BackgroundGate } fails { genai.Error }
 {
     let row = replies.at(serial.load(.Acquire)) ?? .Null
+    let opens = uig_text(row, "opens")
+    if !opens.is_empty() { BackgroundGate.open(opens == "second") }
     let reply = uim_reply(replies, serial)?
     stream.begin(reply)?
     if reply.status == 200 { stream.feed_at(reply.body, UimClock.now())? }
@@ -88,7 +90,7 @@ priv fn uim_reply(replies: std.json.Value, serial: std.sync.Atomic<u64>) -> gena
     genai.Response { status: (reply.get("status") ?? .Null).as_u64() ?? 200, headers: reply.get("headers") ?? .Null, body: uig_text(reply, "body") }
 }
 
-priv layer UimTools(move mapped: std.sync.Shared<std.sync.Mutex<Vec<str>>>): genai.Tools {
+priv layer UimTools(move mapped: std.sync.Shared<std.sync.Mutex<Vec<str>>>): genai.Tools needs { BackgroundGate } {
     fn refine_input(name: str, input: std.json.Value) -> Option<std.json.Value> {
         if !name.starts_with("shout") { return .None }
         let city = uig_text(input, "city")
@@ -99,9 +101,11 @@ priv layer UimTools(move mapped: std.sync.Shared<std.sync.Mutex<Vec<str>>>): gen
         genai.ApprovalDecision { status: if call.name.ends_with("ask") { .UserApproval } else { .NotApplicable } }
     }
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
+        if call.name.ends_with("later") { BackgroundGate.wait(call.id.ends_with("z")) }
         if call.id.starts_with("bad") { fail .InvalidOutput }
         "{\"found\":true}"
     }
+    fn cancel_background(call: genai.ToolCall) { BackgroundGate.open(call.id.ends_with("z")) }
     fn to_model_output(call: genai.ToolCall, output: std.json.Value) -> Option<std.json.Value> {
         if !call.name.starts_with("mapped") { return .None }
         let text: Vec<std.json.Value> = [.Str(call.id.clone()), std.json.Value.parse(call.arguments) ?? .Null, output.clone()]
@@ -234,6 +238,7 @@ priv fn uim_client(input: std.json.Value) -> genai.DirectChatTransport {
         tool.zod_type_errors = true
         if name == "wait" { tool = genai.provider_tool("anthropic.wait_20261101", "wait") }
         tool.dynamic = name == "live"
+        if name.ends_with("later") { tool.provider_options = std.json.Value.parse("{\"anthropic\":{\"async\":true}}") ?? .Null }
         if name == "plain" {
             tool.output_schema = (try std.json.Value.parse(r#"{"type":"object","properties":{"found":{"type":"boolean"}},"required":["found"]}"#)).ok()
         }
@@ -246,6 +251,7 @@ priv fn uim_client(input: std.json.Value) -> genai.DirectChatTransport {
     let config = genai.AgentOptions { options, recover_invalid_tools: true, approvals: .Some(genai.AgentApprovals {}) }
     config.execute_prompt_approvals = true
     config.tool_call_concurrency = (extra.get("toolCallConcurrency") ?? .Null).as_u64()
+    if (extra.get("steps") ?? .Null).as_u64() is .Some(most) { config.max_steps = most }
     if !uig_text(extra, "stopOn").is_empty() { config.stop_when.push(.HasToolCall([uig_text(extra, "stopOn")])) }
     let routes = extra.get("callers") ?? .Null
     if !routes.is_null() {
@@ -373,7 +379,8 @@ priv fn uim_rules_change(rules: str, step: std.sync.Atomic<u64>, held: std.sync.
     for i in 0..list.len() {
         let item = list.at(i) ?? .Null
         let only = (item.get("in") ?? .Null).as_u64()
-        if uim_has(item.get("on") ?? .Null, name) && (only.is_none() || only == .Some(step.load(.Acquire))) { rule = move item; break }
+        let id = item.get_view("id")
+        if uim_has(item.get("on") ?? .Null, name) && (only.is_none() || only == .Some(step.load(.Acquire))) && (id.is_none() || uig_text(item, "id") == uig_text(part, "toolCallId")) { rule = move item; break }
     }
     uim_send_all(rule.get("before") ?? .Null)?
     if !uim_flag(rule, "drop") {
@@ -460,6 +467,10 @@ priv fn uim_upper(part: std.json.Value, kind: str) -> std.json.Value {
 }
 
 priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Gate(std.sync.Channel.new<bool>(0), std.sync.Channel.new<bool>(0)) } { uim_gated(input) }
+}
+
+priv fn uim_gated(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.Clock, BackgroundGate } {
     let settings = input.get("settings") ?? .Null
     let options = genai.UIMessageStreamOptions { chunk: uig_ui_options(settings), track: (settings.get("track") ?? .Null).as_bool() ?? false,
         original_messages: settings.get("originalMessages") ?? .Null }

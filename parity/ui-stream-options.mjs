@@ -35,14 +35,14 @@ const transforms = {
   note:changed(part=>part.type === 'start-step' ? [part,...block('text','first','Note. ')] : part.type === 'finish-step' ? [...block('text','last',' End.'),part] : [part]),
   think:changed(part=>part.type === 'finish-step' ? [...block('reasoning','why','Because.'),part] : [part]),
 };
-// The same change, written as data. Each rule names its parts, and optionally the step. It can set or remove fields, drop the part, hold it until the step ends, and add parts around it.
+// The same change, written as data. Each rule names its parts, and optionally the step and the call. It can set or remove fields, drop the part, hold it until the step ends, and add parts around it.
 const ruled = rules => () => {
   let step = 0;
   const held = [];
   return new TransformStream({transform(part,c){
     if (part.type === 'start-step') step++;
     if (part.type === 'finish-step') for (const next of held.splice(0)) c.enqueue(next);
-    const rule = rules.find(({on,in:only})=>on.includes(part.type) && (only === undefined || only === step));
+    const rule = rules.find(({on,in:only,id})=>on.includes(part.type) && (only === undefined || only === step) && (id === undefined || id === part.toolCallId));
     for (const next of rule?.before ?? []) c.enqueue(next);
     const next = rule ? Object.fromEntries(Object.entries({...part,...rule.set}).filter(([key])=>!rule.unset?.includes(key))) : part;
     if (rule?.hold) held.push(next); else if (!rule?.drop) c.enqueue(next);
@@ -64,11 +64,14 @@ export async function sdkRun(input) {
   const mapped = [];
   const record = (kind,event) => { events.push([kind,plain(event),kind === 'step' && ended > steps++]); };
   const bodies = [], abort = new AbortController();
+  // A background tool ends when the model gets the request that opens its gate.
+  const gates = Object.fromEntries(['first','second'].map(name=>{ let open; const done = new Promise(resolve=>{ open = resolve; }); return [name,{open,done}]; }));
   let requests = 0;
   const model = fixtureModel(input.provider,input.model ?? ids[input.provider],async (_,init) => {
     bodies.push(JSON.parse(init.body));
     const reply = input.replies[requests++];
     if (!reply) throw Error('unexpected request');
+    gates[reply.opens]?.open();
     // The caller aborts after the client has read everything that arrived.
     if (reply.abort) return new Response(new ReadableStream({start(c){
       init.signal.addEventListener('abort',()=>c.error(init.signal.reason));
@@ -89,11 +92,13 @@ export async function sdkRun(input) {
   const execute = async (_,{toolCallId}) => { if (toolCallId.startsWith('bad')) throw 'work failed'; return {found:true}; };
   const outputSchema = z.object({found:z.boolean()});
   const tools = input.noTools ? undefined : Object.fromEntries((input.tools ?? []).map(name=>[name,name === 'wait' ? createAnthropic({apiKey:'synthetic'}).tools.wait_20261101({}) : (name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
+    ...(name.endsWith('later') ? {providerOptions:{anthropic:{async:true}},execute:async (args,call)=>{ await gates[call.toolCallId.endsWith('z') ? 'second' : 'first'].done; return execute(args,call); }} : {}),
     ...(name === 'plain' ? {outputSchema} : {}),...(name.startsWith('mapped') ? {toModelOutput:({toolCallId,input,output})=>{ const value = JSON.stringify([toolCallId,input,output]); mapped.push(value); return {type:'text',value}; }} : {})})]));
   const shout = ({city}) => city === 'Oslo' ? {city} : {city:city+'!'};
-  const {callers,stopOn,...extra} = input.agent ?? {}, given = input.call ?? {};
+  const {callers,stopOn,steps:most,...extra} = input.agent ?? {}, given = input.call ?? {};
   if (callers) extra.experimental_toolCallers = Object.fromEntries(callers.map(name=>[name,[ai.DIRECT_TOOL_CALL ?? 'AI_SDK_DIRECT_TOOL_CALL']]));
   if (stopOn) extra.stopWhen = ai.hasToolCall(stopOn);
+  if (most) extra.stopWhen = ai.isStepCount(most);
   if (given.schema) extra.callOptionsSchema = z.object({tone:z.string()});
   if (given.prepare) extra.prepareCall = prepares[given.prepare];
   const generated = input.generation ? {[input.legacy ? 'onStepFinish' : 'onStepEnd']:step=>record('generation',(input.whole ? whole : generation)(step))} : {};
