@@ -930,6 +930,8 @@ Pass an endpoint, a [Preview variant](../preview.blood) and a JSON object string
 | `.VideoStart`, `.VideoStatus` | `prompt` and optional `duration` for start, `operation` for status |
 | `.Realtime` | `events` to send and terminal event type `until`, optional `sessionConfig` and `intent`. The exchange closes after the terminal event or fails after 1,024 events. |
 
+`gateway_start_batch` accepts `messages` and output formats besides prompts. [gateway_account.blood](../gateway_account.blood) lists models, credits, spend and generation details, and creates client secrets. For OpenAI, Anthropic, Google and xAI, `list_batches`, `batch_status` and `cancel_batch` call the provider directly. `google_start_video` and `google_video_status` do the same for Google video.
+
 For Gateway batches, `gateway_batch_results(settings, endpoint, key, batch, options)?` returns `rows` and an optional `failure`, so the rows before a damaged line stay usable. Set `BatchResultOptions.tools` to check calls against their schemas. Files with a provider URL end the results. To fetch them, call `gateway_batch_results_with_files` with a `DownloadHost` that authorizes each destination.
 
 Gateway accepts a string, a JSON object or an ordered array of text, JSON and inline file parts as `state`. Extraction also supports provider file references. The native adapter does not fetch remote files. For text sources, offsets count UTF-16 code units within the indicated state part. For example, the `a` in `🌸a` occupies the range from 2 to 3.
