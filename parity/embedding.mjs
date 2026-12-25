@@ -23,9 +23,9 @@ async function reference(input) {
         });
         const embeddings = input.missing ? [] : call.values.map(v=>[Buffer.byteLength(v),-0.5]);
         if (input.extra) embeddings.push([42]);
-        const tokens = call.values.reduce((n,v)=>n+Buffer.byteLength(v),0);
         const first = call.values[0];
         const at = input.values?.indexOf(first) ?? 0;
+        const tokens = input.counts ? input.counts[at] : call.values.reduce((n,v)=>n+Buffer.byteLength(v),0);
         if (input.vector) embeddings.fill(input.vector);
         if (input.metas) return {embeddings,usage:{tokens},providerMetadata:input.metas[at],warnings:input.warns?.[at],response:{body:{at}}};
         const providerMetadata = input.metaNull ? null
@@ -36,6 +36,7 @@ async function reference(input) {
         } : {})};
       },
     });
+    if ('version' in input) model.specificationVersion = input.version;
     if (input.transform) model[transformKey] = ({providerOptions,values,startIndex,endIndex})=>{
       const result = {source:providerOptions??null,start:startIndex,end:endIndex,length:values.length};
       record('transform',result);
@@ -121,6 +122,19 @@ export async function testEmbeddings(compare) {
   for (const row of metas) cases.push({value:'x',metas:row,absent:row.map(meta=>meta===undefined)});
   for (const vector of [[],[0],[1e21,1e-7,0.1,-1.5],[9007199254740993,5e-324],[0.30000000000000004,123456789.125]]) {
     cases.push({value:'x',vector},{values:['a','b'],vector},{values:['a','b'],count:1,vector});
+  }
+  // Token counts are numbers. Every call adds its own, also when it is a fraction or below zero.
+  for (const counts of [[1.5,2,3],[0.1,0.2,0.3],[0.5,0.5,1],[2,0.25,4],[-1,3,0.5],[1e21,1,1],[1e-7,0,0],[9007199254740991,1.5,0]]) {
+    cases.push({value:'x',counts});
+    for (const settings of [{},{count:1},{count:2},{count:1,parallel:true}]) cases.push({values:['a','b','c'],counts,...settings});
+  }
+  for (const version of ['v1','v2','v3','v4','v5','']) for (const settings of [{},{dimensions:0},{maxRetries:-1}]) {
+    cases.push({value:'x',version,...settings},{values:['a','b'],count:1,version,...settings});
+  }
+  // A reply without an embedding fails inside the retries, so an earlier attempt changes the error.
+  for (const settings of [{missing:true},{extra:true}]) for (const failures of [1,2]) for (const maxRetries of [1,2,3]) {
+    cases.push({value:'x',failures,maxRetries,...settings},{values:['a','b'],count:1,failures,maxRetries,...settings},
+      {values:['a','b'],failures,maxRetries,...settings});
   }
   const old = globalThis.AI_SDK_LOG_WARNINGS;
   try {

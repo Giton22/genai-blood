@@ -13,6 +13,8 @@ pub struct EmbeddingOptions {
     pub dimensions: Option<u64> = .None,
     pub max_parallel_calls: Option<i64> = .None,
     pub max_retries: u64 = 2,
+    /// A limit that is not valid. The call reports it after it checked the model.
+    pub max_retries_value: Option<std.json.Value> = .None,
     pub headers: std.json.Value = .Null,
     pub provider_options: std.json.Value = .Null,
     pub runtime_context: std.json.Value = .Null,
@@ -54,7 +56,11 @@ pub fn EmbeddingOptions.parse(input: std.json.Value) -> EmbeddingOptions fails {
         if n < 18446744073709551616.0 { options.dimensions = .Some(n.to_u64()) }
         options.dimensions_value = .Some(input.get("dimensions") ?? .Null)
     }
-    options.max_retries = RetryState.prepare(input.get("maxRetries") ?? .Null)?.max_retries
+    let retries = input.get("maxRetries") ?? .Null
+    match move (try RetryState.prepare(retries)) {
+        .Ok(state) => { options.max_retries = state.max_retries },
+        .Err(_) => { options.max_retries_value = .Some(move retries) },
+    }
     options
 }
 
@@ -84,11 +90,19 @@ pub fn EmbeddingCall.json(call: EmbeddingCall) -> std.json.Value {
 pub struct EmbeddingBatch {
     pub embeddings: Vec<Vec<f64>>,
     pub tokens: Option<u64> = .None,
+    /// A count that is not a whole number. It replaces `tokens`.
+    pub token_count: Option<f64> = .None,
     pub warnings: Vec<std.json.Value> = [],
     pub provider_metadata: std.json.Value = .Null,
     pub response: std.json.Value = .Null,
     pub provider_metadata_present: bool = false,
     pub response_present: bool = false,
+}
+
+/// Read the token count of a provider. Whole numbers go to `tokens` and others to `token_count`.
+pub fn EmbeddingBatch.count_tokens(mut batch: EmbeddingBatch, value: std.json.Value) {
+    batch.tokens = value.as_u64()
+    batch.token_count = if batch.tokens.is_none() { value.as_f64() } else { .None }
 }
 
 /// The provider owns transport, authentication and any per-range option
@@ -112,6 +126,8 @@ pub struct EmbeddingResult {
     pub values: Vec<str>,
     pub embeddings: Vec<Vec<f64>> = [],
     pub tokens: Option<u64> = .Some(0),
+    /// The total when it is not a whole number. `tokens` is empty then.
+    pub token_count: Option<f64> = .None,
     pub warnings: Vec<std.json.Value> = [],
     pub provider_metadata: std.json.Value = .Null,
     pub responses: Vec<std.json.Value> = [],
@@ -120,9 +136,29 @@ pub struct EmbeddingResult {
     priv response_present: bool = false,
 }
 
-priv fn embedding_usage(tokens: Option<u64>) -> std.json.Value {
-    let value: std.json.Value = if tokens is .Some(n) { .Number(std.json.Number { text: "$n" }) } else { .Null }
+priv fn embedding_usage(tokens: Option<u64>, count: Option<f64>) -> std.json.Value {
+    let value: std.json.Value = .Null
+    if count is .Some(n) { value = json_number(n) }
+    else if tokens is .Some(n) { value = .Number(std.json.Number { text: "$n" }) }
     with_field(.Null, "tokens", value)
+}
+
+priv fn add_embedding_tokens(mut result: EmbeddingResult, batch: EmbeddingBatch) {
+    if result.token_count.is_none() && batch.token_count.is_none() {
+        if result.tokens.is_none() || batch.tokens.is_none() { result.tokens = .None; return }
+        if (try token_sum(result.tokens ?? 0, batch.tokens ?? 0)) is .Ok(sum) { result.tokens = .Some(sum); return }
+    }
+    let before = result.token_count
+    if result.tokens is .Some(n) && before.is_none() { before = .Some(n.to_f64()) }
+    let more = batch.token_count
+    if batch.tokens is .Some(n) && more.is_none() { more = .Some(n.to_f64()) }
+    result.tokens = .None
+    result.token_count = .None
+    if before is .Some(a) && more is .Some(b) {
+        let sum = a + b
+        if sum >= 0.0 && sum < 9007199254740992.0 && sum == sum.floor() { result.tokens = .Some(sum.to_u64()) }
+        else { result.token_count = .Some(sum) }
+    }
 }
 
 pub fn EmbeddingResult.json(result: EmbeddingResult) -> std.json.Value {
@@ -136,7 +172,7 @@ pub fn EmbeddingResult.json(result: EmbeddingResult) -> std.json.Value {
         obj.push("embeddings", std.json.Value.parse(std.json.encode(result.embeddings)) ?? .Null)
         obj.push("responses", .List(result.responses.clone().items))
     }
-    obj.push("usage", embedding_usage(result.tokens))
+    obj.push("usage", embedding_usage(result.tokens, result.token_count))
     obj.push("warnings", .List(result.warnings.clone().items))
     if result.provider_metadata_present || !result.provider_metadata.is_null() {
         obj.push("providerMetadata", result.provider_metadata)
@@ -144,7 +180,7 @@ pub fn EmbeddingResult.json(result: EmbeddingResult) -> std.json.Value {
     obj.finish()
 }
 
-priv fn append_embedding_batch(mut result: EmbeddingResult, move batch: EmbeddingBatch, preserve_metadata: bool) fails { Error } {
+priv fn append_embedding_batch(mut result: EmbeddingResult, move batch: EmbeddingBatch, preserve_metadata: bool) {
     if preserve_metadata && batch.provider_metadata_present {
         result.provider_metadata_present = true
         result.provider_metadata = batch.provider_metadata.clone()
@@ -156,9 +192,7 @@ priv fn append_embedding_batch(mut result: EmbeddingResult, move batch: Embeddin
         }
         result.provider_metadata_present = true
     }
-    if result.tokens.is_some() && batch.tokens.is_some() {
-        result.tokens = .Some(token_sum(result.tokens ?? 0, batch.tokens ?? 0)?)
-    } else { result.tokens = .None }
+    add_embedding_tokens(mut result, batch)
     for warning in move batch.warnings { result.warnings.push(move warning) }
     result.response_present = batch.response_present || !batch.response.is_null()
     result.responses.push(move batch.response)
@@ -221,6 +255,8 @@ priv fn run_embeddings(endpoint: Endpoint, values: Vec<str>, options: EmbeddingO
     if options.dimensions == .Some(0) {
         fail SDKError.invalid_argument("dimensions", .Number(std.json.Number { text: "0" }), "dimensions must be a positive integer")
     }
+    endpoint.check_version(endpoint.specification_version)?
+    if options.max_retries_value is .Some(raw) { RetryState.prepare(raw)? }
     let config = options.clone()
     config.headers = sdk_operation_headers(options.headers)?
     if config.provider_options.is_null() && endpoint.provider_options != "{}" {
@@ -295,7 +331,7 @@ priv fn embedding_work(endpoint: Endpoint, values: Vec<str>, options: EmbeddingO
         for outcome in move outcomes {
             match move outcome.value {
                 .Err(issue) => fail issue,
-                .Ok(batch) => append_embedding_batch(mut result, move batch, single || !split)?,
+                .Ok(batch) => append_embedding_batch(mut result, move batch, single || !split),
             }
         }
         cursor = end
@@ -334,7 +370,10 @@ priv fn embed_range(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOpti
         if single {
             if count == 0 {
                 let empty: Vec<std.json.Value> = []
-                fail SDKError.invalid_response_data(.List(empty.items), .Some("No embedding generated."))
+                let issue = SDKError.invalid_response_data(.List(empty.items), .Some("No embedding generated."))
+                // The SDK checks this inside its retries, which name the earlier attempts.
+                operation_retry(mut retry, issue, EmbeddingModel.wall_ms(), EmbeddingModel.offset_seconds())?
+                fail move issue
             }
             if count > 1 { batch.embeddings = [batch.embeddings[0].clone()] }
         } else if count != call.values.len() {

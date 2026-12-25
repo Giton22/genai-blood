@@ -93,7 +93,7 @@ function mediaCallCases() {
   for (const family of ['embed', 'embedMany', 'rerank', 'image']) {
     const add = extra => cases.push({ op: 'media-call', family, values: ['a'], maxRetries: 2, ...extra });
     for (const abort of aborts) for (const maxRetries of [0, 2]) {
-      for (const replies of [[ok, ok], [busy, ok], [busy, busy, busy], [bad], [{ empty: true }, ok, ok]]) add({ abort, maxRetries, replies: [replies] });
+      for (const replies of [[ok, ok], [busy, ok], [busy, busy, busy], [bad], [{ empty: true }, ok, ok], [busy, { empty: true }, ok]]) add({ abort, maxRetries, replies: [replies] });
     }
     if (family !== 'embedMany') continue;
     for (const abort of [...aborts, 'during-3', 'after-3']) {
