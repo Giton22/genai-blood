@@ -346,6 +346,8 @@ export function videoJobCases() {
   const job = (payload, replies, fields) => add('generate', { prompt: 'A cat', ...payload }, replies, { maxRetries: 0, polls: true, files, ...fields });
   const pending = { ...started, done: false };
   job({}, [started, done(uri)]);
+  // Google has no request that stays open, so a call without poll also waits.
+  job({}, [started, pending, done(uri)], { once: true });
   job({}, [started, pending, pending, done(uri, other)]);
   for (const poll of [{ intervalMs: 10 }, { intervalMs: 10, timeoutMs: 25 }, { timeoutMs: 5000 }, { timeoutMs: 5001 }, { timeoutMs: 1 }, { timeoutMs: 0 }, { intervalMs: 10, timeoutMs: 30 }, { intervalMs: 700000 }]) job({}, [started, pending, pending, done(uri)], { poll });
   job({ prompt: { text: 'Go', image: link }, inputReferences: [png], frameImages: [last(link)] }, [started, done(uri)]);
