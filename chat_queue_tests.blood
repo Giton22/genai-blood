@@ -128,3 +128,39 @@ test "a draft puts its files first and other roles need trust_messages" {
     state.trust_messages = true
     assert state.submit(system, false, "r3")?.messages.len() == 2
 }
+
+// A live reply r1 with an open resume question beside it.
+priv fn queued_question(mut queue: ChatQueue) -> u64 fails { std.json.Bad, Error } {
+    let .Some(first) = queue.submit(queued_user("a")?, "r1")? else { fail Error.InvalidOutput }
+    let _ = queue.push(first.generation, queued_chunk(r#"{"type":"text-start","id":"t"}"#)?)?
+    queue.start_resume()
+}
+
+test "a request that stops an open resume question waits for its answer" {
+    let queue = ChatQueue.new(ChatState.new("chat"))
+    let asked = queued_question(mut queue)?
+    assert (try queue.regenerate(.None, "r2")).err() == .Some(Error.InvalidInput("open resume question"))
+    assert queue.is_current(asked)
+    assert queue.request_regenerate(.None, "r2")?.is_none() && !queue.is_current(asked)
+    assert queue.next_request("r2")?.is_none()
+    assert !queue.resume_found(asked, "x")?
+    let .Some(sent) = queue.next_request("r2")? else { fail Error.InvalidOutput }
+    assert sent.request.trigger == "regenerate-message" && sent.request.messages.len() == 1
+}
+
+test "an edit that waited reports its own failure and a later stop cancels a queued message" {
+    let queue = ChatQueue.new(ChatState.new("chat"))
+    let asked = queued_question(mut queue)?
+    assert queue.submit(queued_user("missing")?, "r2", ChatRequestOptions {}, true)?.is_none()
+    queue.resume_missing(asked)
+    assert (try queue.next_request("r2")).err() == .Some(Error.InvalidInput("messageId"))
+    assert queue.next_request("r2")?.is_none()
+
+    let other = ChatQueue.new(ChatState.new("chat"))
+    let open = queued_question(mut other)?
+    assert other.submit(queued_user("b")?, "r2")?.is_none()
+    assert other.send_queued_message_now("b", "r2")?.is_none()
+    other.stop()
+    other.resume_failed(open, .Timeout)
+    assert other.next_request("r2")?.is_none() && other.queued_messages().len() == 1
+}
