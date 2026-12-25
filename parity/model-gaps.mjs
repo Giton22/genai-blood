@@ -266,6 +266,10 @@ function modelCallCases() {
       put([block({ type: 'server_tool_use', id: 'ws', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":"x"}' }), found, say], { web_search: web });
       put([code, say], { web_search: { ...web, id: 'anthropic.web_search_20260209' } });
       put([block({ type: 'text', text: '' }), say]);
+      // The start of a block gives its place, also when a later block has text first.
+      add('anthropic', [start, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'second' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'first' } },
+        { type: 'content_block_stop', index: 0 }, { type: 'content_block_stop', index: 1 }, ...end], { choice });
       put([block({ type: 'redacted_thinking', data: 'hidden' }), think, say]);
       const thought = { type: 'reasoning', id: 'rs', encrypted_content: null };
       add('responses', [created, { type: 'response.output_item.added', output_index: 0, item: thought }, { type: 'response.reasoning_summary_part.added', item_id: 'rs', summary_index: 0 },
@@ -581,6 +585,9 @@ function objectCallCases() {
         add([{ ...ok, body: events(rows.map(row => Object.fromEntries(Object.entries(row).filter(([name]) => !gone.includes(name))))).body }]);
     }
     for (const result of ['yes', 'maybe', 'ye', 'x', '']) add([answer(key, stream, JSON.stringify({ result }))], { kind: 'choice', schema: undefined, options: ['yes', 'no', 'yet'] });
+    // A choice that starts well and then fits no option any more.
+    if (stream) for (const pieces of [['{"result":"y', 'x', '"}'], ['{"result":"y', 'e', 'x', 's"}']])
+      add([{ ...ok, body: events(objectRows(key, pieces)).body }], { kind: 'choice', schema: undefined, options: ['yes', 'no', 'yet'] });
     // The definitions of an element schema move to the top of the array schema.
     for (const more of [{ definitions: { size: { type: 'number' } } }, { $defs: { size: { type: 'number' } } }, { definitions: {}, $defs: { a: true } }]) {
       add([answer(key, stream, '{"elements":[{"x":1}]}')], { kind: 'array', schema: { ...spec.schema, ...more } });
