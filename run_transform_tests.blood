@@ -1,0 +1,205 @@
+namespace genai
+
+priv layer ChangedReader: Observer needs { Script } {
+    fn on_event(_event: Event) {}
+    fn agent_parts() -> bool { true }
+    fn on_model_part(part: std.json.Value) {
+        let text = json_text(part, "text")
+        Script.event(if text.is_empty() { json_text(part, "type") } else { "${json_text(part, "type")}=$text" })
+    }
+    fn on_stream_error(error: SDKError) { Script.event("onError ${error.message}") }
+    fn smooth_pause(ms: u64) { Script.event("pause$ms") }
+}
+
+priv fn upper_text(change: StreamChange) -> Result<StreamChanged, SDKError> {
+    let .Some(part) = change.part else { return .Ok(StreamChanged {}) }
+    if json_text(part, "type") != "text-delta" { return .Ok(StreamChanged { parts: [part.clone()] }) }
+    .Ok(StreamChanged { parts: [with_field(part, "text", .Str("<${json_text(part, "text")}>"))] })
+}
+
+// Stops at the part that its state names. A state "end" also ends the step.
+priv fn stop_at(change: StreamChange) -> Result<StreamChanged, SDKError> {
+    let .Some(part) = change.part else { return .Ok(StreamChanged {}) }
+    let state = change.state.clone()
+    let kind = json_text(state, "at")
+    if json_text(part, "type") != kind { return .Ok(StreamChanged { parts: [part.clone()], state }) }
+    let parts: Vec<std.json.Value> = [part.clone()]
+    if json_flag(state, "end") {
+        let end = std.json.Value.parse(r#"{"type":"finish-step","finishReason":"stop","rawFinishReason":"own","usage":{"inputTokens":4,"outputTokens":2}}"#) ?? .Null
+        parts.push(end)
+    }
+    .Ok(StreamChanged { parts, state, stop: true })
+}
+
+// Counts the text parts, to show how long its state lives.
+priv fn count_text(change: StreamChange) -> Result<StreamChanged, SDKError> {
+    let .Some(part) = change.part else { return .Ok(StreamChanged {}) }
+    let count = change.state.as_u64() ?? 0
+    if json_text(part, "type") != "text-delta" { return .Ok(StreamChanged { parts: [part.clone()], state: change.state.clone() }) }
+    .Ok(StreamChanged { parts: [with_field(part, "text", .Str("${count + 1}"))], state: .Number(std.json.Number { text: "${count + 1}" }) })
+}
+
+priv fn refuse_text(change: StreamChange) -> Result<StreamChanged, SDKError> {
+    let .Some(part) = change.part else { return .Ok(StreamChanged {}) }
+    if json_text(part, "type") == "text-delta" { return .Err(SDKError { name: "Error", message: "no text" }) }
+    .Ok(StreamChanged { parts: [part.clone()] })
+}
+
+priv fn changed_config(move transforms: Vec<StreamTransform>) -> AgentOptions {
+    let config = script_config()
+    config.options.sdk_defaults = true
+    config.options.stream_transforms = move transforms
+    config
+}
+
+priv fn stop_state(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "a transform changes the parts, the steps and the next request of a streamed run" {
+    let config = changed_config([.Custom { apply: upper_text, state: .Null }, StreamTransform.smooth()])
+    let replies: Vec<(str,u64)> = [(stream_answer("Hi you", true), 0), (stream_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert run.steps[0].text == "<Hi you>" && json_text(run.report, "text") == "<Done>"
+        assert Script.events().contains("text-delta=<Hi ") && Script.events().contains("pause10")
+        assert Script.bodies()[1].contains("<Hi you>")
+    }
+}
+
+test "native history works with transforms as an SDK prompt does" {
+    let config = changed_config([.Custom { apply: upper_text, state: .Null }])
+    let replies: Vec<(str,u64)> = [(stream_answer("Hi", true), 0), (stream_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_agent(script_model(), history(), config)?
+        assert run.steps[0].text == "<Hi>" && run.steps[1].text == "<Done>"
+        assert run.history[run.history.len() - 1].text == "<Done>" && Script.bodies()[1].contains("<Hi>")
+    }
+}
+
+test "a stop leaves an open step out, unless the transform ends it" {
+    for end in [false, true] {
+        let config = changed_config([.Custom { apply: stop_at, state: stop_state("{\"at\":\"text-delta\",\"end\":$end}") }])
+        provide { Scripted([(stream_answer("Hi", true), 0)], script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+            let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+            assert run.steps.len() == (if end { 1 } else { 0 }) && run.start_error.is_none() && Script.bodies().len() == 1
+            assert !Script.events().contains("tool-call") && Script.events().contains("onStepError") != end
+            if !end { assert run.report.is_null(); continue }
+            assert run.steps[0].text == "Hi" && run.steps[0].finish_reason == .Some("own") && run.steps[0].calls.is_empty()
+            assert json_text(run.report, "finishReason") == "other" && run.stopped_by().is_none()
+        }
+    }
+}
+
+test "a stop at the end of a step keeps the step and sends no other request" {
+    let config = changed_config([.Custom { apply: stop_at, state: stop_state(r#"{"at":"finish-step"}"#) }])
+    provide { Scripted([(stream_answer("Hi", true), 0)], script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert run.steps.len() == 1 && run.steps[0].tool_outputs.len() == 1 && Script.bodies().len() == 1
+        assert !Script.events().contains("finish") && Script.events().contains("onEnd")
+    }
+}
+
+test "the state of a transform lives on in the next step" {
+    let config = changed_config([.Custom { apply: count_text, state: .Null }])
+    let replies: Vec<(str,u64)> = [(stream_answer("a", true), 0), (stream_answer("b", false), 0)]
+    provide { Scripted(replies, script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert run.steps[0].text == "1" && run.steps[1].text == "2"
+    }
+}
+
+test "a retry of a broken stream starts the transforms again" {
+    let config = changed_config([.Custom { apply: count_text, state: .Null }])
+    config.options.stream_retries = .Some(1)
+    let broken = "${stream_answer("lost", false).split("data: {\"id\":\"r\",\"created\":1,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},")[0]}data: {\"error\":{\"message\":\"Busy\",\"type\":\"fatal\"}}\n\n"
+    let replies: Vec<(str,u64)> = [(broken, 0), (stream_answer("b", false), 0)]
+    provide { Scripted(replies, script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert run.steps.len() == 1 && run.steps[0].text == "1" && Script.bodies().len() == 2
+    }
+}
+
+test "the error of a transform ends the run" {
+    let config = changed_config([.Custom { apply: refuse_text, state: .Null }])
+    provide { Scripted([(stream_answer("Hi", false), 0)], script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let message = ""
+        let _ = stream_text_with_tools(script_model(), abort_prompt(), config) catch {
+            SDKError { message: why, .. } => { message = why.clone(); AgentRun { history: [] } }
+            _ => ?
+        }
+        assert message == "no text"
+    }
+}
+
+test "a stream without agent parts refuses transforms" {
+    let config = changed_config([StreamTransform.smooth()])
+    provide { Scripted([], script_state()), Silent, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        assert (try stream_agent(script_model(), history(), config)) is .Err(.Unsupported(_))
+        assert (try stream_text(script_model(), history(), config.options)) is .Err(.Unsupported(_))
+        assert Script.bodies().is_empty()
+    }
+}
+
+test "a stop at the finish part keeps the run and its usage" {
+    let config = changed_config([.Custom { apply: stop_at, state: stop_state(r#"{"at":"finish"}"#) }])
+    provide { Scripted([(stream_answer("Hi", false), 0)], script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert run.steps.len() == 1 && run.stopped_by() == .Some("model") && json_text(run.report, "finishReason") == "stop"
+        assert Script.events().contains("finish") && Script.events().contains("onEnd")
+    }
+}
+
+// Adds one more part after the end of each step.
+priv fn add_late(change: StreamChange) -> Result<StreamChanged, SDKError> {
+    let .Some(part) = change.part else { return .Ok(StreamChanged {}) }
+    let parts: Vec<std.json.Value> = [part.clone()]
+    if json_text(part, "type") == "finish-step" { parts.push(std.json.Value.parse(r#"{"type":"source","sourceType":"url","id":"s","url":"https://example.invalid/"}"#) ?? .Null) }
+    .Ok(StreamChanged { parts })
+}
+
+test "parts after the end of a step belong to it until the next one starts" {
+    let config = changed_config([.Custom { apply: add_late, state: .Null }])
+    let replies: Vec<(str,u64)> = [(stream_answer("Hi", true), 0), (stream_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert run.steps[0].sources.len() == 1 && run.steps[1].sources.len() == 1
+        assert part_types(run.report.get("content")?) == ["text", "tool-call", "tool-result", "source", "text", "source"]
+    }
+}
+
+test "the transforms of a broken stream get the error of a refused retry" {
+    let config = changed_config([.Custom { apply: count_text, state: .Null }])
+    config.options.stream_retries = .Some(1)
+    let broken = "${stream_answer("lost", false).split("data: {\"id\":\"r\",\"created\":1,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},")[0]}data: {\"error\":{\"message\":\"Busy\",\"type\":\"fatal\"}}\n\n"
+    provide { Scripted([(broken, 0), ("busy", 0)], script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(script_model(), abort_prompt(), config)?
+        assert Script.bodies().len() == 2 && Script.events().contains("text-delta=1") && Script.events().contains("error")
+        assert run.steps.all({ step => step.text == "1" })
+    }
+}
+
+test "an agent with a prompt uses the transforms of its options" {
+    let config = changed_config([.Custom { apply: upper_text, state: .Null }])
+    let replies: Vec<(str,u64)> = [(stream_answer("Hi", false), 0), (stream_answer("Hi", false), 0)]
+    provide { Scripted(replies, script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let agent = Agent { model: script_model(), options: config }
+        assert agent.stream_prompt(abort_prompt())?.steps[0].text == "<Hi>"
+        assert agent.stream(history())?.steps[0].text == "<Hi>"
+    }
+}
+
+test "the UI entry point refuses the transforms of a plain run" {
+    let config = changed_config([StreamTransform.smooth()])
+    provide { Scripted([], script_state()), Disconnect, AgentUI, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        assert (try stream_agent_ui("r", script_model(), history(), config)) is .Err(.Unsupported(_))
+    }
+}
+
+test "a sent message and a transform work together" {
+    let config = changed_config([.Custom { apply: upper_text, state: .Null }])
+    let replies: Vec<(str,u64)> = [(stream_answer("Hi", true), 0), (stream_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let steering = Steering.new()
+        let run = stream_agent_steered(script_model(), history(), config, mut steering)?
+        assert run.steps[1].text == "<Done>" && Script.bodies()[1].contains("<Hi>")
+    }
+}
