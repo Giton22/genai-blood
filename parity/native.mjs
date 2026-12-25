@@ -592,6 +592,7 @@ await (await import('./ui-stream-options.mjs')).testUIStreamOptions(compareAsync
 await (await import('./ui-audit.mjs')).testUIAudit(compare, compareAsync);
 await (await import('./ui-history-audit.mjs')).testUIHistoryAudit(compareAsync);
 await (await import('./ui-chat-audit.mjs')).testUIChatAudit(compareAsync);
+await (await import('./ui-transport-audit.mjs')).testUITransportAudit(compareAsync);
 await (await import('./structured-gaps.mjs')).testStructuredGaps(compare, compareAsync);
 await (await import('./gateway-gaps.mjs')).testGatewayGaps(compare, compareAsync);
 await (await import('./model-gaps.mjs')).testModelGaps(compare, compareAsync);
