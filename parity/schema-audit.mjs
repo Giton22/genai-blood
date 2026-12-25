@@ -15,7 +15,7 @@ const scalars = {string:z.string,number:z.number,integer:z.int,boolean:z.boolean
 
 // Uses of one shape with an id must share the Zod schema.
 const shared = new Map();
-function build(spec,scope={}) {
+export function build(spec,scope={}) {
   if (typeof spec==='string') return scalars[spec]();
   if (spec===titled) return shared.get(spec)??shared.set(spec,assemble(spec,scope)).get(spec);
   return assemble(spec,scope);
@@ -100,7 +100,7 @@ const catGroup = ['tagged','type',obj({type:['literal',['cat']],n:'number'}),obj
 const cats = [{type:'cat',n:1},{type:'cat',n:'1'},{type:'dog',n:'x'},{type:'fox',n:'x',more:1},{type:1},{type:null},{type:'1'},{},{type:'bird'},[],null];
 const titled = on(obj({v:'string'}),['meta',{id:'item',title:'T'}]);
 
-const shapes = [
+export const shapes = [
   ...['string','boolean','null','any','never'].map(kind=>[kind,wide]),
   [obj({}),wide],['object',wide],
   ...[[['min',2]],[['max',2]],[['min',1],['max',2]],[['min',3],['min',1],['max',2],['max',5]],[['length',2]],[['length',2],['min',1]],[['min',1],['length',2]],
