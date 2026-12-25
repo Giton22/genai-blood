@@ -182,7 +182,6 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         let ended = model_end_event(model,config.options,step,step.request_metadata)?
         watch.with { mut state => state.answer = .Some(step.clone()); state.ended = ended.clone() }
         if RunRecord.streamed() {
-            for part in step.late_parts { RunRecord.received(part) }
             let (tools,quiet) = watch.with { state => (state.tools.clone(),state.quiet) }
             let hidden: Vec<std.json.Value> = if quiet {
                 provide { QuietTools } { hidden_content(step,tools,history)? }
@@ -273,14 +272,18 @@ priv fn call_ended(watch: view std.sync.Mutex<RunWatch>, config: view AgentOptio
     let (answer,ended,hidden) = watch.with { state => (state.answer.clone(),state.ended.clone(),state.hidden.clone()) }
     let .Some(step) = answer else { return }
     if !RunRecord.streamed() { return send_answer(step,calls,ended,config.call_id)? }
-    if step.unfinished || refused_again(step) { return }
+    if step.unfinished || refused_again(step) || RunRecord.tells_call() { return }
     if step.choice_error.is_none() && step.stream_error.is_some() && !step.stream_recovered && ended.get_view("provider") is .Some(.Str(name)) && name.starts_with("anthropic.") { return }
+    let stopped = RunRecord.call_stop()
+    if !stopped.is_null() { ended = without_fields(stopped,["content"]) }
     // The step ends with an error, but the model call ended with its own reason.
     if step.choice_error is .Some(issue) {
         ended = with_field(ended,"finishReason",issue.details.get("finishReason") ?? .Null)
     }
     if !RunRecord.call_name().is_empty() { ended = with_field(ended,"responseId",.Str(RunRecord.call_name())) }
     let own = step.provider_approval_requests.map { asked => asked.approval_id.clone() }
+    // Text that a broken reply left open follows the calls.
+    for part in step.late_parts { RunRecord.received(part) }
     let parts = RunRecord.received_parts().filter { part => json_text(part,"type") != "tool-approval-request" || own.contains(json_text(part,"approvalId")) }
     // The model sent this text, but the application gets it at the end of the step.
     if !step.held_text.is_null() { parts.push(step.held_text) }
