@@ -1,7 +1,7 @@
 // Random sessions of the WebSocket chat transport: several requests share a
 // connection that opens, fails and closes. Random client frames for validation.
 import * as ai from 'ai';
-import {sdkSocket} from './ui-gaps.mjs';
+import {sdkSocket,socketRequestResult} from './ui-gaps.mjs';
 
 const random = seed => () => {
   seed = (seed+0x6D2B79F5)|0;
@@ -43,7 +43,7 @@ async function sessionCases(count) {
       ()=>[{op:'abort',id:target(),...maybe(0.5,{reason:pick(['stopped',{name:'Custom',message:'gone'},0])})}],()=>[{op:'cancel',id:target()}],
       ()=>chance(0.5) ? [pick([{op:'error'},{op:'shutdown'},{op:'close',event:pick([{},{code:1000},{code:1006,reason:''},{code:4001,reason:'expired'}])}])] : []])();
     const input = {what:'socket',steps:[...request(),...Array.from({length:18},step).flat()],
-      ...maybe(0.4,{client:{...maybe(0.5,{url:pick(['wss://chat.test/a?q=1','http://chat.test/b','ws://chat.test/a#x'])}),...maybe(0.5,{params:{q:pick(['2','é &']),r:'x'}}),...maybe(0.5,{headers:headers()}),...maybe(0.5,{body:record()})}})};
+      ...maybe(0.4,{client:{...maybe(0.5,{url:pick(['wss://chat.test/a?q=1','http://chat.test/b','ws://chat.test/a#x'])}),...maybe(0.5,{params:{q:pick(['2','é &']),r:'x'}}),...maybe(0.5,{protocols:pick(['chat',['chat','v2'],[]])}),...maybe(0.5,{headers:headers()}),...maybe(0.5,{body:record()})}})};
     const steps = [];
     await sdkSocket(input,steps);
     cases.push({...input,steps});
@@ -67,6 +67,6 @@ export async function testUISocketAudit(compareAsync) {
   await compareAsync('ui-gaps',await sessionCases(2500),input=>sdkSocket(input));
   await compareAsync('ui-gaps',frameCases(3000),async({value})=>{
     const result = await ai.safeValidateWebSocketChatTransportRequest({value});
-    return result.success ? {valid:true,data:result.data} : {valid:false,error:{name:result.error.name,message:result.error.message}};
+    return socketRequestResult(result);
   });
 }
