@@ -11,6 +11,10 @@ pub struct MediaCall {
 pub service MediaModel {
     fn do_speech(endpoint: Endpoint, _call: MediaCall) -> std.json.Value fails { SDKError } { fail missing_media(endpoint,"speech") }
     fn do_transcribe(endpoint: Endpoint, _call: MediaCall) -> std.json.Value fails { SDKError } { fail missing_media(endpoint,"transcription") }
+    /// Whether the provider can read audio from a web address itself.
+    fn reads_url(_endpoint: Endpoint) -> bool { false }
+    /// Transcribe audio that the provider reads from the address in `audio`. Return .None to have it downloaded.
+    fn do_transcribe_url(_endpoint: Endpoint, _call: MediaCall) -> Option<std.json.Value> fails { SDKError } { .None }
     fn upload_skill(_endpoint: Endpoint, _params: std.json.Value) -> std.json.Value fails { SDKError } {
         fail SDKError { name: "Error", message: "The provider does not support skills. Make sure it exposes a skills() method." }
     }
@@ -109,23 +113,39 @@ priv fn retried_media(endpoint: Endpoint, params: std.json.Value, retries: u64, 
     let retry = RetryState.new(retries)
     loop {
         if MediaModel.cancelled() { fail SDKError.abort() }
-        let outcome = if speech { try MediaModel.do_speech(endpoint,call) } else { try MediaModel.do_transcribe(endpoint,call) }
-        let delay = match move outcome {
+        match try { if speech { MediaModel.do_speech(endpoint,call)? } else { transcribed(endpoint,call)? } } {
             .Ok(result) => return result,
-            .Err(issue) => retry_failure(mut retry,issue,MediaModel.wall_ms(),MediaModel.offset_seconds(),gateway_retryable(issue)) catch {
-                // Reply headers of the Gateway only set the delay.
-                last => {
-                    if !is_gateway_issue(issue) { fail last }
-                    fail if last.kind == .Some(.Retry) { gateway_retry(last) } else { hidden_headers(last) }
-                },
-            },
+            .Err(issue) => media_wait(mut retry,issue)?,
         }
-        if MediaModel.cancelled() { fail SDKError.abort("Delay was aborted") }
-        // Node replaces a delay that its timer cannot hold with a millisecond.
-        MediaModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
-        if MediaModel.cancelled() { fail SDKError.abort("Delay was aborted") }
         call.attempt += 1
     }
+}
+
+// Wait before the next attempt, or fail with the last error.
+priv fn media_wait(mut retry: RetryState, issue: SDKError) needs { MediaModel } fails { SDKError } {
+    let delay = retry_failure(mut retry,issue,MediaModel.wall_ms(),MediaModel.offset_seconds(),gateway_retryable(issue)) catch {
+        // Reply headers of the Gateway only set the delay.
+        last => {
+            if !is_gateway_issue(issue) { fail last }
+            fail if last.kind == .Some(.Retry) { gateway_retry(last) } else { hidden_headers(last) }
+        },
+    }
+    if MediaModel.cancelled() { fail SDKError.abort("Delay was aborted") }
+    // Node replaces a delay that its timer cannot hold with a millisecond.
+    MediaModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+    if MediaModel.cancelled() { fail SDKError.abort("Delay was aborted") }
+}
+
+// Models before version 4 do not know the timestamp granularities, so they get none and a warning says so.
+priv fn transcribed(endpoint: Endpoint, call: MediaCall) -> std.json.Value needs { MediaModel } fails { SDKError } {
+    if endpoint.specification_version == "v4" { return MediaModel.do_transcribe(endpoint,call)? }
+    let wanted = (call.params.get("timestampGranularities") ?? .Null).len()
+    let result = MediaModel.do_transcribe(endpoint,MediaCall { attempt: call.attempt, params: without_fields(call.params,["timestampGranularities"]) })?
+    if wanted == 0 { return result }
+    let warnings = json_items(result.get("warnings") ?? .Null)
+    warnings.push(sdk_warning("unsupported","timestampGranularities",
+        "Shared timestamp granularities are not supported by ${endpoint.specification_version} transcription models."))
+    with_field(result,"warnings",.List(warnings.items))
 }
 
 priv fn is_gateway_issue(issue: SDKError) -> bool { issue.name.starts_with("Gateway") && issue.kind.is_none() }
@@ -157,6 +177,7 @@ priv fn result_metadata(result: std.json.Value) -> std.json.Value {
 pub fn generate_speech_checked(endpoint: Endpoint, text: str, options: SpeechOptions = SpeechOptions {}) -> SpeechResult
     needs { MediaModel } fails { Error, SDKError }
 {
+    endpoint.check_version(endpoint.specification_version)?
     let params = media_params(endpoint,options.headers,options.provider_options)?
     params = with_field(params,"text",.Str(text.clone()))
     if options.voice is .Some(voice) { params = with_field(params,"voice",.Str(voice.clone())) }
@@ -214,16 +235,64 @@ priv fn declared_audio_type(source: str) -> Option<str> {
 pub fn transcribe_checked(endpoint: Endpoint, audio: Media, options: TranscriptionOptions = TranscriptionOptions {}) -> TranscriptionResult
     needs { MediaModel } fails { Error, SDKError }
 {
-    let data = std.enc.base64_str(audio.bytes,.Standard)
-    let media_type = declared_audio_type(audio.media_type)
-    if media_type.is_none() { media_type = sniff_media(data,"audio")? }
+    endpoint.check_version(endpoint.specification_version)?
+    let params = with_audio(transcription_params(endpoint,options)?,audio.bytes.view_of(),audio.media_type)?
+    transcript(retried_media(endpoint,params,options.max_retries,false)?)?
+}
+
+/// Transcribe the audio at a URL. A provider that reads web addresses gets the
+/// address. For the others DownloadHost fetches the audio, once for all attempts.
+pub fn transcribe_url(endpoint: Endpoint, url: str, options: TranscriptionOptions = TranscriptionOptions {}, download: Download = Download {})
+    -> TranscriptionResult needs { MediaModel, DownloadHost } fails { Error, SDKError }
+{
+    endpoint.check_version(endpoint.specification_version)?
+    let address = ui_normalize_url(url) catch { _ => fail .InvalidInput("audio URL") }
+    let call = MediaCall { params: transcription_params(endpoint,options)? }
+    let native = MediaModel.reads_url(endpoint) && (address.starts_with("https:") || address.starts_with("http:"))
+    if native { call.params = with_field(call.params,"audio",.Str(address.clone())) }
+    else {
+        let file = download.fetch(address)?
+        call.params = with_audio(call.params,file.data.view_of(),file.media_type ?? "")?
+    }
+    let retry = RetryState.new(options.max_retries)
+    loop {
+        if MediaModel.cancelled() { fail SDKError.abort() }
+        if native {
+            match try MediaModel.do_transcribe_url(endpoint,call) {
+                .Ok(.Some(result)) => return transcript(result)?,
+                .Ok(.None) => {
+                    match try download.fetch(address) {
+                        .Ok(file) => { call.params = with_audio(call.params,file.data.view_of(),file.media_type ?? "")?; native = false },
+                        .Err(issue) => { media_wait(mut retry,issue)?; call.attempt += 1; continue },
+                    }
+                },
+                .Err(issue) => { media_wait(mut retry,issue)?; call.attempt += 1; continue },
+            }
+        }
+        match try transcribed(endpoint,call) {
+            .Ok(result) => return transcript(result)?,
+            .Err(issue) => media_wait(mut retry,issue)?,
+        }
+        call.attempt += 1
+    }
+}
+
+priv fn transcription_params(endpoint: Endpoint, options: TranscriptionOptions) -> std.json.Value fails { Error } {
     let params = media_params(endpoint,options.headers,options.provider_options)?
     if options.timestamp_granularities is .Some(wanted) {
         params = with_field(params,"timestampGranularities",.List(wanted.map { item => std.json.Value.Str(item.clone()) }.items))
     }
-    params = with_field(params,"audio",.Str(data))
-    params = with_field(params,"mediaType",.Str(media_type ?? "audio/wav"))
-    let result = retried_media(endpoint,params,options.max_retries,false)?
+    params
+}
+
+priv fn with_audio(params: std.json.Value, bytes: [u8], source_type: str) -> std.json.Value fails { Error } {
+    let data = std.enc.base64_str(bytes,.Standard)
+    let media_type = declared_audio_type(source_type)
+    if media_type.is_none() { media_type = sniff_media(data,"audio")? }
+    with_field(with_field(params,"audio",.Str(data)),"mediaType",.Str(media_type ?? "audio/wav"))
+}
+
+priv fn transcript(result: std.json.Value) -> TranscriptionResult fails { SDKError } {
     let .Some(text) = (result.get("text") ?? .Null).as_str() else {
         fail SDKError.no_transcript_generated(response_context(result))
     }

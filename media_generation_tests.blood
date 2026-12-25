@@ -127,3 +127,71 @@ test "an uploaded file may lack its dates but not have wrong ones" {
         }
     }
 }
+
+// Refuses or lacks an answer to the address, so the audio is downloaded once for the later attempts.
+priv layer AddressTape(move answers: bool): MediaModel needs { OutputAudit } {
+    fn reads_url(_endpoint: Endpoint) -> bool { true }
+    fn do_transcribe_url(_endpoint: Endpoint, call: MediaCall) -> Option<std.json.Value> fails { SDKError } {
+        let address = json_text(call.params,"audio")
+        assert (address == "https://example.com/a%20b" || address == "https://localhost/a") && call.params.get_view("mediaType").is_none()
+        if !answers { return .None }
+        .Some(std.json.Value.parse(r#"{"text":"native","segments":[],"warnings":[],"response":{}}"#) ?? .Null)
+    }
+    fn do_transcribe(_endpoint: Endpoint, call: MediaCall) -> std.json.Value fails { SDKError } {
+        assert json_text(call.params,"audio") == "AQI=" && json_text(call.params,"mediaType") == "audio/ogg"
+        if call.attempt == 0 { fail SDKError.api_call("busy",std.json.Value.parse(r#"{"url":"mock","requestBodyValues":{},"statusCode":429}"#) ?? .Null) }
+        std.json.Value.parse(r#"{"text":"loaded","segments":[],"warnings":[],"response":{}}"#) ?? .Null
+    }
+}
+
+priv layer AudioFile: DownloadHost needs { OutputAudit } {
+    fn fetch(_url: str, mut buffer: DownloadBuffer) fails { SDKError } {
+        OutputAudit.delivered()
+        buffer.start(200,"",.Some("audio/ogg; codecs=opus"),.None)?
+        let bytes: Vec<u8> = [1,2]
+        buffer.write(bytes.view_of())?
+    }
+}
+
+test "audio at an address goes to a provider that reads it, and is downloaded once for the others" {
+    let endpoint = Endpoint { provider: "mock", model: "m" }
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), AudioFile } {
+        provide { AddressTape(true) } { assert transcribe_url(endpoint,"https://example.com/a b")?.text == "native" }
+        assert OutputAudit.count() == 0
+        provide { AddressTape(false) } {
+            assert transcribe_url(endpoint,"https://example.com/a b")?.text == "loaded"
+            assert OutputAudit.count() == 1
+            // The download still checks the address.
+            let refused = false
+            let _ = transcribe_url(endpoint,"https://localhost/a") catch {
+                SDKError { name, .. } => { refused = name == "AI_DownloadError"; TranscriptionResult { text: "" } },
+                _ => ?,
+            }
+            assert refused && OutputAudit.count() == 1
+        }
+    }
+}
+
+priv layer OldEar: MediaModel {
+    fn do_transcribe(_endpoint: Endpoint, call: MediaCall) -> std.json.Value {
+        assert call.params.get_view("timestampGranularities").is_none()
+        std.json.Value.parse(r#"{"text":"hi","segments":[],"warnings":[{"type":"other","message":"own"}],"response":{}}"#) ?? .Null
+    }
+}
+
+test "older transcription models warn about timestamp granularities, and unknown versions are refused" {
+    provide { OldEar } {
+        let audio = Media { media_type: "", bytes: [1,2] }
+        let options = TranscriptionOptions { timestamp_granularities: .Some(["word"]) }
+        let old = Endpoint { provider: "mock", model: "m", specification_version: "v2" }
+        let warnings = transcribe_checked(old,audio,options)?.warnings
+        assert warnings.len() == 2 && json_text(warnings[1],"details") == "Shared timestamp granularities are not supported by v2 transcription models."
+        options.timestamp_granularities = .Some([])
+        assert transcribe_checked(old,audio,options)?.warnings.len() == 1
+        old.specification_version = "v5"
+        let failed: Vec<str> = []
+        let _ = transcribe_checked(old,audio) catch { SDKError { name, .. } => { failed.push(name.clone()); TranscriptionResult { text: "" } }, _ => ? }
+        let _ = generate_speech_checked(old,"Hi")?.format catch { SDKError { name, .. } => { failed.push(name.clone()); "" }, _ => ? }
+        assert failed == ["AI_UnsupportedModelVersionError","AI_UnsupportedModelVersionError"]
+    }
+}
