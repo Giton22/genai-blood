@@ -45,7 +45,7 @@ The 259 entries currently include 259 verified, 0 partial, 0 delegated and 0 unm
 
 ## Known differences
 
-The suites compare what a program can observe: requests, results, events, errors, callbacks and their order. Everything else that differs is listed here.
+The suites compare what a program can observe: requests, results, events, errors, callbacks and their order. This section lists the main differences. The [checklists](checklists) list every known one per function.
 
 **Left to the application**
 
@@ -65,6 +65,9 @@ The suites compare what a program can observe: requests, results, events, errors
 - A schema or pattern that Blood cannot check exactly is refused instead of being skipped. `Tool.unchecked` sends it unchecked, as `jsonSchema` does.
 - JSON responses made with status 204, 205 or 304, or outside 200 to 599, are refused.
 - Empty MCP call IDs are refused.
+- A saved approval that matches more than one call is refused. The SDK runs the last call.
+- Service addresses need HTTPS, except on localhost.
+- Blood never opens a file address from a provider by itself. `DownloadHost` permits downloads, and `Observer.reply_file` supplies files in a Gateway reply.
 
 **Values**
 
@@ -75,6 +78,8 @@ The suites compare what a program can observe: requests, results, events, errors
 **Timing**
 
 - JavaScript microtask order and the start order of parallel tools are not compared.
+- Tools start after the model's reply has ended. The SDK starts them while the reply still arrives.
+- `Options.timeouts` limits each request to 120 seconds by default. `Timeouts.sdk()` sets the SDK's defaults.
 - A running synchronous tool cannot be stopped from outside. The run ends when it returns.
 - After a failed stream, Blood ends the trace span of the step. The SDK leaves it open.
 - With stream retries left, the SDK also runs the tool of an attempt that then fails. Blood runs only the tools of the attempt that counts.
@@ -92,7 +97,7 @@ The [harness lockfile](../parity/package-lock.json) and [worker lockfile](../bri
 | --- | --- | --- | --- |
 | `@ai-sdk/anthropic` | 4.0.128 | 4.0.128 | Messages |
 | `@ai-sdk/cohere` | — | 4.0.104 | Text request fixture and factory probe |
-| `@ai-sdk/gateway` | — | 4.0.180 | Gateway V4 text request |
+| `@ai-sdk/gateway` | — | 4.0.180 | Gateway models, streams, media, realtime, batch and account |
 | `@ai-sdk/google` | 4.0.149 | 4.0.149 | Gemini generateContent |
 | `@ai-sdk/groq` | — | 4.0.102 | Text request fixture and factory probe |
 | `@ai-sdk/mcp` | 2.0.122 | — | JSON-RPC envelopes |
