@@ -1,0 +1,432 @@
+namespace parity
+
+/// Which integrations a case has, and what they and the model saw.
+priv layer HeardState(move sent: std.sync.Atomic<u64>, move limit: Option<u64>, move spent: std.sync.Atomic<u64>, move ended: std.sync.Atomic<bool>): HeardCall needs { std.sys.Stdio } {
+    fn next() -> u64 {
+        let index = sent.fetch_add(1, .SeqCst)
+        completion_event("call", .Number(std.json.Number { text: "${index + 1}" }))
+        let _ = spent.fetch_add(7000000, .SeqCst)
+        index
+    }
+    fn now_ns() -> u64 { spent.load(.SeqCst) }
+    fn spend(ms: u64) { let _ = spent.fetch_add(ms * 1000000, .SeqCst) }
+    fn stop() { ended.store(true, .SeqCst) }
+    fn stopped() -> bool { if ended.load(.SeqCst) { return true }; if limit is .Some(count) { sent.load(.SeqCst) >= count } else { false } }
+}
+
+priv shareable service HeardCall {
+    fn next() -> u64
+    fn stopped() -> bool
+    /// Only a request and a tool take time.
+    fn now_ns() -> u64
+    fn spend(ms: u64)
+    fn stop()
+}
+
+priv fn heard_names(input: std.json.Value, name: str) -> Vec<str> { service_texts(answer_field(input, name)) }
+
+priv fn heard_event(input: std.json.Value, target: str, name: str, event: std.json.Value) needs { std.sys.Stdio } fails { genai.SDKError } {
+    completion_event("$target:$name", event)
+    if heard_names(input, "broken").contains(target) || heard_names(input, "rejected").contains(target) {
+        fail genai.SDKError { name: "Error", message: "integration failed" }
+    }
+}
+
+priv fn heard_wait(ms: u64) needs { std.sys.Stdio } { completion_event("wait", .Number(std.json.Number { text: "$ms" })) }
+
+priv fn heard_reply(input: std.json.Value) -> std.json.Value needs { HeardCall } fails { genai.SDKError } {
+    let reply = answer_field(input, "replies").at(HeardCall.next()) ?? .Null
+    let .Some(failure) = reply.get_view("failure") else { return reply }
+    let details = std.json.object()
+    details.push("url", .Str("mock"))
+    details.push("requestBodyValues", std.json.object().finish())
+    if failure is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "message" { details.push(keys[i], values[i].clone()) } } }
+    fail genai.SDKError.api_call(gap_text(failure.to_owned(), "message"), details.finish())
+}
+
+priv layer HeardEmbeddings(move input: std.json.Value): genai.EmbeddingModel needs { HeardCall, std.sys.Stdio } {
+    fn integrations() -> Vec<str> { heard_names(input, "registered") }
+    fn telemetry(target: str, name: str, event: std.json.Value) fails { genai.SDKError } { heard_event(input, target, name, event)? }
+    fn trace(_channel: str, event: genai.TraceEvent) { answers_span(event) }
+    fn cancelled() -> bool { HeardCall.stopped() }
+    fn pause(ms: u64) { heard_wait(ms) }
+    fn limits(_endpoint: genai.Endpoint) -> genai.EmbeddingLimits { genai.EmbeddingLimits { max_values: answer_field(input, "count").as_u64() } }
+    fn do_embed(_endpoint: genai.Endpoint, _call: genai.EmbeddingCall) -> genai.EmbeddingBatch fails { genai.SDKError } {
+        let reply = heard_reply(input)?
+        let batch = genai.EmbeddingBatch { embeddings: std.json.decode<Vec<Vec<f64>>>(answer_field(reply, "embeddings").encode()) ?? [],
+            warnings: rerank_items(answer_field(reply, "warnings")), provider_metadata: answer_field(reply, "providerMetadata"), response: answer_field(reply, "response") }
+        batch.count_tokens(answer_field(answer_field(reply, "usage"), "tokens"))
+        batch
+    }
+}
+
+priv layer HeardRanks(move input: std.json.Value): genai.RerankingModel needs { HeardCall, std.sys.Stdio } {
+    fn integrations() -> Vec<str> { heard_names(input, "registered") }
+    fn telemetry(target: str, name: str, event: std.json.Value) fails { genai.SDKError } { heard_event(input, target, name, event)? }
+    fn trace(_channel: str, event: genai.TraceEvent) { answers_span(event) }
+    fn cancelled() -> bool { HeardCall.stopped() }
+    fn pause(ms: u64) { heard_wait(ms) }
+    fn do_rerank(_endpoint: genai.Endpoint, _call: genai.RerankCall) -> genai.RerankBatch fails { genai.SDKError } {
+        let reply = heard_reply(input)?
+        genai.RerankBatch { ranking: rerank_items(answer_field(reply, "ranking")), warnings: rerank_items(answer_field(reply, "warnings")),
+            response: answer_field(reply, "response"), provider_metadata: answer_field(reply, "providerMetadata") }
+    }
+}
+
+/// The response of a reply always has a time.
+priv fn heard_sound(input: std.json.Value) -> std.json.Value needs { HeardCall } fails { genai.SDKError } {
+    let reply = heard_reply(input)?
+    if reply.is_null() { return reply }
+    let out = std.json.object()
+    if reply is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "response" { out.push(keys[i], values[i].clone()) } } }
+    let response = std.json.object()
+    if answer_field(answer_field(reply, "response"), "timestamp").is_null() { response.push("timestamp", .Str("1970-01-01T00:00:00.000Z")) }
+    if answer_field(reply, "response") is .Object { keys, values } { for i in 0..keys.len() { response.push(keys[i], values[i].clone()) } }
+    out.push("response", response.finish())
+    out.finish()
+}
+
+priv layer HeardSounds(move input: std.json.Value): genai.MediaModel needs { HeardCall, std.sys.Stdio, std.sys.Random } {
+    fn integrations() -> Vec<str> { heard_names(input, "registered") }
+    fn telemetry(target: str, name: str, event: std.json.Value) fails { genai.SDKError } { heard_event(input, target, name, event)? }
+    fn trace(_channel: str, event: genai.TraceEvent) { answers_span(event) }
+    fn new_call_id() -> Option<str> { heard_id() }
+    fn cancelled() -> bool { HeardCall.stopped() }
+    fn pause(ms: u64) { heard_wait(ms) }
+    fn do_speech(_endpoint: genai.Endpoint, _call: genai.MediaCall) -> std.json.Value fails { genai.SDKError } { heard_sound(input)? }
+    fn do_transcribe(_endpoint: genai.Endpoint, _call: genai.MediaCall) -> std.json.Value fails { genai.SDKError } { heard_sound(input)? }
+    fn reads_url(_endpoint: genai.Endpoint) -> bool { fixture_flag(input, "native") }
+    fn do_transcribe_url(_endpoint: genai.Endpoint, _call: genai.MediaCall) -> Option<std.json.Value> fails { genai.SDKError } {
+        let reply = heard_sound(input)?
+        if reply.is_null() { .None } else { .Some(reply) }
+    }
+}
+
+priv fn heard_id() -> Option<str> needs { std.sys.Random } {
+    let settings = genai.AgentOptions {}
+    let made = (try settings.assign_call_id()).is_ok()
+    if made { settings.call_id } else { .None }
+}
+
+priv layer HeardFiles(move file: std.json.Value): genai.DownloadHost needs { std.sys.Stdio } {
+    fn fetch(_url: str, mut buffer: genai.DownloadBuffer) fails { genai.SDKError } {
+        let status = answer_field(file, "status").as_u64() ?? 200
+        completion_event("fetch", .Number(std.json.Number { text: "$status" }))
+        buffer.start(status, gap_text(file, "statusText"), answer_field(file, "type").as_str(), .None)?
+        let bytes = gap_base64(gap_text(file, "audio")) catch { _ => fail genai.SDKError { name: "blood", message: "fixture" } }
+        buffer.write(bytes.view_of())?
+    }
+}
+
+priv layer HeardStream(move input: std.json.Value): genai.StreamingMediaModel needs { HeardCall, genai.MediaSink } {
+    fn stream(_endpoint: genai.Endpoint, _operation: genai.MediaOperation, _params: std.json.Value, mut feed: genai.MediaFeed) fails { genai.SDKError } {
+        let reply = heard_reply(input)?
+        for chunk in gap_items(input, "chunks") {
+            if chunk.as_str() is .Some(text) { feed.count_audio((gap_base64(text) ?? []).len()) } else { feed.count_audio(chunk.len()) }
+        }
+        if reply.get_view("response") is .Some(response) { feed.open(response.to_owned()) }
+        for part in gap_items(reply, "parts") { feed.push(part)? }
+        if fixture_flag(reply, "broken") {
+            fail genai.SDKError.api_call("cut", std.json.Value.parse(r#"{"url":"mock","requestBodyValues":{},"statusCode":429}"#) ?? .Null)
+        }
+    }
+}
+
+priv layer HeardSink(move input: std.json.Value): genai.MediaSink needs { HeardCall, std.sys.Stdio, std.sys.Random } {
+    fn integrations() -> Vec<str> { heard_names(input, "registered") }
+    fn telemetry(target: str, name: str, event: std.json.Value) fails { genai.SDKError } { heard_event(input, target, name, event)? }
+    fn trace(_channel: str, event: genai.TraceEvent) { answers_span(event) }
+    fn new_call_id() -> Option<str> { heard_id() }
+    fn on_part(part: std.json.Value) { completion_event("part", part) }
+    fn cancelled() -> bool { HeardCall.stopped() }
+}
+
+/// The last reply repeats.
+priv fn heard_next(input: std.json.Value) -> std.json.Value needs { HeardCall } {
+    let replies = answer_field(input, "replies")
+    let index = HeardCall.next()
+    if replies.len() == 0 { return .Null }
+    replies.at(std.num.min(index, replies.len() - 1)) ?? .Null
+}
+
+/// What a provider answers to a text or object call.
+priv fn heard_response(input: std.json.Value) -> genai.Response needs { HeardCall } {
+    let reply = heard_next(input)
+    let frames = answer_field(reply, "frames").as_str()
+    let headers = std.json.object()
+    headers.push("content-type", .Str(if frames.is_some() { "text/event-stream" } else { "application/json" }))
+    headers.push("x-id", .Str("r1"))
+    genai.Response { status: answer_field(reply, "status").as_u64() ?? 200, headers: headers.finish(), body: frames ?? answer_field(reply, "json").encode() }
+}
+
+priv layer HeardPosts(move input: std.json.Value): genai.Transport needs { HeardCall, std.sys.Stdio } {
+    fn cancelled() -> bool { HeardCall.stopped() }
+    fn monotonic_ns() -> u64 { HeardCall.now_ns() }
+    fn pause(ms: u64) { heard_wait(ms) }
+    fn post(_request: genai.Request) -> genai.Response fails { genai.Error } {
+        if HeardCall.stopped() { fail .Cancelled }
+        heard_response(input)
+    }
+}
+
+priv layer HeardFrames(move input: std.json.Value): genai.StreamTransport needs { HeardCall, std.sys.Stdio, genai.Observer } {
+    fn pause(ms: u64) { heard_wait(ms) }
+    fn monotonic_ns() -> u64 { HeardCall.now_ns() }
+    fn wall_ms() -> i64 { 0 }
+    fn send(_request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        if HeardCall.stopped() { fail .Cancelled }
+        let reply = heard_response(input)
+        if reply.status >= 400 { return stream.begin(reply)? }
+        let frames = reply.body.clone()
+        reply.body = ""
+        stream.begin(reply)?
+        // An abort during the request ends the body.
+        if HeardCall.stopped() { fail .Cancelled }
+        stream.feed(frames)?
+    }
+}
+
+priv layer HeardHooks(move input: std.json.Value): genai.ObjectHooks needs { std.sys.Stdio } {
+    fn integrations() -> Vec<str> { heard_names(input, "registered") }
+    fn telemetry(target: str, name: str, event: std.json.Value) fails { genai.SDKError } { heard_event(input, target, name, event)? }
+}
+
+priv layer HeardParts: genai.Observer needs { HeardCall, std.sys.Random } {
+    fn object_clock_ms() -> Option<u64> { .Some(0) }
+    fn agent_clock_ns() -> Option<u64> { .Some(HeardCall.now_ns()) }
+    fn new_part_id(_serial: u64) -> str fails { genai.Error } {
+        let generator = genai.IdGenerator { prefix: .Some("aitxt"), size: 24 }
+        generator.next()?
+    }
+    fn on_event(_event: genai.Event) {}
+    fn cancelled() -> bool { HeardCall.stopped() }
+}
+
+priv layer HeardRun(move input: std.json.Value): genai.Middleware needs { HeardCall, BackgroundGate, std.sys.Stdio } {
+    fn integrations() -> Vec<str> { heard_names(input, "registered") }
+    fn telemetry(target: str, name: str, event: std.json.Value) fails { genai.SDKError } { heard_event(input, target, name, event)? }
+    fn trace(_channel: str, event: genai.TraceEvent) {
+        heard_span(event)
+        if event.phase == .Finish && event.tool_call_id == .Some("c1") && fixture_flag(input, "together") { BackgroundGate.open(false) }
+    }
+    fn cancelled() -> bool { HeardCall.stopped() }
+    fn steer(info: genai.StepInfo, mut steering: genai.Steering) {
+        let rows = audit_list(answer_field(input, "steer"))
+        for i in 0..rows.len() { if (rows[i].at(0) ?? .Null).as_u64() == .Some(info.step) { steering.steer("s$i", (rows[i].at(1) ?? .Null).as_str() ?? "") } }
+    }
+}
+
+/// Only the spans of a run and of a model name an operation or a model.
+priv fn heard_span(event: genai.TraceEvent) needs { std.sys.Stdio } {
+    let row = std.json.object()
+    row.push("type", .Str(event.kind.clone()))
+    row.push("phase", .Str(if event.phase == .Start { "start" } else { "finish" }))
+    for (name, value) in [("callId", event.call_id.clone()), ("operationId", event.operation_id.clone()), ("provider", event.provider.clone()), ("modelId", event.model.clone()), ("toolCallId", event.tool_call_id.clone())] {
+        if value is .Some(text) { row.push(name, .Str(text.clone())) }
+    }
+    row.push("failed", .Bool(event.failed))
+    completion_event("span", row.finish())
+}
+
+/// Tools that run together take no time and stay silent. The second one waits until the run has the result of the first.
+priv layer HeardTools(move tools: std.json.Value, together: bool): genai.Tools needs { HeardCall, BackgroundGate, std.sys.Stdio } {
+    fn execution_clock_ms() -> Option<u64> { .Some(HeardCall.now_ns() / 1000000) }
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
+        let tool = answer_field(tools, call.name)
+        if !together {
+            completion_event("tool", .Str(call.name.clone()))
+            HeardCall.spend(5)
+        } else if call.id == "c2" && !fixture_flag(answer_field(tools, "w"), "approval") && !fixture_flag(answer_field(tools, "w"), "noExecute") { BackgroundGate.wait(false) }
+        if fixture_flag(tool, "stops") { HeardCall.stop() }
+        if tool.get_view("thrown").is_some() { fail .Unsupported("thrown") }
+        answer_field(tool, "output").encode()
+    }
+    fn execution_error(call: genai.ToolCall, _issue: genai.Error) -> Option<std.json.Value> { .Some(answer_field(answer_field(tools, call.name), "thrown")) }
+}
+
+priv fn heard_tool(name: str, source: std.json.Value) -> genai.Tool {
+    let tool = genai.Tool { name: name.clone(), schema: r#"{"type":"object"}"#, no_execute: fixture_flag(source, "noExecute"), approval: fixture_flag(source, "approval"),
+        metadata: answer_field(source, "metadata"), provider_options: answer_field(source, "providerOptions") }
+    if source.get_view("hosted") is .Some(hosted) { tool = genai.provider_tool(gap_text(hosted.to_owned(), "id"), name, answer_field(hosted.to_owned(), "args")) }
+    if source.get_view("schema") is .Some(schema) { tool.schema = schema.encode() }
+    if answer_field(source, "description").as_str() is .Some(text) { tool.description = text; tool.description_present = true }
+    if answer_field(source, "title").as_str() is .Some(text) { tool.title = .Some(text) }
+    if source.get_view("strict") is .Some(strict) { tool.strict = strict.as_bool() }
+    if source.get_view("outputSchema") is .Some(schema) { tool.output_schema = .Some(schema.to_owned()) }
+    if source.get_view("inputExamples").is_some() { tool.input_examples = .Some(audit_list(answer_field(source, "inputExamples"))) }
+    tool
+}
+
+priv fn heard_choice(value: std.json.Value) -> genai.ToolChoice {
+    match value.as_str() ?? "" {
+        "none" => .None,
+        "required" => .Required,
+        _ => if value.get_view("toolName").is_some() { .Named(gap_text(value, "toolName")) } else { .Auto },
+    }
+}
+
+priv fn heard_text(input: std.json.Value, kind: str, options: std.json.Value, move telemetry: genai.TelemetrySettings) -> std.json.Value
+    needs { HeardCall, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { genai.SDKError }
+{
+    let model = output_model(answer_field(input, "model"))
+    let settings = heard_options(options, move telemetry)
+    let tools = answer_field(input, "tools")
+    if tools is .Object { keys, values } { for i in 0..keys.len() { settings.tools.push(heard_tool(keys[i], values[i])) } }
+    settings.active_tools = audit_names(answer_field(options, "activeTools"))
+    settings.tool_order = audit_names(answer_field(options, "toolOrder"))
+    settings.tool_choice_present = options.get_view("toolChoice").is_some()
+    settings.tool_choice = heard_choice(answer_field(options, "toolChoice"))
+    settings.stop_sequences_present = options.get_view("stopSequences").is_some()
+    settings.stop_sequences = heard_names(options, "stopSequences")
+    settings.reasoning = answer_field(options, "reasoning").as_str()
+    settings.timeout = answer_field(options, "timeout")
+    let include = answer_field(options, "include")
+    settings.include.request_body = fixture_flag(include, "requestBody")
+    settings.include.request_messages = fixture_flag(include, "requestMessages")
+    settings.include.response_body = fixture_flag(include, "responseBody")
+    if input.get_view("spec") is .Some(spec) { settings.output = .Some(output_fixture(spec)?) }
+    let config = genai.AgentOptions.for_text(move settings)
+    config.assign_call_id()?
+    config.execute_prompt_approvals = true
+    config.max_steps = answer_field(input, "steps").as_u64() ?? 1
+    config.runtime_context = answer_field(options, "runtimeContext")
+    config.tools_context = answer_field(options, "toolsContext")
+    if !fixture_flag(input, "together") { config.tool_call_concurrency = .Some(1) }
+    let prompt = if input.get_view("prompt").is_some() { answer_field(input, "prompt") } else { std.json.Value.parse(r#"{"prompt":"hello"}"#) ?? .Null }
+    provide { Gate(std.sync.Channel.new<bool>(1), std.sync.Channel.new<bool>(1)), HeardRun(input.clone()), HeardTools(tools, fixture_flag(input, "together")) } {
+        if kind == "generateText" {
+            provide { HeardPosts(input.clone()) } {
+                // The events tell the error. A Blood host sees only its kind.
+                let done: Option<genai.AgentRun> = try genai.generate_text_with_tools(model, prompt, config)
+                let .Some(run) = done else { return .Str("failed") }
+                let out = std.json.object()
+                out.push("finishReason", .Str(run.steps[run.steps.len() - 1].finish_reason_label()))
+                out.push("steps", .Number(std.json.Number { text: "${run.steps.len()}" }))
+                return out.finish()
+            }
+        }
+        provide { HeardParts, HeardFrames(input.clone()) } {
+            let _done: Option<genai.AgentRun> = try genai.stream_text_with_tools(model, prompt, config)
+            .Str("ended")
+        }
+    }
+}
+
+priv fn heard_options(options: std.json.Value, move telemetry: genai.TelemetrySettings) -> genai.Options {
+    let out = genai.Options.sdk()
+    out.telemetry = move telemetry
+    out.compatible_name = "demo"
+    out.headers = answer_field(options, "headers")
+    out.provider_settings = answer_field(options, "providerOptions")
+    out.max_retries = answer_field(options, "maxRetries").as_u64() ?? 2
+    out.temperature = answer_field(options, "temperature").as_f64()
+    out.top_p = answer_field(options, "topP").as_f64()
+    out.top_k = answer_field(options, "topK").as_u64()
+    if answer_field(options, "maxOutputTokens").as_u64() is .Some(limit) { out.max_tokens = limit }
+    out.presence_penalty = answer_field(options, "presencePenalty").as_f64()
+    out.frequency_penalty = answer_field(options, "frequencyPenalty").as_f64()
+    out.seed = answer_field(options, "seed").as_i64()
+    out
+}
+
+priv fn heard_object(input: std.json.Value, kind: str, options: std.json.Value, move telemetry: genai.TelemetrySettings) -> std.json.Value
+    needs { HeardCall, std.sys.Stdio, std.sys.Random } fails { genai.Error, genai.SDKError }
+{
+    let model = output_model(answer_field(input, "model"))
+    let (prompt, spec) = (answer_field(input, "prompt"), output_fixture(answer_field(input, "spec"))?)
+    let config = heard_options(options, move telemetry)
+    provide { HeardHooks(input.clone()) } {
+        if kind == "generateObject" {
+            provide { HeardPosts(input.clone()) } {
+                let result = genai.generate_object_prompt(model, prompt, spec, config)?
+                return project_heard(result.json()?, ["object", "finishReason"])
+            }
+        }
+        provide { HeardParts, HeardFrames(input.clone()) } {
+            let _done: Option<genai.ObjectResult> = try genai.stream_object_prompt(model, prompt, spec, config)
+            .Str("ended")
+        }
+    }
+}
+
+priv fn project_heard(value: std.json.Value, names: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    for name in names { if value.get_view(name) is .Some(item) { out.push(name, item) } }
+    out.finish()
+}
+
+priv fn chosen_names(value: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if value is .Object { keys, values } { for i in 0..keys.len() { if values[i].as_bool() == .Some(true) { names.push(keys[i].clone()) } } }
+    names
+}
+
+priv fn telemetry_settings(input: std.json.Value) -> genai.TelemetrySettings {
+    let given = answer_field(input, "telemetry")
+    let tools: Option<Map<str, Vec<str>>> = .None
+    if answer_field(given, "includeToolsContext") is .Object { keys, values } {
+        let chosen: Map<str, Vec<str>> = Map.new()
+        for i in 0..keys.len() { let _ = chosen.insert(keys[i].clone(), chosen_names(values[i])) }
+        tools = .Some(move chosen)
+    }
+    genai.TelemetrySettings { enabled: answer_field(given, "isEnabled").as_bool() ?? true, record_inputs: answer_field(given, "recordInputs").as_bool(),
+        record_outputs: answer_field(given, "recordOutputs").as_bool(), function_id: answer_field(given, "functionId").as_str(),
+        include_runtime_context: chosen_names(answer_field(given, "includeRuntimeContext")), include_tools_context: tools,
+        integrations: if input.get_view("integrations").is_some() { .Some(heard_names(input, "integrations")) } else { .None } }
+}
+
+priv fn heard_call(input: std.json.Value) -> std.json.Value needs { HeardCall, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { genai.Error, genai.SDKError, genai.MediaStreamError }
+{
+    let model = genai.Endpoint { provider: "mock", model: "m" }
+    let options = answer_field(input, "options")
+    let (headers, provider_options, context) = (answer_field(options, "headers"), answer_field(options, "providerOptions"), answer_field(options, "runtimeContext"))
+    let retries = answer_field(options, "maxRetries").as_u64() ?? 2
+    let telemetry = telemetry_settings(input)
+    let kind = gap_text(input, "kind")
+    if kind.ends_with("Text") { return heard_text(input, kind, options, telemetry)? }
+    if kind.ends_with("Object") { return heard_object(input, kind, options, telemetry)? }
+    if kind.starts_with("embed") {
+        let settings = genai.EmbeddingOptions { dimensions: answer_field(options, "dimensions").as_u64(), max_retries: retries, headers, provider_options, runtime_context: context, telemetry }
+        provide { HeardEmbeddings(input.clone()) } {
+            if kind == "embed" { return genai.embed_checked(model, gap_text(input, "value"), settings)?.json() }
+            return genai.embed_many_checked(model, heard_names(input, "values"), settings)?.json()
+        }
+    }
+    if kind == "rerank" {
+        let settings = genai.RerankOptions { top_n: answer_field(options, "topN").as_i64(), max_retries: retries, headers, provider_options, runtime_context: context, telemetry }
+        provide { HeardRanks(input.clone()) } { return genai.rerank_checked(model, gap_text(input, "query"), rerank_items(answer_field(input, "documents")), settings)?.json() }
+    }
+    if kind == "streamTranscribe" {
+        let settings = genai.TranscriptionStreamOptions { headers, provider_options, include_raw_chunks: answer_field(options, "includeRawChunks").as_bool(), telemetry }
+        provide { HeardSink(input.clone()), HeardStream(input.clone()) } { return genai.stream_transcription(model, answer_field(input, "format"), settings)? }
+    }
+    provide { HeardSounds(input.clone()), HeardFiles(answer_field(input, "file")) } {
+        if kind == "speech" {
+            return genai.generate_speech_checked(model, gap_text(input, "text"), genai.SpeechOptions { voice: answer_field(options, "voice").as_str(),
+                output_format: answer_field(options, "outputFormat").as_str(), instructions: answer_field(options, "instructions").as_str(),
+                speed: answer_field(options, "speed").as_f64(), language: answer_field(options, "language").as_str(), max_retries: retries, headers, provider_options, telemetry })?.json()
+        }
+        let settings = transcription_settings(options)
+        settings.telemetry = telemetry
+        if input.get_view("url").is_some() { return genai.transcribe_url(model, gap_text(input, "url"), settings)?.json() }
+        genai.transcribe_checked(model, genai.Media { media_type: "", bytes: gap_base64(gap_text(input, "audio"))? }, settings)?.json()
+    }
+}
+
+priv fn test_telemetry_events(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { genai.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("[\"telemetry\"")?
+    provide { HeardState(std.sync.Atomic.new<u64>(0), answer_field(input, "abort").as_u64(), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<bool>(false)) } {
+        let failed: Option<genai.SDKError> = .None
+        let result = heard_call(input) catch {
+            genai.SDKError { name, kind, message, details } => { failed = .Some(genai.SDKError { name, kind, message, details }); std.json.Value.Null },
+            genai.MediaStreamError { name, message, cause, response } => {
+                failed = .Some(genai.MediaStreamError { name, message, cause, response }.sdk_error())
+                std.json.Value.Null
+            },
+            _ => ?,
+        }
+        if failed is .Some(issue) { completion_event("failed", issue.json()) } else { completion_event("result", result) }
+    }
+    print_line("]")?
+}

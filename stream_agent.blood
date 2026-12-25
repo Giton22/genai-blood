@@ -5,7 +5,7 @@ pub fn stream_agent(model: Model, history: Vec<Message>, config: AgentOptions) -
     needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     check_transforms(config)?
-    provide { NoRecord, RunChanges(config.options.stream_transforms,config.options.output) } { provide { RecordedParts, AnnouncedCalls(false,config.call_id) } { provide { StreamDriver(false,false) } {
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), NoRecord, RunChanges(config.options.stream_transforms,config.options.output) } { provide { RecordedParts, AnnouncedCalls(false,config.call_id) } { provide { StreamDriver(false,false) } {
         agent_loop(model, history, config)?
     } } }
 }
@@ -15,7 +15,7 @@ pub fn stream_agent_steered(model: Model, history: Vec<Message>, config: AgentOp
     needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     check_transforms(config)?
-    provide { NoRecord, RunChanges(config.options.stream_transforms,config.options.output) } { provide { RecordedParts, AnnouncedCalls(false,config.call_id) } { provide { StreamDriver(false,false) } {
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), NoRecord, RunChanges(config.options.stream_transforms,config.options.output) } { provide { RecordedParts, AnnouncedCalls(false,config.call_id) } { provide { StreamDriver(false,false) } {
         steered_loop(model, history, config, mut steering)?
     } } }
 }
@@ -92,19 +92,21 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
     fn silent() -> bool { is_silent(sent) }
     fn operation() -> str { "streamText" }
     fn clock_ns() -> Option<u64> {
-        if Observer.agent_parts() { return .Some(agent_now()) }
+        if Observer.agent_parts() || observed() { return .Some(agent_now()) }
         .None
     }
     fn input_previews() -> bool { Observer.input_previews() }
+    fn complete(mut step: Generation, model: Model, options: Options, mut ids: Set<str>) fails { Error } { if !Observer.agent_parts() || step.response_id.is_none() { complete_answer(mut step, model, options, mut ids)? } }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
         previews.agent_parts = Observer.agent_parts()
         previews.routed = RunTransforms.active()
         if previews.routed { RunTransforms.begin_step(history) }
+        previews.told = observed()
         let before = reopen_step(sent, previews.step, steering.len())
         let again = before.is_some()
         if previews.step == 0 { previews.steered = before ?? 0 }
         previews.started = again || if previews.step == 0 { started } else { previews.agent_parts }
-        let span = model_span(model, options)
+        let span = model_span(model, options, call_event_start(model, options, history))
         open_span(span)
         defer close_span(span)
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
@@ -269,15 +271,18 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
     }
     fn operation() -> str { "streamText" }
     fn input_previews() -> bool { Observer.input_previews() }
+    fn clock_ns() -> Option<u64> { if observed() { .Some(agent_now()) } else { .None } }
+    fn complete(mut step: Generation, model: Model, options: Options, mut ids: Set<str>) fails { Error } { complete_answer(mut step, model, options, mut ids)? }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
         let before = reopen_step(sent, previews.step, steering.len())
         if !(options.sdk_defaults || options.stream_retries.is_some()) || !Observer.model_parts() {
             for i in (before ?? 0)..steering.len() { write_model_part(steering_part(steering[i]))? }
             if before.is_none() { UISink.write("data: {\"type\":\"start-step\"}\n\n")? }
         }
+        previews.told = observed()
         if before.is_some() { previews.started = true }
         if previews.step == 0 { previews.steered = before ?? 0 }
-        let span = model_span(model, options)
+        let span = model_span(model, options, call_event_start(model, options, history))
         open_span(span)
         defer close_span(span)
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
@@ -352,7 +357,7 @@ pub fn stream_agent_ui(id: str, model: Model, history: Vec<Message>, config: Age
     let tagged = config.clone()
     tag_agent(mut tagged.options)?
     begin_agent_ui(id)?
-    let outcome = provide { UIDriver } { try agent_loop(model, history, tagged) }
+    let outcome = provide { RunTrace(tagged.call_id.clone(), run_telemetry(tagged.options), .Null), UIDriver } { try agent_loop(model, history, tagged) }
     end_agent_ui(move outcome)?
 }
 
@@ -363,9 +368,9 @@ pub fn resume_agent_ui(id: str, model: Model, mut previous: AgentRun, answers: V
     let tagged = config.clone()
     tag_agent(mut tagged.options)?
     begin_agent_ui(id)?
-    provide { UIDriver, RunTrace(config.call_id.clone()) } {
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), UIDriver } {
         let failed = true
-        trace_run("streamText", .Start, model, config.options)
+        start_run("streamText", model, previous.history, config)
         defer trace_run("streamText", .Finish, model, config.options, failed)
         resolve_agent_approvals(mut previous, answers, config) catch {
             SDKError { name, message, details, kind } => {
@@ -419,9 +424,9 @@ priv fn stream_approved_ui(id: str, model: Model, move history: Vec<Message>, mo
     check_agent_ui_config(config)?
     tag_agent(mut config.options)?
     begin_agent_ui(id)?
-    provide { UIDriver, RunTrace(config.call_id.clone()) } {
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), UIDriver } {
         let failed = true
-        trace_run("streamText", .Start, model, config.options)
+        start_run("streamText", model, history, config)
         defer trace_run("streamText", .Finish, model, config.options, failed)
         let outcome = try {
             let batch = prompt_approval_batch(model,mut history,mut review,config)?

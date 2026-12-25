@@ -1,0 +1,136 @@
+namespace genai
+
+// Provider tools and requests can carry credentials. They reach the provider and the errors of the caller, but not telemetry.
+
+priv fn redacted() -> std.json.Value { .Str("[redacted]") }
+
+/// Maps every value of an object or a list.
+priv fn mapped_items(value: std.json.Value, change: fn(std.json.Value) -> std.json.Value) -> std.json.Value {
+    match value {
+        .List(rows) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..rows.len() { out.push(change(rows[i])) }
+            .List(out.items)
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i].clone(), change(values[i])) }
+            out.finish()
+        },
+        _ => value.clone(),
+    }
+}
+
+/// Maps the list or the object at a name, if there is one.
+priv fn mapped_at(value: std.json.Value, name: str, change: fn(std.json.Value) -> std.json.Value) -> std.json.Value {
+    let .Some(inner) = value.get_view(name) else { return value.clone() }
+    if !inner.is_object() && !inner.is_array() { return value.clone() }
+    with_field(value, name, change(inner.to_owned()))
+}
+
+priv fn hidden_at(value: std.json.Value, name: str) -> std.json.Value {
+    if value.get_view(name) is .Some(secret) && !secret.is_null() { with_field(value, name, redacted()) } else { value.clone() }
+}
+
+priv fn hidden_headers_of(value: std.json.Value) -> std.json.Value {
+    if value.get_view("headers") is .Some(headers) && headers.is_object() {
+        with_field(value, "headers", mapped_items(headers.to_owned(), { _value => redacted() }))
+    } else { value.clone() }
+}
+
+/// The settings of a hosted tool, as the SDK writes them or as OpenAI reads them.
+priv fn redacted_args(kind: str, args: std.json.Value) -> std.json.Value {
+    match kind {
+        "mcp" => hidden_headers_of(hidden_at(args, "authorization")),
+        "mcp_server" => hidden_headers_of(args),
+        "code_interpreter" => mapped_at(args, "container", { place => redacted_policy(place) }),
+        "shell" => mapped_at(args, "environment", { place => redacted_policy(place) }),
+        _ => args.clone(),
+    }
+}
+
+priv fn redacted_policy(place: std.json.Value) -> std.json.Value {
+    let out = mapped_at(place, "networkPolicy", { rules => mapped_at(rules, "domainSecrets", { rows => redacted_secrets(rows) }) })
+    mapped_at(out, "network_policy", { rules => mapped_at(rules, "domain_secrets", { rows => redacted_secrets(rows) }) })
+}
+
+priv fn redacted_secrets(rows: std.json.Value) -> std.json.Value {
+    mapped_items(rows, { row => if row.is_object() && row.get_view("value").is_some() { with_field(row, "value", redacted()) } else { row.clone() } })
+}
+
+/// A tool of an event or of a request.
+priv fn redacted_tool(tool: std.json.Value) -> std.json.Value {
+    if !tool.is_object() { return tool.clone() }
+    let id = json_text(tool, "id")
+    if id.contains(".") && tool.get_view("args") is .Some(args) {
+        return with_field(tool, "args", redacted_args(id.split(".")[1], args.to_owned()))
+    }
+    redacted_args(json_text(tool, "type"), tool)
+}
+
+/// The body of a request or a response of any provider, and of the Gateway.
+priv fn redacted_body(body: std.json.Value) -> std.json.Value {
+    if !body.is_object() { return body.clone() }
+    let out = mapped_at(body, "tools", { tools => mapped_items(tools, { tool => redacted_tool(tool) }) })
+    out = redacted_request(out)
+    mapped_at(out, "requests", { rows => mapped_items(rows, { row =>
+        mapped_at(mapped_at(row, "params", { params => redacted_request(params) }), "options", { options => redacted_request(options) })
+    }) })
+}
+
+priv fn redacted_request(request: std.json.Value) -> std.json.Value {
+    let out = mapped_at(request, "mcp_servers", { rows => mapped_items(rows, { row => hidden_at(row, "authorization_token") }) })
+    mapped_at(out, "providerOptions", { options =>
+        let gateway = mapped_at(options, "gateway", { own =>
+            if own.get_view("byok") is .Some(keys) { with_field(own, "byok", redacted_values(keys.to_owned())) } else { own.clone() }
+        })
+        mapped_at(gateway, "anthropic", { own =>
+            mapped_at(own, "mcpServers", { rows => mapped_items(rows, { row => hidden_at(row, "authorizationToken") }) })
+        })
+    })
+}
+
+/// Keeps the names and the shape of keys that the caller brought.
+priv fn redacted_values(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List(rows) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..rows.len() { out.push(redacted_values(rows[i])) }
+            .List(out.items)
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i].clone(), redacted_values(values[i])) }
+            out.finish()
+        },
+        _ => redacted(),
+    }
+}
+
+/// An event or an error of any depth without credentials.
+priv fn redacted_event(event: std.json.Value) -> std.json.Value {
+    if !event.is_object() { return event.clone() }
+    if json_text(event, "name") == "AI_DownloadError" {
+        // A failed download names the address of a private file.
+        let known = project_fields(event, ["name", "statusCode", "statusText"])
+        return with_field(with_field(known, "url", redacted()), "message", .Str("Failed to download a file."))
+    }
+    let out = event.clone()
+    for name in ["tools", "stepTools"] { out = mapped_at(out, name, { tools => mapped_items(tools, { tool => redacted_tool(tool) }) }) }
+    for name in ["request", "response"] {
+        out = mapped_at(out, name, { value => if value.is_array() { mapped_items(value, { row => redacted_metadata(row) }) } else { redacted_metadata(value) } })
+    }
+    for name in ["steps", "errors"] {
+        let .Some(rows) = out.get_view(name) else { continue }
+        if !rows.is_array() { continue }
+        let safe: Vec<std.json.Value> = []
+        for row in json_items(rows.to_owned()) { safe.push(redacted_event(row)) }
+        out = with_field(out, name, .List(safe.items))
+    }
+    for name in ["finalStep", "error", "cause", "lastError"] {
+        if out.get_view(name) is .Some(inner) && inner.is_object() { out = with_field(out, name, redacted_event(inner.to_owned())) }
+    }
+    mapped_at(out, "requestBodyValues", { body => redacted_body(body) })
+}
+
+priv fn redacted_metadata(value: std.json.Value) -> std.json.Value { mapped_at(value, "body", { body => redacted_body(body) }) }

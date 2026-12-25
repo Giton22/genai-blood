@@ -49,12 +49,14 @@ pub service AnswerModel {
     fn supported(endpoint: Endpoint, extraction: bool) -> Vec<str>
     fn answer(endpoint: Endpoint, call: AnswerCall) -> AnswerReply fails { SDKError }
     fn provider_name(endpoint: Endpoint) -> str { endpoint.provider.clone() }
-    /// Whether event and telemetry are used.
+    /// Whether event is used.
     fn observe() -> bool { false }
     /// onStart and onEnd, with the complete runtime context and headers.
     fn event(_name: str, _event: std.json.Value) {}
-    /// The events of a telemetry integration, under their names in the SDK.
-    fn telemetry(_name: str, _event: std.json.Value) {}
+    /// The registered telemetry integrations, in their order.
+    fn integrations() -> Vec<str> { [] }
+    /// One event for one integration, under its name in the SDK. See TelemetrySettings.
+    fn telemetry(_integration: str, _name: str, _event: std.json.Value) fails { SDKError } {}
     fn trace(_channel: str, _event: TraceEvent) {}
     fn cancelled() -> bool { false }
     fn pause(_ms: u64) {}
@@ -121,8 +123,9 @@ priv fn answer_operation(endpoint: Endpoint, extraction: bool, state: std.json.V
     let call = AnswerCall { extraction, state: state.clone(), fields: fields.clone(), reference_date: schema.reference_date.clone(), max_output_tokens: options.max_output_tokens,
         reasoning: options.reasoning.clone(), headers: sdk_operation_headers(options.headers)?, provider_options: object_or_empty(options.provider_options) }
 
-    let watched = AnswerModel.observe()
-    let id = operation_call_id(options.call_id, watched)?
+    let telemetry = started_telemetry(options.telemetry, AnswerModel.integrations())
+    let watched = AnswerModel.observe() || !telemetry_targets(telemetry).is_empty()
+    let id = operation_call_id(options.call_id)?
     let label = if extraction { "extract" } else { "decide" }
     let traced = options.telemetry.enabled
     let failed = true
@@ -139,20 +142,20 @@ priv fn answer_operation(endpoint: Endpoint, extraction: bool, state: std.json.V
         start = with_field(start, "maxRetries", .Number(std.json.Number { text: "${options.max_retries}" }))
         if !options.headers.is_null() { start = with_field(start, "headers", options.headers) }
         start = with_field(start, "providerOptions", call.provider_options)
-        answer_event("Start", start, extraction, options.telemetry)
+        answer_event("Start", start, extraction, telemetry)
     }
-    let result = answered(endpoint, schema, mut call, start, options) catch {
+    let result = answered(endpoint, schema, mut call, start, options, telemetry) catch {
         issue => {
-            if watched { answer_telemetry("onError", with_field(project_fields(start, ["callId"]), "error", issue.json()), options.telemetry) }
+            if watched { answer_telemetry("onError", with_field(project_fields(start, ["callId"]), "error", issue.json()), telemetry) }
             fail issue
         },
     }
-    if watched { answer_event("End", overlay(start, result.json()), extraction, options.telemetry) }
+    if watched { answer_event("End", overlay(start, result.json()), extraction, telemetry) }
     failed = false
     result
 }
 
-priv fn answered(endpoint: Endpoint, schema: AnswerSchema, mut call: AnswerCall, start: std.json.Value, options: AnswerOptions)
+priv fn answered(endpoint: Endpoint, schema: AnswerSchema, mut call: AnswerCall, start: std.json.Value, options: AnswerOptions, telemetry: TelemetrySettings)
     -> AnswerResult needs { AnswerModel } fails { SDKError }
 {
     call.state = answer_state(call.state, options.assets)?
@@ -162,7 +165,7 @@ priv fn answered(endpoint: Endpoint, schema: AnswerSchema, mut call: AnswerCall,
         event = project_fields(start, ["callId", "provider", "modelId", "questions", "fields", "referenceDate"])
         event = with_field(event, "operationId", .Str(if schema.extraction { "ai.extract.doExtract" } else { "ai.decide.doDecide" }))
         event = with_field(event, "state", call.state)
-        answer_telemetry("experimental_on${phase}ModelCallStart", private_event(event, schema.extraction), options.telemetry)
+        answer_telemetry("experimental_on${phase}ModelCallStart", private_event(event, schema.extraction), telemetry)
     }
     let reply = answer_attempts(endpoint, mut call, options.max_retries)?
     if AnswerModel.cancelled() { fail realtime_abort() }
@@ -176,7 +179,7 @@ priv fn answered(endpoint: Endpoint, schema: AnswerSchema, mut call: AnswerCall,
             if !value.is_null() { event = with_field(event, name, value) }
         }
         event = with_field(event, "warnings", .List(reply.warnings.clone().items))
-        answer_telemetry("experimental_on${phase}ModelCallEnd", private_event(event, schema.extraction), options.telemetry)
+        answer_telemetry("experimental_on${phase}ModelCallEnd", private_event(event, schema.extraction), telemetry)
     }
     let usage = project_fields(reply.usage, ["inputTokens", "outputTokens"])
     if (usage.get("inputTokens") ?? .Null).as_f64() is .Some(a) && (usage.get("outputTokens") ?? .Null).as_f64() is .Some(b) {
@@ -263,13 +266,13 @@ priv fn answer_file(part: std.json.Value, state: std.json.Value) -> std.json.Val
 
 /// The callback of the caller and then telemetry.
 priv fn answer_event(phase: str, event: std.json.Value, extraction: bool, settings: TelemetrySettings) needs { AnswerModel } {
-    AnswerModel.event("on$phase", event)
+    if AnswerModel.observe() { AnswerModel.event("on$phase", event) }
     let safe = if extraction { with_field(without_fields(private_event(event, true), ["headers"]), "providerOptions", std.json.object().finish()) } else { event.clone() }
     answer_telemetry(if extraction { "experimental_onExtract$phase" } else { "experimental_onDecide$phase" }, safe, settings)
 }
 
 priv fn answer_telemetry(name: str, event: std.json.Value, settings: TelemetrySettings) needs { AnswerModel } {
-    if settings.enabled { AnswerModel.telemetry(name, telemetry_view(event, settings)) }
+    for target in telemetry_targets(settings) { AnswerModel.telemetry(target, name, telemetry_view(name, event, settings)) ?? () }
 }
 
 /// Telemetry of an extraction has neither the addresses of files nor the provider options of the parts.
@@ -312,7 +315,8 @@ pub layer GatewayAnswers(move settings: GatewaySettings, move key: str): AnswerM
     fn trace(channel: str, event: TraceEvent) { ParallelTransport.trace(channel, event) }
     fn observe() -> bool { ParallelTransport.observe_answers() }
     fn event(name: str, event: std.json.Value) { ParallelTransport.answer_event(name, event) }
-    fn telemetry(name: str, event: std.json.Value) { ParallelTransport.telemetry(name, event) }
+    fn integrations() -> Vec<str> { ParallelTransport.integrations() }
+    fn telemetry(integration: str, name: str, event: std.json.Value) fails { SDKError } { ParallelTransport.telemetry(integration, name, event)? }
     fn cancelled() -> bool { ParallelTransport.cancelled() }
     fn pause(ms: u64) { ParallelTransport.pause(ms) }
     fn wall_ms() -> i64 { ParallelTransport.wall_ms() }

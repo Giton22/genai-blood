@@ -1,0 +1,203 @@
+namespace genai
+
+// The ways to reach a server besides a key of the host: a client secret from an application endpoint, a relay, and
+// the transport of a model provider. Browser audio and WebRTC belong to the host.
+
+pub struct RealtimeSetupReply {
+    pub status: u64,
+    pub body: str,
+}
+
+/// Asks the application for a client secret.
+pub service RealtimeSetup {
+    /// POSTs the JSON body to the endpoint of the application.
+    fn post(endpoint: str, body: str) -> RealtimeSetupReply fails { Error }
+}
+
+/// Where a model expects a client secret.
+@derive(Eq)
+pub enum RealtimeSecret {
+    OpenAI,
+    XAI,
+    Google,
+    /// The team is optional.
+    Gateway(Option<str>),
+    /// The model has no client secrets.
+    Unsupported,
+}
+
+struct SecretAddress {
+    url: str,
+    protocols: Vec<str> = [],
+}
+
+priv fn RealtimeSecret.address(secret: RealtimeSecret, token: str, url: str) -> Option<SecretAddress> {
+    match secret {
+        .OpenAI => .Some(SecretAddress { url: url.clone(), protocols: ["realtime", "openai-insecure-api-key.$token"] }),
+        .XAI => .Some(SecretAddress { url: url.clone(), protocols: ["xai-client-secret.$token"] }),
+        .Google => {
+            let address = "$url?access_token="
+            push_component(mut address, token)
+            .Some(SecretAddress { url: address })
+        },
+        .Gateway(team) => .Some(SecretAddress { url: url.clone(), protocols: gateway_protocols("ai-gateway-realtime.v1", token, team) }),
+        .Unsupported => .None,
+    }
+}
+
+/// The subprotocols that carry a Gateway token, because a browser cannot send headers with a WebSocket.
+pub fn gateway_protocols(marker: str, token: str, team: Option<str> = .None) -> Vec<str> {
+    let out: Vec<str> = [marker.clone(), "ai-gateway-auth.$token"]
+    if team is .Some(name) && !name.is_empty() { out.push("ai-gateway-team.${std.enc.base64_str(std.bytes.of_str(name).view_of(), .UrlNoPad)}") }
+    out
+}
+
+/// Checks that the model has this kind of connection.
+priv fn RealtimeProtocol.check(p: RealtimeProtocol, connection: str) -> Option<str> {
+    let known: Vec<str> = p.connections.clone() ?? ["client-secret-websocket"]
+    let carried = connection == "provider" || p.transports.is_none() || (p.transports.clone() ?? []).contains("websocket")
+    if !known.contains(connection) || !carried { return .Some("Realtime model does not support $connection") }
+    if connection == "client-secret-websocket" {
+        // A continuous session does not fall back to the older default.
+        if p.continuous && p.connections.is_none() { return .Some("Realtime model does not support client-secret-websocket") }
+        if p.secret == .Unsupported { return .Some("Realtime model does not support client-secret WebSocket configuration") }
+    }
+    .None
+}
+
+/// Connects with a client secret that an application endpoint makes from the settings of the session.
+pub fn RealtimeSession.connect_token(mut s: RealtimeSession, endpoint: str, config: Option<std.json.Value> = .None)
+    needs { RealtimeSocket, RealtimeSetup } fails { Error }
+{
+    s.prepare("client-secret-websocket")?
+    let body = std.json.object()
+    if config is .Some(given) { body.push("sessionConfig", given) }
+    let reply = RealtimeSetup.post(endpoint, js_json(body.finish())) catch { err => { let _ = s.refuse(realtime_problem(err)); fail err } }
+    if reply.status < 200 || reply.status > 299 { fail s.refuse("Failed to fetch realtime setup: ${reply.status}") }
+    let setup = parse_json(reply.body) catch { _ => fail s.refuse("Invalid realtime setup response") }
+    if !valid_setup(setup) {
+        fail s.refuse("Invalid realtime setup: expected a nonempty token, a ws(s) URL, and valid optional expiresAt/tools")
+    }
+    let initial = config ?? std.json.object().finish()
+    if setup.get_view("tools") is .Some(tools) {
+        if s.protocol.continuous {
+            if tools.len() > 0 {
+                let feature = "Realtime setup tools for continuous sessions; client delegation is application-owned"
+                let _ = s.refuse("'$feature' functionality not supported.")
+                fail .Unsupported(feature)
+            }
+        } else {
+            let known: Vec<std.json.Value> = []
+            for i in 0..tools.len() { known.push(project_fields(tools.at(i) ?? .Null, ["type", "name", "description", "parameters"])) }
+            initial = with_field(initial, "tools", json_rows(known))
+        }
+    }
+    let .Some(place) = s.protocol.secret.address(json_text(setup, "token"), json_text(setup, "url")) else {
+        fail s.refuse("Model does not support client-secret WebSockets")
+    }
+    s.enter(place.url, place.protocols, initial)?
+}
+
+/// Connects to a relay that has the credentials.
+pub fn RealtimeSession.connect_relay(mut s: RealtimeSession, url: str, protocols: Vec<str> = [], config: Option<std.json.Value> = .None)
+    needs { RealtimeSocket } fails { Error }
+{
+    s.prepare("server-websocket")?
+    s.enter(url, protocols, config ?? std.json.object().finish())?
+}
+
+/// Connects through the transport of a provider. The socket joins the session itself and carries events in their SDK form.
+pub fn RealtimeSession.connect_provider(mut s: RealtimeSession, api: str, config: Option<std.json.Value> = .None)
+    needs { RealtimeSocket } fails { Error }
+{
+    let known = s.session.clone()
+    s.prepare("provider")?
+    RealtimeSocket.join(api, config) catch { err => {
+        if err == .Unsupported("provider transport") {
+            // There is no transport, so no session has begun.
+            s.session = known
+            fail s.refuse("Realtime model does not support a provider transport")
+        }
+        // The transport may hold what it opened before it failed.
+        RealtimeSocket.close(1000)
+        let _ = s.refuse(RealtimeSocket.problem() ?? realtime_problem(err))
+        fail err
+    } }
+    begin_realtime(mut s, config ?? std.json.object().finish())
+    s.provided = true
+}
+
+priv fn RealtimeSession.prepare(mut s: RealtimeSession, connection: str) fails { Error } {
+    if s.open { fail .InvalidInput("already connected") }
+    if s.max_events == 0 { fail .InvalidInput("max_events") }
+    if s.protocol.check(connection) is .Some(text) { fail s.refuse(text) }
+    if keeps_state(s.protocol) { s.session = realtime_session_state() }
+}
+
+/// Ends a session that did not open.
+priv fn RealtimeSession.refuse(mut s: RealtimeSession, text: str) -> Error {
+    s.problems.push(text.clone())
+    leave_realtime(mut s)
+    s.status = .Error
+    .InvalidInput(text.clone())
+}
+
+priv fn RealtimeSession.enter(mut s: RealtimeSession, url: str, protocols: Vec<str>, config: std.json.Value) needs { RealtimeSocket } fails { Error } {
+    if !socket_address(url) || url.contains("#") {
+        fail s.refuse("Invalid realtime WebSocket URL; expected an absolute ws:// or wss:// URL with a host and no fragment")
+    }
+    let headers: Vec<str> = []
+    if !protocols.is_empty() {
+        for name in protocols { if !protocol_name(name) { fail s.refuse("Invalid WebSocket subprotocol") } }
+        headers.push("Sec-WebSocket-Protocol: ${std.text.join(protocols, ", ")}")
+    }
+    RealtimeSocket.open(url, headers) catch { err => {
+        let text = "WebSocket connection error"
+        if RealtimeSocket.closed_with() is .Some(end) { text = broken_socket(end) }
+        let _ = s.refuse(RealtimeSocket.problem() ?? text)
+        fail err
+    } }
+    begin_realtime(mut s, config)
+    start_realtime(mut s, s.formats.clone())?
+}
+
+/// A name that a header can hold as one subprotocol.
+priv fn protocol_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let own = std.bytes.of_str(name)
+    let marks = std.bytes.of_str("()<>@,;:\\\"/[]?={}")
+    for i in 0..own.len() {
+        if own[i] <= ' ' || own[i] >= 127 { return false }
+        for k in 0..marks.len() { if marks[k] == own[i] { return false } }
+    }
+    true
+}
+
+/// An absolute ws or wss URL with a host.
+priv fn socket_address(url: str) -> bool {
+    let read: Option<str> = try ui_normalize_url(url)
+    let .Some(normal) = read else { return false }
+    let start = std.text.ascii_lower_str(url[0..std.num.min(url.len(), 6)].clone())
+    (start.starts_with("ws://") || start.starts_with("wss://")) && (normal.starts_with("ws://") || normal.starts_with("wss://"))
+}
+
+priv fn valid_setup(setup: std.json.Value) -> bool {
+    if !setup.is_object() || json_text(setup, "token").trim().is_empty() { return false }
+    let read: Option<str> = try ui_normalize_url(json_text(setup, "url"))
+    let .Some(normal) = read else { return false }
+    if !normal.starts_with("ws://") && !normal.starts_with("wss://") { return false }
+    if setup.get_view("expiresAt") is .Some(end) {
+        let .Some(time) = end.as_f64() else { return false }
+        if !(time > 0.0 && time <= 9007199254740991.0) { return false }
+    }
+    let .Some(tools) = setup.get_view("tools") else { return true }
+    if !tools.is_array() { return false }
+    for i in 0..tools.len() {
+        let tool = tools.at(i) ?? .Null
+        if json_text(tool, "type") != "function" || json_text(tool, "name").is_empty() { return false }
+        if tool.get_view("description") is .Some(words) && words.as_str().is_none() { return false }
+        let .Some(shape) = tool.get_view("parameters") else { return false }
+        if !shape.is_object() { return false }
+    }
+    true
+}
