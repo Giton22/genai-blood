@@ -407,6 +407,12 @@ Provide the same transport as for ordinary chat. On a final text turn, `Generati
 
 The [validator](../schema.blood) checks the JSON Schema keywords of draft-07 and 2020-12: types and lists of types, `const`, `enum`, limits for numbers, strings, arrays and objects, `pattern`, `multipleOf`, `properties`, `patternProperties`, `additionalProperties`, `propertyNames`, `required`, `dependentRequired`, `dependentSchemas`, `items`, `prefixItems`, `contains`, `uniqueItems`, `anyOf`, `oneOf`, `allOf`, `not`, `if` with `then` and `else`, and `$ref` to a place in the same schema. String length counts characters. `format` is a note and is not checked. A schema with any other keyword, a reference to another document or more than 32 nested levels fails with `InvalidInput("schema")` before a request. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
 
+## The end of a model call
+
+Claude can end its message before the server closes the reply. To report `onLanguageModelCallEnd` at that moment, implement `fn on_model_call_end(report: genai.ModelCallEnd) -> bool` in your observer, call `report.send()` and return true. Without this method, the run reports the end after the reply. Messages with tool calls are always reported after the reply.
+
+If the provider refuses the request for a repeated attempt, for example with HTTP 400, the run ends with that error. The step keeps the answer of the attempt before it.
+
 ## Low-memory runs
 
 `stream_text_low_memory_with_tools` streams a run with tools and steps to one observer and returns only the finish reason, the usage and a start error. Pass a `StreamView` to say what you read: an output that cannot give this view is refused before the request. Tools, a tool choice, an output, transforms, run events and telemetry still need the text during the run.
