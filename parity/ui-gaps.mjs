@@ -218,7 +218,8 @@ async function sdkChatSession(input) {
 
 // WebSocketChatTransport over a scripted socket. Each request uses its own
 // chat ID, which replaces the random request ID in frames and messages.
-async function sdkSocket(input) {
+// With a list, keep only the steps that a real socket and reader allow at that point.
+export async function sdkSocket(input,kept) {
   const actions = [], events = {}, ids = {}, controllers = {}, readers = {};
   let socket;
   class ScriptedSocket {
@@ -253,6 +254,11 @@ async function sdkSocket(input) {
     } catch (error) { fail(error); }
   };
   for (const step of input.steps) {
+    if (Array.isArray(kept)) {
+      const state = socket?.readyState ?? 3;
+      if (step.op === 'open' ? state !== 0 : step.op === 'message' ? state !== 1 : ['error','close'].includes(step.op) ? state === 3 : step.op === 'abort' ? !controllers[step.id] : step.op === 'cancel' && (!readers[step.id] || events['r-'+step.id].some(([name])=>name === 'failed'))) continue;
+      kept.push(step);
+    }
     if (step.op === 'send' || step.op === 'reconnect') {
       const chat = structuredClone(step.chat ?? {});
       if ('prepared' in step) overrides.set(step.id,structuredClone(step.prepared));
@@ -267,7 +273,7 @@ async function sdkSocket(input) {
     } else if (step.op === 'error') socket.onerror({});
     else if (step.op === 'close') { socket.readyState = 3; socket.onclose(step.event); }
     else if (step.op === 'shutdown') transport.close();
-    else if (step.op === 'abort') controllers[step.id].abort('stopped');
+    else if (step.op === 'abort') controllers[step.id].abort(...('reason' in step ? [step.reason?.message ? Object.assign(new Error(step.reason.message),{name:step.reason.name}) : step.reason] : []));
     else if (step.op === 'cancel') { events['r-'+step.id].cancelled = true; await readers[step.id].cancel(); }
     else throw Error('unknown step ' + step.op);
     await settle();
@@ -299,7 +305,7 @@ function socketCases() {
     add([send('a',extra),open,resume('b',extra)],client);
   }
   // Every way a connection ends, at each stage of a send and a resume.
-  const ends = [{op:'error'},shutdown,{op:'abort',id:'a'},...[{},{code:1000},{code:1006,reason:''},{code:4001,reason:'expired'},{reason:'only'},{code:'1000',reason:'x'}]
+  const ends = [{op:'error'},shutdown,{op:'abort',id:'a'},{op:'abort',id:'a',reason:'stopped'},{op:'abort',id:'a',reason:{name:'TypeError',message:'gone'}},...[{},{code:1000},{code:1006,reason:''},{code:4001,reason:'expired'},{reason:'only'},{code:'1000',reason:'x'}]
     .map(event=>({op:'close',event}))];
   for (const first of [send('a'),resume('a')]) for (const end of ends) {
     const stages = [[],[open],[open,frame('start')],[open,chunk(0)],[open,frame('start'),chunk(0),chunk(1)],[open,frame('end')],[open,frame('no-active')],
@@ -776,7 +782,7 @@ export async function testUIGaps(compare, compareAsync) {
   ];
   await compareAsync('ui-gaps',wsSessionCases,sdkWsSession,projectWsSession);
 
-  await compareAsync('ui-gaps',socketCases(),sdkSocket);
+  await compareAsync('ui-gaps',socketCases(),input=>sdkSocket(input));
 
   const wsValid = [];
   const baseFrame = {type:'send',requestId:'r',id:'chat',trigger:'submit-message',headers:{},body:{},messages:[
