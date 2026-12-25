@@ -16,6 +16,8 @@ export async function testAgentCalls(compare, count = 700, seed = 97) {
       // Blood keeps leading system messages in the options of the step, so Middleware.prepare replaces them there and not in the history.
       for (const edit of Object.values(row.edits ?? {})) { delete edit.messages; delete edit.instructions; }
     }
+    // The result does not name the messages that prepareCall chose, so no second call can follow them.
+    if (script.prompt || script.messages) delete row.again;
     const options = chance(0.15) ? pick(['text', null, 7, [], { tone: 1 }]) : { script, ...maybe(0.4, 'tone', ['warm', 3]) };
     rows.push(JSON.stringify({ ...row, agent: { schema, prepare, ...(chance(0.9) && { call: { options } }) } }));
   }

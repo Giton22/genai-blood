@@ -299,11 +299,8 @@ export async function testRepeatedCalls(compare) {
   };
   const rows = toolRows(31, 2400, () => pick(['call_0', 'call_0', 'call_0', 'call_1'])).map((text, i) => {
     const row = JSON.parse(text);
-    // Blood refuses an approved call of a tool that the run does not offer, so the saved calls name active tools.
-    if (i % 5 === 0) {
-      if (!row.activeTools?.length) delete row.activeTools;
-      return JSON.stringify({ ...row, messages: saved(row.activeTools ?? row.order) });
-    }
+    // The saved calls can name tools that the run does not offer.
+    if (i % 5 === 0) return JSON.stringify({ ...row, messages: saved(row.order) });
     if (i % 3 !== 2 || !row.stream) return text;
     for (const tool of Object.values(row.tools)) delete tool.stops;
     return JSON.stringify({ ...row, ui: true });
@@ -324,12 +321,16 @@ export async function testMendedCalls(compare) {
     const row = JSON.parse(text), changes = [{ x: 9 }, { y: 1 }, {}, 'throw'];
     // Left out: a hook that throws. The SDK's stream then still handles the parts that it has read ahead, which depends on its timing.
     for (const tool of Object.values(row.tools)) delete tool.stops;
-    // The SDK starts the callbacks of all calls of a buffered reply together, and Blood runs them in order. So such a reply has one call here.
-    if (!row.stream) row.replies = row.replies.map(reply => { const body = JSON.parse(reply); body.choices[0].message.tool_calls?.splice(1); return JSON.stringify(body); });
     return JSON.stringify({ ...row, ...(chance(0.7) && { toolChoice: pick(['auto', 'none', 'none', 'required', { type: 'tool', toolName: row.order[0] }]) }),
       mend: { ...(chance(0.8) && { repair: pick(['nothing', 'same', 'input', 'input', 'name', 'name', 'ghost', 'broken', 'throw']) }), refine: Object.fromEntries(row.order.filter(() => chance(0.5)).map(name => [name, pick(changes)])) } });
   });
-  await pages(compare, 'audit-run', rows, toolRun);
+  // The SDK starts the callbacks of all calls of a buffered reply together. Only the order of its microtasks sorts them, so each step compares their set.
+  const project = trace => {
+    const groups = [[]];
+    for (const row of trace) { groups.at(-1).push(row); if (row[0] === 'post') groups.push([]); }
+    return groups.map(rows => { const early = rows.filter(([kind]) => kind === 'repair' || kind === 'refine'); return [early.map(row => JSON.stringify(row)).sort(), rows.filter(row => !early.includes(row))]; });
+  };
+  await pages((op, part, run) => compare(op, part, run, project), 'audit-run', rows, toolRun);
 }
 
 function toolRows(seed, count, repeated) {
