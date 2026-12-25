@@ -394,8 +394,7 @@ for(const messages of [...histories,...malformed]) {
   if(Array.isArray(messages)) validation.push([messages,true,false,[assistant(call)]]);
 }
 compare('validate',validation,([messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages])=>
-  ai.validateModelMessages({messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages})
-    .issues.map(({message,...issue})=>issue));
+  ai.validateModelMessages({messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages}).issues);
 
 const delta = (text,id='a',type='text-delta')=>({type,id,text});
 const smoothInputs = [
@@ -634,3 +633,4 @@ await (await import('./gateway-gaps.mjs')).testGatewayGaps(compare, compareAsync
 await (await import('./model-gaps.mjs')).testModelGaps(compare, compareAsync);
 await (await import('./wire-gaps.mjs')).testWireGaps(compareAsync);
 await (await import('./service-gaps.mjs')).testServiceGaps(compare, compareAsync);
+await (await import('./core-audit.mjs')).testCoreAudit(compare, compareAsync);
