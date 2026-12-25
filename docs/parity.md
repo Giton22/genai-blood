@@ -76,6 +76,7 @@ The suites compare what a program can observe: requests, results, events, errors
 
 - JavaScript microtask order and the start order of parallel tools are not compared.
 - A running synchronous tool cannot be stopped from outside. The run ends when it returns.
+- After a failed stream, Blood ends the trace span of the step. The SDK leaves it open.
 - With stream retries left, the SDK also runs the tool of an attempt that then fails. Blood runs only the tools of the attempt that counts.
 - `Curl` ends a request after 24 hours, and a reply after 2 GiB.
 
