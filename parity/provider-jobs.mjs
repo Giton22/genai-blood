@@ -60,8 +60,6 @@ export function failure(error) {
     const { validationError: _validation, response: _response, ...known } = fields;
     return plain({ ...known, name: error.name, message: error.message });
   }
-  // The Gateway functions of Blood do not report reply headers.
-  if (fields.responses && fields.responses[0]?.modelId === 'openai/demo') fields.responses = fields.responses.map(({ headers: _headers, ...response }) => response);
   return plain({ ...fields, name: error.name, message: error.message,
     ...(cause !== undefined && { cause: plain(cause) }),
     ...(value !== undefined && { value: error.parameter === 'provider' ? value.provider : value }),
@@ -96,13 +94,14 @@ export async function provided(input, run, options = {}) {
     const headers = Object.fromEntries(new Headers(init.headers));
     // The user agent names the runtime, so it differs by design.
     delete headers['user-agent'];
-    if (headers['idempotency-key'] && !input.callHeaders) {
+    // A new key is random. A key of the call or the provider stays as it is.
+    if (headers['idempotency-key'] && ![...input.headers ?? [], ...input.callHeaders ?? []].some(line => line.endsWith(`: ${headers['idempotency-key']}`))) {
       assert.match(headers['idempotency-key'], /^aisdk_vid_\w+$/);
       headers['idempotency-key'] = 'aisdk_vid_token';
     }
     trace.push({ method: init.method ?? 'GET', url: String(url), headers, ...await sentBody(init.body) });
     const reply = input.replies[index++];
-    if (input.abort === 'request') abort.abort();
+    if (input.abort === 'request' || input.abortAt === index) abort.abort();
     if (reply.status === 0) throw new TypeError('fetch failed', { cause: new Error('transport failed') });
     return new Response(reply.body, { status: reply.status, headers: { 'content-type': 'application/json', ...reply.headers } });
   };
@@ -224,42 +223,69 @@ export function batchJobCases() {
   return cases;
 }
 
-// The job runs on a manual clock that only the waits between two status requests move.
+// Timers fire in their order on a clock that stands still while the job works. The trace has each wait.
+async function withTimers(clock, trace, run) {
+  const { setTimeout, clearTimeout } = globalThis;
+  const timers = [];
+  let done = false;
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    const timer = { at: clock.now + ms, fire: () => fn(...args), unref() { return this; }, ref() { return this; } };
+    timers.push(timer);
+    return timer;
+  };
+  globalThis.clearTimeout = timer => { if (timers.includes(timer)) timers.splice(timers.indexOf(timer), 1); };
+  try {
+    const job = run().finally(() => { done = true; });
+    job.catch(() => {});
+    for (let idle = 0; !done && idle < 1000;) {
+      for (let turn = 0; turn < 12; turn++) await new Promise(resolve => setImmediate(resolve));
+      if (done) break;
+      if (!timers.length) { idle++; continue; }
+      idle = 0;
+      const next = timers.reduce((first, timer) => timer.at < first.at ? timer : first);
+      timers.splice(timers.indexOf(next), 1);
+      if (next.at > clock.now) { trace.push({ wait: next.at - clock.now }); clock.now = next.at; }
+      next.fire();
+    }
+    assert(done, 'the job waits for nothing');
+    return await job;
+  } finally { Object.assign(globalThis, { setTimeout, clearTimeout }); }
+}
+
+// The job runs on a clock that only its waits move: between two status requests, two attempts and before a webhook.
 export async function videoJobReference(input) {
   const original = Date.now;
-  let now = Date.parse('2026-01-01T00:00:00Z');
-  Date.now = () => now;
+  const clock = { now: Date.parse('2026-01-01T00:00:00Z') };
+  Date.now = () => clock.now;
   const RealDate = globalThis.Date;
-  globalThis.Date = class extends RealDate { constructor(...args) { if (args.length === 0) super(now); else super(...args); } };
+  globalThis.Date = class extends RealDate { constructor(...args) { if (args.length === 0) super(clock.now); else super(...args); } };
+  const id = input.video === 'gateway' ? 'openai/demo' : 'veo-demo';
   try {
     if (input.operation !== 'generate') {
       return await provided(input, (api, settings) => input.operation === 'start'
-        ? ai.experimental_startVideo({ ...settings, ...input.payload, model: api.video('veo-demo') })
-        : ai.experimental_getVideoStatus(api.video('veo-demo'), { ...settings, ...input.payload }));
+        ? ai.experimental_startVideo({ ...settings, ...input.payload, model: api.video(id) })
+        : ai.experimental_getVideoStatus(api.video(id), { ...settings, ...input.payload }));
     }
-    return await provided({ ...input, clock: true }, async (api, settings, trace) => {
-      const delay = async (ms, { abortSignal } = {}) => {
-        // Operations that wait at the same time share one wait.
-        const end = now + ms;
-        await new Promise(resolve => setImmediate(resolve));
-        if (now < end) {
-          trace.push({ wait: end - now });
-          now = end;
-        }
-        if (abortSignal?.aborted) throw new DOMException('Delay was aborted', 'AbortError');
-      };
+    return await provided({ ...input, clock: true }, (api, settings, trace) => withTimers(clock, trace, async () => {
       const download = async ({ url }) => {
         const file = input.files?.[url];
         if (!file) throw new ai.DownloadError({ url: String(url), statusCode: 404, statusText: 'Not Found' });
         return { data: Uint8Array.from(Buffer.from(file.data, 'base64')), mediaType: file.mediaType };
       };
-      const result = await ai.experimental_generateVideo({ ...settings, ...input.payload, download, poll: { ...input.poll, delay },
-        model: api.video(input.video === 'gateway' ? 'openai/demo' : 'veo-demo') });
+      let turn = 0;
+      // The Gateway calls after so many milliseconds, or never.
+      const webhook = async () => {
+        const at = turn++, after = input.webhook[at];
+        return { url: `https://hooks.example.test/${at}`, received: new Promise(resolve => { if (after !== null) setTimeout(() => resolve({ headers: {}, body: '' }), after); }) };
+      };
+      const result = await ai.experimental_generateVideo({ ...settings, ...input.payload, download, model: api.video(id),
+        ...(!input.once && { poll: input.webhook ? input.poll : input.poll ?? {} }), ...(input.webhook && { webhook }) });
+      const file = ({ base64, mediaType }) => ({ data: base64, mediaType });
       const { videos, uploadedVideos, warnings, responses, providerMetadata } = result;
-      return { videos: videos.map(({ base64, mediaType }) => ({ data: base64, mediaType })), uploadedVideos, warnings, providerMetadata,
-        // The Gateway functions of Blood do not report reply headers.
-        responses: responses.map(({ headers, ...response }) => input.video === 'gateway' ? response : { ...response, headers }) };
-    });
+      let video;
+      try { video = file(result.video); } catch (error) { video = failure(error); }
+      return { video, videos: videos.map(file), uploadedVideos, warnings, providerMetadata, responses };
+    }));
   } finally { globalThis.Date = RealDate; Date.now = original; }
 }
 
@@ -269,12 +295,16 @@ export function videoJobCases() {
     replies: replies.map(reply => reply.body === undefined ? { status: 200, body: typeof reply === 'string' ? reply : JSON.stringify(reply) } : reply), ...fields });
   const png = 'iVBORw0KGgo=', jpeg = '/9j/4AAQ', link = 'https://files.example.test/a.png';
   const started = { name: 'models/veo-demo/operations/op1' };
-  const start = (payload, fields) => add('start', { prompt: 'A cat', ...payload }, [started], fields);
+  const start = (payload, fields) => {
+    add('start', { prompt: 'A cat', ...payload }, [started], fields);
+    add('start', { prompt: 'A cat', ...payload }, [{ operation: { id: 'v' }, warnings: [{ type: 'other', message: 'start' }] }], { vendor: 'gateway', video: 'gateway', ...fields });
+  };
   const first = image => ({ image, frameType: 'first_frame' }), last = image => ({ image, frameType: 'last_frame' });
   for (const payload of [{}, { prompt: '' }, { prompt: { text: 'Go', image: png } }, { prompt: { image: png } }, { prompt: { text: 'Go', image: link } }, { prompt: { text: 'Go', image: `data:image/webp;base64,${png}` } },
     { frameImages: [first(png), last(jpeg)] }, { frameImages: [last(png), last(jpeg)] }, { frameImages: [first(link), last(link)] }, { frameImages: [] }, { prompt: { text: 'Go', image: jpeg }, frameImages: [first(png)] },
     { inputReferences: [png, { data: jpeg }, { data: png, mediaType: 'image/webp' }, link] }, { inputReferences: [link] }, { inputReferences: [] }, { inputReferences: [png], frameImages: [last(png)] }, { inputReferences: [png], frameImages: [] },
     ...[1, 4, 5, 0, -1, 1.5, '2', null, 100].map(n => ({ n })), ...['16:9', ''].map(aspectRatio => ({ aspectRatio })), ...['1280x720', '1920x1080', '3840x2160', '640x480', ''].map(resolution => ({ resolution })),
+    { n: 5, maxVideosPerCall: 10 }, { n: 3, maxVideosPerCall: 2 }, { n: 1, maxVideosPerCall: 0 }, { n: 2, maxVideosPerCall: null }, { n: 1, maxVideosPerCall: 0.5 }, { n: 2, maxVideosPerCall: 2 }, { n: 1e20 }, { n: 0, maxVideosPerCall: 0 },
     ...[8, 0, 1.5].map(duration => ({ duration })), ...[0, 5, null, -1].map(seed => ({ seed })), { fps: 24, generateAudio: true, webhookUrl: 'https://example.invalid/hook' }]) start(payload);
   for (const google of [{}, null, { personGeneration: 'allow_all', negativePrompt: 'dogs' }, { personGeneration: null, negativePrompt: null }, { negativePrompt: '' }, { personGeneration: 'other' }, { negativePrompt: 5 }, 'x', [],
     { pollIntervalMs: 5, pollTimeoutMs: 5.5, enhancePrompt: true, extra: null, sampleCount: 3, aspectRatio: '1:1', nested: { a: [1] } }, { pollIntervalMs: 0 }, { pollTimeoutMs: -1 }, { pollIntervalMs: null }, { pollTimeoutMs: '5' },
@@ -296,6 +326,11 @@ export function videoJobCases() {
     for (const baseURL of ['https://proxy.example.test/v9/', 'https://generativelanguage.googleapis.com:443/other']) {
       add(name, payload, [good], { baseURL, headers: ['X-Team: demo', 'x-goog-api-key: second'], callHeaders: ['x-team: call', 'Idempotency-Key: mine', 'X-Goog-Api-Key: third'] });
     }
+  }
+  // Only a key of the call itself replaces the new idempotency key.
+  for (const headers of [undefined, ['Idempotency-Key: provider']]) for (const callHeaders of [undefined, ['X-Other: 1'], ['IDEMPOTENCY-KEY: mine'], ['idempotency-key:']]) {
+    start({}, { headers, callHeaders });
+    add('status', { operation }, [done(uri)], { headers, callHeaders: callHeaders ?? headers });
   }
   const state = (body, fields) => add('status', { operation }, [body], { maxRetries: 0, ...fields });
   for (const body of [{ done: false }, { done: null }, { ...done(uri), done: false }, { done: true }, { done: 'yes' }, { ...started, done: true, response: {} }, { done: true, response: null }, { done: true, response: { generateVideoResponse: null, extra: 1 } },
@@ -322,13 +357,38 @@ export function videoJobCases() {
   job({}, [started, done('https://missing.example.test/v')]);
   job({}, [{}]);
   job({}, [started, done(uri)], { abort: 'request' });
+  // Several operations end at different times, and an abort can come with any reply.
+  job({ n: 5 }, [started, started, pending, done(uri), done(other)]);
+  job({ n: 5 }, [started, started, done(uri), { done: true, error: { message: 'policy' } }]);
+  job({ n: 5 }, [started, failed(400)]);
+  for (const reply of [pending, done(uri), failed(503), failed(400), { done: true, error: { message: 'policy' } }]) job({}, [started, reply, done(uri)], { abortAt: 2, maxRetries: 1 });
+  // The number of videos of each call.
+  for (const payload of [{ n: 0 }, { n: -1 }, { n: null }, { n: -0.5 }, { n: 0, maxVideosPerCall: 3 }]) job(payload, []);
+  for (const [n, maxVideosPerCall, calls] of [[3, 10, 1], [7, 7, 1], [3, 1, 3], [5, 2, 3], [2, null, 1]]) job({ n, maxVideosPerCall }, [...Array(calls).fill(started), ...Array(calls).fill(done(uri))]);
+  // Retries inside a job. The end of the wait also ends a retry.
+  const busy = failed(503);
+  job({}, [busy, started, busy, done(uri)], { maxRetries: 1 });
+  job({}, [started, busy, busy], { maxRetries: 1 });
+  job({}, [started, busy, failed(400)], { maxRetries: 2 });
+  for (const timeoutMs of [15, 2009, 2010, 2011, 2020, 6010, 6011]) job({}, [started, busy, busy, done(uri)], { maxRetries: 2, poll: { intervalMs: 10, timeoutMs } });
+  job({}, [started, busy, pending, done(uri)], { maxRetries: 2, poll: { intervalMs: 10, timeoutMs: 2025 } });
+  // The type of a download: that of the provider, of the reply, of the bytes, or MP4.
+  for (const mediaType of [undefined, '', 'application/octet-stream', 'video/ogg', 'text/plain']) for (const data of ['AAAAIGZ0eXBpc29t', 'GkXfo59ChoEB', 'AAEC', '']) {
+    job({}, [started, done(other)], { files: { [other]: { data, mediaType } } });
+    for (const kind of ['', 'application/octet-stream', 'video/x-demo']) job({}, [{ operation: 1 }, { status: 'completed', videos: [{ type: 'url', url: other, mediaType: kind }] }], { vendor: 'gateway', video: 'gateway', files: { [other]: { data, mediaType } } });
+  }
   const gateway = (payload, replies, fields) => job(payload, replies, { vendor: 'gateway', video: 'gateway', ...fields });
+  const event = value => ({ status: 200, body: `data: ${typeof value === 'string' ? value : JSON.stringify(value)}\n\n`, headers: { 'content-type': 'text/event-stream', 'x-reply': '1' } });
+  const stored = { type: 'uploaded', mediaType: 'video/mp4' };
   const opened = { operation: { id: 'v' }, warnings: [{ type: 'other', message: 'start' }], providerMetadata: { gateway: { a: 1, videos: [1] }, p: { x: 1 } } };
   const finished = (videos, extra) => ({ status: 'completed', videos, warnings: [{ type: 'other', message: 'end' }], ...extra });
   const inline = { type: 'base64', data: 'AAAAIGZ0eXBpc29t', mediaType: 'video/webm' };
   for (const extra of [{}, { providerMetadata: { gateway: { b: 2, videos: [2] }, q: { y: 1 } } }, { providerMetadata: { gateway: { videos: [] } } }, { providerMetadata: null }]) {
-    for (const videos of [[inline], [inline, { type: 'url', url: other, mediaType: 'video/mp4' }], [{ type: 'url', url: other, mediaType: 'application/octet-stream' }], [{ type: 'uploaded' }], [{ type: 'uploaded' }, inline], []]) {
+    for (const videos of [[inline], [inline, { type: 'url', url: other, mediaType: 'video/mp4' }], [{ type: 'url', url: other, mediaType: 'application/octet-stream' }], [{ type: 'uploaded' }], [{ type: 'uploaded' }, inline], [],
+      [stored], [stored, stored], [stored, inline, stored, { ...inline, mediaType: '' }]]) {
       gateway({}, [opened, { status: 'pending' }, finished(videos, extra)]);
+      gateway({}, [opened, finished(videos, extra)], { webhook: [10] });
+      gateway({}, [event({ type: 'result', videos, warnings: [{ type: 'other', message: 'end' }], ...extra })], { once: true });
     }
   }
   gateway({ n: 7 }, [opened, finished([inline])]);
@@ -336,6 +396,43 @@ export function videoJobCases() {
   gateway({}, [opened, { status: 'error', error: 'policy' }]);
   gateway({}, [opened, { status: 'cancelled' }]);
   gateway({}, [opened, { status: 'pending' }], { poll: { intervalMs: 10, timeoutMs: 15 } });
+  // Every way to wait, with several calls and the inputs that give warnings.
+  const clip = { type: 'result', videos: [inline] };
+  const mixed = { prompt: { text: 'Go', image: png }, frameImages: [first(png)], inputReferences: [png] };
+  for (const [payload, calls] of [[{}, 1], [mixed, 1], [{ ...mixed, n: 3, maxVideosPerCall: 2 }, 2], [{ n: 3, maxVideosPerCall: 1, seed: 2 }, 3], [{ n: 2, maxVideosPerCall: 5 }, 1], [{ n: 0 }, 0], [{ n: -2 }, 0], [{ n: null }, 0],
+    [{ webhookUrl: 'https://ignored.example.test' }, 1], [{ providerOptions: { gateway: { tags: ['x'] }, openai: { a: 1 } } }, 1], [{ providerOptions: null }, 1], [{ fps: 24, generateAudio: false, duration: 4, aspectRatio: '16:9', resolution: '1280x720' }, 1]]) {
+    const wait = Array(calls).fill(opened), end = Array(calls).fill(finished([inline]));
+    gateway(payload, [...wait, ...end]);
+    gateway(payload, [...wait, ...end], { webhook: Array(calls).fill(0) });
+    gateway(payload, Array(calls).fill(event({ ...clip, warnings: [{ type: 'other', message: 'end' }], providerMetadata: { gateway: { videos: [1], a: 1 } } })), { once: true });
+  }
+  const once = (replies, fields) => gateway({}, replies, { once: true, ...fields });
+  for (const extra of [{ warnings: null }, { warnings: [{ type: 'bad' }] }, { providerMetadata: null }, { providerMetadata: { x: 1 } }, { videos: null }, { videos: 5 }, { videos: [5] }, { videos: [{ type: 'later' }] }, { videos: [{ type: 'url', url: other }] },
+    { videos: [{ type: 'base64', data: 5, mediaType: 'video/mp4' }] }, { videos: undefined }, { type: 'later' }, { extra: 1 }]) once([event({ ...clip, ...extra })]);
+  for (const body of ['', ': wait\n\n', 'data: {oops\n\n', 'data: [DONE]\n\n', event(clip).body + 'data: {oops\n\n', ': wait\n\n' + event(clip).body + event({ type: 'error' }).body, event(clip).body.replaceAll('\n', '\r\n'), event(clip).body.trim()]) once([{ status: 200, body }]);
+  const problem = { type: 'error', message: 'job failed', errorType: 'internal_server_error', statusCode: 503, param: null };
+  once([event(problem), event(clip)], { maxRetries: 1 });
+  once([event(problem), event({ ...problem, statusCode: 400, errorType: 'invalid_request_error' })], { maxRetries: 1 });
+  once([event(problem), event(problem)], { maxRetries: 1 });
+  once([event(clip)], { abort: 'request' });
+  once([event(problem)], { abort: 'request', maxRetries: 1 });
+  for (const callHeaders of [undefined, ['Idempotency-Key: mine', 'Accept: text/plain', 'x-team: call']]) for (const headers of [undefined, ['Idempotency-Key: provider', 'X-Team: demo']]) {
+    once([event(clip)], { callHeaders, headers });
+    gateway({}, [opened, finished([inline])], { callHeaders, headers });
+  }
+  // The webhook replaces the poll. Its wait uses only the timeout of the poll.
+  const hook = (webhook, replies, fields) => gateway({ n: webhook.length, maxVideosPerCall: 1 }, replies, { webhook, ...fields });
+  for (const after of [0, 1, 4999, 599999, 600000, 600001, null]) hook([after], [opened, finished([inline])]);
+  for (const timeoutMs of [0, 9, 10, 11]) hook([10], [opened, finished([inline])], { poll: { intervalMs: 1, timeoutMs } });
+  hook([10, 10], [opened, opened, finished([inline]), finished([stored])]);
+  hook([10, 25], [opened, opened, finished([inline]), finished([stored])]);
+  hook([10, null], [opened, opened, finished([inline])], { poll: { timeoutMs: 50 } });
+  for (const state of [{ status: 'pending' }, { status: 'error', error: 'policy' }, { status: 'cancelled' }, { status: 'later' }]) hook([5], [opened, state]);
+  hook([5], [busy], { maxRetries: 0 });
+  hook([5000], [{ status: 503, body: '{}' }, opened, { status: 503, body: '{}' }, finished([inline])], { maxRetries: 1 });
+  hook([5], [opened, { status: 503, body: '{}' }, { status: 503, body: '{}' }], { maxRetries: 1, poll: { timeoutMs: 100 } });
+  hook([5], [opened, finished([inline])], { abort: 'request' });
+  for (const reply of [{ status: 'pending' }, finished([inline]), { status: 503, body: '{}' }]) hook([5], [opened, reply, finished([inline])], { abortAt: 2, maxRetries: 1 });
   for (const status of [400, 401, 500]) for (const at of [0, 1]) gateway({}, [opened, { status, body: '{"error":{"message":"m","type":"invalid_request_error"}}' }].slice(1 - at));
   return cases;
 }

@@ -85,3 +85,82 @@ test "a Google video is started once, polled and downloaded" {
         assert false
     }
 }
+
+priv fn film_replies() -> Vec<str> {
+    let begin = r#"/video-model/start | 200 | {"operation":{"id":"v"},"warnings":[{"type":"other","message":"start"}]}"#
+    let done = r#"/video-model/status | 200 | {"status":"completed","videos":[{"type":"base64","data":"AQID","mediaType":""},{"type":"uploaded","mediaType":"video/mp4"}]}"#
+    [begin.clone(), begin, done.clone(), done]
+}
+
+test "a Gateway video of several calls keeps every video, warning and response" {
+    let input = std.json.Value.parse(r#"{"prompt":"A cat","n":3,"maxVideosPerCall":2}"#)?
+    let endpoint = Endpoint { provider: "gateway", model: "demo" }
+    let count = std.sync.Atomic.new<u64>(0)
+    let files = std.sync.Atomic.new<u64>(0)
+    let replies = film_replies()
+    provide { JobTape(count, replies), BatchHost(files) } {
+        let result = gateway_generate_video(GatewaySettings {}, endpoint, "k", input)?
+        assert (result.get("videos") ?? .Null).len() == 2 && (result.get("responses") ?? .Null).len() == 2
+        assert (result.get("warnings") ?? .Null).len() == 2 && files.load(.Acquire) == 0
+        assert (result.get("uploadedVideos") ?? .Null).as_u64() == .Some(2)
+        assert json_text(generated_video(result)?, "mediaType") == "video/mp4"
+    }
+}
+
+priv layer FilmHook(calls: bool): VideoWebhook {
+    fn url() -> str { "https://hooks.example.test/a" }
+    fn received(url: str, timeout_ms: u64) -> bool { calls && url.ends_with("/a") && timeout_ms > 0 }
+}
+
+test "a webhook replaces the poll of a Gateway video and has its own timeout" {
+    let input = with_field(.Null, "prompt", .Str("A cat"))
+    let endpoint = Endpoint { provider: "gateway", model: "demo" }
+    let all = film_replies()
+    let replies: Vec<str> = [all[0].clone(), all[2].clone()]
+    let files = std.sync.Atomic.new<u64>(0)
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(count, replies), BatchHost(files), FilmHook(true) } {
+        let result = gateway_generate_video_with_webhook(GatewaySettings {}, endpoint, "k", input)?
+        assert (result.get("videos") ?? .Null).len() == 1 && count.load(.Acquire) == 2
+    }
+    let again = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(again, replies), BatchHost(files), FilmHook(false) } {
+        gateway_generate_video_with_webhook(GatewaySettings {}, endpoint, "k", input, 7) catch {
+            SDKError { message, .. } => { assert message == "Video generation timed out after 7ms." && again.load(.Acquire) == 1; return },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "one open Gateway request returns its videos, and only its first event counts" {
+    let endpoint = Endpoint { provider: "gateway", model: "demo" }
+    let event = r#"/video-model | 200 | data: {"type":"result","videos":[{"type":"uploaded","mediaType":"video/mp4"}]}"#
+    let replies: Vec<str> = ["$event\n\ndata: {oops\n\n"]
+    let files = std.sync.Atomic.new<u64>(0)
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(count, replies), BatchHost(files) } {
+        let result = gateway_generate_video_once(GatewaySettings {}, endpoint, "k", with_field(.Null, "prompt", .Str("A cat")))?
+        assert (result.get("videos") ?? .Null).len() == 0
+        let video: Option<std.json.Value> = try generated_video(result)
+        assert video.is_none()
+        // No video needs no request, and a split into parts of nothing is refused.
+        for raw in [r#"{"prompt":"p","n":0}"#, r#"{"prompt":"p","maxVideosPerCall":0}"#, r#"{"prompt":"p","n":1.5}"#] {
+            let none: Option<std.json.Value> = try gateway_generate_video_once(GatewaySettings {}, endpoint, "k", std.json.Value.parse(raw)?)
+            assert none.is_none()
+        }
+        assert count.load(.Acquire) == 1
+    }
+}
+
+test "a start above the limit of videos is refused before a request" {
+    let endpoint = Endpoint { provider: "gateway", model: "demo" }
+    provide { MockTransport(Response { status: 200, body: "{}" }) } {
+        let input = std.json.Value.parse(r#"{"prompt":"p","n":3,"maxVideosPerCall":2}"#)?
+        gateway_start_video(GatewaySettings {}, endpoint, "k", input) catch {
+            SDKError { message, .. } => { assert message.contains("supports at most 2 video(s) per call, but 3 were requested"); return },
+            _ => ?,
+        }
+        assert false
+    }
+}
