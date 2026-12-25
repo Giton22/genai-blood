@@ -5,16 +5,14 @@ priv fn operation_id() -> str needs { std.sys.Random } fails { SDKError } {
     generator.next() catch { _ => fail SDKError { name: "Error", message: "Failed to generate call ID." } }
 }
 
-/// The ID that the host chose, or a new one when an observer needs it.
-priv fn operation_call_id(chosen: Option<str>, observed: bool) -> Option<str> needs { std.sys.Random } fails { SDKError } {
-    if chosen is .Some(id) { return .Some(id.clone()) }
-    if observed { .Some(operation_id()?) } else { .None }
+/// The ID that the host chose, or a new one.
+priv fn operation_call_id(chosen: Option<str>) -> Option<str> needs { std.sys.Random } fails { SDKError } {
+    if chosen is .Some(id) { .Some(id.clone()) } else { .Some(operation_id()?) }
 }
 
 priv fn embedding_start(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOptions, single: bool, id: str)
     -> std.json.Value needs { EmbeddingModel }
 {
-    if !EmbeddingModel.observe() { return .Null }
     let obj = std.json.object()
     obj.push("callId", .Str(id.clone()))
     obj.push("operationId", .Str(if single { "ai.embed" } else { "ai.embedMany" }))
@@ -35,11 +33,11 @@ priv fn embedding_start(endpoint: Endpoint, values: Vec<str>, options: Embedding
         obj.push("providerOptions", options.provider_options)
     }
     let trace = obj.finish()
-    EmbeddingModel.event("onStart", trace)
+    embedding_notice("onStart", trace, options.telemetry)
     trace
 }
 
-priv fn embedding_call_start(trace: std.json.Value, call: EmbeddingCall)
+priv fn embedding_call_start(trace: std.json.Value, call: EmbeddingCall, telemetry: TelemetrySettings)
     -> std.json.Value needs { EmbeddingModel, std.sys.Random } fails { SDKError }
 {
     if trace.is_null() { return .Null }
@@ -49,22 +47,32 @@ priv fn embedding_call_start(trace: std.json.Value, call: EmbeddingCall)
     start = with_field(start, "embedCallId", .Str(operation_id()?))
     start = with_field(start, "aiVersion", .Str("7.1.20"))
     start = with_field(start, "values", .List(call.values.map { v => std.json.Value.Str(v.clone()) }.items))
-    EmbeddingModel.event("onEmbedStart", start)
+    embedding_notice("onEmbedStart", start, telemetry)
     start
 }
 
-priv fn embedding_call_end(start: std.json.Value, batch: EmbeddingBatch) needs { EmbeddingModel } {
+priv fn embedding_call_end(start: std.json.Value, batch: EmbeddingBatch, telemetry: TelemetrySettings) needs { EmbeddingModel } {
     let end = without_fields(start, ["dimensions"])
     end = with_field(end, "embeddings", std.json.Value.parse(std.json.encode(batch.embeddings)) ?? .Null)
     end = with_field(end, "usage", embedding_usage(batch.tokens, batch.token_count))
-    EmbeddingModel.event("onEmbedEnd", end)
+    embedding_notice("onEmbedEnd", end, telemetry)
 }
 
-priv fn embedding_end(start: std.json.Value, result: EmbeddingResult) needs { EmbeddingModel } {
+priv fn embedding_end(start: std.json.Value, result: EmbeddingResult, telemetry: TelemetrySettings) needs { EmbeddingModel } {
     let end = project_fields(start, ["callId","operationId","runtimeContext","provider","modelId","value"])
     let data = result.json()
     end = overlay(end, project_fields(data, ["embedding","response","usage","warnings","providerMetadata"]))
     mapped_field(mut end, data, "embeddings", "embedding")
     mapped_field(mut end, data, "responses", "response")
-    EmbeddingModel.event("onEnd", end)
+    embedding_notice("onEnd", end, telemetry)
+}
+
+/// The observer of the host and then telemetry.
+priv fn embedding_notice(name: str, event: std.json.Value, settings: TelemetrySettings) needs { EmbeddingModel } {
+    if EmbeddingModel.observe() { EmbeddingModel.event(name, event) }
+    embedding_telemetry(name, event, settings)
+}
+
+priv fn embedding_telemetry(name: str, event: std.json.Value, settings: TelemetrySettings) needs { EmbeddingModel } {
+    for target in telemetry_targets(settings) { EmbeddingModel.telemetry(target, name, telemetry_view(name, event, settings)) ?? () }
 }

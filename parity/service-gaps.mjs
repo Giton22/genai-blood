@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import * as ai from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createAnthropic } from '@ai-sdk/anthropic';
+import { createXai } from '../bridge/node_modules/@ai-sdk/xai/dist/index.js';
 import { createGoogle } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGateway, GatewayError } from '@ai-sdk/gateway';
@@ -1345,7 +1346,7 @@ async function callerRunReference(input) {
   const make = name => ai.tool({ description: name, inputSchema: ai.jsonSchema({ type: 'object' }),
     execute: (value, options) => inTurn(options, async () => { calls.push({ run: name, input: value }); return { ran: name }; }) });
   const local = ai.experimental_toolCaller(make('local'), { type: 'local',
-    bind: targets => ({ ...make('local'), description: 'calls ' + Object.keys(targets), execute: (value, options) => inTurn(options, async () => {
+    bind: targets => ({ ...make('local'), description: 'calls ' + Object.entries(targets).map(([name, { providerOptions }]) => name + (providerOptions ? JSON.stringify(providerOptions) : '')), execute: (value, options) => inTurn(options, async () => {
       calls.push({ caller: 'local', targets: Object.entries(targets).map(([name, target]) => [name, target.providerOptions ?? null]) });
       if (!Object.hasOwn(targets, value.name ?? '')) throw new Error('no target');
       return { from: 'local', got: await targets[value.name].execute(value.input, { ...options, inside: true }) };
@@ -1466,7 +1467,10 @@ class ScriptedSocket {
   static current;
   readyState = 1;
   bufferedAmount = 0;
-  constructor() { ScriptedSocket.current = this; }
+  constructor(url, protocols) {
+    ScriptedSocket.current = this;
+    if (ScriptedSocket.told) ScriptedSocket.log.push({ open: url, protocols: protocols ?? [] });
+  }
   send(data) { ScriptedSocket.log.push(JSON.parse(data)); }
   close() { this.readyState = 3; ScriptedSocket.log.push('close'); }
 }
@@ -1482,6 +1486,29 @@ const scriptedRealtime = capabilities => ({ specificationVersion: 'v4', provider
   getWebSocketConfig: ({ url }) => ({ url }),
   getServerWebSocketConfig: async () => ({ url: 'wss://example.invalid/live', headers: { 'x-key': 'synthetic' } }) });
 
+// Where the models of the providers expect a client secret.
+const secretModels = {
+  openai: createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime'), xai: createXai({ apiKey: 'synthetic' }).experimental_realtime('grok-voice'),
+  google: createGoogle({ apiKey: 'synthetic' }).experimental_realtime('gemini-live'), gateway: createGateway({ apiKey: 'synthetic' }).experimental_realtime('openai/gpt-realtime'),
+  team: createGateway({ apiKey: 'synthetic', teamIdOrSlug: 'my-team/ä?' }).experimental_realtime('openai/gpt-realtime') };
+
+// A model for a case that chooses its connection. Its provider transport follows the steps.
+function connectedModel(input, log, transport) {
+  const model = scriptedRealtime(input.capabilities);
+  model.getWebSocketConfig = input.secret === 'none' ? undefined : options => secretModels[input.secret ?? 'openai'].getWebSocketConfig(options);
+  if (!input.unprovided) model.createTransport = callbacks => {
+    transport.callbacks = callbacks;
+    return {
+      async connect({ api, sessionConfig }) { log.push({ join: api, ...(sessionConfig && { config: sessionConfig }) }); if (input.join) throw new Error(input.join); },
+      async sendEvent(event, writable) { if (writable?.() === false) throw new Error('late'); if (transport.rejects) throw new Error(transport.rejects); log.push(JSON.parse(JSON.stringify(event))); },
+      close() { log.push('leave'); return new Promise((resolve, reject) => { transport.settle = text => text === true ? resolve() : reject(new Error(text)); if (input.leave) reject(new Error(input.leave)); }); },
+      async finish() {}, async stopCapture() {}, async startCapture() {}, stopPlayback() {}, async resumePlayback() {},
+      dispose() { log.push('close'); },
+    };
+  };
+  return model;
+}
+
 async function realtimeReference(input) {
   const saved = { WebSocket: globalThis.WebSocket, AudioContext: globalThis.AudioContext, fetch: globalThis.fetch };
   const sent = [], calls = [], errors = [], refused = [], views = [], returned = new Set();
@@ -1495,14 +1522,21 @@ async function realtimeReference(input) {
     createBufferSource() { return { ...source }; }
     createBuffer(_channels, length) { return { duration: length / 24000, getChannelData: () => new Float32Array(length), copyToChannel() {} }; }
   };
-  globalThis.fetch = async () => Response.json({ token: 'synthetic', url: 'wss://example.invalid/v1/realtime' });
+  const transport = {};
+  ScriptedSocket.told = input.api !== undefined;
+  ScriptedSocket.current = undefined;
+  globalThis.fetch = async (url, init) => {
+    if (!input.api) return Response.json({ token: 'synthetic', url: 'wss://example.invalid/v1/realtime' });
+    sent.push({ post: url, body: JSON.parse(init.body) });
+    return new Response(input.setup?.body ?? JSON.stringify({ token: 'synthetic', url: 'wss://example.invalid/v1/realtime' }), { status: input.setup?.status ?? 200 });
+  };
   const settle = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)); };
   // The time limits run out only in a step that waits for them.
   const limit = input.steps.some(step => step.timeout) ? { startupTimeoutMs: 60, closeTimeoutMs: 60 } : {};
   const session = new ReferenceSession({
-    model: input.capabilities ? scriptedRealtime({ connections: ['client-secret-websocket'], ...input.capabilities })
+    model: input.api ? connectedModel(input, sent, transport) : input.capabilities ? scriptedRealtime({ connections: ['client-secret-websocket'], ...input.capabilities })
       : createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime'),
-    api: { token: 'https://example.invalid/setup' }, sessionConfig: input.sessionConfig, maxEvents: input.maxEvents, ...limit,
+    api: input.api ?? { token: 'https://example.invalid/setup' }, sessionConfig: input.sessionConfig, maxEvents: input.maxEvents, ...limit,
     onToolCall: ({ toolCall }) => {
       calls.push(toolCall);
       const tool = input.tools?.[toolCall.toolName];
@@ -1513,8 +1547,13 @@ async function realtimeReference(input) {
     onError: error => { errors.push(error); },
   });
   const connect = async () => {
+    const before = ScriptedSocket.current;
     await session.connect({ capture: false });
-    ScriptedSocket.current.onopen?.();
+    const socket = ScriptedSocket.current;
+    if (input.fails && socket !== before) {
+      socket.onerror();
+      socket.onclose({ reason: '', wasClean: false, ...input.fails });
+    } else socket?.onopen?.();
     await settle();
   };
   const view = () => views.push(plainJSON(session.view));
@@ -1523,11 +1562,20 @@ async function realtimeReference(input) {
     view();
     for (const [index, step] of input.steps.entries()) {
       const broken = session.view.status === 'error';
-      const refuse = error => { returned.add(error); refused.push([index, error.message]); };
+      // The caller of a provider transport also gets its failures in onError.
+      const refuse = error => { if (transport.rejects) return refused.push([index, 'ended']); returned.add(error); refused.push([index, error.message]); };
       try {
         const socket = ScriptedSocket.current;
-        if ('server' in step || 'raw' in step) socket.onmessage?.({ data: step.raw ?? JSON.stringify(step.server) });
-        else if (step.closed) socket.onclose?.({ reason: '', wasClean: true, ...step.closed });
+        transport.rejects = step.rejects;
+        if (transport.callbacks && ['server', 'fatal', 'closed', 'settled'].some(name => name in step)) {
+          if (step.problem) transport.callbacks.onError(new Error(step.problem));
+          if (step.fatal) transport.callbacks.onFatalError(new Error(step.fatal));
+          else if (step.settled) transport.settle(step.settled);
+          else if (step.closed) transport.callbacks.onClose(step.closed.reason ? new Error(step.closed.reason) : undefined);
+          else await transport.callbacks.onEvent(step.server);
+        } else
+        if ('server' in step || 'raw' in step) socket?.onmessage?.({ data: step.raw ?? JSON.stringify(step.server) });
+        else if (step.closed) socket?.onclose?.({ reason: '', wasClean: true, ...step.closed });
         else if (step.timeout) await new Promise(resolve => setTimeout(resolve, 90));
         // The promise of session-close ends with the session, in a later step.
         else if (step.event?.type === 'session-close') void session.sendEvent(step.event);
@@ -1560,6 +1608,69 @@ async function realtimeReference(input) {
 }
 
 const plainJSON = value => JSON.parse(JSON.stringify(value));
+
+// Every way to connect: what the application is asked, the address and the protocols of the socket, and each refusal.
+function realtimeConnectionCases() {
+  const cases = [], known = ['client-secret-websocket', 'server-websocket', 'provider'];
+  const started = { server: { type: 'session-created', sessionId: 's' } }, live = { server: { type: 'session-started', sessionId: 's' } }, lifecycle = { startup: 'session-start', finalization: 'session-close' };
+  const token = { token: 'https://example.invalid/setup' }, relay = { websocket: 'wss://relay.example/live' }, provider = { provider: '/api/voice' };
+  const add = (api, fields = {}) => cases.push({ kind: 'realtime', api, steps: [started], ...fields, capabilities: { connections: known, ...fields.capabilities } });
+  const sessionConfig = { instructions: 'Be brief', tools: [{ type: 'function', name: 'own', parameters: {} }] };
+  for (const secret of [...Object.keys(secretModels), 'none']) for (const config of [undefined, {}, sessionConfig]) add(token, { secret, ...(config && { sessionConfig: config }) });
+  // A token with spaces fits a query, but no subprotocol: a real WebSocket refuses it, and so does Blood.
+  add(token, { secret: 'google', setup: { body: JSON.stringify({ token: ' t&ä ', url: 'wss://a.example/x' }) } });
+  // The answer of the application.
+  const good = { token: 't', url: 'wss://a.example/x' }, setup = (body, status) => add(token, { setup: { ...(body !== undefined && { body }), ...(status && { status }) }, sessionConfig });
+  for (const status of [200, 201, 299, 300, 400, 401, 500, 503]) setup(undefined, status);
+  for (const body of ['', '{', 'null', '[]', '{}', '"x"', '1', '{"__proto__":{"a":1},"token":"t","url":"wss://a.example"}']) setup(body);
+  for (const change of [{}, { token: '' }, { token: ' ' }, { token: 1 }, { token: null }, { token: undefined }, { url: undefined }, { url: '' }, { url: 'https://a.example' }, { url: 'ws://a.example' }, { url: '/x' }, { url: 'wss://' }, { url: 'WSS://a.example' }, { url: 'wss://a.example/x#y' }, { url: ' wss://a.example' }, { url: 'wss:a.example' },
+    { url: 'wss://a.example/a b' }, { url: 'wss://a.example:99999' }, { url: 5 }, { expiresAt: 1 }, { expiresAt: 0 }, { expiresAt: -1 }, { expiresAt: 1.5 }, { expiresAt: 9007199254740991 }, { expiresAt: 9007199254740992 }, { expiresAt: '1' }, { expiresAt: null }, { other: 1 },
+    { tools: [] }, { tools: null }, { tools: {} }, { tools: [{ type: 'function', name: 'a', parameters: {} }] }, { tools: [{ type: 'function', name: 'a', description: 'd', parameters: { type: 'object' }, other: 1 }, { type: 'function', name: 'b', parameters: {} }] },
+    { tools: [{ type: 'x', name: 'a', parameters: {} }] }, { tools: [{ type: 'function', name: '', parameters: {} }] }, { tools: [{ type: 'function', name: 'a' }] }, { tools: [{ type: 'function', name: 'a', parameters: null }] }, { tools: [{ type: 'function', name: 'a', parameters: [] }] }, { tools: [{ type: 'function', name: 'a', description: 1, parameters: {} }] }, { tools: [null] }]) setup(JSON.stringify({ ...good, ...change }));
+  for (const tools of [[], [{ type: 'function', name: 'a', parameters: {} }]]) for (const capabilities of [{ conversation: 'continuous' }, { conversation: 'continuous', ...lifecycle }]) add(token, { capabilities, setup: { body: JSON.stringify({ ...good, tools }) }, steps: [capabilities.startup ? live : started] });
+  // The addresses and the protocols of a relay.
+  for (const websocket of ['wss://a.example', 'ws://a.example/x?y=1', 'WS://a.example', 'https://a.example', '', '/x', 'wss://', 'wss://a.example#', 'wss://a.example/#x', ' wss://a.example', 'wss:a.example', 'wss://a.example/a b', 'ws://[::1]:80/x', 'ws://a.example:x']) for (const conversation of [undefined, 'continuous']) add({ websocket }, { capabilities: { ...(conversation && { conversation }) } });
+  for (const protocols of [[], ['a'], ['a', 'b.c']]) for (const config of [undefined, sessionConfig]) add({ ...relay, protocols }, { ...(config && { sessionConfig: config }) });
+  // The connections of the model.
+  for (const api of [token, relay, provider]) for (const connections of [null, [], ...known.map(name => [name]), known]) for (const transports of [undefined, [], ['websocket'], ['webrtc'], ['webrtc', 'websocket']]) for (const conversation of [undefined, 'continuous']) {
+    add(api, { capabilities: { connections: connections ?? undefined, ...(transports && { transports }), ...(conversation && { conversation }) }, steps: [started, { act: 'connect' }] });
+  }
+  for (const api of [relay, provider]) add(api, { unprovided: true, capabilities: lifecycle, steps: [live] });
+  // A socket that does not open, and one that ends early.
+  for (const fails of [{ code: 1006 }, { code: 1015, reason: 'tls' }]) for (const capabilities of [{}, lifecycle]) for (const api of [token, relay]) add(api, { capabilities, fails, steps: [] });
+  for (const api of [token, relay]) for (const steps of [[started, { closed: { code: 1000 } }], [{ closed: { code: 1000 } }], [started, { closed: { code: 1011, reason: 'busy' } }, { act: 'connect' }, started]]) add(api, { steps });
+  // The transport of a provider.
+  const say = (type, extra = {}, fields = {}) => ({ event: { type, ...extra }, ...fields }), done = { settled: true }, usage = { server: { type: 'session-usage', usage: { seconds: 1 } } };
+  for (const capabilities of [{}, lifecycle, { conversation: 'continuous' }, { conversation: 'continuous', ...lifecycle }]) {
+    const open = capabilities.startup ? live : started, run = (steps, fields) => add(provider, { capabilities, steps, ...fields });
+    for (const config of [undefined, {}, sessionConfig]) run([open], { ...(config && { sessionConfig: config }) });
+    run([open], { join: 'no access' });
+    run([say('response-create'), open, say('response-create'), say('session-update', { config: { inputAudioFormat: { type: 'audio/pcm', rate: 8000 } } }), say('input-audio-mute'), say('input-audio-append', { audio: 'AQI=' }), say('input-audio-commit'), say('session-start', { config: {} })]);
+    run([open, say('response-create', {}, { rejects: 'full' }), say('response-create', { eventId: 'a' }, { rejects: 'full' }), say('response-create', { eventId: 'a' })]);
+    run([{ ...open, problem: 'slow' }, { ...usage, problem: 'late' }]);
+    run([{ fatal: 'lost' }, { act: 'connect' }, open]);
+    run([open, { fatal: 'lost' }, say('response-create')]);
+    for (const closed of [{}, { reason: 'gone' }]) for (const steps of [[], [open]]) run([...steps, { closed }]);
+    run([open, { act: 'finish' }, usage, say('response-create'), done, { act: 'connect' }, open]);
+    run([{ act: 'finish' }, open, done]);
+    run([open, say('session-close', { eventId: 'z' }), { act: 'finish' }, { settled: 'cleanup' }]);
+    run([open, { act: 'finish' }], { leave: 'broken' });
+    run([open, { act: 'finish' }, { timeout: true }, { act: 'connect' }]);
+    run([{ timeout: true }]);
+    run([open, { act: 'finish' }, { act: 'close' }]);
+    run([open, { act: 'close' }]);
+    run([open, { act: 'finish' }, { server: { type: 'session-closed', usage: { seconds: 2 } } }]);
+    run([open, { server: { type: 'audio-delta', itemId: 'i', delta: 'AQI=' } }]);
+  }
+  // A session that failed stays in error when the caller also ends it, until it connects again.
+  for (const act of ['close', 'finish']) for (const capabilities of [{}, lifecycle, { conversation: 'continuous', ...lifecycle }]) {
+    const open = capabilities.startup ? live : started, after = [{ act }, { act }, { act: 'connect' }, open, { act }];
+    for (const api of [token, relay]) for (const failure of [[{ timeout: true }], [open, { closed: { code: 1011, reason: 'busy' } }], [open, { raw: '{' }], [open, { closed: { code: 1000 } }]]) add(api, { capabilities, steps: [...failure, ...after] });
+    add(token, { capabilities, setup: { status: 500 }, steps: [{ act }] });
+    for (const failure of [[{ timeout: true }], [open, { fatal: 'lost' }], [open, { closed: { reason: 'gone' } }]]) add(provider, { capabilities, steps: [...failure, ...after] });
+  }
+  return cases;
+}
 
 // Message IDs hold a clock and random text in the SDK and a counter in Blood. So does the ID of a mute command.
 const projectRealtime = value => ({ ...value,
@@ -1762,7 +1873,7 @@ async function connectReference(input) {
       continue;
     }
     if (step.act === 'abort') caller.abort();
-    else if (step.act === 'close') await connection.close({ timeoutMs: 30 });
+    else if (step.act === 'close') await connection.close({ timeoutMs: input.closing?.never ? 30 : 15_000 });
     else if (step.act === 'stop') await events.return();
     else if (step.closed) current.onclose(step.closed);
     else if ('raw' in step || 'server' in step) current.onmessage({ data: step.raw ?? JSON.stringify(step.server) });
@@ -1859,6 +1970,7 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', callerRunCases(), callerRunReference);
     await compareAsync('service-gap', heldCases(), heldReference, projectHeld);
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);
+    await compareAsync('service-gap', realtimeConnectionCases(), realtimeReference, projectRealtime);
     await compareAsync('service-gap', connectCases(), connectReference, projectConnect);
     await compareAsync('experimental', batchResultsCases(), batchResultsReference, projectBatchResults);
   } finally {

@@ -21,6 +21,15 @@ pub service MediaModel {
     fn upload_file(_endpoint: Endpoint, _params: std.json.Value) -> std.json.Value fails { SDKError } {
         fail SDKError { name: "Error", message: "The provider does not support file uploads. Make sure it exposes a files() method." }
     }
+    /// The registered telemetry integrations, in their order.
+    fn integrations() -> Vec<str> { [] }
+    /// One event for one integration, under its name in the SDK. See TelemetrySettings.
+    fn telemetry(_integration: str, _name: str, _event: std.json.Value) fails { SDKError } {}
+    fn trace(_channel: str, _event: TraceEvent) {}
+    /// The provider in the events of a call.
+    fn provider_name(endpoint: Endpoint) -> str { endpoint.provider.clone() }
+    /// The ID that links the events of a call without a call_id.
+    fn new_call_id() -> Option<str> { .None }
     fn cancelled() -> bool { false }
     fn pause(_ms: u64) {}
     fn wall_ms() -> i64 { 0 }
@@ -40,6 +49,9 @@ pub struct SpeechOptions {
     pub max_retries: u64 = 2,
     pub headers: std.json.Value = .Null,
     pub provider_options: std.json.Value = .Null,
+    /// Marks the events of this call.
+    pub call_id: Option<str> = .None,
+    pub telemetry: TelemetrySettings = TelemetrySettings {},
 }
 
 pub struct SpeechResult {
@@ -56,6 +68,9 @@ pub struct TranscriptionOptions {
     pub max_retries: u64 = 2,
     pub headers: std.json.Value = .Null,
     pub provider_options: std.json.Value = .Null,
+    /// Marks the events of this call.
+    pub call_id: Option<str> = .None,
+    pub telemetry: TelemetrySettings = TelemetrySettings {},
 }
 
 pub struct TranscriptionResult {
@@ -185,20 +200,42 @@ pub fn generate_speech_checked(endpoint: Endpoint, text: str, options: SpeechOpt
     if options.instructions is .Some(note) { params = with_field(params,"instructions",.Str(note.clone())) }
     if options.speed is .Some(speed) { params = with_field(params,"speed",.Number(std.json.Number { text: "$speed" })) }
     if options.language is .Some(language) { params = with_field(params,"language",.Str(language.clone())) }
-    let result = retried_media(endpoint,params,options.max_retries,true)?
+    let watch = media_watch("generateSpeech",endpoint,options.call_id,options.telemetry)
+    let failed = true
+    media_span(watch,.Start)
+    defer media_span(watch,.Finish,failed)
+    media_event("onStart",watch,media_settings(params,options.headers,options.max_retries))
+    let spoken = spoken_media(endpoint,params,options.max_retries,watch) catch {
+        SDKError { name, kind, message, details } => {
+            let issue = SDKError { name, kind, message, details }
+            media_error(watch,issue)
+            fail issue
+        },
+        _ => ?,
+    }
+    failed = false
+    spoken
+}
+
+priv fn spoken_media(endpoint: Endpoint, params: std.json.Value, retries: u64, watch: MediaWatch) -> SpeechResult
+    needs { MediaModel } fails { Error, SDKError }
+{
+    let result = retried_media(endpoint,params,retries,true)?
     let audio = json_text(result,"audio")
     if audio.is_empty() { fail SDKError.no_speech_generated(response_context(result)) }
     let media_type = speech_media(audio)?
     if media_type.is_none() { media_type = response_audio_type((result.get("response") ?? .Null).get("headers") ?? .Null) }
     if media_type.is_none() { media_type = output_format_audio_type(params.get("outputFormat") ?? .Null) }
     let resolved = media_type ?? "audio/mp3"
-    SpeechResult {
+    let spoken = SpeechResult {
         format: audio_format(resolved)?,
         audio: GeneratedFile { data: .Base64(audio), media_type: resolved },
         warnings: json_items(result.get("warnings") ?? .Null),
         responses: [result.get("response") ?? .Null],
         provider_metadata: result_metadata(result),
     }
+    media_event("onEnd",watch,speech_end(result,spoken,json_text(params,"text")))
+    spoken
 }
 
 priv fn text_start(text: str, limit: u64) -> str {
@@ -237,7 +274,24 @@ pub fn transcribe_checked(endpoint: Endpoint, audio: Media, options: Transcripti
 {
     endpoint.check_version(endpoint.specification_version)?
     let params = with_audio(transcription_params(endpoint,options)?,audio.bytes.view_of(),audio.media_type)?
-    transcript(retried_media(endpoint,params,options.max_retries,false)?)?
+    let watch = media_watch("transcribe",endpoint,options.call_id,options.telemetry)
+    media_span(watch,.Start)
+    media_event("onStart",watch,with_field(media_settings(params,options.headers,options.max_retries),"audio",heard_audio(params)))
+    let result = heard_media(endpoint,params,options.max_retries,watch) catch { issue => fail media_failed(watch,issue) }
+    media_span(watch,.Finish)
+    result
+}
+
+priv fn heard_media(endpoint: Endpoint, params: std.json.Value, retries: u64, watch: MediaWatch) -> TranscriptionResult
+    needs { MediaModel } fails { SDKError }
+{
+    ended_transcript(retried_media(endpoint,params,retries,false)?,params,watch)?
+}
+
+priv fn ended_transcript(result: std.json.Value, params: std.json.Value, watch: MediaWatch) -> TranscriptionResult needs { MediaModel } fails { SDKError } {
+    let heard = transcript(result)?
+    media_event("onEnd",watch,transcription_end(result,params))
+    heard
 }
 
 /// Transcribe the audio at a URL. A provider that reads web addresses gets the
@@ -249,17 +303,45 @@ pub fn transcribe_url(endpoint: Endpoint, url: str, options: TranscriptionOption
     let address = ui_normalize_url(url) catch { _ => fail .InvalidInput("audio URL") }
     let call = MediaCall { params: transcription_params(endpoint,options)? }
     let native = MediaModel.reads_url(endpoint) && (address.starts_with("https:") || address.starts_with("http:"))
+    let missing: Option<SDKError> = .None
     if native { call.params = with_field(call.params,"audio",.Str(address.clone())) }
     else {
-        let file = download.fetch(address)?
-        call.params = with_audio(call.params,file.data.view_of(),file.media_type ?? "")?
+        match try download.fetch(address) {
+            .Ok(file) => call.params = with_audio(call.params,file.data.view_of(),file.media_type ?? "")?,
+            .Err(issue) => missing = .Some(issue.clone()),
+        }
     }
-    let retry = RetryState.new(options.max_retries)
+    let watch = media_watch("transcribe",endpoint,options.call_id,options.telemetry)
+    media_span(watch,.Start)
+    let open = true
+    defer if open { media_span(watch,.Finish,true) }
+    media_event("onStart",watch,with_field(media_settings(call.params,options.headers,options.max_retries),"audio",heard_audio(call.params)))
+    if missing is .Some(issue) {
+        open = false
+        fail media_failed(watch,issue)
+    }
+    let result = heard_address(endpoint,mut call,native,address,options.max_retries,download,watch) catch {
+        SDKError { name, kind, message, details } => {
+            open = false
+            fail media_failed(watch,SDKError { name, kind, message, details })
+        },
+        _ => ?,
+    }
+    open = false
+    media_span(watch,.Finish)
+    result
+}
+
+priv fn heard_address(endpoint: Endpoint, mut call: MediaCall, reads: bool, address: str, retries: u64, download: Download, watch: MediaWatch)
+    -> TranscriptionResult needs { MediaModel, DownloadHost } fails { Error, SDKError }
+{
+    let native = reads
+    let retry = RetryState.new(retries)
     loop {
         if MediaModel.cancelled() { fail SDKError.abort() }
         if native {
             match try MediaModel.do_transcribe_url(endpoint,call) {
-                .Ok(.Some(result)) => return transcript(result)?,
+                .Ok(.Some(result)) => return ended_transcript(result,call.params,watch)?,
                 .Ok(.None) => {
                     match try download.fetch(address) {
                         .Ok(file) => { call.params = with_audio(call.params,file.data.view_of(),file.media_type ?? "")?; native = false },
@@ -270,7 +352,7 @@ pub fn transcribe_url(endpoint: Endpoint, url: str, options: TranscriptionOption
             }
         }
         match try transcribed(endpoint,call) {
-            .Ok(result) => return transcript(result)?,
+            .Ok(result) => return ended_transcript(result,call.params,watch)?,
             .Err(issue) => media_wait(mut retry,issue)?,
         }
         call.attempt += 1

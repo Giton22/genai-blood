@@ -71,15 +71,33 @@ pub layer BackendTrace(move call_id: Option<str>): Backend needs { Backend, Midd
 priv fn fail_first_step(missing: Vec<str>) needs { Middleware } fails { SDKError } {
     trace_event("step", .Start, .Some(0))
     trace_event("step", .Finish, .Some(0), true)
-    fail SDKError.missing_tool_results(missing)
+    fail noted(SDKError.missing_tool_results(missing))
 }
 
-priv fn run_failed(run: AgentRun) -> bool { run.start_error.is_some() && run.steps.is_empty() }
+priv fn run_failed(run: AgentRun) -> bool { run.start_error.is_some() && (run.steps.is_empty() || broken_run_error(run).is_some()) }
 
 /// Marks every event of one run, including those of parallel and background tools.
 /// A layer does not inherit omitted operations, so forward each one here.
-priv layer RunTrace(move call_id: Option<str>): Middleware needs { Middleware } {
+priv layer RunTrace(move call_id: Option<str>, move settings: TelemetrySettings, move given: std.json.Value): Middleware needs { Middleware } {
+    let log: std.sync.Mutex<TextLog> = new_text_log(call_id, given)
+    defer release_text_log(move log)
+    fn integrations() -> Vec<str> { telemetry_targets(settings) }
+    fn telemetry(_target: str, name: str, event: std.json.Value) {
+        let events = log.with { mut state => text_events(mut state, name, event) }
+        for told in events {
+            for target in telemetry_targets(settings) { Middleware.telemetry(target, told.name, telemetry_view(told.name, told.event, settings)) ?? () }
+        }
+    }
     fn trace(channel: str, event: TraceEvent) {
+        // The error of a run is told inside its span.
+        if event.failed && (event.kind == "generateText" || event.kind == "streamText") {
+            let events = log.with { mut state => failed_text(mut state) }
+            for told in events {
+                for target in telemetry_targets(settings) { Middleware.telemetry(target, told.name, telemetry_view(told.name, told.event, settings)) ?? () }
+            }
+        }
+        if event.kind == "languageModelCall" { let _ = log.with { mut state => state.rejected = event.failed } }
+        if !settings.enabled { return }
         if call_id.is_none() || event.call_id.is_some() { Middleware.trace(channel, event); return }
         Middleware.trace(channel, TraceEvent {
             kind: event.kind.clone(), phase: event.phase, step: event.step, call_id: call_id.clone()
@@ -112,12 +130,15 @@ priv layer RunTrace(move call_id: Option<str>): Middleware needs { Middleware } 
 /// The span of one model attempt. The SDK opens a new one for every retry.
 priv struct ModelSpan {
     event: TraceEvent,
+    /// The start event of the call, for a stream whose every attempt tells it.
+    told: std.json.Value,
     open: std.sync.Atomic<bool>,
     accepted: std.sync.Atomic<bool>,
 }
 
-priv fn model_span(model: Model, options: Options) -> ModelSpan {
+priv fn model_span(model: Model, options: Options, told: std.json.Value = .Null) -> ModelSpan {
     ModelSpan {
+        told: told.clone()
         event: TraceEvent {
             kind: "languageModelCall", phase: .Start, step: .None, call_id: options.trace_call_id.clone()
             provider: .Some(object_provider(model, options)), model: .Some(model.id.clone())
@@ -129,6 +150,7 @@ priv fn model_span(model: Model, options: Options) -> ModelSpan {
 priv fn open_span(span: ModelSpan) needs { Middleware } {
     span.open.store(true, .Release)
     span.accepted.store(false, .Release)
+    if !span.told.is_null() { tell("onLanguageModelCallStart", span.told) }
     Middleware.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, span.event)
 }
 
@@ -173,15 +195,20 @@ priv layer AttemptTrace(span: view ModelSpan): Transport needs { Transport, Midd
     }
 }
 
+priv fn opened_response(stream: Stream) -> bool { stream.rejected.is_none() && !stream.result.response_headers.is_null() }
+
+// OpenAI and Anthropic hold early frames, because an error there still rejects the request.
+priv fn took_reply(stream: Stream, holds: bool) -> bool {
+    stream.emitted || stream.response_released || stream.message_started || (!holds && (stream.received > 0 || opened_response(stream)))
+}
+
 priv layer StreamAttemptTrace(span: view ModelSpan, output: view StepOutput): StreamTransport needs { StreamTransport, Observer, Middleware } {
     fn send(request: Request, mut stream: Stream) fails { Error } {
         check_span(span)?
-        // OpenAI and Anthropic hold early frames, because an error there still rejects the request.
         let holds = stream.check_early_error
         let issue = (try StreamTransport.send(request, mut stream)).err()
         if stream.emitted { note_output(output) }
-        if issue.is_none() || stream.emitted || stream.response_released || stream.message_started ||
-            (!holds && stream.received > 0) { accept_span(span) }
+        if issue.is_none() || took_reply(stream, holds) { accept_span(span) }
         if issue is .Some(err) { fail err.clone() }
     }
     fn wall_ms() -> i64 { StreamTransport.wall_ms() }
@@ -196,15 +223,25 @@ priv layer StreamAttemptTrace(span: view ModelSpan, output: view StepOutput): St
 }
 
 priv fn run_search(call: ToolCall, active: Vec<Tool>, config: AgentOptions, descriptions: ToolDescriptions, execution: ToolExecution)
-    -> ToolResult needs { Middleware, Tools } fails { Error }
+    -> ToolResult needs { Middleware, Tools, AgentDriver } fails { Error }
 {
     trace_tool(.Start, call.id, call.name)
     defer trace_tool(.Finish, call.id, call.name)
-    agent_search(prepare_search(call, active, config, descriptions)?, execution)?
+    tell_tool_start(call)
+    let before: Option<u64> = if observed() { AgentDriver.clock_ns() } else { .None }
+    let output = agent_search(prepare_search(call, active, config, descriptions)?, execution)?
+    record_tool_time(mut output, before)
+    tell_tool_end(call, output)
+    output
 }
 
 priv fn traced_tool(call: ToolCall, bindings: Vec<BoundCaller>, execution: ToolExecution) -> ToolResult needs { Middleware, Tools, AgentDriver } fails { Error } {
     trace_tool(.Start, call.id, call.name)
     defer trace_tool(.Finish, call.id, call.name)
-    provide { LiveProgress } { agent_invoke(call, bindings, execution)? }
+    tell_tool_start(call)
+    let before: Option<u64> = if observed() { AgentDriver.clock_ns() } else { .None }
+    let output = provide { LiveProgress } { agent_invoke(call, bindings, execution)? }
+    record_tool_time(mut output, before)
+    tell_tool_end(call, output)
+    output
 }

@@ -1,6 +1,7 @@
 # tool
 
-SDK `ai@7.1.20`. 38 items: 29 compared, 9 without a comparison for the reason given, 0 open.
+Verdict: VERIFIED. What has no comparison comes from the language, the form of the API or a stricter check.
+SDK `ai@7.1.20`. 40 items: 31 compared, 9 without a comparison for the reason given, 0 open.
 Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
 
 2,500 seeded runs of up to four steps, buffered and streamed. `tool` returns its argument (line 398), so each option is checked where the SDK reads it.
@@ -25,19 +26,21 @@ Paths are below `bridge/node_modules/`; comparisons run the SDK function and the
 - `@ai-sdk/provider-utils/src/types/tool.ts:172` `toModelOutput` that fails ends the run before the next request — `parity/core-audit.mjs` (testToolRuns)
 - `ai/src/prompt/create-tool-model-output.ts:27` default output: text for text, JSON for everything else; error output — `parity/core-audit.mjs` (testToolRuns); `parity/tool-execution.mjs` (testExecution)
 - `@ai-sdk/provider-utils/src/types/execute-tool.ts:45` `execute` that returns a value; ID, input, context — `parity/core-audit.mjs` (testToolRuns); `parity/tool-execution.mjs` (testExecution)
-- `@ai-sdk/provider-utils/src/types/execute-tool.ts:37` `execute` that yields: preliminary results, last value, no value — `parity/core-audit.mjs` (testToolRuns); `parity/tool-execution.mjs` (testExecution)
+- `@ai-sdk/provider-utils/src/types/execute-tool.ts:37` `execute` that yields: preliminary results — `parity/core-audit.mjs` (testRepeatedCalls, UI frames); `parity/tool-execution.mjs` (testExecution, several at once); `parity/background.mjs` (testBackground, in the background); last value, no value — `parity/core-audit.mjs` (testToolRuns)
 - `ai/src/generate-text/execute-tool-call.ts:162` `execute` that fails with any JSON value: tool error, the run goes on — `parity/core-audit.mjs` (testToolRuns); `parity/tool-execution.mjs` (testExecution)
 - `ai/src/generate-text/execute-tool-call.ts:89` no `execute`: the run ends with the call — `parity/core-audit.mjs` (testToolRuns)
 - `ai/src/generate-text/execute-tool-call.ts:101` messages of the execution — `parity/agent-context.mjs` (testAgentContext)
 - `@ai-sdk/provider-utils/src/types/tool.ts:212` `description`: missing, empty, text — `parity/core-audit.mjs` (testToolRuns)
 - `@ai-sdk/provider-utils/src/types/tool.ts:212` `description` callback with and without context — `parity/core-audit.mjs` (testToolRuns); `parity/core-audit.mjs` (testSearchRuns)
 - `@ai-sdk/provider-utils/src/types/tool.ts:226` `strict`: missing, true, false — `parity/core-audit.mjs` (testToolRuns); `parity/tool-wire.mjs` (testToolWire)
-- `@ai-sdk/provider-utils/src/types/tool.ts:232` `inputExamples`: missing, empty, values — `parity/core-audit.mjs` (testToolRuns); `parity/tool-wire.mjs` (testExamples)
+- `@ai-sdk/provider-utils/src/types/tool.ts:232` `inputExamples`: missing, empty, values — `parity/tool-wire.mjs` (testToolWire, testExamples)
 - `ai/src/util/get-own.ts` tools with the names of inherited properties, and index-like names — `parity/core-audit.mjs` (testToolRuns); `parity/core-audit.mjs` (testSearchRuns)
 - `@ai-sdk/provider-utils/src/types/tool.ts:30` `outputSchema` — none. Reason: no code in a text run reads it; `ToolSearch` and UI validation compare their use
 - `@ai-sdk/provider-utils/src/types/tool.ts:212` `experimental_sandbox` in callbacks — none. Reason: form of the API: the SDK only passes the object to the application's callbacks. In Blood these callbacks are the application's own layer, which can hold its sandbox
 - `@ai-sdk/provider-utils/src/types/tool.ts:82` `replay` — none. Reason: no code in `ai` or the audited providers reads it
 - `@ai-sdk/provider-utils/src/types/tool.ts:141` `abortSignal` in callbacks — `parity/core-audit.mjs` (testToolAborts: abort before, in and after `execute`, in a progress generator, in the approval, input, refine, repair and `toModelOutput` callbacks; one or more tools; with and without a limit; buffered and streamed). Form: a callback reads `Middleware.cancelled` in place of a signal object
+- `ai/src/generate-text/execute-tools.ts:1` calls that share an ID, in one step and in several, with approvals — `parity/core-audit.mjs` (testRepeatedCalls)
+- `ai/src/ui-message-stream/to-ui-message-chunk.ts:222` title, metadata and `dynamic` of the first live frame — `parity/core-audit.mjs` (testRepeatedCalls, UI frames)
 - `@ai-sdk/provider-utils/src/types/tool.ts:116` an input that repeats a key — none. Reason: stricter safety check: Blood refuses the input, the SDK takes the last value
 - `@ai-sdk/provider-utils/src/types/tool.ts:116` a JSON schema without a validator — none. Reason: stricter safety check: Blood always checks the input, the SDK accepts everything
 - `@ai-sdk/provider-utils/src/types/tool.ts:116` Zod and standard schemas, transforms — none. Reason: language: the host resolves these; `Tools.refine_input` changes an input

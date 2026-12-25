@@ -4,9 +4,12 @@ import * as ai from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogle } from '@ai-sdk/google';
+import { createGateway } from '@ai-sdk/gateway';
 import { randoms } from './core-audit.mjs';
 import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
+import { gatewayLogin } from './provider-jobs.mjs';
+export { gatewayLogin };
 
 const wall = 1234, OriginalDate = Date;
 class FixedDate extends OriginalDate {
@@ -18,7 +21,7 @@ class FixedDate extends OriginalDate {
 let sourceIds = new Map(), ids = 0;
 const plain = value => JSON.parse(JSON.stringify(value, (_, item) => {
   if (item?.constructor?.name === 'DefaultGeneratedFile') return { base64: item.base64, mediaType: item.mediaType };
-  if (item?.approvalId === 'generated') return { ...item, approvalId: `approval-${item.toolCallId ?? item.toolCall.toolCallId}` };
+  if (/^generated-\d+$/.test(item?.approvalId)) return { ...item, approvalId: `approval-${item.toolCallId ?? item.toolCall.toolCallId}` };
   // OpenAI's adapter takes no ID generator, so its random source IDs get the numbers of the others.
   if (item?.type === 'source' && /^[A-Za-z0-9]{16}$/.test(item.id)) {
     if (!sourceIds.has(item.id)) sourceIds.set(item.id, `gemini-${ids++}`);
@@ -26,8 +29,8 @@ const plain = value => JSON.parse(JSON.stringify(value, (_, item) => {
   }
   return item;
 }));
-const problem = error => ai.RetryError.isInstance(error) ? { ...error, name: error.name, message: error.message, errors: error.errors.map(problem), lastError: problem(error.lastError) }
-  : { name: error.name, message: error.message, ...error };
+export const problem = error => ai.RetryError.isInstance(error) ? { ...error, name: error.name, message: error.message, errors: error.errors.map(problem), lastError: problem(error.lastError) }
+  : { name: error.name, message: error.message, ...error, ...Object.fromEntries(['cause', 'validationError'].filter(key => error.name.startsWith('Gateway') && error[key]).map(key => [key, problem(error[key])])) };
 const agent = `ai/${ai.VERSION ?? '7.1.20'}`;
 
 /** The tool set, the output specification and the timeouts are the application's own objects, so Blood's events leave them out. */
@@ -46,7 +49,7 @@ function event(name, { tools, output, timeout, headers, ...fields }) {
 }
 
 /** Runs the same settings with a ToolLoopAgent. The call options hold a script for prepareCall. */
-export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, fields }) {
+export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, fields }, method = 'generate') {
   return new ai.ToolLoopAgent({ ...settings, ...(schema && { callOptionsSchema: ai.jsonSchema({ type: 'object' }, { validate: value => value?.constructor === Object && ['undefined', 'string'].includes(typeof value.tone)
     ? { success: true, value: { tone: 'calm', ...value, tone: value.tone ?? 'calm' } } : { success: false, error: new Error('Call options do not match the schema.') } }) }),
     ...(prepare && { prepareCall: ({ messages, ...given }) => {
@@ -54,11 +57,18 @@ export function agentRun({ prompt, ...settings }, { call = {}, schema, prepare, 
       // The script shows what the callback got in the instructions of the run.
       const seen = JSON.stringify([given.options ?? null, given.prompt ?? null, messages ?? null, given.maxOutputTokens ?? null, given.instructions ?? null]);
       return { ...given, messages, ...changes, ...(stopSteps && { stopWhen: ai.isStepCount(stopSteps) }), ...(echo && { instructions: seen }) };
-    } }) }).generate({ ...fields, ...call });
+    } }) })[method]({ ...fields, ...call });
 }
 
-const factories = { chat: createOpenAI, responses: createOpenAI, anthropic: createAnthropic, google: createGoogle };
-export const names = { chat: 'gpt-4.1-mini', responses: 'gpt-4.1-mini', anthropic: 'claude-sonnet-4-5', google: 'gemini-3-pro-preview' };
+const factories = { chat: createOpenAI, responses: createOpenAI, anthropic: createAnthropic, google: createGoogle, gateway: createGateway };
+export const names = { chat: 'gpt-4.1-mini', responses: 'gpt-4.1-mini', anthropic: 'claude-sonnet-4-5', google: 'gemini-3-pro-preview', gateway: 'openai/gpt-5' };
+export const direct = ['chat', 'responses', 'anthropic', 'google'];
+
+/** The address and the headers of a Gateway request. Both clients add their own names to the user agent of the call. */
+export function gatewayRequest(url, headers) {
+  const { 'user-agent': client, ...sent } = Object.fromEntries(new Headers(headers));
+  return [String(url), sent, client.split(' ai-sdk')[0]];
+}
 
 export async function textRun(text) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, value) => trace.push([kind, plain(value)]);
@@ -72,8 +82,9 @@ export async function textRun(text) {
     // Tools read this clock for their own time.
     Object.defineProperty(performance, 'now', { configurable: true, value: () => 0 });
     try {
-      const connect = name => factories[name]({ apiKey: 'synthetic', generateId: () => `gemini-${ids++}`, fetch: async (_, init) => {
+      const connect = name => factories[name]({ apiKey: 'synthetic', ...(name === 'gateway' && { ...input.gateway, ...(input.gateway?.key === '' && gatewayLogin(input.gateway)) }), generateId: () => `gemini-${ids++}`, fetch: async (url, init) => {
         for (const ms of delays.splice(0)) note('wait', ms);
+        if (name === 'gateway') note('gateway', gatewayRequest(url, init.headers));
         note('post', JSON.parse(init.body));
         const { status = 200, body, headers } = input.replies[sent++];
         return new Response(body, { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -95,7 +106,7 @@ export async function textRun(text) {
         result = await run({ ...input.settings, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
           ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks,
           ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
-          _internal: { generateId: () => 'generated', generateCallId: () => 'run-1', now: () => 0 } });
+          _internal: { generateId: () => `generated-${sent}`, generateCallId: () => 'run-1', now: () => 0 } });
       } catch (error) {
         for (const ms of delays.splice(0)) note('wait', ms);
         trace.push(['failed', plain(problem(error))]);
@@ -143,10 +154,24 @@ export const answers = {
     finishReason: finish === 'cut' ? 'MAX_TOKENS' : finish === 'blocked' ? 'SAFETY' : finish === 'odd' ? 'OTHER' : 'STOP',
     ...(links.length && { groundingMetadata: { groundingChunks: links.map(uri => ({ web: { uri, title: 'T' } })) } }) }],
     ...(usage && { usageMetadata: { promptTokenCount: usage[0], candidatesTokenCount: usage[1], totalTokenCount: usage[0] + usage[1], cachedContentTokenCount: usage[2], thoughtsTokenCount: usage[3] } }) }),
+  // The Gateway answers with the result of a V4 model. Its own response ID, time and model are not used.
+  gateway: ({ id, text, refusal, thought, calls = [], links = [], searched, file, finish, usage }) => ({ content: [
+    ...(thought !== undefined ? [{ type: 'reasoning', text: thought, providerMetadata: { anthropic: { signature: 'sig' } } }] : []),
+    ...(searched ? [{ type: 'tool-call', toolCallId: `srv-${id}`, toolName: 'web_search', input: '{"query":"q"}', providerExecuted: true, dynamic: true },
+      { type: 'tool-result', toolCallId: `srv-${id}`, toolName: 'web_search', result: { url: 'https://found.test' }, dynamic: true }] : []),
+    ...links.slice(0, 1).map(url => ({ type: 'source', sourceType: 'url', id: 'link', url, title: 'T', providerMetadata: { openai: { at: 1 } } })),
+    ...(text !== undefined ? [{ type: 'text', text, ...(id && { providerMetadata: { openai: { itemId: id } } }) }] : []),
+    ...links.slice(1).map(url => ({ type: 'source', sourceType: 'url', id: 'link', url })), ...(refusal ? [{ type: 'custom', kind: 'openai.note', providerMetadata: { openai: { itemId: 'c1' } } }] : []),
+    ...(file ? [{ type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AAEC' }, ...(id && { providerMetadata: { google: { thoughtSignature: 'sig' } } }) }] : []),
+    ...calls.map(({ id, name, args }) => ({ type: 'tool-call', toolCallId: id, toolName: name, input: args, ...(args.includes('ask') && { providerMetadata: { google: { thoughtSignature: 'sig' } } }) }))],
+    finishReason: { unified: finish === 'cut' ? 'length' : finish === 'blocked' ? 'content-filter' : finish === 'odd' ? 'other' : calls.length ? 'tool-calls' : 'stop', ...(finish !== 'odd' && { raw: finish ?? 'end' }) },
+    usage: usage ? { inputTokens: { total: usage[0], noCache: usage[0] - usage[2], cacheRead: usage[2] }, outputTokens: { total: usage[1], text: usage[1], reasoning: usage[3] }, raw: { tokens: usage[0] } } : { inputTokens: {}, outputTokens: {} },
+    ...(id && { response: { id, timestamp: '2020-01-01T00:00:00.000Z', modelId: 'not-used' }, providerMetadata: { gateway: { cost: '0.1', routing: { finalProvider: 'openai' } } } }),
+    ...(finish === 'cut' ? {} : { warnings: finish === 'odd' ? [{ type: 'unsupported', feature: 'topK' }] : [] }) }),
 };
 
 /** Options, prompts, prepared steps, stop conditions, retries and answers of generateText, together. */
-export function textRows(count, seed = 41) {
+export function textRows(count, seed = 41, starts = direct, models = direct) {
   const { next, pick, chance, some } = randoms(seed), maybe = (p, key, values) => chance(p) ? { [key]: pick(values) } : {}, rows = [];
   const settings = () => ({ ...maybe(0.25, 'temperature', [0, 0.5, 1]), ...maybe(0.15, 'topP', [0.5, 1]), ...maybe(0.1, 'topK', [1, 40]), ...maybe(0.2, 'maxOutputTokens', [64, 5000]), ...maybe(0.1, 'presencePenalty', [0, 0.25]),
     ...maybe(0.1, 'frequencyPenalty', [0, -0.5]), ...maybe(0.15, 'stopSequences', [['END'], ['a', 'b']]), ...maybe(0.15, 'seed', [0, 7]), ...maybe(0.1, 'reasoning', ['low', 'high', 'none', 'provider-default']) });
@@ -158,7 +183,7 @@ export function textRows(count, seed = 41) {
   const asked = approved => [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'old', toolName: 'work', input: { x: 1 } }, { type: 'tool-approval-request', approvalId: 'ask', toolCallId: 'old' }] },
     { role: 'tool', content: [{ type: 'tool-approval-response', approvalId: 'ask', approved, ...(chance(0.5) && { reason: 'r' }) }] }];
   for (let i = 0; i < count; i++) {
-    const provider = pick(['chat', 'responses', 'anthropic', 'google']), order = chance(0.75) ? ['work', ...['other', '7'].filter(() => chance(0.4))] : undefined;
+    const provider = pick(starts), order = chance(0.75) ? ['work', ...['other', '7'].filter(() => chance(0.4))] : undefined;
     const tools = order && Object.fromEntries(order.map(name => [name, { description: `Does ${name}`, schema: chance(0.3) ? { type: 'object', properties: { x: { type: 'number' } }, required: ['x'] } : { type: 'object', properties: {} }, output: pick(['ok', { a: 1 }, null, [1]]),
       ...maybe(0.3, 'dynamic', [true]), ...maybe(0.3, 'title', ['Title']), ...maybe(0.3, 'metadata', [{ m: 1 }]), ...maybe(0.3, 'hooks', [true]), ...maybe(0.2, 'approval', [true, false, 'callback']), ...maybe(0.1, 'noExecute', [true]), ...maybe(0.1, 'broken', ['broken', { code: 1 }]) }]));
     const output = chance(0.15) ? pick([{ kind: 'text' }, { kind: 'json' }, { kind: 'object', schema: { type: 'object', properties: { a: { type: 'number' } } } }, { kind: 'choice', options: ['yes', 'no'] }]) : undefined;
@@ -167,7 +192,7 @@ export function textRows(count, seed = 41) {
       ...maybe(0.2, 'instructions', [instructions[0], ...instructions.slice(2)]), ...maybe(0.2, 'messages', messages), ...maybe(0.2, 'providerOptions', [{ openai: { user: 'step' } }, { anthropic: { sendReasoning: false } }]), ...(chance(0.2) && { runtimeContext: { step: true } }), ...(chance(0.2) && { toolsContext: contexts() }) });
     // The SDK makes the ID of one answer. Blood refuses a generator that repeats itself.
     const unnamed = pick([0, 1, 2, 3, 4, 5]);
-    const switches = chance(0.25), edits = switches || chance(0.35) ? Object.fromEntries([0, 1, 2].filter(() => chance(0.6)).map(step => [step, { ...edit(), ...(switches && chance(0.7) && { model: pick(Object.keys(names)) }) }])) : undefined;
+    const switches = chance(0.25), edits = switches || chance(0.35) ? Object.fromEntries([0, 1, 2].filter(() => chance(0.6)).map(step => [step, { ...edit(), ...(switches && chance(0.7) && { model: pick(models) }) }])) : undefined;
     const answer = turn => {
       const used = edits?.[turn]?.model ?? provider;
       const calls = order && turn < 4 && chance(0.6) ? Array.from({ length: pick([1, 1, 2]) }, (_, n) => ({ id: `c${turn}${n}`, name: chance(0.95) ? pick(order) : 'unknown', args: pick(['{"x":1}', '{"x":2,"ask":true}', '{}']) })) : undefined;
@@ -197,6 +222,12 @@ export function textRows(count, seed = 41) {
     rows.push(JSON.stringify(row));
   }
   return rows;
+}
+
+/** Runs that start with a Gateway model. A prepared step can choose the model of another provider. */
+export async function testGatewayText(compare, count = 1200, seed = 83) {
+  const rows = textRows(count, seed, ['gateway'], ['gateway', ...direct]);
+  for (let i = 0; i < rows.length; i += 200) await compare('text-run', rows.slice(i, i + 200), textRun);
 }
 
 export async function testTextResults(compare, count = 1600, seed) {

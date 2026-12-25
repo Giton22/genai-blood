@@ -1,11 +1,12 @@
-// ToolLoopAgent beyond generateText: call options, prepareCall, limits of the settings, the call and the preparation, and the default step limit.
+// ToolLoopAgent beyond generateText and streamText: call options, prepareCall, limits of the settings, the call and the preparation, and the default step limit.
 import { randoms } from './core-audit.mjs';
 import { answers, textRows, textRun, timeoutRun } from './text-result.mjs';
+import { streamRows, streamRun, streamView, streamed } from './stream-run.mjs';
 
-/** Every option of an agent run with random call options and a random prepareCall. */
-export async function testAgentCalls(compare, count = 700, seed = 97) {
+/** Adds random call options and a random prepareCall to runs. */
+function agentRows(runs, seed) {
   const { pick, chance } = randoms(seed), maybe = (p, key, values) => chance(p) ? { [key]: pick(values) } : {}, rows = [];
-  for (const text of textRows(count, seed)) {
+  for (const text of runs) {
     const row = JSON.parse(text), schema = chance(0.4), prepare = chance(0.7);
     // Without a condition the agent goes on to its own limit. testAgentLimits has enough answers for that.
     if (!row.stopWhen.length) row.stopWhen = [{ steps: 3 }];
@@ -21,11 +22,28 @@ export async function testAgentCalls(compare, count = 700, seed = 97) {
     const options = chance(0.15) ? pick(['text', null, 7, [], { tone: 1 }]) : { script, ...maybe(0.4, 'tone', ['warm', 3]) };
     rows.push(JSON.stringify({ ...row, agent: { schema, prepare, ...(chance(0.9) && { call: { options } }) } }));
   }
+  return rows;
+}
+
+/** Every option of an agent run. */
+export async function testAgentCalls(compare, count = 700, seed = 97) {
+  const rows = agentRows(textRows(count, seed), seed);
   for (let i = 0; i < rows.length; i += 100) await compare('text-run', rows.slice(i, i + 100), textRun);
 }
 
-/** The limit of 20 steps warns only if the application chose none and the loop could go on. */
-export async function testAgentLimits(compare) {
+/** Agents that start with a Gateway model. */
+export async function testGatewayAgents(compare, count = 500, seed = 107) {
+  const rows = agentRows(textRows(count, seed, ['gateway'], ['gateway', 'chat', 'anthropic']), seed);
+  for (let i = 0; i < rows.length; i += 100) await compare('text-run', rows.slice(i, i + 100), textRun);
+}
+
+/** The same for `stream`. */
+export async function testAgentStreams(compare, count = 700, seed = 103) {
+  const rows = agentRows(streamRows(count, seed), seed);
+  for (let i = 0; i < rows.length; i += 100) await compare('stream-run', rows.slice(i, i + 100), streamRun, streamView);
+}
+
+function limitRows() {
   const rows = [];
   for (const provider of ['chat', 'responses', 'anthropic', 'google']) for (const turns of [1, 19, 20, 21, 23]) for (const stopWhen of [[], [{ steps: 20 }], [{ calls: ['other'] }, { steps: 21 }]]) {
     for (const stopSteps of [undefined, 20, 2]) {
@@ -34,7 +52,22 @@ export async function testAgentLimits(compare) {
         stopWhen, agent: { prepare: true, ...(stopSteps && { call: { options: { script: { stopSteps } } } }) } }));
     }
   }
+  return rows;
+}
+
+/** The limit of 20 steps warns only if the application chose none and the loop could go on. */
+export async function testAgentLimits(compare) {
+  const rows = limitRows();
   for (let i = 0; i < rows.length; i += 30) await compare('text-run', rows.slice(i, i + 30), textRun);
+}
+
+export async function testAgentStreamLimits(compare) {
+  const rows = limitRows().map(text => {
+    const row = JSON.parse(text);
+    for (const reply of row.replies) reply.body = streamed(reply.body, row.provider);
+    return JSON.stringify(row);
+  });
+  for (let i = 0; i < rows.length; i += 30) await compare('stream-run', rows.slice(i, i + 30), streamRun, streamView);
 }
 
 /** The timeout of the call goes before the one of prepareCall, and that before the agent's own. */

@@ -7,7 +7,7 @@ import { createGoogle } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
-import { names, textRows } from './text-result.mjs';
+import { agentRun, names, textRows } from './text-result.mjs';
 
 const wall = 1234, OriginalDate = Date;
 class FixedDate extends OriginalDate {
@@ -38,7 +38,8 @@ const shown = part => part;
 const promised = ['text', 'reasoningText', 'reasoning', 'content', 'finishReason', 'rawFinishReason', 'usage', 'totalUsage', 'responseMessages', 'sources', 'files', 'toolCalls', 'staticToolCalls',
   'dynamicToolCalls', 'toolResults', 'staticToolResults', 'dynamicToolResults', 'warnings', 'request', 'response', 'providerMetadata', 'stoppedBy', 'steps', 'finalStep'];
 
-export async function streamRun(text) {
+/** `transforms` makes the experimental_transform of a run from the data in its input, and `wrap` gives the model its middleware. */
+export async function streamRun(text, transforms, wrap = model => model) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, value) => trace.push([kind, plain(value)]);
   const checked = schema => ai.jsonSchema(schema, { validate: value => (schema.required ?? []).every(key => Object.hasOwn(value, key))
     ? { success: true, value } : { success: false, error: new Error('Input does not match the tool schema.') } });
@@ -55,7 +56,7 @@ export async function streamRun(text) {
         const { status = 200, body, headers } = input.replies[sent++];
         return new Response(body, { status, headers: { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...headers } });
       } });
-      const model = name => { const provider = connect(name); return name === 'chat' ? provider.chat(models[name]) : name === 'responses' ? provider.responses(models[name]) : provider(models[name]); };
+      const model = name => { const provider = connect(name); return wrap(name === 'chat' ? provider.chat(models[name]) : name === 'responses' ? provider.responses(models[name]) : provider(models[name]), input.middleware); };
       const tools = input.order && Object.fromEntries(input.order.map(name => {
         const { hooks, approval, noExecute, output, broken, dynamic, schema, yields, ...fields } = input.tools[name];
         return [name, (dynamic ? ai.dynamicTool : ai.tool)({ ...fields, inputSchema: checked(schema),
@@ -68,13 +69,23 @@ export async function streamRun(text) {
       const callbacks = Object.fromEntries(['onStart', 'onStepStart', 'onLanguageModelCallStart', 'onLanguageModelCallEnd', 'onStepEnd', 'onStepError', 'onWarning', 'onEnd', 'onAbort'].map(name =>
         [name, value => { waits(); trace.push([name, event(name, value)]); }]));
       const stops = input.stopWhen.map(({ steps, calls, text }) => steps ? ai.isStepCount(steps) : calls ? ai.hasToolCall(...calls) : text !== undefined ? ({ steps }) => steps.at(-1).text === text : ai.isLoopFinished());
-      const run = ai.streamText({ ...input.settings, ...input.prompt, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
-        ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks,
-        onChunk: ({ chunk }) => note('chunk', shown(chunk)), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
-        ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
-        _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
+      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: input.prompt }, 'stream') : settings => ai.streamText({ ...settings, ...input.prompt });
+      let run;
+      try {
+        run = await start({ ...input.settings, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
+          ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks,
+          onChunk: ({ chunk }) => note('chunk', shown(chunk)), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
+          ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
+          ...(transforms && { experimental_transform: transforms(input.transforms, note) }),
+          _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
+        // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
+      } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
       for await (const part of run.fullStream) note('part', shown(part));
       waits();
+      if (input.partials) {
+        for await (const value of run.partialOutputStream) note('partial', value);
+        if (input.partials === 'elements') try { for await (const value of run.elementStream) note('element', value); } catch (error) { note('element', problem(error)); }
+      }
       const result = {};
       for (const name of promised) {
         try { result[name] = plain(await run[name]); } catch (error) { result[name] = { rejected: plain(problem(error)) }; }
@@ -106,6 +117,7 @@ export function streamView(trace) {
   const made = new Map();
   const numbered = value => Array.isArray(value) ? value.map(numbered) : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, numbered(value[key])]))
+    : typeof value === 'string' && / part made-\d+ not found$/.test(value) ? value.replace(/made-\d+/, numbered)
     : typeof value === 'string' && /^(made-\d+|approval-c\d+|aitxt-[A-Za-z0-9]{24}|[A-Za-z0-9]{16}|call_?[A-Za-z0-9]{24})$/.test(value) ? made.get(value) ?? (made.set(value, `made-${made.size}`), made.get(value)) : value;
   return numbered(groups);
 }
