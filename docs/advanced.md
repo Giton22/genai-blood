@@ -291,7 +291,7 @@ let request = genai.ChatRequest { id: "session", messages: ui_history }
 let run = direct.send_checked(request,"new-reply")?
 ```
 
-`send_checked` preserves SDK prompt and validation errors. The existing `send` maps those failures to `genai.Error`. Both reuse the last message ID when continuing an assistant message. A new reply uses the supplied ID. Reconnection returns `.None` because the stream is local.
+`send_checked` preserves SDK prompt and validation errors. With the SDK's defaults it looks for calls without a result after `Middleware.prepare`. An open call then ends the stream with an error, and the run has it as `start_error`. The existing `send` maps those failures to `genai.Error`. Both reuse the last message ID when continuing an assistant message. A new reply uses the supplied ID. Reconnection returns `.None` because the stream is local.
 
 To use the SDK's UI stream options, call `direct.stream(request)?` with `genai.UIMessages(options)` and `genai.UIMessageObserver` instead of `genai.AgentUI`. `UIMessageStreamOptions` holds the chunk settings, the original messages and `track`, which keeps the reply for the callbacks. A `genai.UIMessageHooks` layer supplies message metadata and receives the step and end events. Use `genai.DefaultUIMessageHooks` if you need none.
 

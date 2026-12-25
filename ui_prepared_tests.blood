@@ -1,0 +1,92 @@
+namespace genai
+
+/// Answers the open call of the saved chat, if asked, and notes what the run tells.
+priv layer AnswerPolicy(log: view std.sync.Channel<str>, answers: bool): Middleware {
+    fn prepare(step: u64, mut history: Vec<Message>, mut _options: Options) {
+        let _ = log.try_send("prepare $step")
+        if answers { history.push(Message { role: .User, results: [ToolResult { id: "c2", name: "work", json: "\"given\"" }] }) }
+    }
+    fn integrations() -> Vec<str> { ["a"] }
+    fn telemetry(_target: str, name: str, _event: std.json.Value) { let _ = log.try_send(name.clone()) }
+}
+
+priv fn prepared_outcome(client: DirectChatTransport, request: ChatRequest) -> str needs { StreamTransport, Tools, Middleware, UISink, std.tasks.Tasks } {
+    let run = client.send_checked(request, "reply") catch { SDKError { name, .. } => return name.clone(), err => return if err == .MissingToolResults { "refused" } else { "other" } }
+    if run.start_error is .Some(issue) { "start ${issue.name}" } else { "" }
+}
+
+/// A saved chat with an open call, after an approved one or alone. Gives the notes of the run, its error and its frames.
+priv fn answered_chat(approved: bool, answers: bool, sdk: bool) -> Vec<str> needs { std.tasks.Tasks } fails { std.json.Bad } {
+    let client = call_client(AgentCall {})
+    client.agent.options.options.sdk_defaults = sdk
+    client.agent.options.execute_prompt_approvals = true
+    client.agent.options.approvals = .Some(AgentApprovals {})
+    client.agent.options.options.tools.push(Tool { name: "work", schema: r#"{"type":"object"}"# })
+    let first = if approved { r#"{"type":"tool-work","toolCallId":"c1","state":"approval-responded","input":{},"approval":{"id":"a","approved":true}},"# } else { "" }
+    let turn = std.json.Value.parse("{\"id\":\"m\",\"role\":\"assistant\",\"parts\":[$first{\"type\":\"tool-work\",\"toolCallId\":\"c2\",\"state\":\"input-available\",\"input\":{}}]}")?
+    let log = std.sync.Channel.new<str>(64)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let time = std.sync.Atomic.new<u64>(0)
+    let name = ""
+    provide { CallTime(time), RunSink(log, seen, 0, false), AgentUI, CallReply(log, call_text("Hello"), 0), CityTools, AnswerPolicy(log, answers) } {
+        name = prepared_outcome(client, ChatRequest { id: "chat", messages: [turn] })
+    }
+    call_lines(move log, name)
+}
+
+test "a prepared step can answer the open call of a saved chat" {
+    provide { std.tasks.PoolTasks } {
+        for approved in [true, false] {
+            let lines = answered_chat(approved, true, true)?
+            assert lines[lines.len() - 1] == "result "
+            assert lines.contains("prepare 0") && lines.contains("onLanguageModelCallStart")
+            assert lines.any { line => line.starts_with("request ") && line.contains("given") }
+        }
+    }
+}
+
+test "a chat whose open call has no result after the preparation tells no step and sends no request" {
+    provide { std.tasks.PoolTasks } {
+        for approved in [true, false] {
+            let lines = answered_chat(approved, false, true)?
+            assert lines[lines.len() - 1] == "result start AI_MissingToolResultsError"
+            assert lines.contains("prepare 0") && lines.contains("onError")
+            // The approved call ran, and its result is in the stream.
+            assert lines.any({ line => line.contains("tool-output-available") }) == approved
+            assert !lines.contains("onStepStart") && !lines.contains("onLanguageModelCallStart")
+            assert !lines.any { line => line.starts_with("request ") || line.contains("start-step") }
+            assert lines.any { line => line.contains("\"type\":\"error\"") }
+        }
+    }
+}
+
+test "without the defaults of the SDK an open call still ends the chat before its steps" {
+    provide { std.tasks.PoolTasks } {
+        for approved in [true, false] {
+            let lines = answered_chat(approved, true, false)?
+            assert !lines.contains("prepare 0") && !lines.any { line => line.starts_with("request ") }
+        }
+    }
+}
+
+test "a refused first step sends the denials and the waiting message before its error" {
+    let client = call_client(AgentCall {})
+    client.agent.options.execute_prompt_approvals = true
+    client.agent.options.approvals = .Some(AgentApprovals {})
+    client.agent.options.options.tools.push(Tool { name: "work", schema: r#"{"type":"object"}"# })
+    client.agent.options.steering.push(SteeringMessage { id: "s", text: "More", queued: false })
+    let turn = std.json.Value.parse(r#"{"id":"m","role":"assistant","parts":[{"type":"tool-work","toolCallId":"c1","state":"approval-responded","input":{},"approval":{"id":"a","approved":false}},{"type":"tool-work","toolCallId":"c2","state":"input-available","input":{}}]}"#)?
+    let log = std.sync.Channel.new<str>(64)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let time = std.sync.Atomic.new<u64>(0)
+    let name = ""
+    provide { std.tasks.PoolTasks, CallTime(time), RunSink(log, seen, 0, false), CallHooks(log, false), UIMessages(UIMessageStreamOptions {}), UIMessageObserver,
+        CallReply(log, call_text("Hello"), 0), CityTools, DefaultMiddleware } {
+        name = run_outcome(client, ChatRequest { id: "chat", messages: [turn] })
+    }
+    let kinds: Vec<str> = []
+    for line in call_lines(move log, name) {
+        if line.starts_with("data: {") { kinds.push(json_text(std.json.Value.parse(line[6..line.len()])?, "type")) }
+    }
+    assert kinds == ["start", "tool-output-denied", "steering-message", "error"]
+}

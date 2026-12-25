@@ -264,6 +264,37 @@ function fileCases() {
   return cases;
 }
 
+// Saved calls that are approved, denied, answered or still open. The SDK runs the approved ones, then prepareStep, and only
+// the request looks for missing results. So the messages of prepareStep decide, and a refused step tells no start.
+function preparedCases() {
+  const cases = [], input = {city:'Rome'};
+  const saved = (id,state) => ({type:'tool-work',toolCallId:id,input,...{
+    approved:{state:'approval-responded',approval:{id:'ok-'+id,approved:true}},denied:{state:'approval-responded',approval:{id:'ok-'+id,approved:false,reason:'no'}},
+    asked:{state:'approval-requested',approval:{id:'ok-'+id}},open:{state:'input-available'},done:{state:'output-available',output:{found:true}}}[state]});
+  const turn = (...parts) => ({id:'m',role:'assistant',parts:[{type:'step-start'},...parts]}), next = {...user,id:'v'};
+  const states = ['approved','denied','asked','open','done'];
+  const turns = [...states.map(state=>turn(saved('c1',state))),...states.flatMap(one=>states.map(two=>turn(saved('c1',one),saved('c2',two)))),turn(saved('bad1','approved')),turn(saved('bad1','approved'),saved('c2','open'))];
+  const histories = [[],[user],[user,earlier,next],...turns.flatMap((last,at)=>[[user,last],at%2 ? [user,earlier,next,last] : [user,last,next]])];
+  const say = {role:'user',content:'Go on.'}, call = id => ({role:'assistant',content:[{type:'tool-call',toolCallId:id,toolName:'work',input}]});
+  const result = (...ids) => ({role:'tool',content:ids.map(toolCallId=>({type:'tool-result',toolCallId,toolName:'work',output:{type:'text',value:'given'}}))});
+  const edits = [undefined,{add:[]},{add:[result('c1')]},{add:[result('c2')]},{add:[result('c1','c2')]},{strip:'c1'},{strip:'c2'},{add:[call('c9')]},{add:[call('c9'),result('c9')]},{add:[say]},
+    {set:[say]},{set:[say,call('c9')]},{set:[say,call('c9'),result('c9')]},{set:[say,call('c9'),say]}];
+  // The function without the options of a UI message stream reads no parts. It gets every case.
+  histories.forEach((messages,at)=>edits.forEach((edit,index)=>{
+    for (const entry of ['checked',functions[(at+index)%3]]) cases.push({...base,entry,messages,tools:['work'],bodies:true,told:true,replies:[answer],settings:{responseMessageId:'reply',...(entry === 'checked' ? {} : {track:true})},...(edit ? {edits:{0:edit}} : {})});
+  }));
+  // The same edits in the step after a tool call, whose messages the run itself made.
+  for (const edit of edits.slice(1)) for (const entry of ['checked','stream']) for (const messages of [[user],[user,turn(saved('c0','approved'))]])
+    cases.push({...base,entry,messages,tools:['work'],bodies:true,told:true,replies:[called('c1'),answer],settings:{responseMessageId:'reply'},edits:{1:edit}});
+  // A waiting message is in the prompt when the request is refused. The class DirectChatTransport takes no messages.
+  for (const edit of [undefined,...edits.slice(2,7),{set:[say]}]) for (const entry of functions) for (const queued of [true,false]) for (const state of states)
+    cases.push({...base,entry,messages:[user,turn(saved('c1',state),saved('c2',state === 'done' ? 'open' : 'done'))],tools:['work'],bodies:true,told:true,replies:[answer,answer],settings:{responseMessageId:'reply'},steering:[{id:'a',text:'More',queued}],...(edit ? {edits:{0:edit}} : {})});
+  // One tool at a time, so that its events have one order.
+  return cases.map(item=>({...item,agent:{toolCallConcurrency:1}}));
+}
+
+export async function testUIPreparedStep(compareAsync) { await compareAsync('ui-gaps',preparedCases(),sdkRun,project); }
+
 export async function testUIAgentCall(compareAsync) {
   for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases(),malformedCases(),retoldCases(),ruledCases(),lateCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
 }
