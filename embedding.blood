@@ -26,6 +26,7 @@ pub struct EmbeddingOptions {
     pub dimensions_value: Option<std.json.Value> = .None,
     /// Marks the trace events of this operation, and the observer events in place of a random ID.
     pub call_id: Option<str> = .None,
+    pub telemetry: TelemetrySettings = TelemetrySettings {},
 }
 
 pub fn EmbeddingOptions.parse(input: std.json.Value) -> EmbeddingOptions fails { SDKError } {
@@ -115,6 +116,10 @@ pub shareable service EmbeddingModel {
     fn provider_name(endpoint: Endpoint) -> str { endpoint.provider.clone() }
     fn observe() -> bool { false }
     fn event(_name: str, _event: std.json.Value) {}
+    /// The registered telemetry integrations, in their order.
+    fn integrations() -> Vec<str> { [] }
+    /// One event for one integration, under its name in the SDK. See TelemetrySettings.
+    fn telemetry(_integration: str, _name: str, _event: std.json.Value) fails { SDKError } {}
     fn trace(_channel: str, _event: TraceEvent) {}
     fn cancelled() -> bool { false }
     fn pause(_ms: u64) {}
@@ -262,13 +267,16 @@ priv fn run_embeddings(endpoint: Endpoint, values: Vec<str>, options: EmbeddingO
     if config.provider_options.is_null() && endpoint.provider_options != "{}" {
         config.provider_options = std.json.Value.parse(endpoint.provider_options) catch { _ => fail .InvalidInput("provider_options") }
     }
-    let id = operation_call_id(options.call_id, EmbeddingModel.observe())?
+    config.telemetry = started_telemetry(options.telemetry, EmbeddingModel.integrations())
+    let observed = EmbeddingModel.observe() || !telemetry_targets(config.telemetry).is_empty()
+    let id = operation_call_id(options.call_id)?
+    let traced = options.telemetry.enabled
     let failed = true
     let provider = EmbeddingModel.provider_name(endpoint)
     let name = if single { "embed" } else { "embedMany" }
-    EmbeddingModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(name, .Start, id, provider, endpoint.model))
-    defer EmbeddingModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(name, .Finish, id, provider, endpoint.model, failed))
-    let trace = embedding_start(endpoint, values, config, single, id ?? "")
+    if traced { EmbeddingModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(name, .Start, id, provider, endpoint.model)) }
+    defer if traced { EmbeddingModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(name, .Finish, id, provider, endpoint.model, failed)) }
+    let trace = if !observed { std.json.Value.Null } else { embedding_start(endpoint, values, config, single, id ?? "") }
     let result = embedding_work(endpoint, values, config, single, trace) catch {
         SDKError { name, kind, message, details } => {
             let error = SDKError { name, kind, message, details }
@@ -276,12 +284,13 @@ priv fn run_embeddings(endpoint: Endpoint, values: Vec<str>, options: EmbeddingO
                 let info = project_fields(trace, ["callId"])
                 info = with_field(info, "aiVersion", .Str("7.1.20"))
                 let fields = if error.name == "Error" { std.json.object().finish() } else { error.fields() }
-                EmbeddingModel.event("onError", with_field(info, "error", fields))
+                if EmbeddingModel.observe() { EmbeddingModel.event("onError", with_field(info, "error", fields)) }
+                embedding_telemetry("onError", with_field(info, "error", error.json()), config.telemetry)
             }
             fail error
         },
     }
-    if !trace.is_null() { embedding_end(trace, result) }
+    if !trace.is_null() { embedding_end(trace, result, config.telemetry) }
     failed = false
     result
 }
@@ -351,7 +360,7 @@ priv fn embed_range(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOpti
         provider_options_present: options.provider_options_present || !options.provider_options.is_null() }
     let retry = RetryState.new(options.max_retries)
     loop {
-        let event = embedding_call_start(trace, call)?
+        let event = embedding_call_start(trace, call, options.telemetry)?
         if EmbeddingModel.cancelled() { fail SDKError.abort() }
         let batch = EmbeddingModel.do_embed(endpoint, call) catch {
             issue => {
@@ -364,7 +373,7 @@ priv fn embed_range(endpoint: Endpoint, values: Vec<str>, options: EmbeddingOpti
             },
         }
         // As in the SDK, a reply that arrived in full counts even when the abort came with it.
-        if !event.is_null() { embedding_call_end(event, batch) }
+        if !event.is_null() { embedding_call_end(event, batch, options.telemetry) }
         let count = batch.embeddings.len()
         if single {
             if count == 0 {

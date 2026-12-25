@@ -45,7 +45,7 @@ priv fn prompt_history(model: Model, input: std.json.Value, mut options: Options
     reviewed_history(model,input,mut options,trusted,streaming,mut review)?
 }
 
-priv fn reviewed_history(model: Model, input: std.json.Value, mut options: Options, trusted: bool, streaming: bool, mut review: PromptReview)
+priv fn reviewed_history(model: Model, input: std.json.Value, mut options: Options, trusted: bool, streaming: bool, mut review: PromptReview, keep: bool = false)
     -> Vec<Message> fails { Error, SDKError }
 {
     let system = prompt_instructions(input,options)?
@@ -54,9 +54,10 @@ priv fn reviewed_history(model: Model, input: std.json.Value, mut options: Optio
     complete_prompt_denials(mut prompt,streaming,mut options.prompt_denials,mut review)?
     if !system.is_null() { prompt.instructions = .Some(move system) }
     let converted = checked_prompt_messages(prompt,options.prompt_assets,mut review)?
+    review.converted = true
     let messages = native_prompt(model,converted,mut options)?
     note_prompt_warnings(mut messages,prompt.messages)
-    if options.include.request_messages && !messages.is_empty() {
+    if (keep || options.include.request_messages || model.provider is .Gateway { .. }) && !messages.is_empty() {
         if review.synthesized > 0 && !review.approved.is_empty() { let _ = prompt.messages.pop() catch { _ => fail .InvalidOutput } }
         remember_turns(mut messages,0,move prompt.messages)?
     }
@@ -154,13 +155,14 @@ pub fn generate_text_with_tools(model: Model, input: std.json.Value, settings: A
     check_callers(settings)?
     let config = settings.clone()
     let run_end = deadline_after(config.options.timeouts.run_ms)
-    let review = PromptReview { enabled: config.execute_prompt_approvals }
-    let watched = Middleware.run_events()
-    let plan = if watched { watched_run("generateText",model,input,mut config,allow_system_in_messages)? } else { no_plan() }
-    let messages = reviewed_history(model,input,mut config.options,allow_system_in_messages,false,mut review)?
-    config.options.sdk_defaults = true
-    let run = provide { BufferedDriver(true,config.options.output.clone()), RunDeadline(config.options.timeouts.step_ms,run_end,no_deadline()), TextDriver, OutputDriver(config.options.output.clone()),
-        NoRecord, NoLateErrors, RunWatcher(watched,config,plan.prompt,plan.include_messages) } { prompt_run(model,move messages,move review,config)? }
+    let run = provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), given_prompt(input, config.options, allow_system_in_messages)) } {
+        let watched = Middleware.run_events()
+        let plan = if watched { watched_run("generateText",model,input,mut config,allow_system_in_messages)? } else { no_plan() }
+        let review = PromptReview { enabled: config.execute_prompt_approvals }
+        let messages = opened_history("generateText",model,input,allow_system_in_messages,mut config,mut review)?
+        provide { BufferedDriver(true,config.options.output.clone()), RunDeadline(config.options.timeouts.step_ms,run_end,no_deadline()), TextDriver, OutputDriver(config.options.output.clone()),
+            NoRecord, NoLateErrors, RunWatcher(watched,config,plan.prompt,plan.include_messages) } { prompt_run(model,move messages,move review,config)? }
+    }
     if run.start_error is .Some(issue) { fail issue.clone() }
     run
 }
@@ -183,26 +185,33 @@ priv fn told_loop(move outcome: Result<AgentRun,Error>) -> AgentRun needs { Agen
 priv fn prompt_run(model: Model, move messages: Vec<Message>, move review: PromptReview, config: AgentOptions) -> AgentRun
     needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error, SDKError }
 {
-    let answers: Vec<std.json.Value> = []
     if review.approved.is_empty() {
-        answers = prompt_denial_message(messages,review.synthesized)?
+        let answers = prompt_denial_message(messages,review.synthesized)?
         AgentDriver.resumed(answers)
+        let run = told_loop(try agent_loop(model,messages,config))?
+        keep_run_messages(mut run,move answers)
+        return run
     }
-    let run = if review.approved.is_empty() { told_loop(try agent_loop(model,messages,config))? } else {
-        provide { RunTrace(config.call_id.clone()) } {
-            let failed = true
-            trace_run("generateText", .Start, model, config.options)
-            defer trace_run("generateText", .Finish, model, config.options, failed)
-            let batch = prompt_approval_batch(model,mut messages,mut review,config)?
-            answers = finish_prompt_batch(mut messages,move batch,config)?
-            AgentDriver.resumed(answers)
-            check_cancel()?
-            if !review.missing.is_empty() { fail_first_step(review.missing)? }
-            let resumed = told_loop(try resumed_loop(model,messages,config))?
-            failed = run_failed(resumed) || resumed.start_error.is_some()
-            resumed
-        }
+    let failed = true
+    start_run("generateText", model, messages, config)
+    defer trace_run("generateText", .Finish, model, config.options, failed)
+    let run = approved_text(model,mut messages,mut review,config) catch {
+        SDKError { name, message, details, kind } => fail noted(SDKError { name, message, details, kind }),
+        err => { note_failure(call_failure(err)); fail err },
     }
+    failed = run_failed(run) || run.start_error.is_some()
+    run
+}
+
+priv fn approved_text(model: Model, mut messages: Vec<Message>, mut review: PromptReview, config: AgentOptions)
+    -> AgentRun needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let batch = prompt_approval_batch(model,mut messages,mut review,config)?
+    let answers = finish_prompt_batch(mut messages,move batch,config)?
+    AgentDriver.resumed(answers)
+    check_cancel()?
+    if !review.missing.is_empty() { fail_first_step(review.missing)? }
+    let run = told_loop(try resumed_loop(model,messages,config))?
     keep_run_messages(mut run,move answers)
     run
 }
@@ -210,6 +219,28 @@ priv fn prompt_run(model: Model, move messages: Vec<Message>, move review: Promp
 priv fn keep_run_messages(mut run: AgentRun, move answers: Vec<std.json.Value>) {
     run.response_messages = move answers
     for step in run.steps { for message in step.response_messages { run.response_messages.push(message.clone()) } }
+}
+
+/// The history of a run. A valid prompt that cannot be converted still starts the run, whose first step fails.
+priv fn opened_history(operation: str, model: Model, input: std.json.Value, trusted: bool, mut config: AgentOptions, mut review: PromptReview)
+    -> Vec<Message> needs { Middleware } fails { Error, SDKError }
+{
+    let original = config.clone()
+    original.options.sdk_defaults = true
+    let messages = reviewed_history(model,input,mut config.options,trusted,operation == "streamText",mut review,tells_run(config.options)) catch {
+        SDKError { name, message, details, kind } => {
+            let issue = SDKError { name, message, details, kind }
+            if readable_prompt(input,trusted) is .Some(prompt) { fail_unprepared(operation,model,original,input,prompt,review.converted,issue) }
+            else if operation == "streamText" { tell("refused", with_field(.Null, "error", issue.json())) }
+            fail issue
+        },
+        err => {
+            if readable_prompt(input,trusted) is .Some(prompt) { fail_unprepared(operation,model,original,input,prompt,review.converted,call_failure(err)) }
+            fail err
+        },
+    }
+    config.options.sdk_defaults = true
+    messages
 }
 
 pub fn Agent.stream_prompt(agent: Agent, input: std.json.Value, allow_system_in_messages: bool = false)
@@ -233,7 +264,9 @@ priv fn watched_run(operation: str, model: Model, input: std.json.Value, mut con
     let system = prompt_instructions(input,config.options)?
     if !system.is_null() { given.instructions = .Some(move system) }
     if operation == "generateText" { send_warnings(limit_warnings(config.options.timeouts),object_provider(model,config.options),model.id) }
-    send_callback(.Start,run_start(operation,model,config,given),config.call_id)
+    // The callback gets the headers of the application, without the name of this SDK.
+    let started = with_field(callback_view(run_start(operation,model,config,given)?),"headers",if operation == "generateText" { own_headers(config.options.headers) } else { config.options.headers })
+    send_callback(.Start,if config.options.headers.is_null() { without_fields(started,["headers"]) } else { started },config.call_id)
     let plan = RunPlan { prompt: move given, include_messages: config.options.include.request_messages }
     config.options.include.request_messages = true
     plan
@@ -246,18 +279,17 @@ pub fn stream_text_with_tools(model: Model, input: std.json.Value, settings: Age
     check_transforms(settings)?
     let config = settings.clone()
     let watched = Middleware.run_events() && Observer.agent_parts()
-    let plan = no_plan()
-    if watched {
-        plan = watched_run("streamText",model,input,mut config,allow_system_in_messages) catch {
-            // The SDK checks the prompt inside its stream.
-            SDKError { name, message, details, kind } => return provide { StreamRecord(true), RunChanges(settings.options.stream_transforms,settings.options.output) } { provide { RecordedParts } {
-                refused_run(SDKError { name, message, details, kind })?
-            } },
-            err => fail err,
-        }
-    }
     let call_id = config.call_id.clone()
-    provide { StreamRecord(watched), RunChanges(settings.options.stream_transforms,settings.options.output) } { provide { RecordedParts, AnnouncedCalls(watched,call_id) } {
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), given_prompt(input, config.options, allow_system_in_messages)),
+        StreamRecord(watched), RunChanges(settings.options.stream_transforms,settings.options.output) } { provide { RecordedParts, AnnouncedCalls(watched,call_id) } {
+        let plan = no_plan()
+        if watched {
+            plan = watched_run("streamText",model,input,mut config,allow_system_in_messages) catch {
+                // The SDK checks the prompt inside its stream.
+                SDKError { name, message, details, kind } => return refused_run(SDKError { name, message, details, kind })?,
+                err => fail err,
+            }
+        }
         // After its start the SDK reports every error in the stream.
         stream_prompt_run(model,input,allow_system_in_messages,config,plan) catch {
             SDKError { name, message, details, kind } => {
@@ -279,29 +311,31 @@ priv fn stream_prompt_run(model: Model, input: std.json.Value, allow_system_in_m
 {
     let config = given.clone()
     let review = PromptReview { enabled: config.execute_prompt_approvals }
-    let messages = reviewed_history(model,input,mut config.options,allow_system_in_messages,true,mut review)?
-    config.options.sdk_defaults = true
+    let messages = opened_history("streamText",model,input,allow_system_in_messages,mut config,mut review)?
     if review.approved.is_empty() {
         let answers = prompt_denial_message(messages,review.synthesized)?
         return stream_steps(model,messages,config,plan,move answers,false)?
     }
-    provide { RunTrace(config.call_id.clone()) } {
-        let failed = true
-        trace_run("streamText", .Start, model, config.options)
-        defer trace_run("streamText", .Finish, model, config.options, failed)
-        let batch = provide { StreamDriver(false,false) } {
-            prompt_approval_batch(model,mut messages,mut review,config)?
-        }
-        let started = Observer.agent_parts() || Observer.model_parts()
-        if started { start_agent_parts()? } else { Observer.on_event(.Start)? }
-        let answers = provide { StreamDriver(false,started) } {
-            finish_stream_approvals(mut messages,move batch,review,mut config)?
-        }
-        if !review.missing.is_empty() { fail_first_step(review.missing)? }
-        let run = stream_steps(model,messages,config,plan,move answers,true)?
-        failed = run_failed(run)
-        run
+    let failed = true
+    start_run("streamText", model, messages, config)
+    defer trace_run("streamText", .Finish, model, config.options, failed)
+    let run = approved_stream(model,mut messages,mut review,mut config,plan) catch {
+        SDKError { name, message, details, kind } => fail noted(SDKError { name, message, details, kind }),
+        err => { note_failure(call_failure(err)); fail err },
     }
+    failed = run_failed(run)
+    run
+}
+
+priv fn approved_stream(model: Model, mut messages: Vec<Message>, mut review: PromptReview, mut config: AgentOptions, plan: RunPlan)
+    -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, RunRecord, RunTransforms, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let batch = provide { StreamDriver(false,false) } { prompt_approval_batch(model,mut messages,mut review,config)? }
+    let started = Observer.agent_parts() || Observer.model_parts()
+    if started { start_agent_parts()? } else { Observer.on_event(.Start)? }
+    let answers = provide { StreamDriver(false,started) } { finish_stream_approvals(mut messages,move batch,review,mut config)? }
+    if !review.missing.is_empty() { fail_first_step(review.missing)? }
+    stream_steps(model,messages,config,plan,move answers,true)?
 }
 
 priv fn stream_steps(model: Model, messages: Vec<Message>, config: AgentOptions, plan: RunPlan, move answers: Vec<std.json.Value>, resumed: bool)

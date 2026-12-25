@@ -1,0 +1,139 @@
+namespace genai
+
+/// The telemetry of one speech or transcription call.
+priv struct MediaWatch {
+    kind: str,
+    call_id: Option<str>,
+    provider: str,
+    model: str,
+    telemetry: TelemetrySettings,
+}
+
+priv fn media_watch(kind: str, endpoint: Endpoint, chosen: Option<str>, settings: TelemetrySettings) -> MediaWatch needs { MediaModel } {
+    MediaWatch { kind: kind.clone(), call_id: if chosen is .Some(id) { .Some(id.clone()) } else { MediaModel.new_call_id() }
+        provider: MediaModel.provider_name(endpoint), model: endpoint.model.clone(), telemetry: started_telemetry(settings, MediaModel.integrations()) }
+}
+
+priv fn media_span(watch: MediaWatch, phase: TracePhase, failed: bool = false) needs { MediaModel } {
+    if !watch.telemetry.enabled { return }
+    MediaModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(watch.kind, phase, watch.call_id, watch.provider, watch.model, failed))
+}
+
+priv fn media_identity(call_id: Option<str>, kind: str, provider: str, model: str) -> std.json.Value {
+    let event = std.json.object()
+    if call_id is .Some(id) { event.push("callId", .Str(id.clone())) }
+    event.push("operationId", .Str("ai.$kind"))
+    event.push("provider", .Str(provider.clone()))
+    event.push("modelId", .Str(model.clone()))
+    event.finish()
+}
+
+priv fn media_event(name: str, watch: MediaWatch, fields: std.json.Value) needs { MediaModel } {
+    if telemetry_targets(watch.telemetry).is_empty() { return }
+    media_telemetry(name, overlay(media_identity(watch.call_id, watch.kind, watch.provider, watch.model), fields), watch.telemetry)
+}
+
+priv fn media_error(watch: MediaWatch, issue: SDKError) needs { MediaModel } {
+    let event = with_field(.Null, "error", issue.json())
+    if watch.call_id is .Some(id) { event = with_field(event, "callId", .Str(id.clone())) }
+    media_telemetry("onError", event, watch.telemetry)
+}
+
+/// The SDK reports the error of a transcription after its span has ended.
+priv fn media_failed(watch: MediaWatch, issue: SDKError) -> SDKError needs { MediaModel } {
+    media_span(watch, .Finish, true)
+    media_error(watch, issue)
+    issue.clone()
+}
+
+priv fn media_telemetry(name: str, event: std.json.Value, settings: TelemetrySettings) needs { MediaModel } {
+    for target in telemetry_targets(settings) { MediaModel.telemetry(target, name, telemetry_view(name, event, settings)) ?? () }
+}
+
+/// The settings that a start event shows: the headers of the caller and the provider options of the model call.
+priv fn media_settings(params: std.json.Value, headers: std.json.Value, retries: u64) -> std.json.Value {
+    let event = with_field(without_fields(params, ["headers", "audio", "mediaType"]), "maxRetries", .Number(std.json.Number { text: "$retries" }))
+    event = with_field(event, "providerOptions", object_or_empty(params.get("providerOptions") ?? .Null))
+    if headers.is_null() { event } else { with_field(event, "headers", headers) }
+}
+
+/// The size and the type of audio, which are missing for a web address.
+priv fn heard_audio(params: std.json.Value) -> std.json.Value {
+    let audio = std.json.object()
+    if params.get_view("mediaType") is .Some(kind) {
+        audio.push("byteLength", .Number(std.json.Number { text: "${base64_size(json_text(params, "audio"))}" }))
+        audio.push("mediaType", kind)
+    }
+    audio.finish()
+}
+
+priv fn base64_size(data: str) -> u64 {
+    let (count, padding): (u64, u64) = (0, 0)
+    for i in 0..data.len() {
+        let byte = data.byte(i)
+        if byte == 32 || (byte >= 9 && byte <= 13) { continue }
+        count += 1
+        padding = if byte == 61 { std.num.min(padding + 1, 2) } else { 0 }
+    }
+    count * 3 / 4 - padding
+}
+
+priv fn speech_end(result: std.json.Value, spoken: SpeechResult, text: str) -> std.json.Value {
+    let audio = with_field(.Null, "byteLength", .Number(std.json.Number { text: "${base64_size(json_text(result, "audio"))}" }))
+    audio = with_field(with_field(audio, "mediaType", .Str(spoken.audio.media_type.clone())), "format", .Str(spoken.format.clone()))
+    let event = with_field(project_fields(result, ["usage", "warnings", "providerMetadata"]), "text", .Str(text.clone()))
+    let response = project_fields(result.get("response") ?? .Null, ["timestamp", "modelId", "headers"])
+    with_field(with_field(event, "audio", audio), "response", object_or_empty(response))
+}
+
+priv fn transcription_end(result: std.json.Value, params: std.json.Value) -> std.json.Value {
+    let event = project_fields(result, ["text", "segments", "words", "language", "durationInSeconds", "usage", "warnings", "providerMetadata", "response"])
+    with_field(event, "audio", heard_audio(params))
+}
+
+/// The telemetry of one streamed transcription.
+priv struct StreamWatch {
+    call_id: Option<str>,
+    provider: str,
+    model: str,
+    format: std.json.Value,
+    telemetry: TelemetrySettings,
+}
+
+priv fn stream_span(watch: StreamWatch, phase: TracePhase, failed: bool = false) needs { MediaSink } {
+    if !watch.telemetry.enabled { return }
+    MediaSink.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event("streamTranscribe", phase, watch.call_id, watch.provider, watch.model, failed))
+}
+
+priv fn stream_event(name: str, watch: StreamWatch, fields: std.json.Value) needs { MediaSink } {
+    if telemetry_targets(watch.telemetry).is_empty() { return }
+    let event = overlay(media_identity(watch.call_id, "streamTranscribe", watch.provider, watch.model), fields)
+    stream_telemetry(name, event, watch.telemetry)
+}
+
+priv fn stream_start(watch: StreamWatch, params: std.json.Value, headers: std.json.Value) needs { MediaSink } {
+    let event = with_field(.Null, "audio", with_field(.Null, "mediaType", watch.format.get("type") ?? .Null))
+    event = with_field(with_field(event, "inputAudioFormat", watch.format), "providerOptions", object_or_empty(params.get("providerOptions") ?? .Null))
+    if !headers.is_null() { event = with_field(event, "headers", headers) }
+    stream_event("experimental_onStreamTranscriptionStart", watch, event)
+}
+
+priv fn stream_heard(watch: StreamWatch, part: std.json.Value, warnings: std.json.Value, response: std.json.Value, bytes: u64) needs { MediaSink } {
+    let audio = with_field(.Null, "byteLength", .Number(std.json.Number { text: "$bytes" }))
+    let event = project_fields(part, ["text", "segments", "language", "durationInSeconds", "usage", "providerMetadata"])
+    event = with_field(event, "audio", with_field(audio, "mediaType", watch.format.get("type") ?? .Null))
+    stream_event("experimental_onStreamTranscriptionEnd", watch, with_field(with_field(event, "warnings", warnings), "response", response))
+}
+
+/// An error after the final transcript is not an error of the call.
+priv fn stream_failed(watch: StreamWatch, feed: MediaFeed, error: std.json.Value) needs { MediaSink } {
+    stream_span(watch, .Finish, true)
+    if feed.stream.completion.is_some() { return }
+    let event = with_field(.Null, "error", error)
+    if watch.call_id is .Some(id) { event = with_field(event, "callId", .Str(id.clone())) }
+    stream_telemetry("onError", event, watch.telemetry)
+}
+
+priv fn stream_telemetry(name: str, event: std.json.Value, settings: TelemetrySettings) needs { MediaSink } {
+    for target in telemetry_targets(settings) { MediaSink.telemetry(target, name, telemetry_view(name, event, settings)) ?? () }
+}

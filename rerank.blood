@@ -14,6 +14,7 @@ pub struct RerankOptions {
     pub max_retries_value: Option<std.json.Value> = .None,
     /// Marks the trace events of this operation, and the observer events in place of a random ID.
     pub call_id: Option<str> = .None,
+    pub telemetry: TelemetrySettings = TelemetrySettings {},
 }
 
 pub struct RerankCall {
@@ -64,6 +65,10 @@ pub service RerankingModel {
     fn provider_name(endpoint: Endpoint) -> str { endpoint.provider.clone() }
     fn observe() -> bool { false }
     fn event(_name: str, _event: std.json.Value) {}
+    /// The registered telemetry integrations, in their order.
+    fn integrations() -> Vec<str> { [] }
+    /// One event for one integration, under its name in the SDK. See TelemetrySettings.
+    fn telemetry(_integration: str, _name: str, _event: std.json.Value) fails { SDKError } {}
     fn trace(_channel: str, _event: TraceEvent) {}
     fn cancelled() -> bool { false }
     fn pause(_ms: u64) {}
@@ -109,10 +114,9 @@ priv fn rerank_response(endpoint: Endpoint, response: std.json.Value) -> std.jso
     with_field(out, "timestamp", .Str(date.replace("Z", ".${fraction[1..4]}Z")))
 }
 
-priv fn rerank_start(endpoint: Endpoint, call: RerankCall, options: RerankOptions, max_retries: std.json.Value, id: str)
+priv fn rerank_start(endpoint: Endpoint, call: RerankCall, options: RerankOptions, max_retries: std.json.Value, id: str, telemetry: TelemetrySettings)
     -> std.json.Value needs { RerankingModel }
 {
-    if !RerankingModel.observe() { return .Null }
     let trace = with_field(call.json(), "documents", .List(call.documents.clone().items))
     trace = with_field(trace, "callId", .Str(id.clone()))
     trace = with_field(trace, "operationId", .Str("ai.rerank"))
@@ -124,11 +128,11 @@ priv fn rerank_start(endpoint: Endpoint, call: RerankCall, options: RerankOption
     else { context = options.runtime_context.clone() }
     trace = with_field(trace, "runtimeContext", context)
     trace = with_field(trace, "maxRetries", max_retries)
-    RerankingModel.event("onStart", trace)
+    reranking_notice("onStart", trace, telemetry)
     trace
 }
 
-priv fn rerank_work(endpoint: Endpoint, mut call: RerankCall, trace: std.json.Value, max_retries: u64)
+priv fn rerank_work(endpoint: Endpoint, mut call: RerankCall, trace: std.json.Value, max_retries: u64, telemetry: TelemetrySettings)
     -> RerankBatch needs { RerankingModel, std.sys.Clock } fails { SDKError }
 {
     if call.documents.is_empty() { return RerankBatch {} }
@@ -141,7 +145,7 @@ priv fn rerank_work(endpoint: Endpoint, mut call: RerankCall, trace: std.json.Va
         event = with_field(event, "documentsType", .Str(call.document_type()))
     }
     loop {
-        if !event.is_null() { RerankingModel.event("onRerankStart", event) }
+        if !event.is_null() { reranking_notice("onRerankStart", event, telemetry) }
         if RerankingModel.cancelled() { fail SDKError.abort() }
         let batch = RerankingModel.do_rerank(endpoint, call) catch {
             issue => {
@@ -156,7 +160,7 @@ priv fn rerank_work(endpoint: Endpoint, mut call: RerankCall, trace: std.json.Va
         }
         if !event.is_null() {
             let end = without_fields(event, ["documents","query","topN"])
-            RerankingModel.event("onRerankEnd", with_field(end, "ranking", .List(batch.ranking.clone().items)))
+            reranking_notice("onRerankEnd", with_field(end, "ranking", .List(batch.ranking.clone().items)), telemetry)
         }
         let rows: Vec<std.json.Value> = []
         for row in batch.ranking {
@@ -208,19 +212,22 @@ pub fn rerank_checked(endpoint: Endpoint, query: str, documents: Vec<std.json.Va
             start_retries = .Number(std.json.Number { text: "$mut_retries" })
         }
     }
-    let id = operation_call_id(options.call_id, RerankingModel.observe())?
+    let telemetry = started_telemetry(options.telemetry, RerankingModel.integrations())
+    let observed = RerankingModel.observe() || !telemetry_targets(telemetry).is_empty()
+    let id = operation_call_id(options.call_id)?
     let failed = true
     let provider = RerankingModel.provider_name(endpoint)
     // The SDK answers an empty list without a span.
-    let traced = !call.documents.is_empty()
+    let traced = options.telemetry.enabled && !call.documents.is_empty()
     if traced { RerankingModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event("rerank", .Start, id, provider, endpoint.model)) }
     defer if traced { RerankingModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event("rerank", .Finish, id, provider, endpoint.model, failed)) }
-    let trace = rerank_start(endpoint, call, options, start_retries, id ?? "")
-    let batch = rerank_work(endpoint, mut call, trace, mut_retries) catch {
+    let trace = if !observed { std.json.Value.Null } else { rerank_start(endpoint, call, options, start_retries, id ?? "", telemetry) }
+    let batch = rerank_work(endpoint, mut call, trace, mut_retries, telemetry) catch {
         issue => {
             if !trace.is_null() {
                 let info = with_field(project_fields(trace, ["callId"]), "aiVersion", .Str("7.1.20"))
-                RerankingModel.event("onError", with_field(info, "error", issue.fields()))
+                if RerankingModel.observe() { RerankingModel.event("onError", with_field(info, "error", issue.fields())) }
+                reranking_telemetry("onError", with_field(info, "error", issue.json()), telemetry)
             }
             fail issue
         },
@@ -236,9 +243,19 @@ pub fn rerank_checked(endpoint: Endpoint, query: str, documents: Vec<std.json.Va
         if result.provider_metadata_present || !result.provider_metadata.is_null() {
             end = with_field(end, "providerMetadata", result.provider_metadata)
         }
-        RerankingModel.event("onEnd", with_field(end, "response", result.response))
+        reranking_notice("onEnd", with_field(end, "response", result.response), telemetry)
         result.response = rerank_response(endpoint, batch.response)
     }
     failed = false
     result
+}
+
+/// The observer of the host and then telemetry.
+priv fn reranking_notice(name: str, event: std.json.Value, settings: TelemetrySettings) needs { RerankingModel } {
+    if RerankingModel.observe() { RerankingModel.event(name, event) }
+    reranking_telemetry(name, event, settings)
+}
+
+priv fn reranking_telemetry(name: str, event: std.json.Value, settings: TelemetrySettings) needs { RerankingModel } {
+    for target in telemetry_targets(settings) { RerankingModel.telemetry(target, name, telemetry_view(name, event, settings)) ?? () }
 }

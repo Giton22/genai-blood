@@ -1,7 +1,13 @@
 namespace genai
 
 /// What telemetry receives of one call.
+///
+/// A host registers its integrations with `integrations` of the service that it provides, such as `Middleware`. `telemetry`
+/// of the same service receives each event once for every integration, in the order of the list. If it fails, the call and
+/// the other integrations continue.
 pub struct TelemetrySettings {
+    /// The integrations of this call in place of the registered ones. An empty list sends no event.
+    pub integrations: Option<Vec<str>> = .None,
     /// False sends no telemetry event and no trace of the call.
     pub enabled: bool = true,
     /// None records and leaves the choice out of the events.
@@ -10,42 +16,86 @@ pub struct TelemetrySettings {
     pub function_id: Option<str> = .None,
     /// The names of the runtime context that events may carry. Without a name they carry none.
     pub include_runtime_context: Vec<str> = [],
+    /// The names of the context of each tool that events may carry. None leaves out the tools, a map only their other names.
+    pub include_tools_context: Option<Map<str, Vec<str>>> = .None,
 }
 
+/// The settings of a call that starts, with the list of its integrations.
+priv fn started_telemetry(settings: TelemetrySettings, move registered: Vec<str>) -> TelemetrySettings {
+    let out = settings.clone()
+    out.integrations = .Some(if !settings.enabled { [] } else { settings.integrations.clone() ?? registered })
+    out
+}
+
+/// The integrations of a call that has started.
+priv fn telemetry_targets(settings: TelemetrySettings) -> Vec<str> { settings.integrations.clone() ?? [] }
+
 /// The event as a telemetry integration receives it: the settings of the call, no refused content and no download address.
-priv fn telemetry_view(event: std.json.Value, settings: TelemetrySettings) -> std.json.Value {
+priv fn telemetry_view(name: str, event: std.json.Value, settings: TelemetrySettings) -> std.json.Value {
     let out = event.clone()
     if settings.record_inputs is .Some(on) { out = with_field(out, "recordInputs", .Bool(on)) }
     if settings.record_outputs is .Some(on) { out = with_field(out, "recordOutputs", .Bool(on)) }
     if settings.function_id is .Some(id) { out = with_field(out, "functionId", .Str(id.clone())) }
     out = with_field(out, "aiVersion", .Str("7.1.20"))
+    out = included_context(out, settings)
+    let (hide_inputs, hide_outputs) = (settings.record_inputs == .Some(false), settings.record_outputs == .Some(false))
+    out = telemetry_filtered(out, hide_inputs, hide_outputs)
+    let operation = json_text(event, "operationId")
+    if hide_inputs && (name == "onStart" || name.ends_with("StepStart") || name == "onStepError") {
+        out = with_empty(out, "providerOptions", std.json.object().finish())
+        if operation.ends_with("Object") { out = with_empty(out, "messages", empty_list()) }
+    }
+    if hide_outputs && operation == "ai.transcribe" && name == "onEnd" { out = with_empty(out, "words", empty_list()) }
+    redacted_event(out)
+}
+
+/// The event with only the chosen names of its contexts.
+priv fn included_context(event: std.json.Value, settings: TelemetrySettings) -> std.json.Value {
+    let out = own_context(event, settings)
+    if out.get_view("steps") is .Some(rows) && rows is .List(steps) {
+        let kept: Vec<std.json.Value> = []
+        for i in 0..steps.len() { kept.push(own_context(steps[i], settings)) }
+        out = with_field(out, "steps", .List(kept.items))
+    }
+    if out.get_view("finalStep") is .Some(step) { out = with_field(out, "finalStep", own_context(step.to_owned(), settings)) }
+    out
+}
+
+priv fn own_context(event: std.json.Value, settings: TelemetrySettings) -> std.json.Value {
+    let out = event.clone()
     if out.get_view("runtimeContext") is .Some(context) {
         out = with_field(out, "runtimeContext", object_or_empty(project_fields(context, settings.include_runtime_context)))
     }
-    out = telemetry_filtered(out, settings.record_inputs == .Some(false), settings.record_outputs == .Some(false))
-    if out.get_view("error") is .Some(error) { out = with_field(out, "error", telemetry_error(error)) }
+    if out.get_view("toolContext") is .Some(context) {
+        out = with_field(out, "toolContext", included_tool(json_text(event.get("toolCall") ?? .Null, "toolName"), context.to_owned(), settings))
+    }
+    if out.get_view("toolsContext") is .Some(contexts) {
+        let kept = std.json.object()
+        if settings.include_tools_context.is_some() && contexts is .Object { keys, values } {
+            for i in 0..keys.len() { kept.push(keys[i].clone(), included_tool(keys[i], values[i], settings)) }
+        }
+        out = with_field(out, "toolsContext", kept.finish())
+    }
     out
+}
+
+priv fn included_tool(name: str, context: std.json.Value, settings: TelemetrySettings) -> std.json.Value {
+    let names: Vec<str> = []
+    if settings.include_tools_context is .Some(tools) { if (try tools.get(name)) is .Ok(found) { names = found.clone() } }
+    object_or_empty(project_fields(context, names))
+}
+
+/// The SDK also empties a hidden field that the event names without a value.
+priv fn with_empty(event: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    if event.get_view(name).is_some() { event.clone() } else { with_field(event, name, value) }
+}
+
+priv fn empty_list() -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    .List(items.items)
 }
 
 priv fn object_or_empty(value: std.json.Value) -> std.json.Value { if value.is_object() { value.clone() } else { std.json.object().finish() } }
-
-/// A failed download names the address of a private file.
-priv fn telemetry_error(error: std.json.Value) -> std.json.Value {
-    if json_text(error, "name") == "AI_DownloadError" {
-        let known = project_fields(error, ["name", "statusCode", "statusText"])
-        return with_field(with_field(known, "url", .Str("[redacted]")), "message", .Str("Failed to download a file."))
-    }
-    let out = error.clone()
-    for name in ["cause", "lastError"] {
-        if out.get_view(name) is .Some(inner) && inner.is_object() { out = with_field(out, name, telemetry_error(inner)) }
-    }
-    if out.get_view("errors") is .Some(errors) && errors is .List(rows) {
-        let safe: Vec<std.json.Value> = []
-        for i in 0..rows.len() { safe.push(telemetry_error(rows[i])) }
-        out = with_field(out, "errors", .List(safe.items))
-    }
-    out
-}
 
 /// Empties the fields that hold what a user sent or a model answered. The keys are those of the SDK events.
 priv fn telemetry_filtered(event: std.json.Value, hide_inputs: bool, hide_outputs: bool) -> std.json.Value {
@@ -97,6 +147,10 @@ priv fn telemetry_filtered(event: std.json.Value, hide_inputs: bool, hide_output
             for i in 0..rows.len() { kept.push(hidden_metadata(rows[i], hidden)) }
             std.json.Value.List(kept.items)
         } else { hidden_metadata(value, hidden) })
+    }
+    // The request of a text step always has its messages, also when the caller did not ask for them.
+    if hide_inputs && out.get_view("stepNumber").is_some() && out.get_view("runtimeContext").is_some() && out.get_view("request") is .Some(request) {
+        out = with_field(out, "request", with_empty(request, "messages", empty_list()))
     }
     if out.get_view("steps") is .Some(steps) && steps is .List(rows) {
         let kept: Vec<std.json.Value> = []
