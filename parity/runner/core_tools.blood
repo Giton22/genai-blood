@@ -1,0 +1,175 @@
+namespace parity
+
+// Runner side of testToolRuns in parity/core-audit.mjs: tools, saved messages and replies that the case defines.
+
+priv layer AuditReplies(move input: std.json.Value, move sent: std.sync.Atomic<u64>): SettingsScript needs { std.sys.Stdio } {
+    fn note(_line: str) { assert false }
+    fn notes() -> Vec<str> { [] }
+    fn next(request: genai.Request) -> genai.Response fails { genai.Error } {
+        completion_event("post",std.json.Value.parse(request.body) catch { _ => fail .InvalidOutput })
+        let body = (input.get("replies") ?? .Null).at(sent.fetch_add(1,.AcqRel)) catch { _ => fail .InvalidInput("replies") }
+        genai.Response { status: 200, body: body.as_str() ?? "" }
+    }
+}
+
+priv fn audit_event(kind: str, move fields: Vec<std.json.Value>) needs { std.sys.Stdio } { completion_event(kind,.List(fields.items)) }
+
+priv fn audit_input(call: genai.ToolCall) -> std.json.Value { std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => .Str(call.arguments.clone()) } }
+
+// The callback of the case that ends the run.
+priv fn audit_stop(tools: std.json.Value, name: str, place: str) fails { genai.Error } {
+    if gap_text(tools.get(name) ?? .Null,"stops") == place { fail .ConsumerFailed }
+}
+
+priv layer AuditHost(move tools: std.json.Value): genai.Tools needs { std.sys.Stdio } {
+    fn rank_tools(name: str, query: str, candidates: Vec<genai.ToolSummary>) -> Vec<str> fails { genai.Error } {
+        let ranking = (tools.get(name) ?? .Null).get("ranking") ?? .Null
+        let items = candidates.map { item =>
+            let row = std.json.object()
+            row.push("name",.Str(item.name.clone()))
+            if item.description is .Some(text) { row.push("description",.Str(text.clone())) }
+            row.finish()
+        }
+        audit_event("rank",[.Str(name.clone()),.Str(query.clone()),.List(items.items)])
+        if ranking.is_str() { fail .InvalidOutput }
+        audit_list(ranking).map { item => (item.as_str() ?? "").clone() }
+    }
+    fn on_input_preview(name: str, id: str, delta: Option<str>, _history: Vec<genai.Message>, context: Option<std.json.Value>) fails { genai.Error } {
+        if !fixture_flag(tools.get(name) ?? .Null,"hooks") { return }
+        let row: Vec<std.json.Value> = [.Str(name.clone()),.Str(id.clone()),context.clone() ?? .Null]
+        if delta is .Some(text) { row.push(.Str(text.clone())) }
+        audit_event(if delta.is_none() { "start" } else { "delta" },row)
+        audit_stop(tools,name,if delta.is_none() { "start" } else { "delta" })?
+    }
+    fn on_input_available(call: genai.ToolCall, _history: Vec<genai.Message>) fails { genai.Error } {
+        if !fixture_flag(tools.get(call.name) ?? .Null,"hooks") { return }
+        audit_event("available",[.Str(call.name.clone()),.Str(call.id.clone()),call.context.clone() ?? .Null,audit_input(call)])
+        audit_stop(tools,call.name,"available")?
+    }
+    fn context_decision(call: genai.ToolCall, _history: Vec<genai.Message>, _runtime: std.json.Value) -> Option<genai.ApprovalDecision> {
+        if gap_text(tools.get(call.name) ?? .Null,"approval") != "callback" { return .None }
+        audit_event("approval",[.Str(call.name.clone()),.Str(call.id.clone()),call.context.clone() ?? .Null,audit_input(call)])
+        .Some(genai.ApprovalDecision { status: if fixture_flag(audit_input(call),"ask") { .UserApproval } else { .NotApplicable } })
+    }
+    fn invoke_context(call: genai.ToolCall, _execution: genai.ToolExecution, _targets: Option<Vec<genai.Tool>>) -> genai.ToolInvocation fails { genai.Error } {
+        let tool = tools.get(call.name) ?? .Null
+        audit_event("execute",[.Str(call.name.clone()),.Str(call.id.clone()),call.context.clone() ?? .Null,audit_input(call)])
+        if tool.get_view("yields").is_some() { return .Stream(call.name.clone()) }
+        if tool.get_view("broken").is_some() { fail .InvalidOutput }
+        .Json((tool.get("output") ?? .Null).encode())
+    }
+    fn read_output(call: genai.ToolCall, handle: str, index: u64) -> Option<std.json.Value> fails { genai.Error } {
+        let tool = tools.get(handle) ?? .Null
+        let item = (try (tool.get("yields") ?? .Null).at(index)).ok()
+        if item.is_none() && tool.get_view("broken").is_some() { fail .InvalidOutput }
+        item
+    }
+    fn execution_error(call: genai.ToolCall, _issue: genai.Error) -> Option<std.json.Value> {
+        let tool = tools.get(call.name) ?? .Null
+        .Some(tool.get("broken") ?? tool.get("ranking") ?? .Null)
+    }
+    fn to_model_output(call: genai.ToolCall, output: std.json.Value) -> Option<std.json.Value> fails { genai.Error } {
+        let mapped = (try (tools.get(call.name) ?? .Null).get("mapped")).ok()
+        if mapped.is_some() {
+            audit_event("mapped",[.Str(call.name.clone()),.Str(call.id.clone()),audit_input(call),output.clone()])
+            audit_stop(tools,call.name,"mapped")?
+        }
+        mapped
+    }
+    fn execute(_call: genai.ToolCall) -> str { assert false; "null" }
+}
+
+priv layer AuditObserver: genai.Observer { fn on_event(_event: genai.Event) {} }
+
+priv fn audit_description(context: Option<std.json.Value>) -> str { if context is .Some(value) { "About ${value.encode()}" } else { "About nothing" } }
+
+priv fn audit_tool(name: str, source: std.json.Value) -> genai.Tool {
+    let tool = genai.Tool { name: name.clone(), schema: (source.get("schema") ?? .Null).encode(), dynamic: fixture_flag(source,"dynamic"),
+        defer_loading: fixture_flag(source,"deferLoading"), no_execute: fixture_flag(source,"noExecute"), approval: (source.get("approval") ?? .Null).as_bool() ?? false,
+        metadata: source.get("metadata") ?? .Null, provider_options: source.get("providerOptions") ?? .Null }
+    if (source.get("description") ?? .Null).as_str() is .Some(text) { tool.description = text.clone(); tool.description_present = true }
+    if (source.get("title") ?? .Null).as_str() is .Some(text) { tool.title = .Some(text.clone()) }
+    if source.get_view("strict") is .Some(strict) { tool.strict = strict.as_bool() }
+    if (try source.get("inputExamples")) is .Ok(examples) { tool.input_examples = .Some(audit_list(examples)) }
+    tool
+}
+
+priv fn audit_names(value: std.json.Value) -> Option<Vec<str>> {
+    if value.is_null() { return .None }
+    .Some(audit_list(value).map { name => (name.as_str() ?? "").clone() })
+}
+
+priv fn audit_config(input: std.json.Value) -> genai.AgentOptions {
+    let options = genai.Options.sdk()
+    options.active_tools = audit_names(input.get("activeTools") ?? .Null)
+    options.tool_order = audit_names(input.get("toolOrder") ?? .Null)
+    let config = genai.AgentOptions.for_text(options)
+    config.max_steps = (input.get("maxSteps") ?? .Null).as_u64() ?? 1
+    config.tool_call_concurrency = .Some(1)
+    config.tools_context = input.get("contexts") ?? .Null
+    let tools = input.get("tools") ?? .Null
+    for name in audit_names(input.get("order") ?? .Null) ?? [] {
+        let source = tools.get(name) ?? .Null
+        if fixture_flag(source,"search") {
+            let search = genai.ToolSearch { name: name.clone(), host_rank: source.get_view("ranking").is_some() }
+            if (source.get("maxResults") ?? .Null).as_u64() is .Some(limit) { search.max_results = limit }
+            config.searches.push(move search)
+        } else {
+            config.options.tools.push(audit_tool(name,source))
+            if fixture_flag(source,"callback") { config.options.descriptions.callbacks.push(genai.ToolDescription { name: name.clone(), describe: audit_description }) }
+        }
+    }
+    config
+}
+
+priv fn audit_step(step: genai.Generation) -> std.json.Value fails { genai.Error } {
+    let out = std.json.object()
+    let calls: Vec<std.json.Value> = []
+    for call in step.calls { calls.push(call.part()?) }
+    out.push("text",.Str(step.text.clone()))
+    out.push("finishReason",.Str(step.finish_reason_label()))
+    out.push("calls",.List(calls.items))
+    out.push("outputs",.List(step.tool_outputs.clone().items))
+    out.push("messages",.List(step.response_messages.clone().items))
+    out.finish()
+}
+
+priv fn audit_run(input: std.json.Value) -> Vec<std.json.Value>
+    needs { std.sys.Stdio, std.tasks.Tasks, SettingsScript } fails { genai.Error, genai.SDKError }
+{
+    let prompt = std.json.object()
+    prompt.push("messages",input.get("messages") ?? .Null)
+    let steps: Vec<std.json.Value> = []
+    let model = genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" }
+    provide { AuditHost(input.get("tools") ?? .Null), AuditObserver, genai.ToolInputObserver, SettingsTransport, SettingsStream, genai.DefaultMiddleware } {
+        let config = audit_config(input)
+        let run = if fixture_flag(input,"stream") { genai.stream_text_with_tools(model,prompt.finish(),config)? }
+            else { genai.generate_text_with_tools(model,prompt.finish(),config)? }
+        for step in run.completed_steps()? { steps.push(audit_step(step)?) }
+    }
+    steps
+}
+
+priv fn test_audit_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError } {
+    let input = std.json.Value.parse(text.as_str() ?? "") catch { std.json.Bad { .. } => fail .InvalidInput("json text") }
+    std.sys.Stdio.write_out("[\"run\"")?
+    provide { AuditReplies(input.clone(),std.sync.Atomic.new<u64>(0)) } {
+        let steps = audit_run(input) catch {
+            genai.SDKError { name, kind, message, details } => {
+                completion_event("failed",genai.SDKError { name, kind, message, details }.json())
+                return print_line("]")?
+            },
+            genai.Error.ConsumerFailed => {
+                completion_event("host",.Str("stop"))
+                return print_line("]")?
+            },
+            err => {
+                // Kept as Blood's own error, so that it never matches an SDK error.
+                completion_event("blood-error",.Str("$err"))
+                return print_line("]")?
+            },
+        }
+        completion_event("steps",.List(steps.items))
+    }
+    print_line("]")?
+}
