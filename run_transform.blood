@@ -376,7 +376,7 @@ priv fn tell_items(mut state: RouteState, output: Option<Output>, items: Vec<Rou
     let ready: Vec<RouteItem> = []
     for item in items {
         let .Part(part) = item else { queue_item(mut state, mut ready, item); continue }
-        for next in output_items(mut state, output, part) {
+        for next in output_items(mut state.output, mut state.overflow, output, part) {
             if next is .Part(told) { tell_route(mut state, mut ready, told) } else { queue_item(mut state, mut ready, next) }
         }
     }
@@ -412,59 +412,59 @@ priv fn error_from(value: std.json.Value) -> SDKError {
     SDKError { name: json_text(value, "name"), message: json_text(value, "message"), details: without_fields(value, ["name", "message"]) }
 }
 
-priv fn RoutedOutput.take(mut state: RoutedOutput) -> RouteItem {
+priv fn take_output(mut state: RoutedOutput) -> RouteItem {
     let part = with_field(with_field(.Null, "type", .Str("text-delta")), "id", .Str(state.first.clone() ?? ""))
     part = with_field(part, "text", .Str(std.mem.take(mut state.chunk)))
     .Part(if state.metadata.is_null() { part } else { with_field(part, "providerMetadata", state.metadata) })
 }
 
-priv fn output_items(mut state: RouteState, output: Option<Output>, part: std.json.Value) -> Vec<RouteItem> {
+priv fn output_items(mut state: RoutedOutput, mut overflow: bool, output: Option<Output>, part: std.json.Value) -> Vec<RouteItem> {
     let kind = json_text(part, "type")
-    if kind == "start-step" { state.output = RoutedOutput {} }
+    if kind == "start-step" { state = RoutedOutput {} }
     let items: Vec<RouteItem> = []
-    if kind == "finish-step" && !state.output.chunk.is_empty() { items.push(state.output.take()) }
+    if kind == "finish-step" && !state.chunk.is_empty() { items.push(take_output(mut state)) }
     let text = kind == "text-start" || kind == "text-delta" || kind == "text-end"
-    if text && state.output.first.is_none() { state.output.first = .Some(json_text(part, "id")) }
-    if !text || state.output.first != .Some(json_text(part, "id")) || kind == "text-start" {
+    if text && state.first.is_none() { state.first = .Some(json_text(part, "id")) }
+    if !text || state.first != .Some(json_text(part, "id")) || kind == "text-start" {
         items.push(.Part(part.clone()))
         return items
     }
     if kind == "text-end" {
-        if !state.output.chunk.is_empty() { items.push(state.output.take()) }
+        if !state.chunk.is_empty() { items.push(take_output(mut state)) }
         items.push(.Part(part.clone()))
         return items
     }
     let delta = json_text(part, "text")
     let metadata = part.get("providerMetadata") ?? .Null
-    state.output.chunk.push(delta)
-    if !metadata.is_null() { state.output.metadata = metadata.clone() }
-    if output.is_some() { state.output.text.push(delta) }
+    state.chunk.push(delta)
+    if !metadata.is_null() { state.metadata = metadata.clone() }
+    if output.is_some() { state.text.push(delta) }
     if delta.is_empty() && !metadata.is_null() {
         items.push(.Part(part.clone()))
         return items
     }
     let .Some(spec) = output else {
-        if !delta.is_empty() || !state.output.published { items.push(state.output.take()) }
-        state.output.published = true
+        if !delta.is_empty() || !state.published { items.push(take_output(mut state)) }
+        state.published = true
         return items
     }
-    let .Some(value) = output_snapshot(mut state.output.parser, spec, state.output.text, delta) else { return items }
+    let .Some(value) = output_snapshot(mut state.parser, spec, state.text, delta) else { return items }
     let json = value.encode()
     let key = value.as_str() ?? json.clone()
-    if state.output.last == .Some(key.clone()) { return items }
-    state.output.last = .Some(move key)
-    items.push(state.output.take())
+    if state.last == .Some(key.clone()) { return items }
+    state.last = .Some(move key)
+    items.push(take_output(mut state))
     items.push(.Partial(move json))
-    if spec.mode != .Array || state.overflow { return items }
-    while state.output.emitted < value.len() {
-        let index = state.output.emitted
+    if spec.mode != .Array || overflow { return items }
+    while state.emitted < value.len() {
+        let index = state.emitted
         if spec.maximum.as_f64() is .Some(high) && index.to_f64() >= high {
-            state.overflow = true
+            overflow = true
             items.push(.ElementError(array_overflow(value, spec.maximum)))
             return items
         }
         items.push(.Element(value.at(index) ?? .Null))
-        state.output.emitted += 1
+        state.emitted += 1
     }
     items
 }

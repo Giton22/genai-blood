@@ -28,7 +28,7 @@ const ruled = ({ rules, end = [] }) => ({ stopStream }) => {
     flush(out) { for (const next of [...held.step, ...held.end, ...end]) out.enqueue(next); },
   });
 };
-const made = (list, note) => list.map(entry => entry.smooth ? ai.smoothStream({ chunking: entry.smooth, delayInMs: entry.ms, _internal: { delay: async ms => { if (ms !== null) note('pause', ms); } } }) : ruled(entry));
+export const made = (list = [], note) => list.map(entry => entry.smooth ? ai.smoothStream({ chunking: entry.smooth, delayInMs: entry.ms, _internal: { delay: async ms => { if (ms !== null) note('pause', ms); } } }) : ruled(entry));
 export const transformRun = text => streamRun(text, made);
 
 const on = (names, change) => ({ on: [names].flat(), ...change }), one = (...rule) => [{ rules: [on(...rule)] }];

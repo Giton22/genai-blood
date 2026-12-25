@@ -1,0 +1,107 @@
+namespace genai
+
+priv layer BlockLog(log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, parts: bool): Observer {
+    fn agent_parts() -> bool { parts }
+    fn on_event(event: Event) {
+        if event is .Delta(text) { std.sync.Shared.with_mutex(log) { mut rows => rows.push("text $text") } }
+        if event is .Partial(json) { std.sync.Shared.with_mutex(log) { mut rows => rows.push("partial $json") } }
+    }
+    fn on_element(value: std.json.Value) { std.sync.Shared.with_mutex(log) { mut rows => rows.push("element ${value.encode()}") } }
+    fn on_reasoning(part: std.json.Value) { std.sync.Shared.with_mutex(log) { mut rows => rows.push("${json_text(part, "type")} ${json_text(part, "id")} ${json_text(part, "delta")}") } }
+    fn on_model_part(part: std.json.Value) {
+        let kind = json_text(part, "type")
+        if kind.starts_with("text-") { std.sync.Shared.with_mutex(log) { mut rows => rows.push("$kind ${json_text(part, "id")} ${json_text(part, "text")}") } }
+    }
+}
+
+priv fn block_rows(log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> { std.sync.Shared.with_mutex(log) { mut rows => rows.clone() } }
+
+/// `s0` starts a text, `r0` a thinking block, `t0` a call without input, and `e0` ends one. `0:text` is a delta.
+priv fn block_reply(events: Vec<str>, stops: bool = true) -> str {
+    let out = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+    let thinking: Vec<str> = []
+    for event in events {
+        let kind = event[0..1].clone()
+        let index = if kind == "s" || kind == "r" || kind == "t" || kind == "e" { event[1..2].clone() } else { kind.clone() }
+        let text = std.json.encode(event[std.num.min(2, event.len())..event.len()].clone())
+        let row = match kind {
+            "s" => "\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}",
+            "r" => "\"content_block_start\",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}",
+            "t" => "\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"c$index\",\"name\":\"lookup\",\"input\":{}}",
+            "e" => "\"content_block_stop\"",
+            _ => if thinking.contains(index) { "\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":$text}" }
+                else { "\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":$text}" },
+        }
+        if kind == "r" { thinking.push(index.clone()) }
+        out.push("data: {\"type\":$row,\"index\":$index}\n\n")
+    }
+    let reason = if events.any({ event => event.starts_with("t") }) { "tool_use" } else { "end_turn" }
+    if stops { out.push("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n") }
+    out
+}
+
+priv fn block_model() -> Model { Model { provider: .Anthropic, id: "claude-opus-4-6", api_key: "test" } }
+
+priv fn block_options(move transforms: Vec<OutputTransform>, move output: Option<Output>) -> Options {
+    let options = Options.sdk()
+    options.max_retries = 0
+    options.transforms = move transforms
+    options.output = move output
+    options
+}
+
+test "text middleware keeps a state for each open Claude block" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    let reply = block_reply(["s0", "0:```json\n", "s1", "1:<think>a", "0:{\"a\":1}", "1:b</think>two", "e1", "0:\n```", "e0"])
+    provide { BlockLog(log, false), MockStream([reply]) } {
+        let step = stream_text(block_model(), history(), block_options([.ExtractReasoning(ReasoningTags.from_tag("think")), .ExtractJson], .None))?
+        assert step.text == "{\"a\":1}two" && step.reasoning == .Some("ab")
+        assert step.response_text.map({ item => item.text.clone() }) == ["{\"a\":1}", "ab", "two"]
+    }
+    assert block_rows(log) == ["reasoning-start reasoning-0 ", "reasoning-delta reasoning-0 a", "text {\"a\":1}", "reasoning-delta reasoning-0 b", "reasoning-end reasoning-0 ", "text two"]
+}
+
+test "the first Claude text that starts supplies the partial output and the elements" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    let reply = block_reply(["r0", "0:hm", "s1", "1:{\"elements\":[\"a\",", "s2", "2:{\"elements\":[\"no\"]}", "1:\"b\"]}", "e2", "e0", "e1"])
+    let spec = Output.array_schema(std.json.Value.parse(r#"{"type":"string"}"#)?)
+    provide { BlockLog(log, false), MockStream([reply]) } {
+        let step = stream_text(block_model(), history(), block_options([], .Some(move spec)))?
+        assert step.response_text.map({ item => item.text.clone() }) == ["hm", "{\"elements\":[\"a\",\"b\"]}", "{\"elements\":[\"no\"]}"]
+        // The complete output is all text together, as in the SDK.
+        assert (try step.checked_output()).is_err()
+    }
+    assert block_rows(log).filter({ row => row.starts_with("element ") }) == ["element \"a\"", "element \"b\""]
+}
+
+test "the output of a Claude reply that ended too early is still read" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    provide { BlockLog(log, false), MockStream([block_reply(["s0", "0:{\"a\":1}", "e0"], false)]) } {
+        let step = stream_text(block_model(), history(), block_options([], .Some(Output.json())))?
+        assert step.interrupted && step.checked_output()?.encode() == "{\"a\":1}"
+    }
+}
+
+test "text middleware for streamObject has a state for each Claude block" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    let reply = block_reply(["s0", "0:```json\n", "s1", "1:```\n{\"a\"", "1::1", "0: ", "1:}", "e0", "e1"])
+    provide { BlockLog(log, false), MockStream([reply]), DefaultObjectHooks, std.sys.Host } {
+        let found = stream_object(block_model(), "Hi", Output.json(), block_options([.ExtractJson], .None))?
+        assert found.generation.text == "{\"a\":1}"
+    }
+}
+
+test "a later reply that breaks off without output rejects the results of a streamed run" {
+    let replies: Vec<(str,u64)> = [(block_reply(["s0", "0:Hi", "e0", "t1", "e1"]), 0), (block_reply(["s0", "e0"], false), 0)]
+    let config = script_config()
+    config.options.sdk_defaults = true
+    provide { Scripted(replies, script_state()), ChangedReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(block_model(), abort_prompt(), config)?
+        assert run.steps.len() == 1 && (try run.completed_steps()).is_err()
+        assert Script.events().contains("onStepEnd") && !Script.events().contains("onEnd")
+    }
+}
