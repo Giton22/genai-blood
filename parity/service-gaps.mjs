@@ -852,6 +852,73 @@ async function steeringReference(input) {
   return { calls, ...(!caller.signal.aborted && { parts }), texts, failed, outcomes };
 }
 
+// A message that arrives while the agent waits for a background tool ends the wait.
+// It may ask for an interrupt, but no model call runs then, so none is made twice.
+async function heldReference(input) {
+  const steering = ai.experimental_createSteering();
+  const bodies = [], outcomes = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const model = createAnthropic({ apiKey: 'synthetic', fetch: async (_url, init) => {
+    init.signal?.throwIfAborted();
+    const step = bodies.length;
+    bodies.push(JSON.parse(init.body));
+    if (step === 1) {
+      setTimeout(() => input.messages.forEach(({ id, text, interrupt }) => {
+        const outcome = steering.steer(text, { id, interrupt });
+        outcomes.push(outcome);
+      }), 25);
+    }
+    if (step === 2) release();
+    const body = input.responses[step];
+    return new Response(body, { headers: { 'content-type': input.stream ? 'text/event-stream' : 'application/json' } });
+  } });
+  const settings = { model: model('claude-new'), prompt: 'Hi', maxOutputTokens: 1024, maxRetries: 0, toolCallConcurrency: 1,
+    experimental_steering: steering, stopWhen: ai.isStepCount(4), tools: {
+      work: ai.tool({ inputSchema: ai.jsonSchema({ type: 'object' }), providerOptions: { anthropic: { async: true } },
+        execute: async () => { await gate; return 'ok'; } }),
+      wait: model.tools.wait_20261101({}),
+    } };
+  const result = input.stream ? ai.streamText(settings) : await ai.generateText(settings);
+  if (input.stream) await result.consumeStream();
+  const steps = await result.steps;
+  return { bodies, texts: steps.map(step => step.text), calls: steps.map(step => step.toolCalls.map(call => call.toolCallId)),
+    outcomes: await Promise.all(outcomes) };
+}
+
+// A repeated ID has one outcome in Blood. The SDK returns that same outcome for each send.
+const projectHeld = value => ({ ...value, outcomes: value.outcomes.filter((entry, index) =>
+  value.outcomes.findIndex(other => other.id === entry.id) === index) });
+
+function heldCases() {
+  const cases = [];
+  const use = (id, name, input = {}) => ({ type: 'tool_use', id, name, input });
+  const done = [{ type: 'text', text: 'done' }];
+  const reply = (stream, content, index) => {
+    const message = { type: 'message', role: 'assistant', id: `msg-${index}`, model: 'claude-new', stop_sequence: null,
+      stop_reason: content.some(part => part.type === 'tool_use') ? 'tool_use' : 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } };
+    if (!stream) return JSON.stringify({ ...message, content });
+    const rows = [{ type: 'message_start', message: { ...message, content: [], stop_reason: null } }];
+    content.forEach((part, at) => rows.push(
+      { type: 'content_block_start', index: at, content_block: part.type === 'text' ? { type: 'text', text: '' } : { ...part, input: {} } },
+      { type: 'content_block_delta', index: at, delta: part.type === 'text' ? { type: 'text_delta', text: part.text }
+        : { type: 'input_json_delta', partial_json: JSON.stringify(part.input) } },
+      { type: 'content_block_stop', index: at }));
+    rows.push({ type: 'message_delta', delta: { stop_reason: message.stop_reason, stop_sequence: null }, usage: { output_tokens: 1 } }, { type: 'message_stop' });
+    return rows.map(row => `event: ${row.type}\ndata: ${JSON.stringify(row)}\n\n`).join('');
+  };
+  const now = { id: 'm1', text: 'now', interrupt: true }, note = { id: 'm2', text: 'note' };
+  for (const stream of [false, true]) {
+    for (const turn of [[use('b', 'wait')], [], done, [use('b', 'wait', { timeout_seconds: 4 })]]) {
+      for (const messages of [[now], [note], [now, note], [note, now], [now, { ...now, text: 'again' }], [now, { ...note, interrupt: true }]]) {
+        cases.push({ kind: 'held', stream, messages,
+          responses: [[use('a', 'work')], turn, [use('d', 'wait')], done].map((content, index) => reply(stream, content, index)) });
+      }
+    }
+  }
+  return cases;
+}
+
 function steeringCases() {
   const cases = [];
   const pixel = 'iVBORw0KGgo=';
@@ -1002,7 +1069,7 @@ class ReferenceSession extends ai.Experimental_AbstractRealtimeSession {
 
 async function realtimeReference(input) {
   const saved = { WebSocket: globalThis.WebSocket, AudioContext: globalThis.AudioContext, fetch: globalThis.fetch };
-  const sent = [], calls = [], errors = [], refused = [];
+  const sent = [], calls = [], errors = [], refused = [], phases = [];
   ScriptedSocket.log = sent;
   globalThis.WebSocket = ScriptedSocket;
   globalThis.AudioContext = class { state = 'suspended'; close() { return Promise.resolve(); } };
@@ -1021,6 +1088,7 @@ async function realtimeReference(input) {
   };
   try {
     await connect();
+    phases.push(session.view.status);
     for (const [index, step] of input.steps.entries()) {
       const broken = session.view.status === 'error';
       try {
@@ -1044,10 +1112,11 @@ async function realtimeReference(input) {
         assert.equal(errors.pop(), 'Invalid JSON in realtime server message');
         refused.push(index);
       }
+      phases.push(session.view.status);
     }
     const { messages, events, status } = session.view;
     // dispose() closes the socket again, so copy the log first.
-    return { sent: [...sent], messages, calls, errors, refused, events: events.length, failed: status === 'error' };
+    return { sent: [...sent], messages, calls, errors, phases, refused, events: events.length, failed: status === 'error' };
   } finally {
     session.dispose();
     Object.assign(globalThis, saved);
@@ -1116,6 +1185,117 @@ function realtimeCases() {
   add(start, ...words('i'), args('c', '{}'), call('c'), { act: 'close' }, { act: 'connect' }, ready, ...words('i'), { callId: 'c', output: 1 }, end);
   add({ act: 'connect' }, ...words('i'));
   add({ raw: '{bad' }, { act: 'connect' }, ready, ...words('i'));
+  // The session is connected once the server created or updated it.
+  const bare = (...steps) => cases.push({ kind: 'realtime', steps });
+  const updated = on('session.updated', { session: { id: 's' } });
+  bare();
+  bare(updated, ready);
+  bare(start, ...words('i'), end, ready);
+  bare(on('error', { error: { message: 'boom' } }), updated);
+  bare({ raw: '{bad' }, ready);
+  bare({ act: 'close' }, { act: 'connect' }, updated, { act: 'close' });
+  bare(ready, { act: 'close' }, { act: 'connect' }, start, ready);
+  return cases;
+}
+
+// The real experimental_connectRealtime over a socket that plays the steps of a case.
+async function connectReference(input) {
+  const socket = [], reads = [];
+  const caller = new AbortController();
+  if (input.open === 'aborted') caller.abort();
+  let current;
+  class PlayedSocket {
+    constructor(url, _protocols, { headers }) {
+      current = this;
+      // The user agent names the runtime, so it differs by design.
+      const { 'user-agent': _agent, ...sent } = headers;
+      socket.push({ url, headers: sent });
+      setImmediate(() => {
+        if (input.open === 'error') { this.onerror({}); this.onclose({ code: 1006 }); }
+        else if (input.open === 'close') this.onclose(input.end);
+        else if (input.open === 'abort') caller.abort();
+        else this.onopen({});
+      });
+    }
+    send(text) { socket.push(JSON.parse(text)); }
+    close(code) {
+      socket.push(`close ${code}`);
+      if (this.ending) return;
+      this.ending = true;
+      setImmediate(() => {
+        for (const message of input.closing?.messages ?? []) this.onmessage({ data: JSON.stringify(message) });
+        if (!input.closing?.never) this.onclose({ code: input.closing?.code, reason: input.closing?.reason });
+      });
+    }
+  }
+  const model = createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime');
+  let connection;
+  try {
+    connection = await ai.experimental_connectRealtime({ model, webSocket: PlayedSocket, abortSignal: caller.signal,
+      ...(input.sessionConfig !== undefined && { sessionConfig: input.sessionConfig }),
+      ...(input.transcription && { intent: 'transcription' }) });
+  } catch (error) {
+    return { socket, reads, error: failureText(error) };
+  }
+  const events = connection.events[Symbol.asyncIterator]();
+  for (const step of input.steps) {
+    if (step.send) {
+      await connection.send(step.send).catch(error => { reads.push(failureText(error)); });
+      continue;
+    }
+    if (step.act === 'abort') caller.abort();
+    else if (step.act === 'close') await connection.close({ timeoutMs: 30 });
+    else if (step.act === 'stop') await events.return();
+    else if (step.closed) current.onclose(step.closed);
+    else if ('raw' in step || 'server' in step) current.onmessage({ data: step.raw ?? JSON.stringify(step.server) });
+    for (let i = 0; i < (step.reads ?? 1); i++) {
+      try {
+        const { done, value } = await events.next();
+        reads.push(done ? 'done' : value);
+      } catch (error) { reads.push(failureText(error)); }
+    }
+  }
+  return { socket, reads };
+}
+
+const projectConnect = value => ({ ...value, socket: value.socket.map(entry => !Array.isArray(entry.headers) ? entry
+  : { ...entry, headers: headerLines(entry.headers) }) });
+
+function connectCases() {
+  const cases = [];
+  const add = (steps, fields = {}) => cases.push({ kind: 'connect', open: 'open', steps, ...fields });
+  const on = (type, extra = {}) => ({ server: { type, ...extra } });
+  const ready = on('session.created', { session: { id: 's' } });
+  const delta = on('response.output_text.delta', { item_id: 'i', delta: 'Hi' });
+  const say = { send: { type: 'response-create' } };
+  const again = { act: 'read' };
+  // Opening: the startup event, the intent and every failure before the socket is open.
+  for (const transcription of [false, true]) {
+    for (const sessionConfig of [undefined, false, {}, { instructions: 'Be short' }, { voice: 'alloy', outputModalities: ['text'] }]) {
+      add([ready, say, delta], { sessionConfig, transcription });
+    }
+  }
+  const ends = [{ code: 1000 }, { code: 1005 }, { code: 1001 }, { code: 1006 }, { code: 1006, reason: 'lost' }, { code: 1011, reason: 'server: failed' },
+    { code: 1008, reason: '' }, { code: 3000, reason: 'expired é' }, { code: 4001 }, {}, { reason: 'no code' }];
+  for (const open of ['error', 'abort', 'aborted']) add([], { open });
+  for (const end of ends) add([], { open: 'close', end });
+  // Ends of an open connection. A failure stays, and nothing can be sent any more.
+  for (const closed of ends) {
+    add([{ closed }, again, say]);
+    add([ready, delta, { closed }, again]);
+    // After a close by the client, every code is a normal end.
+    add([ready, { act: 'close', reads: 2 }, say, { act: 'close' }], { closing: closed });
+    add([ready, { act: 'close', reads: 4 }], { closing: { ...closed, messages: [delta.server, { type: 'response.done', response: { id: 'r' } }] } });
+  }
+  add([ready, { act: 'close', reads: 3 }, say], { closing: { never: true, messages: [delta.server] } });
+  add([ready, { act: 'close', reads: 2 }], { closing: { never: true } });
+  for (const raw of ['{bad', '', '{"__proto__":1}']) add([ready, { raw }, again, say]);
+  add([ready, delta, { act: 'abort' }, again, say]);
+  add([{ act: 'abort' }, { act: 'close' }]);
+  add([ready, { act: 'close' }, { act: 'abort' }], { closing: { code: 1000 } });
+  add([ready, { act: 'stop' }, again, say], { closing: { code: 1000 } });
+  add([ready, { closed: { code: 1000 } }, { act: 'stop' }, { act: 'close' }]);
+  add([ready, on('error', { error: { message: 'boom' } }), on('unrecognized'), delta]);
   return cases;
 }
 
@@ -1129,7 +1309,9 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', gatewayModelCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBatchCall);
     await compareAsync('service-gap', steeringCases(), steeringReference);
+    await compareAsync('service-gap', heldCases(), heldReference, projectHeld);
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);
+    await compareAsync('service-gap', connectCases(), connectReference, projectConnect);
     await compareAsync('experimental', batchResultsCases(), batchResultsReference, projectBatchResults);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;

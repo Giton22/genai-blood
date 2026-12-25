@@ -1,0 +1,81 @@
+namespace genai
+
+/// Fails at one named point. Every other call works, and each read returns the same event.
+priv layer BrokenSocket(move at: str, move error: Error, closes: view std.sync.Atomic<u64>): RealtimeSocket {
+    fn open(_url: str, headers: Vec<str>) fails { Error } {
+        if at == "open" { fail error.clone() }
+        if headers != ["Authorization: Bearer synthetic"] { fail .InvalidInput("headers") }
+    }
+    fn write(_text: str) fails { Error } { if at == "write" { fail error.clone() } }
+    fn read() -> Option<str> fails { Error } {
+        if at == "read" { fail error.clone() }
+        .Some(r#"{"type":"session.created","session":{"id":"s"}}"#)
+    }
+    fn close(_code: u64) { let _ = next_attempt(closes) }
+}
+
+priv fn connection_failure(at: str, error: Error, key: str = "synthetic", closing: bool = false) -> (str, u64) {
+    let closes = std.sync.Atomic.new<u64>(0)
+    let text = provide { BrokenSocket(at.clone(), error.clone(), closes) } {
+        match (try connect_realtime(RealtimeSession.openai("gpt-realtime", false), key)) {
+            .Err(issue) => issue.message.clone(),
+            .Ok(link) => {
+                if closing { link.close() }
+                let first = failure_message(try link.next())
+                // The failure stays, and it closes the socket only once.
+                if first != failure_message(try link.next()) { "changed" } else { first }
+            },
+        }
+    }
+    (text, closes.load(.Acquire))
+}
+
+priv fn failure_message(move read: Result<Option<std.json.Value>, SDKError>) -> str {
+    match move read {
+        .Ok(event) => if event.is_some() { "event" } else { "done" },
+        .Err(issue) => issue.message.clone(),
+    }
+}
+
+test "a realtime connection reports where it failed" {
+    let aborted = "This operation was aborted"
+    let open = connection_failure("open", .Timeout)
+    assert open.0 == "Realtime WebSocket failed to connect"
+    let cancelled = connection_failure("open", .Cancelled)
+    assert cancelled.0 == aborted
+    let write = connection_failure("write", .TransportFailed(.None))
+    assert write.0 == "Realtime WebSocket failed to send"
+    assert write.1 == 1
+    let read = connection_failure("read", .TransportFailed(.None))
+    assert read.0 == "Realtime WebSocket closed with code unknown"
+    assert read.1 == 1
+    let stopped = connection_failure("read", .Cancelled)
+    assert stopped.0 == aborted
+    let late = connection_failure("read", .Timeout, "synthetic", true)
+    assert late.0 == "Realtime connection close timed out"
+}
+
+test "a realtime connection refuses a bad key before it opens a socket" {
+    for key in ["", "a\r\nX-Demo: b"] {
+        let refused = connection_failure("open", .Timeout, key)
+        assert refused.0 == "Missing or invalid API key."
+        assert refused.1 == 0
+    }
+}
+
+test "a realtime session is connected after the server confirms it" {
+    let closes = std.sync.Atomic.new<u64>(0)
+    let session = RealtimeSession.openai("gpt-realtime", false)
+    assert session.phase() == "disconnected"
+    provide { BrokenSocket("", .Timeout, closes) } {
+        session.connect("synthetic", .None)?
+        assert session.status == .Connected
+        assert session.phase() == "connecting"
+        let _ = session.receive()?
+        assert session.phase() == "connected"
+        session.close()
+        assert session.phase() == "disconnected"
+        session.connect("synthetic", .None)?
+        assert session.phase() == "connecting"
+    }
+}

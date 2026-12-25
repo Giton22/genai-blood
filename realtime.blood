@@ -7,6 +7,11 @@ pub service RealtimeSocket {
     fn write(text: str) fails { Error }
     fn read() -> Option<str> fails { Error }
     fn close(code: u64)
+    /// How the socket ended, after open failed or read returned None.
+    /// The default reports a normal end and, after open failed, no close at all.
+    fn closed_with() -> Option<RealtimeClose> { .None }
+    /// Checked by RealtimeConnection before it opens and before each read.
+    fn cancelled() -> bool { false }
 }
 
 @derive(Copy, Eq)
@@ -15,6 +20,7 @@ pub enum RealtimeStatus { Disconnected, Connected, Error }
 pub struct RealtimeSession {
     pub model: str,
     pub transcription: bool = false,
+    /// Connected as soon as the socket is open. phase also tells when the server is ready.
     pub status: RealtimeStatus = .Disconnected,
     pub max_events: u64 = 500,
     pub events: Vec<std.json.Value> = [],
@@ -22,6 +28,7 @@ pub struct RealtimeSession {
     /// The conversation as UI messages. It survives a reconnect.
     pub messages: Vec<std.json.Value> = [],
     priv open: bool = false,
+    priv confirmed: bool = false,
     priv calls: Vec<ToolCall> = [],
     priv problems: Vec<str> = [],
     priv message_count: u64 = 0,
@@ -30,6 +37,16 @@ pub struct RealtimeSession {
 
 pub fn RealtimeSession.openai(model: str, transcription: bool) -> RealtimeSession {
     RealtimeSession { model: model.clone(), transcription }
+}
+
+/// The status of an SDK session: disconnected, connecting, connected or error.
+/// It is connected after the server created or updated the session, not when the socket opens.
+pub fn RealtimeSession.phase(session: RealtimeSession) -> str {
+    match session.status {
+        .Error => "error",
+        .Disconnected => "disconnected",
+        .Connected => if session.confirmed { "connected" } else { "connecting" },
+    }
 }
 
 pub fn RealtimeSession.url(session: RealtimeSession) -> str {
@@ -59,6 +76,7 @@ pub fn RealtimeSession.connect(mut s: RealtimeSession, key: str, config: Option<
         },
     }
     s.open = true
+    s.confirmed = false
     s.status = .Connected
     s.session_id = .None
     s.talk = RealtimeTalk {}
@@ -109,7 +127,9 @@ pub fn RealtimeSession.receive(mut s: RealtimeSession) -> Option<std.json.Value>
         },
     }
     let event = openai_realtime_event(value)
-    if json_text(event, "type") == "session-created" { s.session_id = (event.get("sessionId") ?? .Null).as_str() }
+    let kind = json_text(event, "type")
+    if kind == "session-created" || kind == "session-updated" { s.confirmed = true }
+    if kind == "session-created" { s.session_id = (event.get("sessionId") ?? .Null).as_str() }
     if s.max_events > 0 {
         if s.events.len() >= s.max_events { s.events = s.events.slice(s.events.len() - s.max_events + 1, s.events.len()) }
         s.events.push(event.clone())
