@@ -140,7 +140,22 @@ function customCases(){
     source([text(' Summary ',{type:'compaction'}),fallback,text('b')]),
     source([text('Summary',{type:'compaction',signature:null})]),
     source([text('',{type:'compaction',signature:'sig'}),text('b')]),
+    ...startCases(custom,text,source),
   ];
+}
+
+// A saved Claude reply names the start of its message. That part alone gives no assistant message.
+function startCases(custom,text,source){
+  const start=custom('anthropic.message_start',{anthropic:{id:'m',model:'c',usage:{input_tokens:3,output_tokens:1}}});
+  const cached=custom('anthropic.message_start',{anthropic:{id:'m',cacheControl:{type:'ephemeral'}}});
+  const think=(text,anthropic)=>({type:'reasoning',text,...(anthropic&&{providerOptions:{anthropic}})});
+  const other=custom('other.kind',{other:{x:1}});
+  const contents=[[start],[cached],[start,start],[start,text('')],[start,text(' ')],[text(''),start],[start,think('Because.')],[think('Because.'),start],[start,think('')],
+    [start,think('Because.',{signature:'sig'})],[start,think('',{redactedData:'zz'})],[start,text('ok')],[start,other],[other],[start,text(''),think('Because.'),other],[start,text('',{cacheControl:{type:'ephemeral'}})],
+    [think('Because.')],[text('')],[]];
+  const user=content=>({role:'user',content}),reply=content=>({role:'assistant',content});
+  return contents.flatMap(content=>[source(content),{messages:[user('hi'),reply(content)]},{messages:[user('hi'),reply(content),reply([text('more')]),user('again')]},
+    {messages:[user('hi'),reply([text('more')]),reply(content),user('again')]},{messages:[reply(content),user('hi')]}]);
 }
 
 function approvalCases(){
