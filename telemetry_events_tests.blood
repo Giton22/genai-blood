@@ -1,0 +1,106 @@
+namespace genai
+
+/// Two integrations. The second one fails at every event.
+priv layer EventTape(log: view std.sync.Channel<str>, move wanted: str): Middleware {
+    fn integrations() -> Vec<str> { ["a", "b"] }
+    fn telemetry(target: str, name: str, event: std.json.Value) fails { SDKError } {
+        assert log.send(if wanted == name { event.encode() } else if wanted.is_empty() { "$target:$name" } else { "" }).is_ok()
+        if target == "b" { fail SDKError { name: "Error", message: "integration failed" } }
+    }
+    fn trace(_channel: str, event: TraceEvent) { if wanted == "spans" { assert log.send(event.kind.clone()).is_ok() } }
+}
+
+priv layer CityTools: Tools { fn execute(_call: ToolCall) -> str { r#"{"sunny":true}"# } }
+
+/// Calls a tool in the first step and answers in the second one.
+priv layer CityTape(requests: view std.sync.Atomic<u64>): Transport {
+    fn post(_request: Request) -> Response {
+        let first = r#"{"choices":[{"index":0,"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"w","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"#
+        let last = r#"{"choices":[{"index":0,"message":{"content":"done"},"finish_reason":"stop"}]}"#
+        Response { status: 200, body: if next_attempt(requests) == 0 { first } else { last } }
+    }
+}
+
+/// What the integrations of one run see: the names of all events, or one kind of event.
+priv fn heard_events(settings: TelemetrySettings, wanted: str = "") -> Vec<str> needs { std.tasks.Tasks } fails { Error, SDKError } {
+    let log = std.sync.Channel.new<str>(256)
+    defer std.sync.Channel.release(move log)
+    let requests = std.sync.Atomic.new<u64>(0)
+    let options = Options.sdk()
+    options.telemetry = settings.clone()
+    options.tools.push(Tool { name: "w", schema: r#"{"type":"object"}"# })
+    let config = AgentOptions { options, max_steps: 3, tool_call_concurrency: .Some(1) }
+    config.runtime_context = std.json.Value.parse(r#"{"trace":"job","secret":"s"}"#) ?? .Null
+    config.tools_context = std.json.Value.parse(r#"{"w":{"key":"k","other":"o"}}"#) ?? .Null
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let prompt = std.json.Value.parse(r#"{"prompt":"hi"}"#) ?? .Null
+    provide { CityTape(requests), CityTools, EventTape(log, wanted.clone()) } {
+        assert generate_text_with_tools(model, prompt, config)?.steps.len() == 2
+    }
+    let out: Vec<str> = []
+    while log.try_recv().ok() is .Some(row) { if !row.is_empty() { out.push(row) } }
+    out
+}
+
+test "every integration hears each event of a run in order" {
+    provide { std.tasks.PoolTasks } {
+        let one = heard_events(TelemetrySettings { integrations: .Some(["a"]) })?
+        let step = ["a:onStepStart", "a:onLanguageModelCallStart", "a:onLanguageModelCallEnd"]
+        let want: Vec<str> = ["a:onStart"]
+        for name in step { want.push(name.clone()) }
+        for name in ["a:onToolExecutionStart", "a:onToolExecutionEnd", "a:onStepEnd", "a:onStepFinish"] { want.push(name.clone()) }
+        for name in step { want.push(name.clone()) }
+        for name in ["a:onStepEnd", "a:onStepFinish", "a:onEnd"] { want.push(name.clone()) }
+        assert one == want
+        // The registered ones, although one of them fails.
+        let both = heard_events(TelemetrySettings {})?
+        assert both.len() == 2 * want.len()
+        for i in 0..want.len() { assert both[2 * i] == want[i] && both[2 * i + 1] == want[i].replace("a:", "b:") }
+    }
+}
+
+test "a call can turn telemetry off or name no integration" {
+    provide { std.tasks.PoolTasks } {
+        assert heard_events(TelemetrySettings { enabled: false })?.is_empty()
+        assert heard_events(TelemetrySettings { enabled: false }, "spans")?.is_empty()
+        assert heard_events(TelemetrySettings { integrations: .Some([]) })?.is_empty()
+        assert !heard_events(TelemetrySettings { integrations: .Some([]) }, "spans")?.is_empty()
+    }
+}
+
+test "refused inputs and outputs stay out of the events" {
+    provide { std.tasks.PoolTasks } {
+        let start = std.json.Value.parse(heard_events(TelemetrySettings { record_inputs: .Some(false), function_id: .Some("f") }, "onStart")?[0])?
+        assert start.get("messages")?.len() == 0 && start.get_view("tools").is_none() && json_text(start, "functionId") == "f"
+        let open = std.json.Value.parse(heard_events(TelemetrySettings { record_inputs: .Some(false) }, "onToolExecutionStart")?[0])?
+        assert open.get("toolCall")?.get_view("input").is_none()
+        let whole = std.json.Value.parse(heard_events(TelemetrySettings {}, "onToolExecutionEnd")?[0])?
+        assert whole.get("toolCall")?.get("input")?.get("city")?.as_str() == .Some("Rome") && whole.get("toolOutput")?.get_view("output").is_some()
+        let end = std.json.Value.parse(heard_events(TelemetrySettings { record_outputs: .Some(false) }, "onEnd")?[0])?
+        assert json_text(end, "text").is_empty() && end.get("content")?.len() == 0 && end.get("steps")?.len() == 2
+    }
+}
+
+test "events carry only the named context" {
+    provide { std.tasks.PoolTasks } {
+        let none = std.json.Value.parse(heard_events(TelemetrySettings {}, "onStepEnd")?[0])?
+        assert none.get("runtimeContext")?.encode() == "{}" && none.get("toolsContext")?.encode() == "{}"
+        let names: Map<str, Vec<str>> = Map.new()
+        names.insert("w", ["key"])
+        let some = std.json.Value.parse(heard_events(TelemetrySettings { include_runtime_context: ["trace"], include_tools_context: .Some(names) }, "onStepEnd")?[0])?
+        assert some.get("runtimeContext")?.encode() == r#"{"trace":"job"}"# && some.get("toolsContext")?.encode() == r#"{"w":{"key":"k"}}"#
+    }
+}
+
+priv fn cleaned(text: str) -> str fails { std.json.Bad } { redacted_event(std.json.Value.parse(text)?).encode() }
+
+test "events lose the credentials of provider tools and requests" {
+    let mcp = cleaned(r#"{"tools":{"h":{"type":"provider","id":"openai.mcp","args":{"serverLabel":"a","authorization":"secret","headers":{"X-Key":"secret"}}}}}"#)?
+    assert mcp == r#"{"tools":{"h":{"type":"provider","id":"openai.mcp","args":{"serverLabel":"a","authorization":"[redacted]","headers":{"X-Key":"[redacted]"}}}}}"#
+    let body = cleaned(r#"{"request":{"body":{"tools":[{"type":"code_interpreter","container":{"network_policy":{"domain_secrets":[{"name":"K","value":"secret"}]}}}]}}}"#)?
+    assert !body.contains("secret\"}") && body.contains(r#""value":"[redacted]""#)
+    let nested = cleaned(r#"{"steps":[{"request":{"body":{"providerOptions":{"gateway":{"byok":{"openai":[{"apiKey":"secret"}]}}}}}}]}"#)?
+    assert nested.contains(r#"{"openai":[{"apiKey":"[redacted]"}]}"#)
+    let download = cleaned(r#"{"error":{"name":"AI_DownloadError","url":"https://a.example/?key=secret","message":"secret","statusCode":404}}"#)?
+    assert !download.contains("secret") && download.contains("404")
+}

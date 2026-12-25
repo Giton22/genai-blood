@@ -4,6 +4,7 @@ import * as ai from 'ai';
 import * as mocks from 'ai/test';
 import { createGateway, GatewayError } from '@ai-sdk/gateway';
 import { withRetryClock } from './retry.mjs';
+import { audiences } from './telemetry-events.mjs';
 
 // Complete calls of experimental_decide, its alias and experimental_extract: what the callbacks, telemetry,
 // the model and the Gateway receive, in their order, every wait, and the complete result or error.
@@ -24,7 +25,7 @@ const telemetryNames = ['Decide', 'Extract'].flatMap(name => ['Start', 'End'].ma
   .concat(['Decision', 'Extraction'].flatMap(name => ['Start', 'End'].map(phase => `experimental_on${name}ModelCall${phase}`)), 'onError');
 
 async function reference(input) {
-  const RealDate = globalThis.Date;
+  const RealDate = globalThis.Date, registered = globalThis.AI_SDK_TELEMETRY_INTEGRATIONS, { audience } = input;
   return withRetryClock(0, async timers => {
     globalThis.Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : [0])); } };
     const trace = ['answers'], abort = new AbortController();
@@ -70,6 +71,14 @@ async function reference(input) {
       return file ? { data: Uint8Array.from(Buffer.from(file.data, 'base64')), mediaType: file.mediaType } : null;
     }));
     const { telemetry, ...options } = input.options ?? {};
+    const integration = target => Object.fromEntries(telemetryNames.map(name => [name, event => {
+      record(target ? `${target}:${name}` : name)(event);
+      if (audience?.broken?.includes(target)) throw new Error('integration failed');
+      if (audience?.rejected?.includes(target)) return Promise.reject(new Error('integration failed'));
+    }]));
+    const own = audience?.integrations?.map(integration);
+    globalThis.AI_SDK_TELEMETRY_INTEGRATIONS = undefined;
+    for (const target of audience?.registered ?? []) ai.registerTelemetry(integration(target));
     const span = phase => ({ type, event: { callId, operationId, provider, modelId }, error }) =>
       record('span')({ type, phase, callId, operationId, provider, modelId, failed: phase === 'finish' && error !== undefined });
     const channel = tracingChannel(ai.AI_SDK_TELEMETRY_TRACING_CHANNEL), hooks = { start: span('start'), asyncEnd: span('finish') };
@@ -77,11 +86,11 @@ async function reference(input) {
     try {
       const result = await ai[`experimental_${input.mode}`]({ ...options, model, state: input.state, [extract ? 'fields' : 'questions']: input.fields,
         ...(files && { experimental_download: files }), abortSignal: abort.signal, onStart: record('onStart'), onEnd: record('onEnd'),
-        telemetry: { ...telemetry, integrations: Object.fromEntries(telemetryNames.map(name => [name, record(name)])) } });
+        telemetry: { ...telemetry, ...(!audience ? { integrations: integration() } : own && { integrations: audience.single ? own[0] : own }) } });
       record('result')(result);
     } catch (error) { record('error')(failure(error)); } finally { channel.unsubscribe(hooks); }
     return trace;
-  }).finally(() => { globalThis.Date = RealDate; });
+  }).finally(() => { globalThis.Date = RealDate; globalThis.AI_SDK_TELEMETRY_INTEGRATIONS = registered; });
 }
 
 // Blood gives the header lines of a request, the SDK an object.
@@ -154,6 +163,8 @@ function cases() {
     for (const data of wrong) add(mode, { state: [file(url), file(data)] });
     // Blood refuses the others, which the SDK sends to the model or reports as the failure of a browser function.
     add(mode, { state: [file(url), file(wrong[0])], files: {} });
+    // Who gets the events.
+    for (const { telemetry, ...audience } of audiences) for (const replies of [undefined, [bad]]) add(mode, { audience, options: { telemetry }, ...(replies && { replies }) });
     // Telemetry: which content and context it gets, and none when it is off.
     for (const telemetry of [{ isEnabled: false }, { isEnabled: true }, { functionId: 'f' }, { functionId: '' }, { recordInputs: true, recordOutputs: true }, { recordInputs: false }, { recordOutputs: false }, { recordInputs: false, recordOutputs: false, functionId: 'f' },
       { includeRuntimeContext: { trace: true } }, { includeRuntimeContext: { trace: true, other: true, secret: false } }]) {
