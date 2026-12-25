@@ -125,3 +125,42 @@ priv layer IdPolicy: Middleware needs { Script } {
     fn run_events() -> bool { true }
     fn on_run_event(callback: RunCallback, event: std.json.Value) { if callback is .ModelCallEnd { Script.event("ended ${json_text(event, "responseId")}") } }
 }
+
+test "a refused new attempt keeps the end of the complete message before it" {
+    let config = script_config()
+    config.max_steps = 1
+    config.options.stream_retries = .Some(1)
+    provide { Scripted([("${end_text("Hi")}$LATE_ERROR", 0), ("refused", 0)], script_state()), EndPolicy, EndReader(false, false), RefusingTape, ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(Model { provider: .Anthropic, id: "claude", api_key: "test" }, abort_prompt(), config)?
+        let step = run.steps[0]
+        assert step.finish == .Error && step.finish_reason == .Some("end_turn")
+        assert step.output_tokens == .Some(1) && step.provider_metadata.get_view("anthropic").is_some()
+        assert step.stream_error is .Some(issue) && issue.name == "AI_APICallError"
+    }
+}
+
+priv layer RefusingTape: StreamTransport needs { Script, Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        let (body, _) = Script.next(request)
+        if body == "refused" { return stream.begin(Response { status: 400, body: r#"{"type":"error","error":{"type":"invalid_request_error","message":"Refused"}}"# })? }
+        stream.begin(Response { status: 200, body: "" })?
+        stream.feed(body)?
+    }
+}
+
+test "text that Gemini sends beside its output tool is no output of an attempt" {
+    let config = script_config()
+    config.max_steps = 1
+    config.options.max_retries = 1
+    config.options.output = .Some(Output.object_schema(std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"number"}}}"#)?))
+    config.options.sdk_tool_choice = true
+    config.options.tool_choice = .Required
+    let lost = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"text\"}]}}]}\n\ndata: {\"error\":{\"code\":503,\"message\":\"Overloaded\",\"status\":\"UNAVAILABLE\"}}\n\n"
+    let last = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n"
+    provide { Scripted([(lost, 0), (last, 0)], script_state()), EndPolicy, EndReader(false, false), RefusingTape, ScriptTools, std.tasks.PoolTasks } {
+        let _run: Option<AgentRun> = try stream_text_with_tools(Model { provider: .Gemini, id: "gemini-3-pro-preview", api_key: "test" }, abort_prompt(), config)
+        // The model call repeats itself, so neither a retry nor an error is reported.
+        assert !Script.events().contains("onRetry") && !Script.events().any { name => name.starts_with("onError AI_StreamProviderError") }
+        assert Script.bodies().len() == 2
+    }
+}

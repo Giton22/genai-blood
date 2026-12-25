@@ -342,3 +342,16 @@ export async function testStreamRetries(compare, count = 1200, seed = 103) {
   });
   for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
 }
+
+/** A request that the provider refuses for good, as the first one, as the next attempt or in a later step. */
+export async function testRefusedRetries(compare, count = 1200, seed = 2) {
+  const { pick } = randoms(seed);
+  const types = { 400: 'invalid_request_error', 401: 'authentication_error', 404: 'not_found_error', 422: 'invalid_request_error', 500: 'api_error' };
+  const refuse = text => {
+    const row = JSON.parse(text), status = pick([400, 400, 401, 404, 422, 500]), error = { type: types[status], message: 'Refused' };
+    const body = row.provider === 'google' ? { error: { code: status, message: 'Refused', status: 'INVALID_ARGUMENT' } } : row.provider === 'anthropic' ? { type: 'error', error } : { error };
+    row.replies.splice(pick([0, 1, 1, 1, 2, 3]), 0, { status, body: JSON.stringify(body) });
+    return JSON.stringify(row);
+  };
+  await testStreamRetries((operation, rows, run, view) => compare(operation, rows.map(refuse), run, view), count, seed);
+}
