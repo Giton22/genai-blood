@@ -1,0 +1,346 @@
+namespace genai
+
+/// The callbacks of the SDK's generateText.
+@derive(Copy, Eq, Show)
+pub enum RunCallback { Start, StepStart, ModelCallStart, ModelCallEnd, StepEnd, StepError, Warning, End }
+
+/// The name of the SDK option, such as onStepStart.
+pub fn RunCallback.sdk_name(callback: RunCallback) -> str {
+    match callback {
+        .Start => "onStart"
+        .StepStart => "onStepStart"
+        .ModelCallStart => "onLanguageModelCallStart"
+        .ModelCallEnd => "onLanguageModelCallEnd"
+        .StepEnd => "onStepEnd"
+        .StepError => "onStepError"
+        .Warning => "onWarning"
+        .End => "onEnd"
+    }
+}
+
+/// What the callbacks of one run have to remember.
+priv struct RunWatch {
+    priv steps: Vec<std.json.Value> = [],
+    priv initial: Vec<std.json.Value> = [],
+    /// The start event of the step that has not ended.
+    priv open: std.json.Value = .Null,
+    /// The tool settings and contexts of the step.
+    priv settings: std.json.Value = .Null,
+    priv tools: Vec<Tool> = [],
+    priv steering: Vec<std.json.Value> = [],
+    priv prompt_warnings: u64 = 0,
+    /// The end event of the model call, and the answer that its content comes from.
+    priv ended: std.json.Value = .Null,
+    priv answer: Option<Generation> = .None,
+}
+
+priv fn release_watch(move watch: std.sync.Mutex<RunWatch>) { let _ = std.sync.Mutex.into_inner(move watch) }
+
+priv fn send_callback(callback: RunCallback, event: std.json.Value, call_id: Option<str>) needs { Middleware } {
+    let sent = if callback != .Warning && call_id is .Some(id) { with_field(event,"callId",.Str(id.clone())) } else { event.clone() }
+    Middleware.on_run_event(callback,sent)
+}
+
+priv fn send_warnings(warnings: Vec<std.json.Value>, provider: str, model: str) needs { Middleware } {
+    if warnings.is_empty() { return }
+    let event = with_field(.Null,"warnings",.List(warnings.clone().items))
+    if !model.is_empty() { event = with_field(with_field(event,"provider",.Str(provider.clone())),"model",.Str(model.clone())) }
+    Middleware.on_run_event(.Warning,event)
+}
+
+priv fn names_value(names: Vec<str>) -> std.json.Value { .List(names.map { name => std.json.Value.Str(name.clone()) }.items) }
+
+priv fn push_settings(mut event: std.json.ObjectBuilder, options: Options) {
+    if options.max_tokens > 0 { event.push("maxOutputTokens",.Number(std.json.Number { text: "${options.max_tokens}" })) }
+    call_number(mut event,"temperature",options.temperature)
+    call_number(mut event,"topP",options.top_p)
+    if options.top_k is .Some(limit) { event.push("topK",.Number(std.json.Number { text: "$limit" })) }
+    call_number(mut event,"presencePenalty",options.presence_penalty)
+    call_number(mut event,"frequencyPenalty",options.frequency_penalty)
+    if stops_given(options) { event.push("stopSequences",names_value(options.stop_sequences)) }
+    if options.seed is .Some(seed) { event.push("seed",.Number(std.json.Number { text: "$seed" })) }
+    if options.reasoning is .Some(level) { event.push("reasoning",.Str(level.clone())) }
+}
+
+priv fn push_tool_settings(mut event: std.json.ObjectBuilder, options: Options) {
+    // The SDK keeps auto, none and required as text.
+    let choice = options.tool_choice.json()
+    event.push("toolChoice",if options.tool_choice is .Named(_) { choice } else { .Str(json_text(choice,"type")) })
+    if options.active_tools is .Some(names) { event.push("activeTools",names_value(names)) }
+    if options.tool_order is .Some(names) { event.push("toolOrder",names_value(names)) }
+    if !options.provider_settings.is_null() { event.push("providerOptions",options.provider_settings) }
+}
+
+/// The settings of a run, before its first request.
+priv fn run_start(model: Model, config: AgentOptions, prompt: StandardizedPrompt) -> std.json.Value {
+    let context = initial_context(config)
+    let event = std.json.object()
+    event.push("operationId",.Str("ai.generateText"))
+    event.push("provider",.Str(object_provider(model,config.options)))
+    event.push("modelId",.Str(model.id.clone()))
+    if prompt.instructions is .Some(instructions) { event.push("instructions",instructions) }
+    event.push("messages",.List(prompt.messages.clone().items))
+    push_tool_settings(mut event,config.options)
+    push_settings(mut event,config.options)
+    event.push("maxRetries",.Number(std.json.Number { text: "${config.options.max_retries}" }))
+    if !config.options.headers.is_null() { event.push("headers",config.options.headers) }
+    event.push("runtimeContext",context.runtime_context)
+    event.push("toolsContext",context.tools_context)
+    event.finish()
+}
+
+/// The answer of a step as the SDK reports it. Outputs of tools that ran here follow it.
+priv fn answer_content(step: Generation, calls: Vec<ToolCall>, provided: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Error } {
+    let content = step.custom_content.map { part => with_metadata(part) }
+    let source: u64 = 0
+    let parts: u64 = 0
+    let has_text = step.response_text.any { item => item.reasoning_provider.is_none() && item.custom_kind.is_none() }
+    if !has_text && !step.text.is_empty() { content.push(extracted_part("text",step.text)) }
+    for slot in content_order(calls.len(),step.provider_results,step.response_text) {
+        while source < step.source_places.len() && step.source_places[source] <= parts {
+            content.push(step.sources[source].clone())
+            source += 1
+        }
+        parts += 1
+        match slot {
+            .Result(i) => content.push(provided[i].clone()),
+            .Item(i) => {
+                let item = step.response_text[i]
+                if item.file is .Some(file) { content.push(generated_file_part(item,file)); continue }
+                let part = with_metadata(assistant_content(item))
+                if !item.citations.is_empty() { part = with_field(part,"citations",.List(item.citations.clone().items)) }
+                content.push(part)
+            },
+            .Call(i) => {
+                let call = calls[i].part()?
+                content.push(call.clone())
+                for request in step.provider_approval_requests {
+                    if request.after_calls != i+1 { continue }
+                    let asked = with_field(.Null,"type",.Str("tool-approval-request"))
+                    asked = with_field(asked,"approvalId",.Str(request.approval_id.clone()))
+                    content.push(with_field(asked,"toolCall",call))
+                }
+            },
+        }
+    }
+    for i in source..step.sources.len() { content.push(step.sources[i].clone()) }
+    content
+}
+
+/// The content of a complete step: the answer, the outputs, and then the approvals with the outputs that they allowed.
+priv fn step_content(step: Generation) -> Vec<std.json.Value> fails { Error } {
+    let hosted = step.provider_results.len()
+    let content = answer_content(step,step.calls,step.tool_outputs[0..hosted].to_vec())?
+    let approved: Vec<std.json.Value> = []
+    for output in step.tool_outputs[hosted..step.tool_outputs.len()] {
+        let id = json_text(output,"toolCallId")
+        let answered = step.approvals.any { event => event.request.call_id == id && event.decision.status != .UserApproval }
+        if answered { approved.push(output.clone()) } else { content.push(output.clone()) }
+    }
+    let responses: Vec<std.json.Value> = []
+    for event in step.approvals {
+        let .Some(call) = step.calls.find { call => call.id == event.request.call_id } else { continue }
+        let part = call.part()?
+        content.push(with_field(without_fields(event.request_chunk(),["toolCallId"]),"toolCall",part))
+        if event.response_chunk() is .Some(response) { responses.push(with_field(response,"toolCall",part)) }
+    }
+    for response in move responses { content.push(move response) }
+    for output in move approved { content.push(move output) }
+    content
+}
+
+priv fn step_response(step: Generation, model: Model) -> std.json.Value {
+    let response = std.json.object()
+    if step.response_id is .Some(id) { response.push("id",.Str(id.clone())) }
+    if step.response_timestamp is .Some(time) { response.push("timestamp",.Str(time.clone())) }
+    response.push("modelId",.Str(step.model_id.clone() ?? model.id.clone()))
+    if !step.response_headers.is_null() { response.push("headers",step.response_headers) }
+    if !step.response_body.is_null() { response.push("body",step.response_body) }
+    response.push("messages",.List(step.response_messages.clone().items))
+    response.finish()
+}
+
+priv fn step_end(step: Generation, number: u64, model: Model, options: Options, steering: Vec<std.json.Value>)
+    -> std.json.Value fails { Error }
+{
+    let event = std.json.object()
+    event.push("stepNumber",.Number(std.json.Number { text: "$number" }))
+    let source = with_field(.Null,"provider",.Str(object_provider(model,options)))
+    event.push("model",with_field(source,"modelId",.Str(model.id.clone())))
+    event.push("runtimeContext",step.runtime_context)
+    event.push("toolsContext",step.tools_context)
+    event.push("content",.List(step_content(step)?.items))
+    event.push("finishReason",.Str(step.finish_reason_label()))
+    if step.finish_reason is .Some(reason) { event.push("rawFinishReason",.Str(reason.clone())) }
+    event.push("usage",step.sdk_usage(model.provider)?)
+    event.push("performance",step.performance)
+    event.push("warnings",.List(step.sdk_warnings.clone().items))
+    event.push("request",if step.request_metadata.is_null() { std.json.object().finish() } else { step.request_metadata.clone() })
+    event.push("response",step_response(step,model))
+    if !step.provider_metadata.is_null() { event.push("providerMetadata",step.provider_metadata) }
+    if !steering.is_empty() { event.push("experimental_steeringMessages",.List(steering.clone().items)) }
+    event.finish()
+}
+
+priv fn parts_named(content: Vec<std.json.Value>, kind: str, dynamic: Option<bool>) -> std.json.Value {
+    let found = content.filter { part => json_text(part,"type") == kind && (dynamic.is_none() || dynamic == .Some(json_flag(part,"dynamic"))) }
+    .List(found.items)
+}
+
+/// Every getter of the SDK result, except output, which is parsed after the last callback.
+priv fn run_end(run: AgentRun, steps: Vec<std.json.Value>, initial: Vec<std.json.Value>, model: Model) -> std.json.Value fails { Error, SDKError } {
+    let last = run.steps[run.steps.len()-1]
+    let final = steps[steps.len()-1]
+    let content: Vec<std.json.Value> = []
+    let warnings: Vec<std.json.Value> = []
+    for step in steps {
+        for part in json_items(step.get("content") ?? .Null) { content.push(part.clone()) }
+        for warning in json_items(step.get("warnings") ?? .Null) { warnings.push(warning.clone()) }
+    }
+    let event = std.json.object()
+    for key in ["stepNumber","model","runtimeContext","toolsContext","finishReason","rawFinishReason","request","response","providerMetadata"] {
+        if final.get_view(key) is .Some(value) { event.push(key,value.to_owned()) }
+    }
+    if run.stopped_by() is .Some(reason) { event.push("stoppedBy",.Str(reason.clone())) }
+    let usage = run.sdk_total_usage(model.provider)?
+    event.push("usage",usage)
+    event.push("totalUsage",usage)
+    event.push("text",.Str(last.text.clone()))
+    event.push("reasoning",.List(last.sdk_reasoning().items))
+    if last.reasoning is .Some(text) { event.push("reasoningText",.Str(text.clone())) }
+    let files = content.filter { part => json_text(part,"type") == "file" }
+    event.push("files",.List(files.map { part => part.get("file") ?? .Null }.items))
+    event.push("sources",parts_named(content,"source",.None))
+    for (name,kind) in [("oolCalls","tool-call"),("oolResults","tool-result")] {
+        event.push("t$name",parts_named(content,kind,.None))
+        event.push("staticT$name",parts_named(content,kind,.Some(false)))
+        event.push("dynamicT$name",parts_named(content,kind,.Some(true)))
+    }
+    let messages = initial.clone()
+    for step in run.steps { for message in step.response_messages { messages.push(message.clone()) } }
+    event.push("responseMessages",.List(messages.items))
+    event.push("warnings",.List(warnings.items))
+    event.push("content",.List(content.items))
+    event.push("steps",.List(steps.clone().items))
+    event.push("finalStep",final)
+    event.finish()
+}
+
+priv fn event_error(err: Error) -> std.json.Value {
+    let name = if err == .Cancelled { "AbortError" } else if err == .Timeout { "TimeoutError" } else { "" }
+    if !name.is_empty() { return with_field(.Null,"name",.Str(name.clone())) }
+    with_field(with_field(.Null,"name",.Str("Error")),"message",.Str("$err"))
+}
+
+/// Calls that choice none forbids are parsed without the application.
+priv layer QuietTools: Tools needs { Tools } {
+    fn execute(_call: ToolCall) -> str fails { Error } { fail .Unsupported("tool execution") }
+    fn validation_error(call: ToolCall, input: std.json.Value) -> ErrorCause { Tools.validation_error(call,input) }
+}
+
+/// Sends the SDK callbacks of one run. The other drivers do the work.
+priv layer RunWatcher(config: view AgentOptions, prompt: view StandardizedPrompt, include_messages: bool): AgentDriver needs { AgentDriver, Middleware, Tools } {
+    let watch: std.sync.Mutex<RunWatch> = std.sync.Mutex.new<RunWatch>(RunWatch {})
+    defer release_watch(move watch)
+    fn settles() -> bool { AgentDriver.settles() }
+    fn silent() -> bool { AgentDriver.silent() }
+    fn clock_ns() -> Option<u64> { AgentDriver.clock_ns() }
+    fn step_started() { AgentDriver.step_started() }
+    fn overdue() -> bool { AgentDriver.overdue() }
+    fn resumed(messages: Vec<std.json.Value>) { watch.with { mut state => state.initial = messages.clone() } }
+    fn prepared(options: Options, context: AgentContext) {
+        let settings = std.json.object()
+        push_tool_settings(mut settings,options)
+        settings.push("runtimeContext",context.runtime_context)
+        settings.push("toolsContext",context.tools_context)
+        let shown = settings.finish()
+        watch.with { mut state => state.settings = shown.clone() }
+    }
+    fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
+        let turns = steering_turns(steering)
+        let known = watch.with { mut state =>
+            state.steering = turns.clone()
+            state.answer = .None
+            (state.settings.clone(), state.steps.clone(), !state.open.is_null())
+        }
+        let messages = json_items(request_messages(history)?)
+        let system = prompt_instructions(.Null,options)?
+        let instructions = if system == prompt_instructions(.Null,config.options)? { prompt.instructions.clone() }
+            else if system.is_null() { Option<std.json.Value>.None } else if system.is_array() && system.len() == 1 { (try system.at(0)).ok() }
+            else { Option<std.json.Value>.Some(system) }
+        let sent = StandardizedPrompt { instructions, messages }
+        let warnings: Vec<std.json.Value> = []
+        for message in history { for warning in message.prompt_warnings { warnings.push(warning.clone()) } }
+        send_warnings(warnings,"","")
+        let start = std.json.object()
+        start.push("provider",.Str(object_provider(model,options)))
+        start.push("modelId",.Str(model.id.clone()))
+        start.push("stepNumber",.Number(std.json.Number { text: "${known.1.len()}" }))
+        if sent.instructions is .Some(text) { start.push("instructions",text) }
+        start.push("messages",.List(sent.messages.clone().items))
+        start.push("steps",.List(known.1.clone().items))
+        let review = PromptReview {}
+        let family = object_provider(model,options).split(".")[0]
+        let converted = try {
+            current_tool_files(checked_prompt_messages(sent,options.prompt_assets,mut review)?,family,options.prompt_assets)?
+        } catch { SDKError { .. } => fail .InvalidInput("prompt"), _ => ? }
+        start.push("promptMessages",.List(converted.items))
+        let call = call_start(model,options,sent)?
+        if call.get_view("tools") is .Some(tools) { start.push("stepTools",tools.to_owned()) }
+        start.push("stepToolChoice",options.tool_choice.json())
+        let opened = overlay(start.finish(),known.0)
+        // A step that an interrupt repeats has one start event.
+        if !known.2 { send_callback(.StepStart,opened,config.call_id) }
+        watch.with { mut state =>
+            state.open = opened.clone()
+            state.prompt_warnings = warnings.len()
+            state.tools = options.tools.clone()
+        }
+        send_callback(.ModelCallStart,call,config.call_id)
+        let step = AgentDriver.generate(model,history,options,mut ids,steering,mut previews)?
+        if !include_messages { step.request_metadata = without_fields(step.request_metadata,["messages"]) }
+        step
+    }
+    fn answered(step: Generation, model: Model, history: Vec<Message>) fails { Error } {
+        let ended = model_end_event(model,config.options,step,step.request_metadata)?
+        watch.with { mut state => state.answer = .Some(step.clone()); state.ended = ended.clone() }
+        if step.step_started { return }
+        // A broken tool choice ends the run after this event.
+        if step.stream_error is .Some(issue) && issue.kind == .Some(.ToolChoiceViolation) {
+            let tools = watch.with { state => state.tools.clone() }
+            let calls = provide { QuietTools } { step.calls.map { call => recover_agent_call(tools,call,history,true).call } }
+            send_answer(step,calls,ended,config.call_id)?
+        }
+    }
+    fn parsed(calls: Vec<ToolCall>) fails { Error } {
+        let (answer,ended) = watch.with { state => (state.answer.clone(),state.ended.clone()) }
+        if answer is .Some(step) { send_answer(step,calls,ended,config.call_id)? }
+    }
+    fn finish_tools(delivery: StepDelivery, step: Generation, model: Model) fails { Error } {
+        AgentDriver.finish_tools(delivery,step,model)?
+        let (number,steering,noted) = watch.with { state => (state.steps.len(),state.steering.clone(),state.prompt_warnings) }
+        let event = step_end(step,number,model,config.options,steering)?
+        if config.call_id is .Some(id) { event = with_field(event,"callId",.Str(id.clone())) }
+        send_warnings(step.sdk_warnings[noted..step.sdk_warnings.len()].to_vec(),object_provider(model,config.options),model.id)
+        watch.with { mut state => state.steps.push(event.clone()); state.open = .Null }
+        send_callback(.StepEnd,event,.None)
+    }
+    fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
+        if run.start_error.is_none() && !run.steps.is_empty() {
+            let (steps,initial) = watch.with { state => (state.steps.clone(),state.initial.clone()) }
+            let event = run_end(run,steps,initial,model) catch { SDKError { .. } => fail .InvalidOutput, _ => ? }
+            send_callback(.End,event,config.call_id)
+        }
+        AgentDriver.finish_run(mut run,model)?
+    }
+    fn broken(error: std.json.Value) {
+        let open = watch.with { mut state => std.mem.replace(mut state.open,std.json.Value.Null) }
+        if !open.is_null() { send_callback(.StepError,with_field(open,"error",error),config.call_id) }
+    }
+}
+
+priv fn send_answer(step: Generation, calls: Vec<ToolCall>, event: std.json.Value, call_id: Option<str>) needs { Middleware } fails { Error } {
+    let provided = responses_provider_parts(step.provider_results,calls,false)?
+    let content = answer_content(step,calls,provided)?
+    send_callback(.ModelCallEnd,with_field(event,"content",.List(content.items)),call_id)
+}
