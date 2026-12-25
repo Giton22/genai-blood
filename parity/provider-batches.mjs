@@ -14,7 +14,17 @@ async function offline(run) {
   try { return await run(); } finally { globalThis.fetch = fetch; assert(!used, 'no case downloads a file'); }
 }
 
-export const providerStartReference = input => offline(() => provided(input, async (api, settings) => {
+// A file of 2 GB is too much for a comparison, so the limit moves to a small file.
+// The SDK reads the size first for its limit, where the difference is added, and then for the header.
+async function fileLimit(limit, run) {
+  if (limit === undefined) return run();
+  const { Blob } = globalThis;
+  let reads = 0;
+  globalThis.Blob = class extends Blob { get size() { return reads++ ? super.size : super.size + 2 * 1024 ** 3 - limit; } };
+  try { return await run(); } finally { globalThis.Blob = Blob; assert(reads > 0, 'the SDK checks the size'); }
+}
+
+export const providerStartReference = input => fileLimit(input.payload.googleFileBytes, () => offline(() => provided(input, async (api, settings) => {
   const { requests, webhookUrl, trusted, providerOptions, output } = input.payload;
   try {
     return await ai.experimental_startBatch({ ...settings, provider: api, providerOptions, webhookUrl, output: output && batchOutput(output),
@@ -24,11 +34,15 @@ export const providerStartReference = input => offline(() => provided(input, asy
     if (error.parameter === 'requests' && Array.isArray(error.value)) error.value = requests;
     throw error;
   }
-}, known));
+}, known)));
 
 // Found by the size of the request that the SDK sends.
 const FITS = 19_999_576;
+// The size of the file of three requests, one of them with 20 million letters.
+const SIZE = 20_000_296;
 const models = { openai: 'gpt-5', anthropic: 'claude-sonnet-4-5', google: 'gemini-2.5-flash', xai: 'grok-4' };
+// Models with other rules for the call settings.
+const others = { openai: ['gpt-4.1-mini'], anthropic: ['claude-opus-4-8', 'claude-3-haiku-20240307'], google: ['gemini-2.0-flash', 'gemini-3-pro-preview'], xai: ['grok-3', 'grok-4.5'] };
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const failures = { openai: { error: { message: 'bad', type: 't', param: null, code: 'c' } }, anthropic: { type: 'error', error: { type: 't', message: 'bad' } },
   google: { error: { code: 400, message: 'bad', status: 'INVALID_ARGUMENT' } }, xai: { error: { message: 'bad', type: 't', code: 5 } } };
@@ -75,7 +89,15 @@ export function providerStartCases() {
     // Call settings and the checks of their numbers.
     for (const fields of [{ maxOutputTokens: 500, temperature: 0.5 }, { topP: 0.9 }, { topK: 3 }, { presencePenalty: 0.1, frequencyPenalty: -0.1 }, { seed: 4 }, { stopSequences: ['x'] },
       ...['provider-default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(reasoning => ({ reasoning })),
-      { maxOutputTokens: 0 }, { maxOutputTokens: 1.5 }, { seed: 1.5 }, { temperature: 0.25, topP: 0.5 }]) start(fields);
+      { maxOutputTokens: 0 }, { maxOutputTokens: 1.5 }, { seed: 1.5 }, { temperature: 0.25, topP: 0.5 }, { stopSequences: [] }, { stopSequences: [''] },
+      { temperature: 0, topP: 1, topK: 40, seed: 0 }, { presencePenalty: 0, frequencyPenalty: 2 }, { temperature: 1e-7, topP: 0.1 }]) start(fields);
+    // The types refuse null, but JSON requests can have it. The SDK sends most of them.
+    const unset = ['maxOutputTokens', 'temperature', 'topP', 'topK', 'presencePenalty', 'frequencyPenalty', 'seed', 'stopSequences', 'reasoning', 'providerOptions', 'toolChoice', 'tools', 'toolOrder'];
+    for (const name of unset) start({ [name]: null }, { [name]: null, temperature: 0.5, reasoning: 'low' });
+    for (const other of others[vendor]) {
+      for (const name of unset) start({ model: other, [name]: null });
+      for (const fields of [{ stopSequences: [] }, { temperature: 0, topP: 1 }, { presencePenalty: 0, frequencyPenalty: 1 }]) start({ model: other, ...fields });
+    }
 
     // Tools, their choice and order.
     for (const tools of [{ t: tool }, { t: { ...tool, strict: true } }, { t: { inputSchema: schema, strict: false } }, { b: tool, a: tool }, {}]) {
@@ -183,6 +205,7 @@ export function providerStartCases() {
   long(FITS + 1, [opened, kept, created.google]);
   const over = 20_000_000;
   long(over, [opened, { file: { name: 'files/in', expirationTime: null } }, created.google], { webhookUrl: 'https://hooks.example.test/a' });
+  for (const missing of [1, 0, -1]) long(over, [opened, kept, created.google], { googleFileBytes: SIZE - missing });
   long(over, [busy]);
   long(over, [{ status: 200, body: '{}' }]);
   long(over, [opened, busy]);

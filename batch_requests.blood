@@ -14,7 +14,7 @@ priv fn batch_text_request(host: BatchVendor, key: str, row: std.json.Value, out
     let turns = call.get("prompt") ?? .Null
     for i in 0..turns.len() { prompt.push(turns.at(i) ?? .Null) }
     let messages = native_prompt(model, prompt, mut config)?
-    prepare(model, messages, config) catch {
+    let request = prepare(model, messages, config) catch {
         Error.InvalidInput { field: reason } => {
             // The name of the refused provider options follows the dot.
             if !reason.starts_with("providerOptions.") { fail Error.InvalidInput(reason.clone()) }
@@ -24,7 +24,41 @@ priv fn batch_text_request(host: BatchVendor, key: str, row: std.json.Value, out
         },
         _ => ?,
     }
+    request.body = with_null_settings(host, model.id, request.body, call)
+    request
 }
+
+/// The SDK also sends the settings that are null. Its token counts of a reasoning level that is null are not numbers, so JSON has null for them.
+priv fn with_null_settings(host: BatchVendor, id: str, body: str, call: std.json.Value) -> str {
+    let names: Vec<(str, str)> = match host {
+        .Anthropic => [("temperature", "temperature"), ("topK", "top_k"), ("topP", "top_p"), ("stopSequences", "stop_sequences")],
+        .Google => [("maxOutputTokens", "maxOutputTokens"), ("temperature", "temperature"), ("topK", "topK"), ("topP", "topP"),
+            ("stopSequences", "stopSequences"), ("seed", "seed")],
+        _ => [("temperature", "temperature"), ("topP", "top_p"), ("maxOutputTokens", "max_output_tokens")],
+    }
+    if host is .Google && google_model(id).penalties {
+        for name in ["frequencyPenalty", "presencePenalty"] { names.push((name.clone(), name.clone())) }
+    }
+    let empty = names.filter { pair => is_json_null(call, pair.0) }
+    let level = is_json_null(call, "reasoning")
+    if empty.is_empty() && !level { return body.clone() }
+    let root = std.json.Value.parse(body) ?? .Null
+    let target = if host is .Google { root.get("generationConfig") ?? .Null } else { root }
+    for (_, wire) in empty { target = with_field(target, wire, .Null) }
+    if level && host is .Google {
+        let thinking = target.get("thinkingConfig") ?? .Null
+        if thinking.get_view("thinkingBudget").is_some() { target = with_field(target, "thinkingConfig", with_field(thinking, "thinkingBudget", .Null)) }
+    }
+    if level && host is .Anthropic {
+        let thinking = target.get("thinking") ?? .Null
+        if thinking.get_view("budget_tokens").is_some() {
+            target = with_field(with_field(target, "max_tokens", .Null), "thinking", with_field(thinking, "budget_tokens", .Null))
+        }
+    }
+    (if host is .Google { with_field(root, "generationConfig", target) } else { target }).encode()
+}
+
+priv fn is_json_null(row: std.json.Value, name: str) -> bool { if row.get_view(name) is .Some(value) { value.is_null() } else { false } }
 
 priv fn batch_call_options(call: std.json.Value) -> Options fails { Error } {
     let config = Options.sdk()
@@ -39,8 +73,11 @@ priv fn batch_call_options(call: std.json.Value) -> Options fails { Error } {
     if !seed.is_null() { config.seed = .Some(seed.as_i64() ?? fail Error.InvalidInput("seed")) }
     let stops = call.get("stopSequences") ?? .Null
     if !stops.is_null() && !stops.is_array() { fail .InvalidInput("stopSequences") }
+    config.stop_sequences_present = stops.is_array()
     for i in 0..stops.len() { config.stop_sequences.push((stops.at(i) ?? .Null).as_str() ?? fail Error.InvalidInput("stopSequences")) }
     let level = call.get("reasoning") ?? .Null
+    // Null is a level that no model has.
+    if is_json_null(call, "reasoning") { config.reasoning = .Some("null") }
     if !level.is_null() { config.reasoning = .Some(level.as_str() ?? fail Error.InvalidInput("reasoning")) }
     if call.get_view("providerOptions") is .Some(settings) {
         config.provider_settings = settings.to_owned()
