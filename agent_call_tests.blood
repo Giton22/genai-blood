@@ -1,0 +1,79 @@
+namespace genai
+
+priv service CallNotes {
+    fn note(text: str)
+    fn count(text: str) -> u64
+}
+
+priv struct CallLines { priv lines: Vec<str> = [] }
+
+priv layer CallNoteList(move log: std.sync.Mutex<CallLines>): CallNotes {
+    fn note(text: str) { log.with { mut held => held.lines.push(text.clone()) } }
+    fn count(text: str) -> u64 { log.with { held => matching_notes(held.lines,text) } }
+}
+
+priv fn matching_notes(lines: Vec<str>, text: str) -> u64 {
+    let count: u64 = 0
+    for line in lines { if line.contains(text) { count += 1 } }
+    count
+}
+
+priv layer CallWire: Transport needs { CallNotes } {
+    fn post(request: Request) -> Response {
+        CallNotes.note("request ${request.body}")
+        Response { status:200, body:r#"{"id":"r","model":"m","choices":[{"index":0,"message":{"content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"# }
+    }
+}
+
+priv layer CallWarnings: Middleware needs { CallNotes } {
+    fn run_events() -> bool { true }
+    fn on_run_event(callback: RunCallback, event: std.json.Value) {
+        if callback == .Warning { CallNotes.note("warning ${event.encode()}") }
+    }
+}
+
+priv fn call_agent() -> Agent {
+    let tool = lookup_tool()
+    tool.approval = false
+    let config = AgentOptions.for_agent()
+    config.options.tools = [tool]
+    config.options.max_retries = 0
+    config.max_steps = 1
+    Agent { model:Model { provider:.OpenAI, id:"demo", api_key:"test" }, options:config }
+}
+
+priv fn call_with_topic(move call: PreparedAgentCall) -> Result<PreparedAgentCall, SDKError> {
+    let topic = json_text(call.options.clone() ?? .Null,"topic")
+    if topic == "none" { return .Err(SDKError { name:"Error", message:"No topic" }) }
+    call.instructions = .Str("Talk about $topic.")
+    call.agent.options.options.max_tokens = 7
+    .Ok(move call)
+}
+
+test "an agent run checks its call options, prepares the call and warns at the default limit" {
+    let prompt = std.json.Value.parse(r#"{"prompt":"Hi","instructions":"Old."}"#)?
+    let shape = Shape.object()
+    shape.field("topic",Shape.scalar("string"))?
+    let call = AgentCall { schema:.Some(shape), prepare:.Some(call_with_topic), options:.Some(std.json.Value.parse(r#"{"topic":"rivers"}"#)?) }
+    provide { CallNoteList(std.sync.Mutex.new(CallLines {})), CallWire, Lookup, CallWarnings, std.tasks.PoolTasks } {
+        let agent = call_agent()
+        let run = agent.generate_call(prompt,call)?
+        assert run.stop == .StepLimit && run.steps.len() == 1
+        assert CallNotes.count("Talk about rivers.") == 1 && CallNotes.count("Old.") == 0
+        assert CallNotes.count("isStepCount(1)") == 1
+
+        // The agent itself keeps its settings, and a limit of the application gives no warning.
+        assert agent.options.options.max_tokens != 7
+        agent.options.default_limit = false
+        let quiet = agent.generate_call(prompt,AgentCall {})?
+        assert quiet.stop == .StepLimit && CallNotes.count("Old.") == 1
+        assert CallNotes.count("warning") == 1
+
+        call.options = .Some(std.json.Value.parse(r#"{"topic":3}"#)?)
+        let refused: Option<AgentRun> = try agent.generate_call(prompt,call)
+        call.options = .Some(std.json.Value.parse(r#"{"topic":"none"}"#)?)
+        let failed: Option<AgentRun> = try agent.generate_call(prompt,call)
+        assert refused.is_none() && failed.is_none()
+        assert CallNotes.count("request") == 2
+    }
+}

@@ -51,6 +51,13 @@ settings.options.tools = [lookup]
 let run = genai.generate_text_with_tools(model,input,settings)?
 ```
 
+For the behaviour of `ToolLoopAgent`, start from `AgentOptions.for_agent`. It stops after 20 steps and reports a warning to `Middleware.on_run_event` when it reaches that limit. For a limit of your own, set `max_steps` and `default_limit = false`. `agent.generate_call(input,call)` and `agent.stream_call(input,call)` also take an [AgentCall](../ui_call.blood): call options with their schema, `prepare` for the SDK's `prepareCall`, and a `timeout`. The timeout of the call goes before the one that `prepare` sets.
+
+```blood
+let agent = genai.Agent { model, options: genai.AgentOptions.for_agent() }
+let run = agent.generate_call(input,genai.AgentCall { options: .Some(choice), schema: .Some(shape), prepare: .Some(prepare_call) })?
+```
+
 Set `settings.execute_prompt_approvals = true` only for authenticated history. Set `settings.max_steps` above one for follow-up calls. `stream_text_with_tools` takes the same arguments. Both APIs return an `AgentRun` with the history and each completed step. `AgentOptions.for_text` enables parallel execution and invalid-input recovery by default. Set `settings.tool_call_concurrency = .Some(1)` to run tools sequentially.
 
 Blood uses the current tool definitions and active tool list, checks the original schema input, reapplies refinement and checks the current approval policy before dispatch. Set `recover_invalid_tools = true` to return invalid approved inputs as tool errors. Approved tools execute in call order by default. Responses for calls that already have results in the final tool message are skipped. A partial set of approvals can execute authorized calls before raising a missing-results error. Persist execution records even if the request fails.

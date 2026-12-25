@@ -653,3 +653,6 @@ await (await import('./core-audit.mjs')).testCoreAudit(compare, compareAsync);
 await (await import('./core-audit.mjs')).testToolAborts(compareAsync);
 await (await import('./text-result.mjs')).testTextResults(compareAsync);
 await (await import('./text-result.mjs')).testTextTimeouts(compareAsync);
+await (await import('./agent-loop.mjs')).testAgentCalls(compareAsync);
+await (await import('./agent-loop.mjs')).testAgentLimits(compareAsync);
+await (await import('./agent-loop.mjs')).testAgentTimeouts(compareAsync);
