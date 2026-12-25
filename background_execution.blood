@@ -59,10 +59,10 @@ priv fn drains_before_step(config: AgentOptions, index: u64) -> bool {
     false
 }
 
-priv fn receive_output(timeout: u64) -> Option<ToolResult>
+priv fn receive_output(timeout: u64, stops: bool = true) -> Option<ToolResult>
     needs { BackgroundQueue, Middleware, AgentDriver } fails { Error }
 {
-    check_cancel()?
+    if stops { check_cancel()? }
     let .Some(reply) = BackgroundQueue.take(timeout) else { return .None }
     match move reply {
         .Final(output) => .Some(move output),
@@ -93,11 +93,11 @@ priv fn read_background(mut state: BackgroundState, timeout: u64) -> bool
     true
 }
 
-priv fn finish_foreground(mut state: BackgroundState, calls: Vec<ToolCall>, mut completed: Map<str,ToolResult>, mut finished: Vec<str>, redact: bool)
+priv fn finish_foreground(mut state: BackgroundState, calls: Vec<ToolCall>, mut completed: Map<str,ToolResult>, mut finished: Vec<str>, redact: bool, stops: bool)
     needs { BackgroundQueue, Middleware, AgentDriver } fails { Error }
 {
     loop {
-        let .Some(output) = receive_output(25000000)? else { continue }
+        let .Some(output) = receive_output(25000000, stops)? else { continue }
         // Results that arrived after this step began belong to the next step.
         if collect_background(mut state, output) { continue }
         let before = state.started.remove(output.id)
@@ -201,9 +201,12 @@ priv fn step_execution(mut state: BackgroundState, mut steering: Steering, calls
     // The per-step dispatcher returns immediately after submitting background
     // jobs. A shared FIFO worker pool holds their execution slots across steps.
     let limit = config.tool_call_concurrency ?? if config.parallel { calls.len() } else { 1 }
+    // As in execute_tools, an abort stops only calls that still wait for a slot.
+    let settles = AgentDriver.settles()
+    let limited = !settles || config.tool_call_concurrency.is_some() || !config.parallel
     for call in calls {
-        check_cancel()?
-        while state.foreground >= limit { finish_foreground(mut state, calls, mut completed, mut delivery.finished, config.redact_tool_errors)? }
+        if limited { check_cancel()? }
+        while state.foreground >= limit { finish_foreground(mut state, calls, mut completed, mut delivery.finished, config.redact_tool_errors, true)? }
         if wait.is_some() && call.name == "wait" {
             let answer = wait_output(call, message)
             AgentDriver.result(answer, config.redact_tool_errors, calls)?
@@ -231,7 +234,7 @@ priv fn step_execution(mut state: BackgroundState, mut steering: Steering, calls
             state.running.insert(call.id.clone(), call.name.clone())
         }
     }
-    while state.foreground > 0 { finish_foreground(mut state, calls, mut completed, mut delivery.finished, config.redact_tool_errors)? }
+    while state.foreground > 0 { finish_foreground(mut state, calls, mut completed, mut delivery.finished, config.redact_tool_errors, !settles || limit < calls.len())? }
     for call in calls {
         let .Some(result) = completed.remove(call.id) else { fail .InvalidInput("missing tool result") }
         delivery.current.push(result.clone())
