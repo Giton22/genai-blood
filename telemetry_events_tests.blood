@@ -106,3 +106,37 @@ test "events lose the credentials of provider tools and requests" {
     let download = cleaned(r#"{"error":{"name":"AI_DownloadError","url":"https://a.example/?key=secret","message":"secret","statusCode":404}}"#)?
     assert !download.contains("secret") && download.contains("404")
 }
+
+/// Asks for eight calls at once.
+priv layer CrowdTape: Transport {
+    fn post(_request: Request) -> Response {
+        let calls: Vec<str> = []
+        for i in 0..8 { calls.push(r#"{"id":"cN","type":"function","function":{"name":"w","arguments":"{}"}}"#.replace("N", "$i")) }
+        Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":null,"tool_calls":[CALLS]},"finish_reason":"tool_calls"}]}"#.replace("CALLS", std.text.join(calls, ",")) }
+    }
+}
+
+test "calls that run together start in the order of the reply" {
+    provide { std.tasks.PoolTasks } {
+        let options = Options.sdk()
+        options.tools.push(Tool { name: "w", schema: r#"{"type":"object"}"# })
+        let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+        let prompt = std.json.Value.parse(r#"{"prompt":"hi"}"#) ?? .Null
+        let limits: Vec<Option<u64>> = [.None, .Some(3)]
+        for limit in limits { for _ in 0..20 {
+            let log = std.sync.Channel.new<str>(256)
+            defer std.sync.Channel.release(move log)
+            let config = AgentOptions { options: options.clone(), max_steps: 1, parallel: true, tool_call_concurrency: limit }
+            provide { CrowdTape, CityTools, EventTape(log, "onToolExecutionStart") } {
+                let _ = generate_text_with_tools(model, prompt, config)?
+            }
+            let ids: Vec<str> = []
+            while log.try_recv().ok() is .Some(row) {
+                if !row.is_empty() { ids.push(json_text(std.json.Value.parse(row)?.get("toolCall") ?? .Null, "toolCallId")) }
+            }
+            // Both integrations hear each start.
+            assert ids.len() == 16
+            for i in 0..ids.len() { assert ids[i] == "c${i / 2}" }
+        } }
+    }
+}
