@@ -18,6 +18,12 @@ function zodFromSpec(spec) {
     }
     case 'literal': return z.literal(spec.value);
     case 'choices': return z.enum(spec.values);
+    case 'constant': return z.literal(spec.value);
+    case 'described': return zodFromSpec(spec.inner).describe(spec.text);
+    case 'bounded': {
+      const { min, max, inner } = spec, shape = zodFromSpec(inner), low = min === undefined ? shape : shape.min(min);
+      return max === undefined ? low : low.max(max);
+    }
     case 'array': return z.array(zodFromSpec(spec.items));
     case 'union': return z.union(spec.choices.map(zodFromSpec));
     case 'nullable': return zodFromSpec(spec.inner).nullable();
@@ -240,7 +246,7 @@ async function captureStreamObject(input) {
     for await (const part of result.fullStream) {
       if (part.type === 'object') trace.push(['object', part.object]);
       if (part.type === 'text-delta') trace.push(['text-delta', part.textDelta]);
-      if (part.type === 'finish') trace.push(['finish', part.finishReason]);
+      if (part.type === 'finish') trace.push(['finish', { ...part, type: undefined }]);
       if (part.type === 'error') trace.push(['stream-error', part.error]);
     }
     if (input.kind === 'array') {
@@ -262,7 +268,8 @@ const projectObjectStream = trace => {
   return {
     parts: trace.filter(([name]) => parts.includes(name)),
     elements: trace.filter(([name]) => name === 'element'),
-    callbacks: trace.slice(1).filter(([name]) => name !== 'element' && !parts.includes(name)),
+    text: trace.filter(([name]) => name.startsWith('text-') && name !== 'text-delta'),
+    callbacks: trace.slice(1).filter(([name]) => name !== 'element' && !name.startsWith('text-') && !parts.includes(name)),
   };
 };
 
@@ -297,6 +304,11 @@ async function testStreamObjectGaps(compareAsync) {
   await compareAsync('stream-object', streamCases, captureStreamObject, projectObjectStream);
 }
 
+function headerFields(headers) {
+  const cookies = headers.getSetCookie();
+  return { ...Object.fromEntries(headers), ...(cookies.length ? { 'set-cookie': cookies.length > 1 ? cookies : cookies[0] } : {}) };
+}
+
 async function captureStructuredObject(input) {
   const streamed = !!input.stream;
   const trace = [streamed ? 'object-stream' : 'object'];
@@ -318,7 +330,7 @@ async function captureStructuredObject(input) {
       for await (const part of result.fullStream) {
         if (part.type === 'object') trace.push(['object', part.object]);
         if (part.type === 'text-delta') trace.push(['text-delta', part.textDelta]);
-        if (part.type === 'finish') trace.push(['finish', part.finishReason]);
+        if (part.type === 'finish') trace.push(['finish', { ...part, type: undefined }]);
         if (part.type === 'error') trace.push(['stream-error', part.error]);
       }
       if (input.kind === 'array') {
@@ -334,11 +346,15 @@ async function captureStructuredObject(input) {
     } else {
       const result = await ai.generateObject({ model, ...config });
       trace.push(['result', result]);
-      const response = result.toJsonResponse({ status: 201, headers: input.headers });
-      if (response.status !== 201) throw new Error('Wrong status');
-      trace.push(['headers', Object.fromEntries(response.headers)], ['body', await response.text()]);
+      const response = result.toJsonResponse({ status: input.responseStatus ?? 201, headers: input.headers });
+      trace.push(['status', response.status], ['headers', headerFields(response.headers)], ['body', await response.text()]);
     }
   } catch (e) { trace.push(['failed', { ...e, message: e.message }]); }
+    if (input.textInit) {
+      const response = ai.streamObject({ model, ...settings(input, []), onError: () => {} }).toTextStreamResponse(input.textInit);
+      trace.push(['text-response', [response.status, response.statusText, headerFields(response.headers)]]);
+      for await (const chunk of response.body) trace.push(['text-chunk', new TextDecoder().decode(chunk)]);
+    }
   return trace;
 }
 
@@ -375,6 +391,17 @@ async function testObjectGaps(compare, compareAsync) {
         cases.push(entry);
       }
     }
+  }
+  const headerCases = [undefined, {}, { 'X-A': ' one ', 'Content-TYPE': 'text/custom' }, [['X-A', '1'], ['x-a', '2'], ['Set-Cookie', 'a=1'], ['Set-Cookie', 'b=2']], { 'x-empty': '' }];
+  const base = { key: 'chat', id: 'gpt-4.1-mini' };
+  for (const responseStatus of [undefined, 200, 299, 301, 404, 500, 599]) for (const headers of headerCases) {
+    cases.push({ kind: 'choice', options: ['ok'], ...base, reply, responseStatus, headers });
+  }
+  const streams = [[{ kind: 'choice', options: ['ok', 'okay'] }, ['{"result":"', 'ok', 'a', 'y"}']], [{ kind: 'json' }, ['{"a":', '"🌎"', ',"b":[1,', '2]}', '  ']],
+    [{ kind: 'object', schema: { type: 'object' } }, ['{', '"a":1}']], [{ kind: 'array', schema: { type: 'number' } }, ['{"elements":[1', ',2,', '3', ']}']],
+    [{ kind: 'json' }, ['words']], [{ kind: 'json' }, ['']]];
+  for (const [spec, chunks] of streams) for (const [i, headers] of headerCases.entries()) {
+    cases.push({ ...spec, ...base, stream: true, frames: chatFrames(chunks), textInit: { ...(i ? { status: [200, 201, 202, 206, 404][i], statusText: ['', 'Fine', ' a b '][i % 3] } : {}), headers } });
   }
   const inputs = cases.map(entry => ({ op: 'object', ...entry }));
   const expected = new Map();
@@ -470,7 +497,15 @@ async function testShapeGaps(compareAsync) {
       ],
     },
   ];
-  const schemaCases = specs.map(shape => ({ op: 'schema', shape }));
+  const scalar = kind => ({ type: 'scalar', kind }), list = { type: 'array', items: scalar('string') };
+  const extended = [[{ type: 'constant', value: 5 }, [5, 5.5, '5', null]], [{ type: 'constant', value: -1.5 }, [-1.5, 1.5]], [{ type: 'constant', value: true }, [true, false, 1]],
+    [{ type: 'constant', value: null }, [null, 0]], [{ type: 'constant', value: 'x' }, ['x', 'y']],
+    [{ type: 'described', inner: scalar('string'), text: 'A name' }, ['a', 1]], [{ type: 'described', inner: { type: 'nullable', inner: scalar('number') }, text: '' }, [null, 1, 'a']],
+    [{ type: 'nullable', inner: { type: 'described', inner: { type: 'choices', values: ['a', 'b'] }, text: 'Pick' } }, ['a', 'c', null]],
+    [{ type: 'bounded', inner: scalar('number'), min: -0.5, max: 2.5 }, [-0.5, -0.6, 2.5, 2.6, '1']], [{ type: 'bounded', inner: scalar('integer'), min: 0 }, [0, -1, 1.5]],
+    [{ type: 'bounded', inner: scalar('integer'), max: 3 }, [3, 4, -9]],
+    [{ type: 'bounded', inner: list, min: 1, max: 2 }, [[], ['a'], ['a', 'b'], ['a', 'b', 'c'], [1]]], [{ type: 'bounded', inner: list, max: 0 }, [[], ['a']]]];
+  const schemaCases = [...specs, ...extended.map(([shape]) => shape), { type: 'object', fields: [['a', { type: 'described', inner: scalar('string'), text: 'x' }, true]] }].map(shape => ({ op: 'schema', shape }));
   await compareAsync('structured', schemaCases, async ({ shape }) => {
     const validator = zodFromSpec(shape);
     return { as: await ai.asSchema(validator).jsonSchema, zod: await ai.zodSchema(validator).jsonSchema };
@@ -558,6 +593,8 @@ async function testShapeGaps(compareAsync) {
       parseCases.push({ op: 'output', kind: 'object', shape: wrapper, text: `{"v":${value}}`, context: {} });
     }
   }
+  for (const [spec, values] of extended) for (const v of values)
+    parseCases.push({ op: 'output', kind: 'object', shape: { type: 'object', fields: [['v', spec, false]] }, text: JSON.stringify({ v }), context: {} });
   await compareAsync('structured', parseCases, async entry => {
     return await resolveOutput(entry);
   });

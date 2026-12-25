@@ -195,3 +195,47 @@ test "object generation preserves explicit null schema metadata" {
         assert ((result.object()? .get("a") ?? .Null).as_u64()) == .Some(1)
     }
 }
+
+priv layer EmptyTextReply(filled: bool): Transport {
+    fn post(_request: Request) -> Response {
+        let part = if filled { r#"{"type":"text","text":""}"# } else { "" }
+        let head = r#"{"id":"r","type":"message","role":"assistant","model":"demo","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":0},"content":["#
+        Response { status: 200, body: "$head$part]}" }
+    }
+}
+
+priv fn empty_text_failure(model: Model) -> str needs { Transport, ObjectHooks, std.sys.Random } fails { Error } {
+    let reply = generate_object(model,"hello",Output.json()) catch {
+        SDKError { message, .. } => return message.clone(),
+        _ => ?,
+    }
+    reply.generation.text.clone()
+}
+
+test "an empty text is parsed and a missing text is reported" {
+    let model = Model { provider: .Anthropic, id: "demo", api_key: "test" }
+    provide { std.sys.Host, EmptyTextReply(true), DefaultObjectHooks } {
+        let message = empty_text_failure(model)?
+        assert message == "No object generated: could not parse the response."
+    }
+    provide { std.sys.Host, EmptyTextReply(false), DefaultObjectHooks } {
+        let message = empty_text_failure(model)?
+        assert message == "No object generated: the model did not return a response."
+    }
+}
+
+priv layer FinishObserver: Observer {
+    fn on_event(event: Event) {
+        let .Finish(answer) = event else { return }
+        assert answer.model_id == .Some("demo") && answer.response_id is .Some(id) && id.starts_with("aiobj-")
+        assert answer.response_timestamp.is_some() && answer.provider_metadata.get_view("openai").is_some()
+    }
+}
+
+test "the finish event of an object stream describes its response" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { std.sys.Host, FinishObserver, ObjectArrayFrames, DefaultObjectHooks } {
+        let reply = stream_object(model,"hello",Output.array(Shape.scalar("string")))?
+        assert reply.object()?.len() == 2
+    }
+}

@@ -148,7 +148,7 @@ async function testShapes(compareAsync) {
           .parseCompleteOutput({ text }, {}))),
       };
     } catch (error) {
-      const cause = ai.JSONParseError.isInstance(error.cause) ? error.cause.name : undefined;
+      const cause = error.cause?.name;
       return { schema, error: error.name, message: error.message, text: error.text, cause };
     }
   });

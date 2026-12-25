@@ -446,7 +446,7 @@ async function objectCall(input) {
           if (input.abort === 'object') abort();
         }
         if (part.type === 'text-delta') trace.push(['text-delta', part.textDelta]);
-        if (part.type === 'finish') trace.push(['finish', part.finishReason]);
+        if (part.type === 'finish') trace.push(['finish', { ...part, type: undefined }]);
         if (part.type === 'error') trace.push(['stream-error', failure(part.error)]);
       }
       const row = {};
@@ -498,12 +498,41 @@ function objectCallCases() {
     body: JSON.stringify({ error: { message: 'unavailable', type: 'test', code: 'test', param: null } }) });
   const spec = { kind: 'object', schema: { type: 'object', properties: { x: { type: 'number' } } } };
   const good = '{"x":1}';
+  const own = { chat: { openai: { user: 'u', reasoningEffort: 'low', strictJsonSchema: false } }, responses: { openai: { user: 'u', textVerbosity: 'low', strictJsonSchema: false } },
+    anthropic: { anthropic: { effort: 'low', sendReasoning: false } }, compatible: { test: { user: 'u', extra: 1 } }, google: { google: { responseModalities: ['TEXT'], structuredOutputs: false } } };
   for (const [key, id] of objectModels) for (const stream of [false, true]) {
     const add = (replies, extra = {}) => cases.push({ op: 'object-call', ...spec, key, id, stream, replies, ...extra });
     const ok = answer(key, stream, good);
     for (const callHeaders of [undefined, {}, { 'x-a': '1' }, { 'X-A': '  padded\t' }, { Authorization: 'Bearer own' }, { authorization: 'Bearer lower' },
       { 'User-Agent': 'mine/1' }, { 'user-agent': '' }, { 'x-a': '1', 'X-A': '2' }, { 'Content-Type': 'text/x' }, { 'content-type': 'text/y' },
       { 'x-a': null, 'x-b': '' }, { Authorization: null }, { authorization: null }, { 'x-api-key': 'own' }, { 'x-api-key': null }, { 'x-goog-api-key': 'own' }]) add([ok], { callHeaders });
+    for (const providerOptions of [{}, null, own[key], { unknown: { a: 1 } }]) for (const sampling of [false, true]) add([ok], { providerOptions, sampling, topK: sampling ? 3 : undefined });
+    for (const repair of [undefined, good]) {
+      add([answer(key, stream, '')], { repair });
+      if (stream) {
+        add([{ ...ok, body: events(key === 'google' ? [{ candidates: [{ index: 0, finishReason: 'STOP', content: { role: 'model', parts: [] } }] }] : objectRows(key, [])).body }], { repair });
+        continue;
+      }
+      const body = objectBody(key, good);
+      const say = text => key === 'google' ? { text } : key === 'responses' ? { type: 'output_text', text, annotations: [] } : { type: 'text', text };
+      const parts = { anthropic: [body, 'content'], google: [body.candidates?.[0].content, 'parts'], responses: [body.output?.[0], 'content'] }[key];
+      if (!parts) {
+        for (const content of [null, undefined]) { body.choices[0].message.content = content; add([{ ...ok, body: JSON.stringify(body) }], { repair }); }
+        continue;
+      }
+      const [target, name] = parts;
+      const reasoned = { anthropic: [{ type: 'thinking', thinking: 'plan', signature: 's' }, { type: 'redacted_thinking', data: 'x' }, { type: 'thinking', thinking: 'more', signature: 't' }],
+        google: [{ text: 'plan', thought: true }, { text: 'more', thought: true }] }[key];
+      for (const list of [[], [say(''), say('')], [say(''), say(good)], [say('{"x":'), say('2}')], ...(reasoned ? [reasoned, [...reasoned, say('')], [...reasoned, say(good)]] : [])]) {
+        target[name] = list;
+        add([{ ...ok, body: JSON.stringify(body) }], { repair });
+      }
+      if (key !== 'responses') continue;
+      const message = { ...body.output[0], content: [say(good)] };
+      const thought = { type: 'reasoning', id: 'rs', summary: [{ type: 'summary_text', text: 'plan' }, { type: 'summary_text', text: 'more' }] };
+      for (const output of [[], [thought], [thought, message], [{ ...thought, summary: [] }, message], [{ ...message, content: [{ type: 'refusal', refusal: 'no' }] }], [{ ...message, content: [{ type: 'refusal', refusal: '' }] }]])
+        add([{ ...ok, body: JSON.stringify({ ...body, output }) }], { repair });
+    }
     // Unlike text calls, objects do not report deprecated prompt content.
     for (const type of ['image', 'file']) for (const topK of [undefined, 3]) {
       add([ok], { messages: [{ role: 'user', content: [{ type: 'text', text: 'Look' }, { type, [type === 'image' ? 'image' : 'data']: 'iVBORw0KGgo=', mediaType: 'image/png' }] }], topK });

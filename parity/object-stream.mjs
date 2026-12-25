@@ -25,7 +25,7 @@ async function capture(input){
     for await(const part of result.fullStream){
       if(part.type==='object')trace.push(['object',part.object]);
       if(part.type==='text-delta')trace.push(['text-delta',part.textDelta]);
-      if(part.type==='finish')trace.push(['finish',part.finishReason]);
+      if(part.type==='finish')trace.push(['finish',{...part,type:undefined}]);
       if(part.type==='error')trace.push(['stream-error',part.error]);
     }
     if(input.kind==='array'){

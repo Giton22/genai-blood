@@ -45,6 +45,9 @@ priv fn shape_from_spec(spec: std.json.Value) -> genai.Shape fails { genai.Error
             for i in 0..items.len() { choices.push(shape_from_spec(items.at(i) ?? .Null)?) }
             genai.Shape.union(choices)
         },
+        "constant" => genai.Shape.constant(spec.get("value") ?? .Null)?,
+        "described" => shape_from_spec(spec.get("inner") ?? .Null)?.describe(text_field(spec, "text")),
+        "bounded" => shape_from_spec(spec.get("inner") ?? .Null)?.bounded((spec.get("min") ?? .Null).as_f64(), (spec.get("max") ?? .Null).as_f64())?,
         "nullable" => genai.Shape.nullable(shape_from_spec(spec.get("inner") ?? .Null)?),
         "object" => {
             let shape = genai.Shape.object()
@@ -156,10 +159,11 @@ priv fn structured_object_buffered(input: std.json.Value)
         genai.generate_object(model,"hello",spec,options)?
     }
     completion_event("result",result.json()?)
-    let response = result.json_response(201,input.get("headers") ?? .Null)?
-    completion_event("headers",response.headers)
+    let status = (input.get("responseStatus") ?? .Null).as_u64() ?? 201
+    let response = result.json_response(status,input.get("headers") ?? .Null)?
+    completion_event("status",.Number(std.json.Number { text: "${response.status}" }))
+    completion_event("headers",header_fields(response.headers))
     completion_event("body",.Str(response.body))
-    assert response.status == 201
 }
 
 priv fn structured_object_streamed(input: std.json.Value)
@@ -177,15 +181,43 @@ priv fn structured_object_streamed(input: std.json.Value)
     completion_event("result",result.json()?)
 }
 
+priv fn release_text_body(move body: std.sync.Mutex<genai.StreamBody>) { let _ = std.sync.Mutex.into_inner(move body) }
+
+// The text of an object stream as the chunks of an HTTP response.
+priv layer ObjectTextBody(move body: std.sync.Mutex<genai.StreamBody>): genai.Observer needs { std.sys.Stdio } {
+    defer release_text_body(move body)
+    fn on_event(event: genai.Event) fails { genai.Error } {
+        let .Delta(text) = event else { return }
+        let piece = body.with { mut state => try state.push(.Str(text.clone()),0) }
+        completion_event("text-chunk",.Str(piece?.clone()))
+    }
+}
+
+priv fn structured_text_response(input: std.json.Value, init: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, genai.SDKError } {
+    let response = genai.StreamResponse { protocol: .Text, status: (init.get("status") ?? .Null).as_u64() ?? 200,
+        status_text: text_field(init,"statusText"), headers: init.get("headers") ?? .Null }
+    let row: Vec<std.json.Value> = [.Number(std.json.Number { text: "${response.status}" }),.Str(response.status_text.clone()),header_fields(response.response_headers()?)]
+    completion_event("text-response",.List(row.items))
+    provide { genai.DefaultObjectHooks, ObjectTextBody(std.sync.Mutex.new<genai.StreamBody>(response.open(0)?)), ObjectFrames(input.clone()) } {
+        let _ = genai.stream_object(output_model(input),"hello",structured_output_spec(input)?,structured_object_options(input))?
+    }
+}
+
 priv fn structured_object(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError } {
     if fixture_flag(input, "stream") {
         std.sys.Stdio.write_out("[\"object-stream\"")?
-        provide { ObjectEvents(input.clone()), ObjectObserver, ObjectFrames(input.clone()) } {
+        provide { ObjectEvents(input.clone()), ObjectObserver(output_model(input).provider.clone()), ObjectFrames(input.clone()) } {
             structured_object_streamed(input) catch {
                 genai.SDKError { name, message, details, kind } => {
                     let issue = genai.SDKError { name, message, details, kind }
                     completion_event("failed",if kind == .Some(.StreamProvider) { issue.object_stream_fields() } else { issue.json() })
                 },
+                _ => ?,
+            }
+        }
+        if input.get_view("textInit") is .Some(init) {
+            structured_text_response(input,init) catch {
+                genai.SDKError { name, message, details, kind } => completion_event("failed",genai.SDKError { name, message, details, kind }.json()),
                 _ => ?,
             }
         }
