@@ -114,6 +114,9 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
 /// Use together with stream_agent_ui. The driver owns the message and step
 /// boundaries so retries and individual model finishes never end the whole run.
 pub layer AgentUI: Observer needs { UISink } {
+    let broke: std.sync.Atomic<bool> = no_break()
+    fn on_broken_stream(_error: SDKError) fails { Error } { note_break(broke) }
+    fn stream_broke() -> bool { has_break(broke) }
     fn model_parts() -> bool { true }
     fn ordered_inputs() -> bool { true }
     fn ordered_errors() -> bool { true }
@@ -143,6 +146,12 @@ pub layer AgentUI: Observer needs { UISink } {
         }
     }
 }
+
+priv fn no_break() -> std.sync.Atomic<bool> { std.sync.Atomic.new<bool>(false) }
+
+priv fn note_break(broke: std.sync.Atomic<bool>) { broke.store(true, .Release) }
+
+priv fn has_break(broke: std.sync.Atomic<bool>) -> bool { broke.load(.Acquire) }
 
 priv fn send_after_input(following: Vec<AfterInput>, count: u64, mut cursor: u64) needs { UISink } fails { Error } {
     while cursor < following.len() && following[cursor].count == count {
@@ -258,6 +267,8 @@ priv fn step_delivery_part(delivery: StepDelivery) -> std.json.Value fails { Err
     chunk
 }
 
+/// A stream that the SDK breaks off ends without an error chunk and [DONE].
+/// The call then fails with InvalidResponse: close the connection.
 pub fn stream_agent_ui(id: str, model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { StreamTransport, Observer, UISink, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
@@ -303,7 +314,7 @@ priv fn begin_agent_ui(id: str) needs { UISink } fails { Error } {
     UISink.write("data: {\"type\":\"start\",\"messageId\":${std.json.encode(id)}}\n\n")?
 }
 
-priv fn end_agent_ui(move outcome: Result<AgentRun, Error>) -> AgentRun needs { UISink } fails { Error } {
+priv fn end_agent_ui(move outcome: Result<AgentRun, Error>) -> AgentRun needs { Observer, UISink } fails { Error } {
     match move outcome {
         .Ok(run) => {
             if run.start_error.is_none() && !run.steps.is_empty() {
@@ -316,7 +327,8 @@ priv fn end_agent_ui(move outcome: Result<AgentRun, Error>) -> AgentRun needs { 
     }
 }
 
-priv fn agent_ui_error(err: Error) needs { UISink } fails { Error } {
+priv fn agent_ui_error(err: Error) needs { Observer, UISink } fails { Error } {
+    if Observer.stream_broke() { return }
     if !UISink.cancelled() && err != .ConsumerFailed {
         if err == .Cancelled { write_agent_chunk(abort_chunk())? }
         else { UISink.write(event_frame(.Error("An error occurred."))?)? }
