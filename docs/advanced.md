@@ -295,7 +295,7 @@ provide { SocketSink(), ChatHooks(), genai.UIMessages(options), genai.UIMessageO
 }
 ```
 
-`SocketSink`, `ChatHooks`, `ProviderTransport` and `AppTools` are your own layers. Invalid history fails before the first write. Later errors reach the client as an error chunk, followed by the end event. If the provider call refuses the history, `run.start_error` holds that error.
+`SocketSink`, `ChatHooks`, `ProviderTransport` and `AppTools` are your own layers. Invalid history fails before the first write. Later errors reach the client as an error chunk, followed by the end event. Set `direct.call` to an [AgentCall](../ui_call.blood) for the SDK's call options, `prepareCall` and `timeout`. The time limits follow the SDK's rule if your hooks implement `UIMessageHooks.clock_ns`. Without a clock they are stricter and count every byte from the request. If the provider call refuses the history, `run.start_error` holds that error.
 
 `convert_ui_messages_for_tools(messages, tools, conversion)?` converts history for a request that has these tools. A saved result keeps its output if its tool is registered again.
 
@@ -946,7 +946,7 @@ Pass an endpoint, a [Preview variant](../preview.blood) and a JSON object string
 | `.VideoStart`, `.VideoStatus` | `prompt` and optional `duration` for start, `operation` for status |
 | `.Realtime` | `events` to send and terminal event type `until`, optional `sessionConfig` and `intent`. The exchange closes after the terminal event or fails after 1,024 events. |
 
-`gateway_start_batch` accepts `messages` and output formats besides prompts. [gateway_account.blood](../gateway_account.blood) lists models, credits, spend and generation details, and creates client secrets. For OpenAI, Anthropic, Google and xAI, `list_batches`, `batch_status` and `cancel_batch` call the provider directly. `google_start_video` and `google_video_status` do the same for Google video.
+`gateway_start_batch` accepts `messages` and output formats besides prompts. [gateway_account.blood](../gateway_account.blood) lists models, credits, spend and generation details, and creates client secrets. For OpenAI, Anthropic, Google and xAI, `start_batch`, `list_batches`, `batch_status`, `read_batch_results` and `cancel_batch` call the provider directly. `google_start_video` and `google_video_status` do the same for Google video. For Gateway videos, use `gateway_generate_video` to poll, `gateway_generate_video_once` for one open request, or `gateway_generate_video_with_webhook` with a `VideoWebhook` layer. `generated_video(result)?` returns the first video.
 
 For Gateway batches, `gateway_batch_results(settings, endpoint, key, batch, options)?` returns `rows` and an optional `failure`, so the rows before a damaged line stay usable. Set `BatchResultOptions.tools` to check calls against their schemas. Files with a provider URL end the results. To fetch them, call `gateway_batch_results_with_files` with a `DownloadHost` that authorizes each destination.
 
