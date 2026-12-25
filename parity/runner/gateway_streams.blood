@@ -1,0 +1,163 @@
+namespace parity
+
+// A server that plays its steps: each waits until the client sent `after` frames.
+priv struct StreamStage {
+    log: Vec<str> = [],
+    parts: Vec<str> = [],
+    sent: u64 = 0,
+    played: u64 = 0,
+    heard: u64 = 0,
+    closed: bool = false,
+    aborted: bool = false,
+    quiet: bool = false,
+}
+
+priv fn stage_step(input: std.json.Value, stage: std.sync.Shared<std.sync.Mutex<StreamStage>>) -> std.json.Value {
+    let at = std.sync.Shared.with_mutex(stage) { mut s => s.played }
+    (input.get("steps") ?? .Null).at(at) ?? .Null
+}
+
+priv fn stage_note(stage: std.sync.Shared<std.sync.Mutex<StreamStage>>, row: std.json.Value) {
+    let text = std.json.encode(row)
+    std.sync.Shared.with_mutex(stage) { mut s => s.log.push(text) }
+}
+
+priv layer StagedSocket(move input: std.json.Value, move stage: std.sync.Shared<std.sync.Mutex<StreamStage>>): genai.RealtimeSocket {
+    fn open(url: str, headers: Vec<str>) fails { genai.Error } {
+        let row = std.json.object()
+        row.push("url", .Str(url.clone()))
+        row.push("headers", .List(headers.map { line => std.json.Value.Str(line.clone()) }.items))
+        stage_note(stage, row.finish())
+        if input.get_view("refused").is_some() { fail .TransportFailed(.None) }
+    }
+    fn write(text: str) fails { genai.Error } { stage_send(input, stage, std.json.Value.parse(text) ?? .Null)? }
+    fn write_bytes(data: Vec<u8>) fails { genai.Error } {
+        let row = std.json.object()
+        row.push("bytes", .Number(std.json.Number { text: "${data.len()}" }))
+        row.push("first", .Number(std.json.Number { text: "${data[0]}" }))
+        row.push("last", .Number(std.json.Number { text: "${data[data.len() - 1]}" }))
+        stage_send(input, stage, row.finish())?
+    }
+    fn read() -> Option<str> fails { genai.Error } {
+        let step = stage_step(input, stage)
+        let after = (step.get("after") ?? .Null).as_u64() ?? 0
+        for waited in 0..5000 {
+            let ready = std.sync.Shared.with_mutex(stage) { mut s => s.sent >= after || s.closed }
+            if ready { break }
+            assert waited < 4999
+            real_pause(1)
+        }
+        let closed = std.sync.Shared.with_mutex(stage) { mut s => s.closed }
+        if closed { return .None }
+        if step.get_view("close").is_some() || step.is_null() { return .None }
+        let abort = step.get_view("abort").is_some()
+        std.sync.Shared.with_mutex(stage) { mut s => s.played += 1; if abort { s.aborted = true } }
+        if step.get_view("broken").is_some() { fail .TransportFailed(.None) }
+        if abort { fail .Cancelled }
+        if step.get_view("raw") is .Some(raw) { return raw.as_str() }
+        .Some(std.json.encode(step.get("send") ?? .Null))
+    }
+    fn close(code: u64) {
+        stage_note(stage, .Str("close $code"))
+        std.sync.Shared.with_mutex(stage) { mut s => s.closed = true }
+    }
+    fn closed_with() -> Option<genai.RealtimeClose> {
+        let end = stage_step(input, stage).get("close") ?? .Null
+        .Some(genai.RealtimeClose { code: (end.get("code") ?? .Null).as_u64(), reason: service_text(end, "reason") })
+    }
+    fn cancelled() -> bool { std.sync.Shared.with_mutex(stage) { mut s => s.aborted } }
+}
+
+priv fn stage_send(input: std.json.Value, stage: std.sync.Shared<std.sync.Mutex<StreamStage>>, row: std.json.Value) fails { genai.Error } {
+    let sent = std.sync.Shared.with_mutex(stage) { mut s => s.sent }
+    if (input.get("failWrite") ?? .Null).as_u64() == .Some(sent) { fail .TransportFailed(.None) }
+    stage_note(stage, row)
+    std.sync.Shared.with_mutex(stage) { mut s => s.sent += 1 }
+}
+
+priv layer StagedAudio(move input: std.json.Value, move stage: std.sync.Shared<std.sync.Mutex<StreamStage>>): genai.LiveAudio {
+    fn next() -> Option<Vec<u8>> fails { genai.Error } {
+        let at = std.sync.Shared.with_mutex(stage) { mut s => { s.heard += 1; s.heard - 1 } }
+        let .Some(piece) = (input.get("audio") ?? .Null).at_view(at) else { return .None }
+        if piece.as_str() == .Some("hold") {
+            loop {
+                let quiet = std.sync.Shared.with_mutex(stage) { mut s => s.quiet }
+                if quiet { return .None }
+                real_pause(1)
+            }
+        }
+        if piece.as_str() == .Some("fail") { fail .TransportFailed(.None) }
+        let bytes: Vec<u8> = []
+        for i in 0..(piece.as_u64() ?? 0) { bytes.push((i % 251).to_u8()) }
+        .Some(bytes)
+    }
+    fn stop() { std.sync.Shared.with_mutex(stage) { mut s => s.quiet = true } }
+}
+
+priv fn stage_part(stage: std.sync.Shared<std.sync.Mutex<StreamStage>>, part: std.json.Value) {
+    let text = std.json.encode(part)
+    std.sync.Shared.with_mutex(stage) { mut s => s.parts.push(text) }
+}
+
+priv layer StagedSink(move input: std.json.Value, move stage: std.sync.Shared<std.sync.Mutex<StreamStage>>): genai.MediaSink {
+    fn on_part(part: std.json.Value) { stage_part(stage, part) }
+    fn on_error(error: std.json.Value) { stage_part(stage, genai_pair("onError", error)) }
+    fn on_warnings(warnings: std.json.Value) { stage_part(stage, genai_pair("warnings", warnings)) }
+    fn cancelled() -> bool { input.get_view("aborted").is_some() || std.sync.Shared.with_mutex(stage) { mut s => s.aborted } }
+}
+
+priv fn genai_pair(name: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(name, value)
+    out.finish()
+}
+
+priv fn service_media_socket(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let stage = std.sync.Shared.new_mutex<StreamStage>(StreamStage {})
+    let given = input.get("gateway") ?? .Null
+    let model = genai.Endpoint { provider: "gateway", model: service_text(given, "model") }
+    let ending = "null"
+    provide { StagedSink(input.clone(), stage.share()), StagedSocket(input.clone(), stage.share()), StagedAudio(input.clone(), stage.share()) } {
+        provide { genai.GatewayMediaStream(gateway_settings(given), gateway_key(given)) } {
+            let failed: Option<std.json.Value> = .None
+            let value = staged_media(input, model) catch {
+                genai.SDKError { name, kind, message, details } => {
+                    failed = .Some(genai.SDKError { name, kind, message, details }.json())
+                    .Null
+                },
+                genai.MediaStreamError { name, message, cause, response } => {
+                    failed = .Some(genai.MediaStreamError { name, message, cause, response }.sdk_error().json())
+                    .Null
+                },
+                issue => { failed = .Some(.Str("$issue")); .Null },
+            }
+            ending = std.json.encode(if failed is .Some(issue) { genai_pair("error", issue) } else { genai_pair("result", value) })
+        }
+    }
+    let rows: Vec<str> = []
+    let parts: Vec<str> = []
+    std.sync.Shared.with_mutex(stage) { mut s => rows = std.mem.take(mut s.log); parts = std.mem.take(mut s.parts) }
+    std.sync.Shared.release_mutex(move stage)
+    print_line("{\"socket\":[${std.text.join(rows, ",")}],\"parts\":[${std.text.join(parts, ",")}],\"end\":$ending}")?
+}
+
+priv fn staged_media(input: std.json.Value, model: genai.Endpoint) -> std.json.Value needs { genai.StreamingMediaModel, genai.MediaSink }
+    fails { genai.Error, genai.SDKError, genai.MediaStreamError }
+{
+    let options = input.get("options") ?? .Null
+    let headers = options.get("headers") ?? .Null
+    let provider_options = options.get("providerOptions") ?? .Null
+    let raw = (options.get("includeRawChunks") ?? .Null).as_bool()
+    if service_text(input, "family") != "speech" {
+        return genai.stream_transcription(model, options.get("inputAudioFormat") ?? .Null, genai.TranscriptionStreamOptions { headers, provider_options, include_raw_chunks: raw })?
+    }
+    let texts: Vec<genai.SpeechText> = []
+    let given = options.get("text") ?? .Null
+    for i in 0..given.len() {
+        let item = given.at(i) ?? .Null
+        texts.push(genai.SpeechText { text: service_text(item, "text"), voice: optional_text(item, "voice"), provider_options: item.get("providerOptions") ?? .Null })
+    }
+    genai.stream_speech(model, texts, genai.SpeechStreamOptions { voice: optional_text(options, "voice"), output_format: options.get("outputFormat") ?? .Null,
+        instructions: optional_text(options, "instructions"), speed: (options.get("speed") ?? .Null).as_f64(), language: optional_text(options, "language"),
+        headers, provider_options, include_raw_chunks: raw })?
+}

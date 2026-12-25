@@ -1,0 +1,86 @@
+namespace genai
+
+/// A server that sends the lines of its answer when the last frame of the input is there. It notes every frame.
+priv layer MediaServer(move answer: str, move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): RealtimeSocket {
+    let ended: std.sync.Channel<bool> = std.sync.Channel.new<bool>(4)
+    defer drop_signal(move ended)
+    let line: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn open(url: str, headers: Vec<str>) { note_frame(seen, "$url ${std.text.join(headers, " | ")}") }
+    fn write(text: str) {
+        note_frame(seen, text)
+        if text.contains("-done") { assert ended.send(true).is_ok() }
+    }
+    fn write_bytes(data: Vec<u8>) { note_frame(seen, "${data.len()} bytes") }
+    fn read() -> Option<str> fails { Error } {
+        let at = line.fetch_add(1, .AcqRel)
+        if at == 0 { let _ = ended.recv() catch { _ => fail .Cancelled } }
+        let lines = answer.split("\n")
+        if at < lines.len() { .Some(lines[at].clone()) } else { .None }
+    }
+    fn close(code: u64) { note_frame(seen, "close $code") }
+}
+
+priv fn drop_signal(move signal: std.sync.Channel<bool>) { std.sync.Channel.release(move signal) }
+
+priv fn note_frame(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, row: str) {
+    std.sync.Shared.with_mutex(seen) { mut rows => rows.push(row.clone()) }
+}
+
+priv layer TwoPieces(move at: std.sync.Atomic<u64>): LiveAudio {
+    fn next() -> Option<Vec<u8>> {
+        let bytes: Vec<u8> = []
+        let size: u64 = match at.fetch_add(1, .AcqRel) { 0 => 65537, 1 => 3, _ => 0 }
+        for _ in 0..size { bytes.push(1) }
+        if bytes.is_empty() { .None } else { .Some(bytes) }
+    }
+}
+
+priv layer NoSink: MediaSink { fn on_part(_part: std.json.Value) {} }
+
+priv fn seen_frames(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(seen) { mut found => rows = std.mem.take(mut found) }
+    rows
+}
+
+test "streamed Gateway speech sends its text in frames and ends with the answer" {
+    let spoken = "{\"type\":\"audio\",\"id\":\"a\",\"audio\":\"AQI=\",\"audioFormat\":{\"type\":\"audio/pcm\",\"rate\":24000}}\n{\"type\":\"finish\"}"
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, NoSink, TwoPieces(std.sync.Atomic.new<u64>(0)), MediaServer(spoken, seen.share()) } {
+        provide { GatewayMediaStream(GatewaySettings { observability: GatewayObservability { project_id: .Some("p1") } }, "synthetic") } {
+            let long = "a".repeat(8191)
+            let _ = stream_speech(Endpoint { provider: "gateway", model: "openai/tts-1" }, [SpeechText { text: "${long}😀b", voice: .Some("alto") }, SpeechText { text: "" }], SpeechStreamOptions { speed: .Some(1.5) })?
+        }
+    }
+    let rows = seen_frames(seen)
+    assert rows[0].contains("/speech-model") && rows[0].contains("Authorization: Bearer synthetic") && rows[0].contains("ai-model-id: openai/tts-1")
+    assert rows[0].contains("ai-gateway-speech.v1") && rows[0].contains("p1")
+    assert rows[1] == r#"{"type":"speech-stream.start","speed":1.5,"providerOptions":{}}"#
+    // The pair of the emoji stays together.
+    assert json_text(std.json.Value.parse(rows[2])?, "delta").len() == 8191 && json_text(std.json.Value.parse(rows[3])?, "delta") == "😀b"
+    assert rows[4..rows.len()].to_vec() == [r#"{"type":"speech-stream.text-done"}"#, "close 1000"]
+}
+
+test "streamed Gateway transcription sends its audio in binary frames" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let answer = r#"{"type":"finish","text":"hi","segments":[]}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, NoSink, TwoPieces(std.sync.Atomic.new<u64>(0)), MediaServer(answer, seen.share()) } {
+        provide { GatewayMediaStream(GatewaySettings {}, "synthetic") } {
+            let result = stream_transcription(Endpoint { provider: "gateway", model: "openai/whisper-1" }, with_field(.Null, "type", .Str("audio/pcm")))?
+            assert json_text(result, "text") == "hi"
+        }
+    }
+    let rows = seen_frames(seen)
+    assert rows[0].contains("/transcription-model") && json_text(std.json.Value.parse(rows[1])?, "type") == "transcription-stream.start"
+    assert rows[2..rows.len()].to_vec() == ["65536 bytes", "1 bytes", "3 bytes", r#"{"type":"transcription-stream.audio-done"}"#, "close 1000"]
+}
+
+test "an error of a streamed Gateway call gets the type that the server told" {
+    let found = gateway_stream_refusal(std.json.Value.parse(r#"{"message":"Slow down","type":"rate_limit_exceeded"}"#)?, .None, "speech")
+    assert found.name == "GatewayRateLimitError" && found.message == "Slow down"
+    assert gateway_stream_refusal(.Null, .None, "speech").message == "AI Gateway speech stream failed: unknown error"
+    assert gateway_stream_refusal(std.json.Value.parse(r#"{"message":"Odd","type":"other"}"#)?, .None, "transcription").message == "AI Gateway transcription stream failed: Odd"
+    assert gateway_stream_part(r#"{"type":"audio","audio":7}"#, true).is_none() && gateway_stream_part("busy", true).is_none()
+}

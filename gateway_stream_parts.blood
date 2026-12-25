@@ -1,0 +1,82 @@
+namespace genai
+
+// The parts that a Gateway server sends in a speech or transcription stream. A part with a wrong field is skipped, as in the SDK.
+
+/// The part in a text frame, or None for a frame to skip.
+priv fn gateway_stream_part(raw: str, speech: bool) -> Option<std.json.Value> {
+    let .Ok(part) = try parse_json(raw) else { return .None }
+    if !part.is_object() { return .None }
+    let valid = match json_text(part, "type") {
+        "raw" => part.get_view("rawValue").is_some(),
+        "error" => part.get_view("error").is_some(),
+        "response-metadata" => return dated_stream_part(part),
+        "stream-start" => return started_stream_part(part, speech),
+        "audio" => speech && part_fields(part, ["audio"], ["id"], [], ["providerMetadata"]) && stream_audio_format(part.get("audioFormat") ?? .Null),
+        "transcript-delta" => !speech && part_fields(part, ["delta"], ["id"], [], ["providerMetadata"]),
+        "transcript-partial" => !speech && part_fields(part, ["text"], ["id"], ["startSecond", "durationInSeconds", "channelIndex"], ["providerMetadata"]),
+        "transcript-final" => !speech && part_fields(part, ["text"], ["id"], ["startSecond", "endSecond", "channelIndex"], ["providerMetadata"]),
+        "finish" => if speech {
+            part_fields(part, [], [], [], ["usage", "providerMetadata"]) &&
+                part_fields(part.get("usage") ?? .Null, [], [], ["inputCharacters", "inputTokens", "outputTokens"], [])
+        } else {
+            part_fields(part, ["text"], ["language"], ["durationInSeconds"], ["usage", "providerMetadata"]) && stream_segments(part.get("segments") ?? .Null)
+        },
+        _ => false,
+    }
+    if valid { .Some(part) } else { .None }
+}
+
+/// Checks required texts, then optional texts, numbers and objects. An optional field may be absent, but not null.
+priv fn part_fields(part: std.json.Value, needed: Vec<str>, texts: Vec<str>, numbers: Vec<str>, objects: Vec<str>) -> bool {
+    needed.all { name => (part.get(name) ?? .Null).is_str() } &&
+        texts.all { name => match part.get_view(name) { .Some(value) => value.is_str(), .None => true } } &&
+        numbers.all { name => match part.get_view(name) { .Some(value) => value.is_number(), .None => true } } &&
+        objects.all { name => match part.get_view(name) { .Some(value) => value.is_object(), .None => true } }
+}
+
+priv fn stream_audio_format(format: std.json.Value) -> bool {
+    if json_text(format, "type").is_empty() { return false }
+    let .Some(rate) = format.get_view("rate") else { return true }
+    let .Some(hertz) = json_number_f64(rate.to_owned()) else { return false }
+    hertz > 0.0 && std.f64.is_finite(hertz)
+}
+
+priv fn stream_segments(segments: std.json.Value) -> bool {
+    let .List(rows) = segments else { return false }
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if !row.is_object() || !part_fields(row, ["text"], [], ["startSecond", "endSecond"], []) { return false }
+        if row.get_view("startSecond").is_none() || row.get_view("endSecond").is_none() { return false }
+    }
+    true
+}
+
+priv fn dated_stream_part(part: std.json.Value) -> Option<std.json.Value> {
+    if !part_fields(part, [], ["modelId"], [], ["headers"]) { return .None }
+    let stamp = part.get("timestamp") ?? .Null
+    if stamp.is_null() { return .Some(without_fields(part, ["timestamp"])) }
+    let .Some(text) = stamp.as_str() else { return .None }
+    let .Some(date) = iso_timestamp(text) else { return .None }
+    .Some(with_field(part, "timestamp", .Str(date)))
+}
+
+/// Speech drops the warnings of a kind that it does not know, and refuses a damaged one.
+priv fn started_stream_part(part: std.json.Value, speech: bool) -> Option<std.json.Value> {
+    let .List(rows) = part.get("warnings") ?? .Null else { return .None }
+    let known: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let warning = rows[i].clone()
+        let kind = (warning.get("type") ?? .Null).as_str()
+        if kind.is_none() { return .None }
+        if !speech { known.push(warning); continue }
+        let valid = match kind ?? "" {
+            "compatibility" | "unsupported" => part_fields(warning, ["feature"], ["details"], [], []),
+            "deprecated" => part_fields(warning, ["setting", "message"], [], [], []),
+            "other" => part_fields(warning, ["message"], [], [], []),
+            _ => continue,
+        }
+        if !valid { return .None }
+        known.push(warning)
+    }
+    .Some(with_field(part, "warnings", json_rows(known)))
+}

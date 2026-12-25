@@ -5,6 +5,7 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createXai } from '../bridge/node_modules/@ai-sdk/xai/dist/index.js';
 import { problem } from './provider-jobs.mjs';
 import { diagnostic, withRetryClock } from './retry.mjs';
+import { withDeployment } from './service-gaps.mjs';
 
 const failure = error => ({ name: error.name, ...diagnostic(error) });
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -391,7 +392,9 @@ const uploadForms = {
 };
 
 /** generateSpeech and transcribe through the Gateway, and uploads through the providers' own endpoints. It traces requests, delays and the result. */
-async function nativeMedia(input) {
+const nativeMedia = input => withDeployment(input.observability, () => nativeCall(input));
+
+async function nativeCall(input) {
   const { family } = input;
   const trace = ['native-media'];
   const stop = new AbortController();
@@ -468,6 +471,9 @@ function nativeMediaCases() {
         add(refusals[1], { headers }, { settings });
       }
     }
+    // A function on Vercel tells the Gateway where it runs.
+    for (const observability of [{ deploymentId: 'd1' }, { deploymentId: 'd1', environment: 'preview', region: 'iad1', requestId: 'r1', projectId: 'p1' }])
+      for (const headers of [undefined, { 'ai-o11y-deployment-id': 'own' }]) { add(json(ok), { headers }, { observability }); add(refusals[1], { headers }, { observability }); }
     for (const providerOptions of [{}, { openai: { a: [1, null, 'é'] } }, { gateway: { order: ['a'] } }]) add(json(ok), { providerOptions });
     for (const model of ['m', 'xai/grok', 'spacexai/grok']) add(json(ok), {}, { model });
     for (const abort of [undefined, 'during-1', 'during-2', 'waiting']) for (const maxRetries of [0, 1, 2]) for (const start of [[busy], [busy, busy, busy], [busy, refusals[0]], [{ body: 'oops' }]]) add([...start, json(ok)], { maxRetries }, { abort });

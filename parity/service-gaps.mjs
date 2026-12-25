@@ -590,7 +590,7 @@ function gatewayBatchCases() {
 
 // Vercel describes the deployment in the environment and the request in a global.
 const requestContext = Symbol.for('@vercel/request-context');
-function withDeployment(about, run) {
+export function withDeployment(about, run) {
   const names = { VERCEL_DEPLOYMENT_ID: about?.deploymentId, VERCEL_ENV: about?.environment,
     VERCEL_REGION: about?.region, VERCEL_PROJECT_ID: about?.projectId };
   const before = Object.keys(names).map(name => [name, process.env[name]]);

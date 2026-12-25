@@ -653,6 +653,7 @@ await (await import('./gateway-gaps.mjs')).testGatewayGaps(compare, compareAsync
 await (await import('./model-gaps.mjs')).testModelGaps(compare, compareAsync);
 await (await import('./wire-gaps.mjs')).testWireGaps(compareAsync);
 await (await import('./service-gaps.mjs')).testServiceGaps(compare, compareAsync);
+await (await import('./gateway-streams.mjs')).testGatewayMediaStreams(compareAsync);
 await (await import('./core-audit.mjs')).testCoreAudit(compare, compareAsync);
 await (await import('./core-audit.mjs')).testToolAborts(compareAsync);
 await (await import('./core-audit.mjs')).testRepeatedCalls(compareAsync);

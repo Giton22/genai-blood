@@ -1,0 +1,243 @@
+namespace genai
+
+// Streamed speech and transcription of the Vercel AI Gateway: JSON text frames both ways, and live audio as binary frames.
+
+/// The live audio of a streamed transcription.
+pub service LiveAudio {
+    /// The next bytes, or None at the end. It runs at the same time as the reads of the socket.
+    fn next() -> Option<Vec<u8>> fails { Error } { .None }
+    /// The call takes no more audio. A next that waits must return.
+    fn stop() {}
+}
+
+/// Speech and transcription of the Gateway over a WebSocket, for stream_speech and stream_transcription.
+/// The socket must allow a write while a read waits, and a close must end both. Close code 1005 stands for a close without a code.
+pub layer GatewayMediaStream(move settings: GatewaySettings, move key: str): StreamingMediaModel needs { RealtimeSocket, LiveAudio, MediaSink, std.tasks.Tasks, std.sys.Clock } {
+    fn supports(_endpoint: Endpoint, operation: MediaOperation) -> bool { operation != .Translation }
+    fn wall_ms() -> i64 { std.sys.Clock.wall().ns / 1000000 }
+    fn stream(endpoint: Endpoint, operation: MediaOperation, params: std.json.Value, mut feed: MediaFeed) fails { SDKError } {
+        let speech = operation == .Speech
+        let call = GatewayStreamCall { speech, start: gateway_start_frame(params, speech), text: params.get("text") ?? .Null }
+        let (url, headers) = gateway_stream_target(settings, key, endpoint.model, params, speech)?
+        call.method = gateway_auth_method(headers)
+        if MediaSink.cancelled() || RealtimeSocket.cancelled() { fail SDKError.abort() }
+        RealtimeSocket.open(url, headers) catch { err => {
+            RealtimeSocket.close(1005)
+            fail call.failure(err, "Connection error on AI Gateway ${call.name()} stream")
+        } }
+        call.run(mut feed)?
+    }
+}
+
+priv struct GatewayStreamCall {
+    speech: bool,
+    start: std.json.Value,
+    text: std.json.Value,
+    method: Option<str> = .None,
+}
+
+priv fn GatewayStreamCall.name(call: GatewayStreamCall) -> str { if call.speech { "speech" } else { "transcription" } }
+
+priv fn GatewayStreamCall.failure(call: GatewayStreamCall, err: Error, message: str) -> SDKError needs { RealtimeSocket } {
+    if err == .Cancelled || RealtimeSocket.cancelled() { return SDKError.abort() }
+    gateway_stream_error(SDKError { name: "Error", message: message.clone() }, call.method)
+}
+
+/// Sends the input while the answer arrives. Every way out ends the sender first.
+priv fn GatewayStreamCall.run(call: GatewayStreamCall, mut feed: MediaFeed) needs { RealtimeSocket, LiveAudio, MediaSink, std.tasks.Tasks } fails { SDKError } {
+    let stopped = std.sync.Atomic.new<bool>(false)
+    let done = std.sync.Atomic.new<bool>(false)
+    let shut = std.sync.Atomic.new<bool>(false)
+    let broken = std.sync.Shared.new_mutex<Option<SDKError>>(.None)
+    let outcome = scope {
+        let sender = fork { gateway_input_task(call, stopped, shut, broken) }
+        let read = try read_gateway_stream(call, stopped, broken, done, mut feed)
+        stopped.store(true, .Release)
+        LiveAudio.stop()
+        if !shut.load(.Acquire) { RealtimeSocket.close(if done.load(.Acquire) { 1000 } else { 1005 }) }
+        std.tasks.Task.join_ok(move sender)
+        move read
+    }
+    std.sync.Shared.release_mutex(move broken)
+    if move outcome is .Err(issue) { fail issue }
+}
+
+/// Notes why the input failed and wakes the reader, which waits for the server.
+priv fn gateway_input_task(call: GatewayStreamCall, stopped: std.sync.Atomic<bool>, shut: std.sync.Atomic<bool>, broken: std.sync.Shared<std.sync.Mutex<Option<SDKError>>>)
+    needs { RealtimeSocket, LiveAudio }
+{
+    let .Err(err) = try send_gateway_input(call, stopped) else { return }
+    if stopped.load(.Acquire) { return }
+    std.sync.Shared.with_mutex(broken) { mut slot => slot = .Some(err.clone()) }
+    shut.store(true, .Release)
+    RealtimeSocket.close(1005)
+}
+
+priv const UNSENT_FRAME: str = "WebSocket failed to send"
+
+priv fn GatewayStreamCall.send(call: GatewayStreamCall, frame: str) needs { RealtimeSocket } fails { SDKError } {
+    RealtimeSocket.write(frame) catch { err => fail call.failure(err, UNSENT_FRAME) }
+}
+
+priv fn send_gateway_input(call: GatewayStreamCall, stopped: std.sync.Atomic<bool>) needs { RealtimeSocket, LiveAudio } fails { SDKError } {
+    call.send(call.start.encode())?
+    if call.speech {
+        for i in 0..call.text.len() {
+            for frame in text_delta_frames(call.text.at(i) ?? .Null) {
+                if stopped.load(.Acquire) { return }
+                call.send(frame.encode())?
+            }
+        }
+    } else {
+        loop {
+            if stopped.load(.Acquire) { return }
+            let piece = LiveAudio.next() catch { err => fail call.failure(err, "The live audio failed") }
+            let .Some(bytes) = piece else { break }
+            let at: u64 = 0
+            while at < bytes.len() && !stopped.load(.Acquire) {
+                let end = if at + 65536 < bytes.len() { at + 65536 } else { bytes.len() }
+                RealtimeSocket.write_bytes(bytes.slice(at, end)) catch { err => fail call.failure(err, UNSENT_FRAME) }
+                at = end
+            }
+        }
+    }
+    if !stopped.load(.Acquire) {
+        call.send(if call.speech { r#"{"type":"speech-stream.text-done"}"# } else { r#"{"type":"transcription-stream.audio-done"}"# })?
+    }
+}
+
+/// The frames of one text part, each with at most 8192 UTF-16 units. The voice belongs to each frame, the options only to the first.
+/// An empty part still carries its voice or its options.
+priv fn text_delta_frames(part: std.json.Value) -> Vec<std.json.Value> {
+    let pieces: Vec<str> = []
+    let piece = ""
+    let units: u64 = 0
+    for ch in json_text(part, "text").chars() {
+        let size: u64 = if ch > 65535 { 2 } else { 1 }
+        if units + size > 8192 {
+            pieces.push(std.mem.take(mut piece))
+            units = 0
+        }
+        piece.push_char(ch)
+        units += size
+    }
+    let voice = part.get("voice") ?? .Null
+    let options = part.get("providerOptions") ?? .Null
+    if !piece.is_empty() || (pieces.is_empty() && (!voice.is_null() || !options.is_null())) { pieces.push(piece) }
+    let frames: Vec<std.json.Value> = []
+    for text in pieces {
+        let frame = std.json.object()
+        frame.push("type", .Str("speech-stream.text-delta"))
+        frame.push("delta", .Str(text.clone()))
+        if !voice.is_null() { frame.push("voice", voice) }
+        if frames.is_empty() && !options.is_null() { frame.push("providerOptions", options) }
+        frames.push(frame.finish())
+    }
+    frames
+}
+
+/// Reads until the server finishes. A server that reports an error then closes, and that error is the failure of the call.
+priv fn read_gateway_stream(call: GatewayStreamCall, stopped: std.sync.Atomic<bool>, broken: std.sync.Shared<std.sync.Mutex<Option<SDKError>>>, done: std.sync.Atomic<bool>, mut feed: MediaFeed)
+    needs { RealtimeSocket, LiveAudio, MediaSink } fails { SDKError }
+{
+    let reported: Option<SDKError> = .None
+    loop {
+        let read = try RealtimeSocket.read()
+        let unsent: Option<SDKError> = .None
+        std.sync.Shared.with_mutex(broken) { mut slot => unsent = std.mem.take(mut slot) }
+        if unsent is .Some(issue) { fail issue.clone() }
+        let next = match move read {
+            .Ok(text) => text,
+            .Err(err) => fail call.failure(err, "Connection error on AI Gateway ${call.name()} stream"),
+        }
+        let .Some(raw) = next else {
+            if reported is .Some(issue) { fail gateway_stream_error(issue, call.method) }
+            let ending = ""
+            if call.speech {
+                if RealtimeSocket.closed_with() is .Some(end) && end.code is .Some(code) {
+                    ending = " (code $code${if end.reason.is_empty() { "" } else { ": ${end.reason}" }})"
+                }
+                ending.push(".")
+            }
+            fail gateway_stream_error(SDKError { name: "Error",
+                message: "AI Gateway ${call.name()} stream closed before a finish part was received$ending" }, call.method)
+        }
+        let .Some(part) = gateway_stream_part(raw, call.speech) else { continue }
+        let kind = json_text(part, "type")
+        if kind == "error" {
+            // The server sends nothing useful after an error, so the input stops at once.
+            stopped.store(true, .Release)
+            LiveAudio.stop()
+            let issue = gateway_stream_refusal(part.get("error") ?? .Null, call.method, call.name())
+            if call.speech { part = with_field(part, "error", issue.json()) }
+            reported = .Some(issue)
+        }
+        if kind == "finish" { done.store(true, .Release) }
+        feed.push(part)?
+        if kind == "finish" { return }
+    }
+}
+
+priv fn gateway_stream_target(settings: GatewaySettings, key: str, model: str, params: std.json.Value, speech: bool) -> (str, Vec<str>) fails { SDKError } {
+    let family = if speech { "speech" } else { "transcription" }
+    let route: GatewaySocket = if speech { .Speech } else { .Transcription }
+    let login = gateway_login(settings, key) catch {
+        GatewayError { name, error_type, message, status, details, origin, .. } => {
+            let issue = gateway_error(name, error_type, status, message)
+            issue.details = details
+            issue.origin = origin
+            fail gateway_issue(issue)
+        },
+        issue => fail SDKError { name: "Error", message: "Invalid Gateway settings: $issue" },
+    }
+    login.retain { line => line != "Content-Type: application/json" || settings.headers.contains(line) }
+    let own = header_lines(params.get("headers") ?? .Null)?
+    let target: Result<(str, Vec<str>), Error> = try {
+        let headers = gateway_observed(gateway_merge_headers(gateway_merge_headers(login, own)?, ["ai-$family-model-specification-version: 4", "ai-model-id: $model"])?, settings.observability)?
+        let marker = "ai-gateway-$family.v1"
+        let bearer = gateway_line(headers, "authorization") ?? ""
+        let protocols: Vec<str> = if bearer.starts_with("Bearer ") {
+            gateway_protocols(marker, bearer["Bearer ".len()..bearer.len()], gateway_line(headers, "x-vercel-ai-gateway-team"))
+        } else { [marker] }
+        headers.push("Sec-WebSocket-Protocol: ${std.text.join(protocols, ", ")}")
+        (gateway_socket_url(settings, model, route)?, headers)
+    }
+    match move target {
+        .Ok(found) => found,
+        .Err(issue) => fail SDKError { name: "Error", message: "Invalid Gateway settings: $issue" },
+    }
+}
+
+/// The first frame. Settings without a value stay away.
+priv fn gateway_start_frame(params: std.json.Value, speech: bool) -> std.json.Value {
+    let frame = std.json.object()
+    frame.push("type", .Str(if speech { "speech-stream.start" } else { "transcription-stream.start" }))
+    let names: Vec<str> = if speech { ["voice", "outputFormat", "instructions", "speed", "language", "providerOptions", "includeRawChunks"] }
+        else { ["inputAudioFormat", "providerOptions", "includeRawChunks"] }
+    for name in names {
+        if params.get_view(name) is .Some(value) && !value.is_null() { frame.push(name, value) }
+    }
+    frame.finish()
+}
+
+/// The failure that ends the call. An error of the Gateway stays as it is.
+priv fn gateway_stream_error(issue: SDKError, method: Option<str>) -> SDKError {
+    if issue.name.starts_with("Gateway") { return issue.clone() }
+    let known = gateway_parse_http_error(500, "{}", method)
+    known.message = "Invalid error response format: Gateway request failed: ${issue.message}"
+    gateway_issue(gateway_caused(known, issue, std.json.object().finish()))
+}
+
+/// What the server reported in an error part.
+priv fn gateway_stream_refusal(error: std.json.Value, method: Option<str>, name: str) -> SDKError {
+    let text = error.get("message") ?? .Null
+    if text.is_str() {
+        let status: u64 = match json_text(error, "type") {
+            "authentication_error" => 401, "failed_dependency" => 424, "forbidden" => 403, "internal_server_error" => 500,
+            "invalid_request_error" => 400, "model_not_found" => 404, "rate_limit_exceeded" => 429, _ => 0,
+        }
+        if status > 0 { return gateway_issue(gateway_parse_http_error(status, with_field(.Null, "error", project_fields(error, ["message", "type"])).encode(), method)) }
+    }
+    let shown = if text.is_str() { json_text(error, "message") } else if error.is_null() { "unknown error" } else { error.as_str() ?? js_json(error) }
+    SDKError { name: "Error", message: "AI Gateway $name stream failed: $shown" }
+}
