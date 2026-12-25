@@ -117,7 +117,7 @@ pub fn SDKError.object_stream_fields(issue: SDKError) -> std.json.Value {
 
 @derive(Copy, Eq)
 priv enum ObjectMark {
-    /// A successful response arrived, so an abort interrupts it.
+    /// The provider answered, so an abort interrupts the response.
     Opened,
     /// Claude's response broke before its message started. The call never opened.
     Refused,
@@ -250,8 +250,10 @@ priv layer ObjectSender(claude: bool, move model: Model): StreamTransport needs 
     fn send(request: Request, mut stream: Stream) fails { Error } {
         ObjectCall.mark(.Waiting,false)
         ObjectCall.sent(StreamTransport.wall_ms())
+        let holds = stream.check_early_error
         let outcome = try StreamTransport.send(request,mut stream)
-        if stream.received > 0 || (stream.rejected.is_none() && !stream.result.response_headers.is_null()) { ObjectCall.mark(.Opened,true) }
+        // OpenAI and Anthropic answer a call with the first chunk.
+        if stream.received > 0 || (!holds && opened_response(stream)) { ObjectCall.mark(.Opened,true) }
         if claude {
             let failed = stream.invalid_frame || stream.result.stream_error.is_some()
             ObjectCall.mark(.Failed,failed && !stream.done && stream.stopped.is_none())
@@ -298,9 +300,11 @@ pub fn stream_object_prompt(model: Model, input: std.json.Value, spec: Output,
 {
     let config = options.clone()
     object_config(spec,mut config)?
-    let start = object_start(model,input,spec,mut config,true,allow_system_in_messages) catch {
+    let watch = object_watch(config)
+    let start = object_start(model,input,spec,mut config,true,allow_system_in_messages,mut watch) catch {
         SDKError { name, message, details, kind } => {
             let issue = SDKError { name, message, details, kind }
+            object_failed(watch,issue)
             object_notice("onError",with_field(.Null,"error",issue.fields()))
             Observer.on_stream_error(issue)?
             fail move issue
@@ -322,7 +326,10 @@ pub fn stream_object_prompt(model: Model, input: std.json.Value, spec: Output,
                 let issue = if ObjectCall.marked(.Waiting) { SDKError.abort("Delay was aborted") } else { SDKError.abort() }
                 // An interrupted response ends the stream without an error part.
                 if ObjectCall.marked(.Opened) { object_notice("onError",with_field(.Null,"error",issue.fields())) }
-                else { Observer.on_stream_error(issue)? }
+                else {
+                    object_failed(watch,issue)
+                    Observer.on_stream_error(issue)?
+                }
                 fail Error.Cancelled
             },
             _ => ?,
@@ -339,7 +346,10 @@ pub fn stream_object_prompt(model: Model, input: std.json.Value, spec: Output,
         if !late && result.generation.stream_error is .Some(last) {
             if ObjectCall.first_error().is_none() { tell_object_error(model,last) }
             result.generation.output_error = ObjectCall.first_error()
-            if object_open_failed(result.generation) || ObjectCall.marked(.Refused) { return result }
+            if object_open_failed(result.generation) || ObjectCall.marked(.Refused) {
+                object_failed(watch,ObjectCall.first_error() ?? last)
+                return result
+            }
             fail_object(mut result.generation)
         } else if !silent {
             let context = object_context(result,true)
@@ -354,8 +364,8 @@ pub fn stream_object_prompt(model: Model, input: std.json.Value, spec: Output,
             fail_object(mut told.generation)
             told.generation.output_error = ObjectCall.first_error()
         }
-        object_step_end(step,told)
-        object_finish(step,told)
+        object_step_end(watch,step,told)
+        object_finish(watch,step,told)
         if silent {
             let message = "No output generated. The model stream ended without a finish chunk."
             result.generation.output_error = .Some(SDKError.no_output_generated(.Some(message)))

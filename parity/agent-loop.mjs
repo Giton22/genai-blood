@@ -29,6 +29,12 @@ export async function testAgentCalls(compare, count = 700, seed = 97) {
   for (let i = 0; i < rows.length; i += 100) await compare('text-run', rows.slice(i, i + 100), textRun);
 }
 
+/** Agents that start with a Gateway model. */
+export async function testGatewayAgents(compare, count = 500, seed = 107) {
+  const rows = agentRows(textRows(count, seed, ['gateway'], ['gateway', 'chat', 'anthropic']), seed);
+  for (let i = 0; i < rows.length; i += 100) await compare('text-run', rows.slice(i, i + 100), textRun);
+}
+
 /** The same for `stream`. */
 export async function testAgentStreams(compare, count = 700, seed = 103) {
   const rows = agentRows(streamRows(count, seed), seed);

@@ -12,6 +12,7 @@ priv layer TextReplies(move input: std.json.Value, move sent: std.sync.Atomic<u6
     fn note(_line: str) { assert false }
     fn notes() -> Vec<str> { [] }
     fn next(request: genai.Request) -> genai.Response fails { genai.Error } {
+        if request.url.ends_with("/language-model") { completion_event("gateway",gateway_request(request)) }
         completion_event("post",std.json.Value.parse(request.body) catch { _ => fail .InvalidOutput })
         let reply = (input.get("replies") ?? .Null).at(sent.fetch_add(1,.AcqRel)) catch { _ => fail .InvalidInput("replies") }
         let headers = std.json.object()
@@ -25,13 +26,29 @@ priv layer TextReplies(move input: std.json.Value, move sent: std.sync.Atomic<u6
 }
 
 // One counter gives both kinds of ID, as one generateId does in the SDK's provider.
-priv layer TextTransport(move made: std.sync.Atomic<u64>): genai.Transport needs { SettingsScript, std.sys.Stdio } {
-    fn new_response_id(_serial: u64) -> str { "generated" }
+priv fn gateway_request(request: genai.Request) -> std.json.Value {
+    let headers = std.json.object()
+    let client = ""
+    for line in request.headers {
+        let at = line.find(":") ?? 0
+        let name = line[0..at].lower()
+        let value = line[at+1..line.len()].trim()
+        if name == "user-agent" { client = value.split(" ai-sdk")[0].clone() } else { headers.push(name,.Str(value.clone())) }
+    }
+    let row: Vec<std.json.Value> = [.Str(request.url.clone()),headers.finish(),.Str(move client)]
+    .List(row.items)
+}
+
+priv layer TextTransport(move made: std.sync.Atomic<u64>, move sent: std.sync.Atomic<u64>): genai.Transport needs { SettingsScript, std.sys.Stdio } {
+    fn new_response_id(_serial: u64) -> str { "generated-${sent.load(.Acquire)}" }
     fn new_tool_call_id(_serial: u64) -> str { "gemini-${made.fetch_add(1,.AcqRel)}" }
     fn new_source_id(_serial: u64) -> Option<str> { .Some("gemini-${made.fetch_add(1,.AcqRel)}") }
     fn wall_ms() -> i64 { 1234 }
     fn pause(ms: u64) { completion_event("wait",.Number(std.json.Number { text: "$ms" })) }
-    fn post(request: genai.Request) -> genai.Response fails { genai.Error } { SettingsScript.next(request)? }
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let _ = sent.fetch_add(1,.AcqRel)
+        SettingsScript.next(request)?
+    }
 }
 
 priv fn text_choice(value: std.json.Value) -> genai.ToolChoice {
@@ -54,7 +71,7 @@ priv fn text_settings(mut options: genai.Options, row: std.json.Value) {
     if audit_names(row.get("stopSequences") ?? .Null) is .Some(list) { options.stop_sequences = list.clone() }
     if (row.get("seed") ?? .Null).as_i64() is .Some(value) { options.seed = .Some(value) }
     if (row.get("reasoning") ?? .Null).as_str() is .Some(value) { options.reasoning = .Some(value.clone()) }
-    if row.get_view("toolChoice") is .Some(value) { options.tool_choice = text_choice(value.to_owned()) }
+    if row.get_view("toolChoice") is .Some(value) { options.tool_choice = text_choice(value.to_owned()); options.tool_choice_present = true }
     if audit_names(row.get("activeTools") ?? .Null) is .Some(list) { options.active_tools = .Some(list.clone()) }
     if audit_names(row.get("toolOrder") ?? .Null) is .Some(list) { options.tool_order = .Some(list.clone()) }
     if row.get_view("providerOptions") is .Some(value) {
@@ -137,6 +154,7 @@ priv fn text_model(provider: str) -> genai.Model {
         "responses" => genai.Model { provider: .Responses, id: "gpt-4.1-mini", api_key: "synthetic" },
         "anthropic" => genai.Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "synthetic" },
         "google" => genai.Model { provider: .Gemini, id: "gemini-3-pro-preview", api_key: "synthetic" },
+        "gateway" => genai.gateway_model("openai/gpt-5","synthetic"),
         "compatible" => genai.Model { provider: .Compatible { base_url: "https://api.test/v1" }, id: "demo", api_key: "synthetic" },
         _ => genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" },
     }
@@ -216,15 +234,28 @@ priv fn text_result(run: genai.AgentRun, model: genai.Model, structured: bool) -
     out.finish()
 }
 
+// The model of a run, with the settings that a Gateway case gives to its provider.
+priv fn first_model(input: std.json.Value) -> genai.Model {
+    let model = text_model(gap_text(input,"provider"))
+    let .Some(given) = input.get_view("gateway") else { return model }
+    let settings = genai.GatewaySettings { headers: [], team: (given.get("teamIdOrSlug") ?? .Null).as_str() }
+    if (given.get("baseURL") ?? .Null).as_str() is .Some(url) { settings.base_url = url.clone() }
+    let extra = given.get("headers") ?? .Null
+    for name in text_keys(extra) { settings.headers.push("$name: ${gap_text(extra,name)}") }
+    settings.oidc_token = (given.get("oidc") ?? .Null).as_str()
+    settings.production = fixture_flag(given,"production")
+    genai.gateway_model(model.id,(given.get("key") ?? .Str("synthetic")).as_str() ?? "",settings)
+}
+
 priv fn text_run(input: std.json.Value) -> std.json.Value
     needs { std.sys.Stdio, std.tasks.Tasks, SettingsScript } fails { genai.Error, genai.SDKError }
 {
-    let model = text_model(gap_text(input,"provider"))
+    let model = first_model(input)
     let prompt = std.json.object()
     let given = input.get("prompt") ?? .Null
     for key in text_keys(given) { prompt.push(key,given.get(key) ?? .Null) }
     if (input.get("settings") ?? .Null).get_view("instructions") is .Some(text) { prompt.push("instructions",text.to_owned()) }
-    provide { NoHalt, AuditHost(input.get("tools") ?? .Null,.Null,""), TextTransport(std.sync.Atomic.new<u64>(0)), TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
+    provide { NoHalt, AuditHost(input.get("tools") ?? .Null,.Null,""), TextTransport(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
         let run = if input.get_view("agent") is .Some(call) { agent_loop_run(model,prompt.finish(),text_config(input)?,input,call.to_owned())? }
             else { genai.generate_text_with_tools(model,prompt.finish(),text_config(input)?)? }
         text_result(run,model,input.get_view("output").is_some())?

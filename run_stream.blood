@@ -12,7 +12,6 @@ priv service RunRecord {
     fn stepped() -> bool { false }
     fn sent(_part: std.json.Value) {}
     fn received(_part: std.json.Value) {}
-    fn sent_parts() -> Vec<std.json.Value> { [] }
     /// The start event of the step, until the step ends or fails.
     fn step_opened(_event: std.json.Value) {}
     fn step_closed() -> std.json.Value { .Null }
@@ -21,6 +20,13 @@ priv service RunRecord {
     fn name_call(_id: str) {}
     fn call_name() -> str { "" }
     fn received_parts() -> Vec<std.json.Value> { [] }
+    /// The content of the step, and the content that steps got after their end.
+    fn content() -> Vec<std.json.Value> { [] }
+    fn retold(_content: Vec<std.json.Value>, _from: u64) {}
+    /// The first step that has this content.
+    fn content_from() -> Option<u64> { .None }
+    fn late(_contents: Vec<LateContent>) {}
+    fn late_contents() -> Vec<LateContent> { [] }
     /// The SDK reports the end of the model call before the error of a broken tool choice.
     fn await_end(_waiting: bool) {}
     fn awaits_end() -> bool { false }
@@ -58,7 +64,7 @@ priv service LateErrors {
 
 priv layer NoLateErrors: LateErrors {}
 
-priv layer ToldErrors: LateErrors needs { Observer, Middleware, RunRecord, StreamTransport } {
+priv layer ToldErrors: LateErrors needs { Observer, Middleware, RunRecord, RunTransforms, StreamTransport } {
     fn step_started() { if RunRecord.limited() { RunRecord.limit_step(StreamTransport.monotonic_ns()) } }
     fn tell() fails { Error } {
         RunRecord.await_end(false)
@@ -70,7 +76,7 @@ priv layer ToldErrors: LateErrors needs { Observer, Middleware, RunRecord, Strea
         }
     }
     fn aborted(call_id: Option<str>) -> bool fails { Error } {
-        if !Observer.cancelled() && !Middleware.cancelled() { return false }
+        if !run_aborted() { return false }
         tell_abort(call_id)?
         true
     }
@@ -81,6 +87,9 @@ priv struct PartLog {
     priv open: std.json.Value = .Null,
     priv name: str = "",
     priv sent: Vec<std.json.Value> = [],
+    priv told: Option<Vec<std.json.Value>> = .None,
+    priv told_from: Option<u64> = .None,
+    priv late: Vec<LateContent> = [],
     priv received: Vec<std.json.Value> = [],
     priv stepped: bool = false,
     priv waiting: bool = false,
@@ -112,6 +121,7 @@ priv fn run_log(limits: std.json.Value, started: u64) -> std.sync.Mutex<PartLog>
 
 priv fn clear_parts(mut log: PartLog) {
     log.sent.clear()
+    log.told = .None
     log.received.clear()
     log.name = ""
 }
@@ -145,8 +155,13 @@ priv layer StreamRecord(on: bool, tells: bool, limits: view std.json.Value, star
             state.received.push(part.clone())
         }
     }
-    fn sent_parts() -> Vec<std.json.Value> { log.with { state => state.sent.clone() } }
+    /// The content of a streamed step comes from the parts that the application got, in their order.
+    fn content() -> Vec<std.json.Value> { log.with { state => if state.told is .Some(told) { told.clone() } else { block_content(state.sent,.Null,true) } } }
     fn received_parts() -> Vec<std.json.Value> { log.with { state => state.received.clone() } }
+    fn retold(content: Vec<std.json.Value>, from: u64) { if on { log.with { mut state => state.told = .Some(content.clone()); state.told_from = .Some(from) } } }
+    fn content_from() -> Option<u64> { log.with { state => state.told_from } }
+    fn late(contents: Vec<LateContent>) { log.with { mut state => state.late = contents.clone() } }
+    fn late_contents() -> Vec<LateContent> { log.with { state => state.late.clone() } }
     fn await_end(waiting: bool) { log.with { mut state => state.waiting = waiting } }
     fn awaits_end() -> bool { log.with { state => state.waiting } }
     fn hold(report: HeldReport) { log.with { mut state => state.held.push(report.clone()) } }
@@ -165,9 +180,15 @@ priv layer StreamRecord(on: bool, tells: bool, limits: view std.json.Value, star
 }
 
 /// Keeps the parts that go to the application.
-priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord, StreamTransport } {
-    fn on_event(event: Event) fails { Error } { Observer.on_event(event)? }
-    fn on_model_finish(step: Generation, started_step: bool) fails { Error } { Observer.on_model_finish(step,started_step)? }
+priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord, RunTransforms, StreamTransport } {
+    fn on_event(event: Event) fails { Error } {
+        if event is .Retry(_) { RunTransforms.retried() }
+        Observer.on_event(event)?
+    }
+    fn on_model_finish(step: Generation, started_step: bool) fails { Error } {
+        if RunTransforms.active() { RunTransforms.generated(step) } else { Observer.on_model_finish(step,started_step)? }
+    }
+    fn smooth_pause(ms: u64) { Observer.smooth_pause(ms) }
     fn on_element(element: std.json.Value) fails { Error } { Observer.on_element(element)? }
     fn object_clock_ms() -> Option<u64> { Observer.object_clock_ms() }
     fn on_element_error(issue: SDKError) fails { Error } { Observer.on_element_error(issue)? }
@@ -206,12 +227,12 @@ priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord, Stre
     }
     fn on_broken_stream(error: SDKError) fails { Error } { Observer.on_broken_stream(error)? }
     fn stream_broke() -> bool { Observer.stream_broke() }
-    fn changed_step() -> Option<ToldStep> { Observer.changed_step() }
-    fn settle_step(step: Generation) fails { Error } { Observer.settle_step(step)? }
-    fn unsettled_outputs() -> Vec<str> { Observer.unsettled_outputs() }
-    fn changed_finish() -> std.json.Value { Observer.changed_finish() }
+    fn changed_step() -> Option<ToldStep> { if RunTransforms.changed_step() is .Some(told) { .Some(told.clone()) } else { Observer.changed_step() } }
+    fn settle_step(step: Generation) fails { Error } { if RunTransforms.active() { RunTransforms.settle(step)? } else { Observer.settle_step(step)? } }
+    fn unsettled_outputs() -> Vec<str> { both_unsettled(RunTransforms.unsettled_outputs(),Observer.unsettled_outputs()) }
+    fn changed_finish() -> std.json.Value { last_finish(RunTransforms.changed_finish(),Observer.changed_finish()) }
     // A limit that passed ends the run as the caller's abort does.
-    fn cancelled() -> bool { Observer.cancelled() || RunRecord.limited() && RunRecord.overdue(StreamTransport.monotonic_ns()).is_some() }
+    fn cancelled() -> bool { RunTransforms.cancelled() || Observer.cancelled() || RunRecord.limited() && RunRecord.overdue(StreamTransport.monotonic_ns()).is_some() }
     fn abort_reason() -> Option<std.json.Value> {
         if !RunRecord.limited() { return Observer.abort_reason() }
         let .Some(text) = RunRecord.overdue(StreamTransport.monotonic_ns()) else { return Observer.abort_reason() }
@@ -223,13 +244,23 @@ priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord, Stre
             return RunRecord.hold(.Part(part.clone()))
         }
         RunRecord.received(part)
+        if RunTransforms.active() { return RunTransforms.pass(part)? }
         RunRecord.sent(part)
         Observer.on_model_part(part)?
     }
 }
 
+// The application's own layer can change a step again.
+priv fn both_unsettled(first: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let ids = first.clone()
+    for id in more { if !ids.contains(id) { ids.push(id.clone()) } }
+    ids
+}
+
+priv fn last_finish(first: std.json.Value, last: std.json.Value) -> std.json.Value { if last.is_null() { first.clone() } else { last.clone() } }
+
 /// Each attempt of a streamed model call has its own start event.
-priv layer AnnouncedCalls(on: bool, call_id: view Option<str>): StreamTransport needs { StreamTransport, Observer, Middleware, RunRecord } {
+priv layer AnnouncedCalls(on: bool, call_id: view Option<str>): StreamTransport needs { StreamTransport, Observer, Middleware, RunRecord, RunTransforms } {
     fn send(request: Request, mut stream: Stream) fails { Error } {
         if !on { return limited_send(request,mut stream)? }
         send_callback(.ModelCallStart,RunRecord.opening(),call_id)
@@ -240,7 +271,7 @@ priv layer AnnouncedCalls(on: bool, call_id: view Option<str>): StreamTransport 
         let began = attempt_began(stream,sent.is_err())
         let named = began || !RunRecord.stepped()
         if began { RunRecord.replace() }
-        for part in std.mem.take(mut stream.kept_parts) { RunRecord.received(part); RunRecord.sent(part) }
+        for part in std.mem.take(mut stream.kept_parts) { RunRecord.received(part); if !RunTransforms.active() { RunRecord.sent(part) } }
         if named && stream.result.response_id.is_none() { RunRecord.name_call(Observer.new_part_id(0)?) }
         sent?
     }
@@ -279,8 +310,8 @@ priv fn output_arrived(mut stream: Stream) {
 
 /// Gives the request only the time that its run and step have left. The stream keeps the limits for output, because
 /// the transport reports to the Observer outside the run.
-priv fn limited_send(request: Request, mut stream: Stream) needs { StreamTransport, Observer, RunRecord } fails { Error } {
-    if !RunRecord.limited() { return StreamTransport.send(request,mut stream)? }
+priv fn limited_send(request: Request, mut stream: Stream) needs { StreamTransport, Observer, RunRecord, RunTransforms } fails { Error } {
+    if !RunRecord.limited() { return send_routed(request,mut stream)? }
     let timed = request.clone()
     let usual = Timeouts.sdk()
     if timed.timeouts.given_first_chunk { timed.timeouts.first_chunk_ms = usual.first_chunk_ms }
@@ -290,24 +321,50 @@ priv fn limited_send(request: Request, mut stream: Stream) needs { StreamTranspo
     timed.timeouts.total_ms = limited(timed.timeouts.total_ms,run_time_left(limits,StreamTransport.monotonic_ns()))
     stream.limits = move limits
     stream.awaits_output = true
-    let sent = try StreamTransport.send(timed,mut stream)
+    let sent = try send_routed(timed,mut stream)
     stream.awaits_output = false
     if std.mem.replace(mut stream.limits,RunLimits {}).reason is .Some(reason) { RunRecord.limit_passed(reason) }
     if sent is .Err(err) { if err == .Timeout && Observer.cancelled() { fail .Cancelled } }
     sent?
 }
 
-/// The content of a streamed step comes from the parts that the application got, in their order.
-priv fn recorded_content(parts: Vec<std.json.Value>) -> Vec<std.json.Value> { block_content(parts,.Null,true) }
+// The transport reports to the application itself, so the transforms go with the stream.
+priv fn send_routed(request: Request, mut stream: Stream) needs { StreamTransport, RunTransforms } fails { Error } {
+    if !RunTransforms.active() { return StreamTransport.send(request,mut stream)? }
+    stream.route.on = true
+    stream.route.state = RunTransforms.lend()
+    let sent = try StreamTransport.send(request,mut stream)
+    stream.route.state.accepted = took_reply(stream,stream.check_early_error)
+    RunTransforms.restore(stream.route.state)
+    stream.route.on = false
+    stream.route.state = RouteState {}
+    sent?
+}
+
 
 /// Reports the open step as failed. A step that ended or failed before is not reported again.
 priv fn step_failed(error: std.json.Value) needs { Middleware, RunRecord } {
     let open = RunRecord.step_closed()
-    if !open.is_null() { Middleware.on_run_event(.StepError,with_field(open,"error",error)) }
+    if open.is_null() { return }
+    let lates = RunRecord.late_contents()
+    if !lates.is_empty() { open = with_field(open,"steps",.List(with_late(json_items(open.get("steps") ?? .Null),lates).items)) }
+    Middleware.on_run_event(.StepError,with_field(open,"error",error))
 }
 
+// The events of these steps, with the content that came after their end.
+priv fn with_late(steps: Vec<std.json.Value>, lates: Vec<LateContent>) -> Vec<std.json.Value> {
+    let changed = steps.clone()
+    for late in lates {
+        for i in late.from..std.num.min(late.to,changed.len()) { changed[i] = with_field(changed[i],"content",.List(late.content.clone().items)) }
+    }
+    changed
+}
+
+// A transform that stops the stream also cancels it, but nobody aborted the run then.
+priv fn run_aborted() -> bool needs { Observer, Middleware, RunTransforms } { !RunTransforms.cancelled() && (Observer.cancelled() || Middleware.cancelled()) }
+
 /// Reports that the caller cancelled the run: first onAbort, then the last part.
-priv fn tell_abort(call_id: Option<str>) needs { Observer, Middleware, RunRecord } fails { Error } {
+priv fn tell_abort(call_id: Option<str>) needs { Observer, Middleware, RunRecord, RunTransforms } fails { Error } {
     if !RunRecord.first_abort() { return }
     let reason = Observer.abort_reason() ?? SDKError { name: "AbortError", message: "This operation was aborted" }.json()
     if RunRecord.streamed() {
@@ -316,11 +373,12 @@ priv fn tell_abort(call_id: Option<str>) needs { Observer, Middleware, RunRecord
     }
     if !Observer.agent_parts() || !RunRecord.tells_abort() { return }
     if !RunRecord.begun() { Observer.on_model_part(with_field(.Null,"type",.Str("start")))? }
-    Observer.on_model_part(with_field(with_field(.Null,"type",.Str("abort")),"reason",.Str(reason_text(reason))))?
+    let last = with_field(with_field(.Null,"type",.Str("abort")),"reason",.Str(reason_text(reason)))
+    if RunTransforms.active() { RunTransforms.abort(last)? } else { Observer.on_model_part(last)? }
 }
 
 /// Reports the abort and gives the error of the call.
-priv fn aborted_run(call_id: Option<str>) -> Error needs { Observer, Middleware, RunRecord, StreamTransport } fails { Error } {
+priv fn aborted_run(call_id: Option<str>) -> Error needs { Observer, Middleware, RunRecord, RunTransforms, StreamTransport } fails { Error } {
     tell_abort(call_id)?
     if RunRecord.limited() && RunRecord.overdue(StreamTransport.monotonic_ns()).is_some() { Error.Timeout } else { Error.Cancelled }
 }
@@ -344,24 +402,33 @@ priv fn open_run(denials: Vec<PromptDenial>) -> bool needs { Observer, RunRecord
 }
 
 /// Reports an error that ends the run before its first step.
-priv fn refused_run(issue: SDKError, call_id: Option<str>) -> AgentRun needs { Observer, Middleware, RunRecord, StreamTransport } fails { Error } {
+priv fn refused_run(issue: SDKError, call_id: Option<str>) -> AgentRun needs { Observer, Middleware, RunRecord, RunTransforms, StreamTransport } fails { Error } {
     // After an abort nobody hears of the error.
-    if Observer.cancelled() { fail aborted_run(call_id)? }
+    if run_aborted() { fail aborted_run(call_id)? }
     if !RunRecord.begun() { start_agent_parts()? }
     Observer.on_stream_error(issue)?
     emit_agent_part(compatible_block("error","error",issue.fields()))?
+    RunTransforms.finish()?
     AgentRun { history: [], start_error: .Some(issue.clone()) }
 }
 
 /// The properties of the SDK result. Its reasoning keeps the metadata of the parts, and a run that a later request
 /// ended has no finish of its own.
-priv fn run_report(event: std.json.Value, failed: bool) -> std.json.Value {
+priv fn run_report(event: std.json.Value, failed: bool, finish: std.json.Value) -> std.json.Value {
     let last = event.get("finalStep") ?? .Null
     let reasoning = json_items(last.get("content") ?? .Null).filter { part => json_text(part,"type").starts_with("reasoning") }
     let report = with_field(without_fields(event,["output","callId"]),"reasoning",.List(reasoning.items))
-    if !failed { return report }
+    if !failed {
+        if finish.is_null() { return report }
+        // The result takes its reason from the finish part, and the last step has its own.
+        report = without_fields(report,["rawFinishReason"])
+        copy_json_field(mut report,finish,"rawFinishReason")
+        return with_field(report,"finishReason",finish.get("finishReason") ?? .Str("other"))
+    }
     with_field(without_fields(report,["rawFinishReason"]),"finishReason",.Str("other"))
 }
+
+priv fn no_step_output() -> SDKError { SDKError.no_output_generated(.Some("No output generated. Check the stream for errors.")) }
 
 // The SDK's usage before any step has only names without values.
 priv fn no_usage() -> std.json.Value {

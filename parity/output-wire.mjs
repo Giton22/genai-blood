@@ -2,6 +2,7 @@ import {generateText,streamText,tool,jsonSchema} from 'ai';
 import {createOpenAI} from '@ai-sdk/openai';
 import {createAnthropic} from '@ai-sdk/anthropic';
 import {createGoogleGenerativeAI} from '@ai-sdk/google';
+import {createGateway} from '@ai-sdk/gateway';
 import {createOpenAICompatible} from '@ai-sdk/openai-compatible';
 import {outputFixture} from './output.mjs';
 
@@ -12,6 +13,7 @@ export function outputModel({key,id,supports},fetch){
     case 'responses':return createOpenAI(config)(id);
     case 'anthropic':return createAnthropic(config)(id);
     case 'google':return createGoogleGenerativeAI(config)(id);
+    case 'gateway':return createGateway(config)(id);
     default:return createOpenAICompatible({...config,name:'demo',baseURL:'https://example.com/v1',supportsStructuredOutputs:supports})(id);
   }
 }

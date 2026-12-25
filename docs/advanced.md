@@ -553,6 +553,10 @@ Use `SmoothStream.new(.Word)`, `SmoothStream.new(.Line)` or `SmoothStream.graphe
 
 Use `push` to collect available parts without a clock. A custom `.Detect` callback returns a nonempty prefix or `.None`. A `SmoothStream.matching` callback supplies a byte range in the remaining buffer, and the stream emits through the end of the match. Both offsets must be UTF-8 boundaries. Grapheme mode uses [Unicode 17 extended grapheme boundaries](https://www.unicode.org/reports/tr29/tr29-47.html#Grapheme_Cluster_Boundary_Rules) within the current buffer, so a sequence split across separate input deltas can still appear in separate writes.
 
+### Transforming a streamed run
+
+Set `options.stream_transforms` to change the parts of a streamed run. `StreamTransform.smooth()` sends words or lines; override `Observer.smooth_pause` to wait between them. A `.Custom` transform gets its state and the next part, and returns the parts to send. Its state lasts for the whole run and starts again after a retry. Return `stop: true` to end the run; send a `finish-step` part first to keep the open step. The observer must return true from `agent_parts`.
+
 ### Piping to an HTTP server
 
 Bind a `StreamSource` and a `ResponseSink`, then call `response.pipe_to_response()?`. Use `StreamResponse { protocol: .Text }` for UTF-8 strings. The default protocol accepts decoded UI chunks and writes SSE. The host sets the headers and status in `head`. Repeated Set-Cookie fields arrive as a list. `response.response_headers()` returns one entry for each cookie, so send all entries in order. Other repeated headers are joined with a comma and space.

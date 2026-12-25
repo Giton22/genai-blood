@@ -44,7 +44,8 @@ const promised = ['text', 'reasoningText', 'reasoning', 'content', 'finishReason
 export const settled = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
 const reasonOf = ({ reason, name = 'Error' }) => typeof reason !== 'string' || name === '' ? reason : Object.assign(new Error(reason), { name });
 
-export async function streamRun(text) {
+/** `transforms` makes the experimental_transform of a run from the data in its input, and `wrap` gives the model its middleware. */
+export async function streamRun(text, transforms, wrap = model => model) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, value) => trace.push([kind, plain(value)]);
   // The caller aborts at the given turn of one place.
   const caller = new AbortController(), turns = {};
@@ -70,7 +71,7 @@ export async function streamRun(text) {
         if (due('post')) { await settled(); stop(); throw init.signal.reason; }
         return new Response(status === 200 && due('rows') ? halted(body, init.signal) : body, { status, headers: { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...headers } });
       } });
-      const model = name => { const provider = connect(name); return name === 'chat' ? provider.chat(models[name]) : name === 'responses' ? provider.responses(models[name]) : provider(models[name]); };
+      const model = name => { const provider = connect(name); return wrap(name === 'chat' ? provider.chat(models[name]) : name === 'responses' ? provider.responses(models[name]) : provider(models[name]), input.middleware); };
       // The start of the reply arrives, and the caller aborts when it waits for the rest.
       const halted = (body, signal) => { const rows = body.split('\n\n'); let read = false; return new ReadableStream({ async pull(reply) {
         if (!read) { read = true; if (input.abort.rows) return reply.enqueue(new TextEncoder().encode(rows.slice(0, input.abort.rows).join('\n\n') + '\n\n')); }
@@ -96,6 +97,7 @@ export async function streamRun(text) {
           ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks, ...(input.abort && { abortSignal: caller.signal }),
           ...(!input.quiet && { onChunk: ({ chunk }) => note('chunk', shown(chunk)) }), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
           ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
+          ...(transforms && { experimental_transform: transforms(input.transforms, note) }),
           _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
         // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
       } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
@@ -103,6 +105,10 @@ export async function streamRun(text) {
       // Whatever an aborted run still does after its stream counts too.
       if (input.abort) await settled();
       waits();
+      if (input.partials) {
+        for await (const value of run.partialOutputStream) note('partial', value);
+        if (input.partials === 'elements') try { for await (const value of run.elementStream) note('element', value); } catch (error) { note('element', problem(error)); }
+      }
       const result = {};
       for (const name of promised) {
         try { result[name] = plain(await run[name]); } catch (error) { result[name] = { rejected: plain(problem(error)) }; }
@@ -138,6 +144,7 @@ export function streamView(trace) {
   const made = new Map();
   const numbered = value => Array.isArray(value) ? value.map(numbered) : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, numbered(value[key])]))
+    : typeof value === 'string' && / part made-\d+ not found$/.test(value) ? value.replace(/made-\d+/, numbered)
     : typeof value === 'string' && /^(made-\d+|approval-c\d+|aitxt-[A-Za-z0-9]{24}|[A-Za-z0-9]{16}|call_?[A-Za-z0-9]{24})$/.test(value) ? made.get(value) ?? (made.set(value, `made-${made.size}`), made.get(value)) : value;
   return numbered(groups);
 }
