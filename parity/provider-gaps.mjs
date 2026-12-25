@@ -70,7 +70,7 @@ function providerResolve(create) {
     const { family, id, separator, provider } = input;
     const name = methods[family];
     const resource = name === 'files' || name === 'skills';
-    const registry = create(Object.fromEntries([
+    const registry = input.direct ? { [name]: key => source(input)[name](key) } : create(Object.fromEntries([
       ['last', { specificationVersion: 'v4' }],
       ['12', fallback('v4')],
       ['9', fallback('v4')],
@@ -79,7 +79,7 @@ function providerResolve(create) {
       ['', fallback('v4')],
       ['work', source(input)],
     ]), separator === undefined ? undefined : { separator });
-    const key = resource ? provider : provider + separator + id;
+    const key = resource ? provider : input.direct ? id : provider + separator + id;
     try {
       const target = registry[name](key);
       return [target.provider, target.modelId];
@@ -120,6 +120,15 @@ function providerResolveCases() {
       }
     }
   }
+  // The custom provider itself, and names that every object inherits.
+  for (let family = 0; family < 10; family++) for (const direct of [true, false]) {
+    const base = { family, provider: 'work', separator: ':', alias: true, direct };
+    for (const backup of [undefined, 'v4']) {
+      for (const id of ['alias', 'toString', 'valueOf', 'unknown', '']) resolveCases.push({ ...base, version: 'v4', id, backup });
+      for (const version of ['v1', 'v2', 'v3', 'v5']) resolveCases.push({ ...base, version, id: 'alias', backup });
+      resolveCases.push({ ...base, version: 'v4', alias: false, id: 'alias', backup });
+    }
+  }
   for (const input of [
     { family: 0, provider: 'work', separator: ':', version: 'default', alias: true, id: 'alias', backup: null, configured: true },
     { family: 0, provider: 'work', separator: ':😀', version: 'default', alias: true, id: 'alias', backup: 'v4', configured: true, limited: true },
@@ -127,6 +136,66 @@ function providerResolveCases() {
     { family: 7, provider: 'work', separator: ':', version: 'default', alias: true, id: 'alias', backup: 'v4', configured: true, limited: true },
   ]) resolveCases.push(input);
   return resolveCases;
+}
+
+// A provider whose own factories throw for a model ID they do not know, as the SDK's providers do.
+function refusingProvider({ version, has, model = 'v4' }) {
+  const provider = { specificationVersion: version };
+  if (has === 'absent') return provider;
+  for (const name of methods.slice(0, 10)) {
+    if (name === 'evaluationModel') continue;
+    const key = name === 'embeddingModel' && version === 'v2' ? 'textEmbeddingModel' : name;
+    provider[key] = id => {
+      if (has === 'null') return null;
+      if (has === 'known' && id === 'alias') return modelFor('raw', id, model);
+      throw new ai.NoSuchModelError({ modelId: id, modelType: name });
+    };
+  }
+  return provider;
+}
+
+function refusingResolve(create) {
+  return input => {
+    const { family, role, id } = input;
+    const name = methods[family], provider = refusingProvider(input);
+    try {
+      if (role === 'wrap') {
+        const target = ai.wrapProvider({ provider, languageModelMiddleware: [] })[name](id);
+        return [target.provider, target.modelId];
+      }
+      globalThis.AI_SDK_DEFAULT_PROVIDER = provider;
+      const work = role === 'entry' ? provider : ai.customProvider(role === 'fallback' ? { fallbackProvider: provider }
+        : { [name === 'decisionModel' ? 'decisionModels' : name + 's']: { name: id } });
+      const target = create({ work })[name](role === 'default' ? 'work:name' : 'work:' + id);
+      return [target.provider, target.modelId];
+    } catch (error) {
+      return { ...JSON.parse(JSON.stringify(error)), name: error.name, message: error.message };
+    }
+  };
+}
+
+function refusingCases() {
+  const cases = [];
+  for (const [family, name] of methods.slice(0, 10).entries()) for (const version of ['v2', 'v3', 'v4']) {
+    if (name === 'evaluationModel') continue;
+    for (const has of ['known', 'none', 'absent']) for (const role of ['entry', 'fallback', 'default', 'wrap']) {
+      // Every SDK provider has language, embedding and image factories, and wrapProvider returns only some methods.
+      if (has === 'absent' && (family < 3 || role === 'wrap')) continue;
+      if (role === 'wrap' && (family > 5 || (family === 5 && version === 'v2'))) continue;
+      for (const id of ['alias', 'x', 'a:b', '']) cases.push({ family, version, has, role, id });
+    }
+  }
+  // A model of another version than its provider, and a factory that gives null.
+  for (const [family, name] of methods.slice(0, 10).entries()) {
+    if (name === 'evaluationModel') continue;
+    for (const role of ['entry', 'fallback', 'default']) {
+      for (const model of ['v1', 'v2', 'v3', 'v5']) cases.push({ family, version: 'v4', has: 'known', role, id: 'alias', model });
+      // Only these factories of a fallback or default provider may give null.
+      // Left out: null for a video model in a registry, where the SDK reads a field of null and throws TypeError.
+      if (role === 'entry' ? name !== 'videoModel' : family > 6) cases.push({ family, version: 'v4', has: 'null', role, id: 'x' });
+    }
+  }
+  return cases;
 }
 
 export async function testProviderGaps(compare, compareAsync) {
@@ -170,6 +239,10 @@ export async function testProviderGaps(compare, compareAsync) {
           return resolve(input);
         });
       }
+    }
+
+    for (const create of [ai.createProviderRegistry, ai.experimental_createProviderRegistry]) {
+      compare('provider-resolve', refusingCases(), refusingResolve(create));
     }
 
     // Default-provider and fallback-provider aliases and fallback chains.
@@ -233,8 +306,25 @@ function wrapMetadata(model, method) {
   return values;
 }
 
+// Overrides that read the model they wrap.
+const derivedOverrides = {
+  overrideProvider: ({ model }) => model.provider + '/' + model.modelId,
+  overrideModelId: ({ model }) => model.provider + ':' + model.modelId,
+  overrideMaxImagesPerCall: ({ model }) => model.maxImagesPerCall === undefined ? undefined : model.maxImagesPerCall + 1,
+  overrideSupportsFileInputs: ({ model }) => model.supportsMaskInputs,
+  overrideSupportsMaskInputs: ({ model }) => model.supportsFileInputs,
+  overrideMaxEmbeddingsPerCall: ({ model }) => model.maxEmbeddingsPerCall === undefined ? 5 : model.maxEmbeddingsPerCall + 1,
+  overrideSupportsParallelCalls: ({ model }) => !model.supportsParallelCalls,
+  overrideSupportedUrls: ({ model }) => ({ ...model.supportedUrls, [model.modelId]: [] }),
+};
+
 function wrapChanges(changes) {
-  return changes.map(change => ({
+  return changes.map(change => change.derived ? {
+    specificationVersion: 'v4', ...derivedOverrides,
+    transformParams: ({ model, params }) => ({
+      provider: model.provider, model: model.modelId, capabilities: wrapMetadata(model, changeMethod), params,
+    }),
+  } : ({
     specificationVersion: 'v4',
     ...(Object.hasOwn(change, 'providerOverride')
       ? { overrideProvider: () => change.providerOverride }
@@ -276,7 +366,7 @@ async function runWrapperGap(input) {
     const middleware = resolveMiddleware(familyMiddleware) ?? [];
     const wrapper = method === 'imageModel' ? ai.wrapImageModel
       : method === 'embeddingModel' ? ai.wrapEmbeddingModel : ai.wrapLanguageModel;
-    wrapped = wrapper({ model, middleware, ...(explicit ? { providerId: 'fixed', modelId: 'fixed-id' } : {}) });
+    wrapped = wrapper({ model, middleware, ...(explicit ? { providerId: 'fixed', modelId: 'fixed-id' } : {}), ...input.ids });
   } else if (mode === 'provider') {
     wrapped = ai.wrapProvider({
       provider,
@@ -346,6 +436,16 @@ async function testWrapperGaps(compareAsync) {
       for (const mode of ['provider', 'createProviderRegistry', 'experimental_createProviderRegistry']) {
         cases.push({ mode, method, version: 'v4', op, initial: wrapBase[method], explicit: false, ...extra });
       }
+    }
+  }
+  // One explicit ID or an empty one, and overrides that depend on the wrapped model.
+  const derived = { derived: true };
+  for (const [method, op] of methodOps) for (const initial of [wrapBase[method], {}]) {
+    for (const changes of [[], [{}], [derived], [derived, derived], [{}, derived], [derived, {}], [derived, { providerOverride: 'p' }]]) {
+      for (const ids of [{}, { providerId: 'fixed' }, { modelId: 'fixed-id' }, { providerId: '' }, { modelId: '' }, { providerId: '', modelId: 'm' }]) {
+        cases.push({ mode: 'direct', method, version: 'v4', op, initial, changes, ids });
+      }
+      for (const mode of ['provider', 'createProviderRegistry']) cases.push({ mode, method, version: 'v4', op, initial, changes });
     }
   }
   const old = globalThis.AI_SDK_LOG_WARNINGS;
@@ -542,8 +642,8 @@ async function runDownloadGap(input) {
     if (script.mime !== undefined && script.mime !== null) headers['content-type'] = script.mime;
     if (script.location !== undefined) headers.location = script.location;
     if (script.length !== undefined && script.length !== null) headers['content-length'] = String(script.length);
-    const bytes = Buffer.concat((script.chunks ?? []).map(chunk => Buffer.from(chunk)));
-    return new Response(bytes, {
+    const bytes = ReadableStream.from((script.chunks ?? []).map(chunk => Uint8Array.from(chunk)));
+    return new Response([204, 205].includes(script.status) ? null : bytes, {
       status: script.status ?? 200,
       statusText: script.statusText ?? '',
       headers,
@@ -559,7 +659,7 @@ async function runDownloadGap(input) {
       trace.push(['result', results.map(result => result == null ? null
         : { data: Array.from(result.data), ...(result.mediaType !== undefined ? { mediaType: result.mediaType } : {}) })]);
     } else {
-      const result = await download({ url: new URL(input.url) });
+      const result = await download({ url: input.text ? input.url : new URL(input.url) });
       trace.push(['result', { data: Array.from(result.data),
         ...(result.mediaType !== undefined ? { mediaType: result.mediaType } : {}) }]);
     }
@@ -706,6 +806,10 @@ async function testUploadDownloadGaps(compareAsync) {
     downloadCases.push({ kind: 'download', mode: 'fetch', url, max: 4,
       script: { ...baseScript, length, chunks: [[0, 1], [2]] } });
   }
+  for (const length of [2147483647, 2147483648, 2147483649, 4294967296]) for (const max of [undefined, null, 2147483649]) {
+    downloadCases.push({ kind: 'download', mode: 'fetch', url, max, script: { ...baseScript, length } });
+  }
+  for (const status of [204, 205, 206]) downloadCases.push({ kind: 'download', mode: 'fetch', url, script: { ...baseScript, status, chunks: [] } });
   const refusedHosts = ['localhost', 'LOCALHOST', 'localhost.', 'a.localhost', 'printer.local', 'db.internal', 'x.internal.', 'local', 'notlocalhost', 'internal', 'local.example.com', 'user:pw@localhost',
     'localhost:8080', '0.0.0.0', '0.1.2.3', '10.0.0.1', '9.255.255.255', '11.0.0.1', '100.63.255.255', '100.64.0.1', '100.127.255.255', '100.128.0.0', '127.0.0.1', '127.1', '2130706433', '0x7f.1', '0177.0.0.1',
     '128.0.0.1', '169.254.169.254', '169.253.0.1', '172.15.0.1', '172.16.0.1', '172.31.255.255', '172.32.0.1', '192.0.0.1', '192.0.1.1', '192.0.2.1', '192.0.3.1', '192.167.0.1', '192.168.1.1', '192.168.1.1.',
@@ -730,6 +834,16 @@ async function testUploadDownloadGaps(compareAsync) {
   for (const last of [9, 10, 11, 12]) {
     const scripts = Object.fromEntries(Array.from({ length: last }, (_, i) => [`https://example.com/${i}`, hop(`/${i + 1}`)]));
     downloadCases.push({ kind: 'download', mode: 'fetch', url: 'https://example.com/0', script: baseScript, scripts });
+  }
+  // The second relative location counts from the second address.
+  for (const last of ['x', '/x', '?q', '../x']) downloadCases.push({ kind: 'download', mode: 'fetch', url: start, script: baseScript,
+    scripts: { [start]: hop('https://example.org/dir/sub/n'), 'https://example.org/dir/sub/n': hop(last) } });
+  for (const chunks of [[[1], [2, 3], [4]], [[1, 2, 3], [4, 5]], [[], [1], []]]) for (const max of [undefined, 3, 4]) {
+    downloadCases.push({ kind: 'download', mode: 'fetch', url: start, max, script: { ...baseScript, chunks } });
+  }
+  // Text that is no address.
+  for (const url of ['', 'example.com/a', '/a', 'http://', 'https://', 'http://[::1', 'https://a b/', 'http://%zz/', 'http://1.2.3.4.5:99999/']) {
+    downloadCases.push({ kind: 'download', mode: 'fetch', text: true, url, script: baseScript });
   }
   downloadCases.push({ kind: 'download', mode: 'fetch', url: start, max: 2, script: baseScript, scripts: { [start]: hop('/big') } });
   downloadCases.push({ kind: 'download', mode: 'fetch', url: start, script: { ...baseScript, status: 404, statusText: 'Missing' }, scripts: { [start]: hop('/gone') } });
