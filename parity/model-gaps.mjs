@@ -413,7 +413,7 @@ async function objectCall(input) {
     return new Response(body, { status: reply.status ?? 200, headers: reply.headers });
   });
   const config = {
-    model, ...settings(input, trace), ...(input.messages ? { prompt: undefined, messages: input.messages } : {}), topK: input.topK, maxRetries: input.maxRetries, headers: input.callHeaders,
+    model, ...settings(input, trace), ...(input.messages ? { prompt: undefined, messages: input.messages } : {}), topK: input.topK, ...input.more, maxRetries: input.maxRetries, headers: input.callHeaders,
     providerOptions: input.providerOptions, abortSignal: stop.signal,
     repairText: ({ text, error }) => {
       trace.push(['repair', [text, JSON.parse(JSON.stringify(error))]]);
@@ -447,7 +447,7 @@ async function objectCall(input) {
         }
         if (part.type === 'text-delta') trace.push(['text-delta', part.textDelta]);
         if (part.type === 'finish') trace.push(['finish', { ...part, type: undefined }]);
-        if (part.type === 'error') trace.push(['stream-error', failure(part.error)]);
+        if (part.type === 'error') trace.push(input.apart ? ['error-part', part.error.message] : ['stream-error', failure(part.error)]);
       }
       const row = {};
       for (const key of ['object', 'finishReason', 'request', 'response', 'usage', 'warnings', 'providerMetadata']) row[key] = await settled(result[key]);
@@ -464,7 +464,8 @@ async function objectCall(input) {
 
 // The parts reader and the callbacks run independently, so only the order within each is fixed.
 const objectParts = ['object', 'text-delta', 'finish', 'stream-error'];
-const splitObjectTrace = trace => [trace.filter(([name]) => objectParts.includes(name)), trace.filter(([name]) => !objectParts.includes(name))];
+const splitObjectTrace = trace => [trace.filter(([name]) => objectParts.includes(name)), trace.filter(([name]) => ![...objectParts, 'error-part'].includes(name)),
+  trace.filter(([name]) => name === 'error-part')];
 
 const objectModels = [['chat', 'gpt-4.1-mini'], ['responses', 'gpt-4.1-mini'], ['anthropic', 'claude-sonnet-4-5'],
   ['compatible', 'demo'], ['google', 'gemini-2.5-flash']];
@@ -507,6 +508,21 @@ function objectCallCases() {
       { 'User-Agent': 'mine/1' }, { 'user-agent': '' }, { 'x-a': '1', 'X-A': '2' }, { 'Content-Type': 'text/x' }, { 'content-type': 'text/y' },
       { 'x-a': null, 'x-b': '' }, { Authorization: null }, { authorization: null }, { 'x-api-key': 'own' }, { 'x-api-key': null }, { 'x-goog-api-key': 'own' }]) add([ok], { callHeaders });
     for (const providerOptions of [{}, null, own[key], { unknown: { a: 1 } }]) for (const sampling of [false, true]) add([ok], { providerOptions, sampling, topK: sampling ? 3 : undefined });
+    // The events leave these settings out, but the request has them.
+    for (const more of [{ stopSequences: ['END'] }, { stopSequences: [] }, { reasoning: 'low' }, { reasoning: 'none' }, { reasoning: 'provider-default' }]) add([ok], { more });
+    if (stream) {
+      // The reading goes on after an error part. Each error is reported, and the first one decides the result.
+      const rows = objectRows(key, ['{"x"', ':1', '}']), head = key === 'responses' ? 2 : 1;
+      const wrong = { chat: message => ({ error: { message, code: 400 } }), compatible: message => ({ error: { message, code: 400 } }),
+        anthropic: message => ({ type: 'error', error: { type: 'overloaded_error', message } }),
+        responses: message => ({ type: 'error', sequence_number: 1, code: 'x', message, param: null }), google: message => ({ candidates: message }) }[key];
+      // Blood adds a status to the error part of a compatible provider, and gives an error after Claude's finish before that finish.
+      // The callbacks and the result still have the whole error.
+      const apart = key === 'compatible';
+      for (const at of [0, head, rows.length - 1, rows.length]) for (const list of [[wrong('first')], [wrong('first'), wrong('second')]])
+        for (const repair of [undefined, good]) add([{ ...ok, body: events([...rows.slice(0, at), ...list, ...rows.slice(at)]).body }, ok], { repair, apart: apart || (key === 'anthropic' && at === rows.length) });
+      add([{ ...ok, body: events([rows[0], wrong('first'), ...rows.slice(1, -1), wrong('second'), ...rows.slice(-1)]).body }, ok], { apart });
+    }
     for (const repair of [undefined, good]) {
       add([answer(key, stream, '')], { repair });
       if (stream) {
