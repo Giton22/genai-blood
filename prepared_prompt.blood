@@ -97,24 +97,101 @@ pub fn AgentOptions.for_text(move options: Options = Options.sdk()) -> AgentOpti
     AgentOptions { options:move options, max_steps:1, parallel:true, recover_invalid_tools:true, approvals:.Some(AgentApprovals {}) }
 }
 
+/// The settings of the SDK's ToolLoopAgent. Set max_steps and clear default_limit, or use stop_when, for your own limit.
+pub fn AgentOptions.for_agent(move options: Options = Options.sdk()) -> AgentOptions {
+    let config = AgentOptions.for_text(move options)
+    config.max_steps = 20
+    config.default_limit = true
+    config
+}
+
+/// The SDK stops counting at a limit that nobody chose, and says so.
+priv fn limit_warning(steps: u64) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("type",.Str("other"))
+    entry.push("message",.Str("The tool loop stopped because it reached the default stopWhen condition, isStepCount($steps). To allow more steps, set stopWhen to isStepCount(...) with a higher limit or provide a custom stop condition. Learn more: https://ai-sdk.dev/docs/agents/loop-control"))
+    entry.finish()
+}
+
+/// Checks the options of a call and lets `prepareCall` change it, as ToolLoopAgent does before each run.
+priv fn ready_agent_call(agent: Agent, input: std.json.Value, call: AgentCall, allow_system_in_messages: bool) -> PreparedAgentCall fails { SDKError } {
+    let given = checked_agent_call(call,agent,json_items(input.get("messages") ?? .Null))?
+    given.prompt = input.get("prompt") ?? .Null
+    given.instructions = input.get("instructions") ?? (input.get("system") ?? .Null)
+    given.allow_system_in_messages = allow_system_in_messages
+    let ready = settled_agent_call(call,move given)?
+    if !ready.timeout.is_null() { ready.agent.options.options.timeouts = Timeouts.from_json(ready.timeout) }
+    ready
+}
+
+priv fn PreparedAgentCall.input(call: PreparedAgentCall) -> std.json.Value {
+    let input = std.json.object()
+    if !call.instructions.is_null() { input.push("instructions",call.instructions) }
+    if !call.prompt.is_null() { input.push("prompt",call.prompt) }
+    input.push("messages",.List(call.messages.clone().items))
+    input.finish()
+}
+
+/// ToolLoopAgent.generate with call options, a call preparation and a timeout.
+/// `input` holds the SDK prompt or messages, and optional instructions.
+pub fn Agent.generate_call(agent: Agent, input: std.json.Value, call: AgentCall, allow_system_in_messages: bool = false)
+    -> AgentRun needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let ready = ready_agent_call(agent,input,call,allow_system_in_messages)?
+    ready.agent.generate_prompt(ready.input(),ready.allow_system_in_messages)?
+}
+
+/// ToolLoopAgent.stream with call options, a call preparation and a timeout.
+pub fn Agent.stream_call(agent: Agent, input: std.json.Value, call: AgentCall, allow_system_in_messages: bool = false)
+    -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let ready = ready_agent_call(agent,input,call,allow_system_in_messages)?
+    ready.agent.stream_prompt(ready.input(),ready.allow_system_in_messages)?
+}
+
 pub fn generate_text_with_tools(model: Model, input: std.json.Value, settings: AgentOptions,
     allow_system_in_messages: bool = false) -> AgentRun needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
 {
     check_callers(settings)?
     let config = settings.clone()
-    let run = provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), given_prompt(input, config.options, allow_system_in_messages)), BufferedDriver(true,config.options.output.clone()), TextDriver } {
-        text_with_tools(model,input,allow_system_in_messages,mut config)?
+    let run_end = deadline_after(config.options.timeouts.run_ms)
+    let run = provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), given_prompt(input, config.options, allow_system_in_messages)) } {
+        let watched = Middleware.run_events()
+        let plan = if watched { watched_run("generateText",model,input,mut config,allow_system_in_messages)? } else { no_plan() }
+        let review = PromptReview { enabled: config.execute_prompt_approvals }
+        let messages = opened_history("generateText",model,input,allow_system_in_messages,mut config,mut review)?
+        provide { BufferedDriver(true,config.options.output.clone()), RunDeadline(config.options.timeouts.step_ms,run_end,no_deadline()), TextDriver, OutputDriver(config.options.output.clone()),
+            NoRecord, NoLateErrors, RunWatcher(watched,config,plan.prompt,plan.include_messages) } { prompt_run(model,move messages,move review,config)? }
     }
     if run.start_error is .Some(issue) { fail issue.clone() }
     run
 }
 
-priv fn text_with_tools(model: Model, input: std.json.Value, trusted: bool, mut config: AgentOptions)
-    -> AgentRun needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+/// Reports the error of the steps of a run to the callbacks.
+priv fn told_loop(move outcome: Result<AgentRun,Error>) -> AgentRun needs { AgentDriver } fails { Error } {
+    match move outcome {
+        .Ok(run) => {
+            if run.start_error is .Some(issue) { AgentDriver.broken(issue.json()) }
+            run
+        },
+        .Err(err) => {
+            AgentDriver.broken(event_error(err))
+            fail err
+        },
+    }
+}
+
+/// Runs the calls that the prompt approved, and then the steps.
+priv fn prompt_run(model: Model, move messages: Vec<Message>, move review: PromptReview, config: AgentOptions) -> AgentRun
+    needs { Tools, Middleware, AgentDriver, std.tasks.Tasks } fails { Error, SDKError }
 {
-    let review = PromptReview { enabled: config.execute_prompt_approvals }
-    let messages = told_history("generateText",model,input,trusted,mut config,mut review)?
-    if review.approved.is_empty() { return agent_loop(model,messages,config)? }
+    if review.approved.is_empty() {
+        let answers = prompt_denial_message(messages,review.synthesized)?
+        AgentDriver.resumed(answers)
+        let run = told_loop(try agent_loop(model,messages,config))?
+        keep_run_messages(mut run,move answers)
+        return run
+    }
     let failed = true
     start_run("generateText", model, messages, config)
     defer trace_run("generateText", .Finish, model, config.options, failed)
@@ -122,7 +199,7 @@ priv fn text_with_tools(model: Model, input: std.json.Value, trusted: bool, mut 
         SDKError { name, message, details, kind } => fail noted(SDKError { name, message, details, kind }),
         err => { note_failure(call_failure(err)); fail err },
     }
-    failed = run.start_error.is_some()
+    failed = run_failed(run) || run.start_error.is_some()
     run
 }
 
@@ -130,14 +207,22 @@ priv fn approved_text(model: Model, mut messages: Vec<Message>, mut review: Prom
     -> AgentRun needs { AgentDriver, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
 {
     let batch = prompt_approval_batch(model,mut messages,mut review,config)?
-    finish_prompt_batch(mut messages,move batch,config)?
+    let answers = finish_prompt_batch(mut messages,move batch,config)?
+    AgentDriver.resumed(answers)
     check_cancel()?
     if !review.missing.is_empty() { fail_first_step(review.missing)? }
-    resumed_loop(model,messages,config)?
+    let run = told_loop(try resumed_loop(model,messages,config))?
+    keep_run_messages(mut run,move answers)
+    run
+}
+
+priv fn keep_run_messages(mut run: AgentRun, move answers: Vec<std.json.Value>) {
+    run.response_messages = move answers
+    for step in run.steps { for message in step.response_messages { run.response_messages.push(message.clone()) } }
 }
 
 /// The history of a run. A valid prompt that cannot be converted still starts the run, whose first step fails.
-priv fn told_history(operation: str, model: Model, input: std.json.Value, trusted: bool, mut config: AgentOptions, mut review: PromptReview)
+priv fn opened_history(operation: str, model: Model, input: std.json.Value, trusted: bool, mut config: AgentOptions, mut review: PromptReview)
     -> Vec<Message> needs { Middleware } fails { Error, SDKError }
 {
     let original = config.clone()
@@ -166,34 +251,86 @@ pub fn Agent.stream_prompt(agent: Agent, input: std.json.Value, allow_system_in_
     stream_text_with_tools(agent.model,input,config,allow_system_in_messages)?
 }
 
+/// The callbacks of a run, when the application asks for them.
+priv struct RunPlan { on: bool = true, prompt: StandardizedPrompt, include_messages: bool }
+
+priv fn no_plan() -> RunPlan { RunPlan { on: false, prompt: StandardizedPrompt { instructions: .None, messages: [] }, include_messages: false } }
+
+/// Sends the start of a run. From here each step keeps its messages, which its events report.
+priv fn watched_run(operation: str, model: Model, input: std.json.Value, mut config: AgentOptions, allow_system_in_messages: bool)
+    -> RunPlan needs { Middleware } fails { Error, SDKError }
+{
+    let given = standardize_prompt(input,allow_system_in_messages)?
+    let system = prompt_instructions(input,config.options)?
+    if !system.is_null() { given.instructions = .Some(move system) }
+    if operation == "generateText" { send_warnings(limit_warnings(config.options.timeouts),object_provider(model,config.options),model.id) }
+    // The callback gets the headers of the application, without the name of this SDK.
+    let started = with_field(callback_view(run_start(operation,model,config,given)?),"headers",config.options.headers)
+    send_callback(.Start,if config.options.headers.is_null() { without_fields(started,["headers"]) } else { started },config.call_id)
+    let plan = RunPlan { prompt: move given, include_messages: config.options.include.request_messages }
+    config.options.include.request_messages = true
+    plan
+}
+
 pub fn stream_text_with_tools(model: Model, input: std.json.Value, settings: AgentOptions,
     allow_system_in_messages: bool = false) -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
 {
     check_callers(settings)?
     let config = settings.clone()
-    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), given_prompt(input, config.options, allow_system_in_messages)) } {
-        let review = PromptReview { enabled: config.execute_prompt_approvals }
-        let messages = told_history("streamText",model,input,allow_system_in_messages,mut config,mut review)?
-        if review.approved.is_empty() { return provide { StreamDriver(false,false) } { agent_loop(model,messages,config)? } }
-        let failed = true
-        start_run("streamText", model, messages, config)
-        defer trace_run("streamText", .Finish, model, config.options, failed)
-        let run = approved_stream(model,mut messages,mut review,mut config) catch {
-            SDKError { name, message, details, kind } => fail noted(SDKError { name, message, details, kind }),
-            err => { note_failure(call_failure(err)); fail err },
+    let call_id = config.call_id.clone()
+    let watched = Middleware.run_events() && Observer.agent_parts()
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), given_prompt(input, config.options, allow_system_in_messages)),
+        StreamRecord(watched), RecordedParts, AnnouncedCalls(watched,call_id) } {
+        let plan = if watched { watched_run("streamText",model,input,mut config,allow_system_in_messages)? } else { no_plan() }
+        if !watched { return stream_prompt_run(model,input,allow_system_in_messages,config,plan)? }
+        // After its start the SDK reports every error in the stream.
+        stream_prompt_run(model,input,allow_system_in_messages,config,plan) catch {
+            SDKError { name, message, details, kind } => refused_run(SDKError { name, message, details, kind })?,
+            err => fail err,
         }
-        failed = run_failed(run)
-        run
     }
 }
 
-priv fn approved_stream(model: Model, mut messages: Vec<Message>, mut review: PromptReview, mut config: AgentOptions)
-    -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error, SDKError }
+/// Runs the calls that the prompt approved, and then the steps.
+priv fn stream_prompt_run(model: Model, input: std.json.Value, allow_system_in_messages: bool, given: AgentOptions, plan: RunPlan)
+    -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, RunRecord, std.tasks.Tasks } fails { Error, SDKError }
+{
+    let config = given.clone()
+    let review = PromptReview { enabled: config.execute_prompt_approvals }
+    let messages = opened_history("streamText",model,input,allow_system_in_messages,mut config,mut review)?
+    if review.approved.is_empty() {
+        let answers = prompt_denial_message(messages,review.synthesized)?
+        return stream_steps(model,messages,config,plan,move answers,false)?
+    }
+    let failed = true
+    start_run("streamText", model, messages, config)
+    defer trace_run("streamText", .Finish, model, config.options, failed)
+    let run = approved_stream(model,mut messages,mut review,mut config,plan) catch {
+        SDKError { name, message, details, kind } => fail noted(SDKError { name, message, details, kind }),
+        err => { note_failure(call_failure(err)); fail err },
+    }
+    failed = run_failed(run)
+    run
+}
+
+priv fn approved_stream(model: Model, mut messages: Vec<Message>, mut review: PromptReview, mut config: AgentOptions, plan: RunPlan)
+    -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, RunRecord, std.tasks.Tasks } fails { Error, SDKError }
 {
     let batch = provide { StreamDriver(false,false) } { prompt_approval_batch(model,mut messages,mut review,config)? }
     let started = Observer.agent_parts() || Observer.model_parts()
     if started { start_agent_parts()? } else { Observer.on_event(.Start)? }
-    provide { StreamDriver(false,started) } { finish_stream_approvals(mut messages,move batch,review,mut config)? }
+    let answers = provide { StreamDriver(false,started) } { finish_stream_approvals(mut messages,move batch,review,mut config)? }
     if !review.missing.is_empty() { fail_first_step(review.missing)? }
-    provide { StreamDriver(true,false) } { resumed_loop(model,messages,config)? }
+    stream_steps(model,messages,config,plan,move answers,true)?
+}
+
+priv fn stream_steps(model: Model, messages: Vec<Message>, config: AgentOptions, plan: RunPlan, move answers: Vec<std.json.Value>, resumed: bool)
+    -> AgentRun needs { StreamTransport, Observer, Tools, Middleware, RunRecord, std.tasks.Tasks } fails { Error }
+{
+    let run = provide { StreamDriver(resumed,false), ToldErrors, RunWatcher(plan.on,config,plan.prompt,plan.include_messages) } {
+        AgentDriver.resumed(answers)
+        told_loop(if resumed { try resumed_loop(model,messages,config) } else { try agent_loop(model,messages,config) })?
+    }
+    keep_run_messages(mut run,move answers)
+    run
 }

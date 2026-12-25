@@ -1,7 +1,7 @@
 # Output
 
-Verdict: PARTIAL. SDK source: `ai/src/generate-text/output.ts, util/array-output-stream.ts`.
-68 lines: 63 [match], 5 without a comparison and with a reason. 2 [match] lines had no comparison before.
+Verdict: VERIFIED. SDK source: `ai/src/generate-text/output.ts, util/array-output-stream.ts`.
+68 lines: 64 [match], 4 without a comparison and with a reason. 2 [match] lines had no comparison before.
 
 Tags: [match] the named comparison fails if Blood differs. [host] the caller supplies the value in Blood, or no result shows it. [language] JavaScript only. [stricter] Blood refuses more. [missing] a difference that is still open.
 Proof of each [match] line: the SDK behaviour of that line was changed in memory, and the comparison then failed. The number is the count of cases that failed. (new) means that the comparisons of a03b201 did not notice the same change.
@@ -63,7 +63,7 @@ Proof of each [match] line: the SDK behaviour of that line was changed in memory
 - output.ts:457 array: the element stream starts again after a replay. [match] output-stream.mjs testOutputStream, operation element-steps (10) (new)
 - output.ts:469 array: the element stream fails at the first element above maxItems, with all elements in the error. [match] output-stream.mjs testOutputStream, operation element-steps (20); output-stream.mjs testOutputStream, operation output-stream (9)
 - output.ts:470 array: elements that one chunk queued before that failure are lost unless a reader took them. [host] none: Web stream queue. Input: maxItems 2, one chunk {"elements":["a","b","c"]}. SDK, read after the end: a, error. Blood: a, b, error.
-- output.ts:470 array: after that failure the element stream has ended, also for later steps and replays. [missing] none: Blood starts again with the next step or replay. The flag is in stream.blood (Stream.structured_delta). Input: maxItems 1, streamRetries 1, reply 1 {"elements":["a"," b"]} and then an error, reply 2 {"elements":["a"," b"]}. SDK: a, error. Blood: a, error, a, error.
+- output.ts:470 array: after that failure the element stream has ended, also for later steps and replays. [match] output-stream.mjs, operation element-steps, 255 cases (failed until Blood was fixed)
 - output.ts:584 choice: the options are the enum of the response schema. [match] output.mjs testOutput, operation output (924); structured-gaps.mjs testStructuredGaps, operation structured (154)
 - output.ts:586 choice: nothing except result is allowed. [match] output.mjs testOutput, operation output (1155); structured-gaps.mjs testStructuredGaps, operation structured (178)
 - output.ts:619 choice: another value fails. [match] output.mjs testOutput, operation output (126); structured-gaps.mjs testStructuredGaps, operation structured (17)

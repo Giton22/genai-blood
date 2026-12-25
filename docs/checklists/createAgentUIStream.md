@@ -1,8 +1,8 @@
 # createAgentUIStream
 
-Verdict: PARTIAL. The open line names what is missing.
+Verdict: VERIFIED. Every line has a comparison or a reason that comes from the language, the host, a library or a stricter check.
 
-SDK `ai@7.1.20`. 34 items: 27 compared, 6 without a comparison for the reason given, 1 open.
+SDK `ai@7.1.20`. 39 items: 32 compared, 7 without a comparison for the reason given, 0 open.
 Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
 
 - `ai/src/agent/create-agent-ui-stream.ts:81` option `agent`: the tools of the agent — `parity/ui-stream-options.mjs` (agentHistoryCases, sdkRun); `parity/ui-stream-options.mjs` (streamOptionCases, sdkRun)
@@ -24,7 +24,12 @@ Paths are below `bridge/node_modules/`; comparisons run the SDK function and the
 - `ai/src/agent/create-agent-ui-stream.ts:89` option `experimental_transform`: smoothStream by word and line — `parity/ui-agent-call.mjs` (transformCases, sdkRun)
 - `ai/src/agent/create-agent-ui-stream.ts:89` a transform that changes, adds or removes text and reasoning, or changes tool inputs and outputs: chunks, step callbacks and the requests of later steps (Chat, compatible, Claude, Gemini) — `parity/ui-agent-call.mjs` (transformCases, retoldCases, sdkRun)
 - `ai/src/agent/create-agent-ui-stream.ts:89` a transform that leaves out the start of a block: `AI_UIMessageStreamError` — `parity/ui-agent-call.mjs` (retoldCases, sdkRun)
-- `ai/src/agent/create-agent-ui-stream.ts:89` a transform that changes another field (metadata, tool name, file, provider tool result, finish reason, usage) or adds and hides tool parts — none (open). The chunks change, but the step and the next request do not follow by themselves; the application changes them in `UIMessageStream.generated` and `Middleware.prepare`
+- `ai/src/agent/create-agent-ui-stream.ts:89` a transform that changes the metadata, a tool name, a file, a provider's tool result, the finish reason, the usage or the finish part, or that adds, holds or hides tool parts: chunks, step callbacks, the returned run and every request, one and two steps, five providers — `parity/ui-agent-call.mjs` (ruledCases, sdkRun)
+- `ai/src/agent/create-agent-ui-stream.ts:89` a transform that changes the output of a tool with its own `toModelOutput`, or gives a result to such a tool: the calls of `toModelOutput`, their order and what the model gets — `parity/ui-agent-call.mjs` (ruledCases, sdkRun)
+- `ai/src/agent/create-agent-ui-stream.ts:89` a transform that leaves messages which no request can carry (a wrong code run of Gemini): the error part, the steering messages and the end of the run — `parity/ui-agent-call.mjs` (ruledCases, sdkRun). The text of a `ZodError` belongs to Zod; the name is compared
+- `ai/src/agent/create-agent-ui-stream.ts:89` text that a transform adds after the end of a step: chunks, step callback and next request — `parity/ui-agent-call.mjs` (ruledCases, sdkRun). The finished run differs: the SDK's step shares its content list with the stream (language)
+- `ai/src/agent/create-agent-ui-stream.ts:89` a transform that sends a result without its call: the chunks and the broken stream — `parity/ui-agent-call.mjs` (ruledCases, sdkRun)
+- `ai/src/agent/create-agent-ui-stream.ts:89` the run after that broken stream — none. Reason: stricter default: the SDK's run goes on although nobody reads it; Blood ends the call with the error
 - `ai/src/agent/create-agent-ui-stream.ts:139` options `onStepEnd` and `onStepFinish`: the generation step, before the UI step — `parity/ui-agent-call.mjs` (stepCases, sdkRun)
 - `ai/src/agent/create-agent-ui-stream.ts:150` option `onUIMessageStepEnd` — `parity/ui-stream-options.mjs` (streamOptionCases, sdkRun)
 - `ai/src/agent/create-agent-ui-stream.ts:147` every option of toUIMessageStream — `parity/ui-stream-options.mjs` (streamOptionCases, sdkRun)

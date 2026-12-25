@@ -63,6 +63,9 @@ B = ai/src/batch/batch.ts. GB = @ai-sdk/gateway/src/gateway-batch.ts. OB, AB, OG
 - user-agent suffix `ai/7.1.20`. [language] recorded: the user agent names the runtime, so Blood sends its own. Every case removes this header.
 - a GatewayError 401 is replaced by the help text with production and development variants (wrapGatewayError). [match] SG (`production`).
 
+## Proof by a broken Blood
+Each of these was broken in a private copy, and the comparison above failed at that field: null settings, null reasoning, size limit of a Google file, text of an abort.
+
 ## Differences that remain
 - A `content-type` header of the call on a form upload replaces the boundary in the SDK, so the upload is unreadable. Blood keeps its own header. (SDK defect)
 - The Google upload address must have the origin of base_url. [stricter]

@@ -56,6 +56,16 @@ pub service Observer {
     /// The reply broke off with an error that the SDK throws at the reader of
     /// its stream. No error part follows, and the call fails.
     fn on_broken_stream(_error: SDKError) fails { Error } {}
+    /// True after on_broken_stream. The client then gets no end of the stream.
+    fn stream_broke() -> bool { false }
+    /// The agent step that just ended, if a transform changed it. settle_step must follow.
+    fn changed_step() -> Option<ToldStep> { .None }
+    /// Calls whose results a transform changed or still holds. Their outputs are converted at the end of the step.
+    fn unsettled_outputs() -> Vec<str> { [] }
+    /// Report the changed step and then its end.
+    fn settle_step(_step: Generation) fails { Error } {}
+    /// The run's finish part, if a transform changed it.
+    fn changed_finish() -> std.json.Value { .Null }
     fn cancelled() -> bool { false }
 }
 
@@ -212,6 +222,9 @@ pub struct Stream {
     priv hosted_searches: Vec<str> = [],
     priv fragments: Vec<Fragment> = [],
     priv previews: InputPreviews = InputPreviews {},
+    /// The parts that were sent, while a transport runs.
+    priv keeps_parts: bool = false,
+    priv kept_parts: Vec<std.json.Value> = [],
     // Parts for the steering messages in this request.
     priv steering: Vec<std.json.Value> = [],
     /// The server answered with a success status.
@@ -315,12 +328,15 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if previews.agent_parts {
             stream.agent_start = .Some(agent_step_start(request,metadata))
         }
-        if previews.agent_parts || previews.agent { stream.input_tools = options.tools.clone() }
+        if previews.agent_parts || previews.agent {
+            stream.input_tools = options.tools.clone()
+            stream.previews.agent = previews.agent
+            stream.previews.declared = previews.declared.clone()
+        }
         stream.choice = previews.choice.clone()
         stream.empty_deltas = previews.empty_deltas
         stream.withholds = withheld
         if !previews.allowed.is_empty() && !withheld {
-            stream.previews.agent = previews.agent
             stream.previews.history = messages.clone()
             stream.previews.allowed = previews.allowed.clone()
             stream.previews.contexts = previews.contexts.clone()
@@ -422,7 +438,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.close_text()?
                 // The compatible adapter closes pending calls before its
                 // missing-finish error. Provider error frames arrive earlier.
-                if previews.agent_parts || (stream.sdk && Observer.ordered_errors()) { stream.closed_inputs = stream.pending.len() }
+                if previews.agent_parts || (stream.sdk && Observer.ordered_errors()) { while stream.closed_inputs < stream.pending.len() { close_input(mut stream) } }
             }
             report_error_in_order(mut stream,terminal,missing_finish || format != .Chat)?
             // The error of a refused request comes before the messages it held.
@@ -894,7 +910,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             let custom = project_fields(start,["type","kind"])
             stream.result.custom_content.push(message_options(move custom,start.get("providerMetadata") ?? .Null))
         }
-        if stream.parts { Observer.on_model_part(start)? }
+        if stream.parts {
+            stream.note_arrival(start)
+            stream.show(start)?
+        }
     }
     if stream.sdk && (!stream.ready.is_empty() ||
         (stream.format == .Gemini && (!stream.pending.is_empty() || !stream.google.active.is_empty()))) {
@@ -914,7 +933,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     if stream.input_closed {
         stream.input_closed = false
         if defer_parts { stream.deferred.push(.InputEnd) }
-        else { stream.closed_inputs += 1 }
+        else { close_input(mut stream) }
     }
     if stream.sdk && stream.boundary != .None {
         let annotations: Vec<std.json.Value> = if stream.boundary == .End {
@@ -940,7 +959,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         else { stream.output_arguments(fragment)? }
         if fragment.complete {
             if defer_parts { stream.deferred.push(.InputEnd) }
-            else { stream.closed_inputs += 1 }
+            else { close_input(mut stream) }
         }
     }
     stream.fragments.clear()
@@ -988,7 +1007,7 @@ priv fn Stream.deliver_source(mut stream: Stream, index: u64) needs { Observer }
     let items = stream.result.response_text.len()
     if stream.text_open { items += 1 }
     if stream.reasoning.open { items += 1 }
-    stream.result.source_places.push((stream.result.calls.len(), items))
+    stream.result.source_starts.push((stream.result.calls.len(), items))
     if stream.agent_start.is_some() || (stream.closed_inputs > 0 && Observer.ordered_inputs()) {
         stream.emit_part(stream.result.sources[index].clone())?
     } else { Observer.on_source(stream.result.sources[index])? }
@@ -1116,7 +1135,7 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                 stream.accept_text(move text)?
                 if fresh && empty { stream.close_text()? }
             },
-            .InputEnd => stream.closed_inputs += 1,
+            .InputEnd => close_input(mut stream),
             .Stopped(reason) => stop_message(mut stream, reason),
             .Tell => tell_choice(mut stream)?,
             .Boundary { boundary, id, phase, annotations, metadata } => {
@@ -1423,10 +1442,27 @@ priv fn emit_provider_part(mut stream: Stream, move part: std.json.Value) {
 }
 
 priv fn Stream.emit_part(mut stream: Stream, move part: std.json.Value) needs { Observer } fails { Error } {
+    stream.note_arrival(part)
     if stream.withholds && withheld_part(part) { return }
     if stream.closed_inputs > 0 && !stream.withholds && (stream.agent_start.is_some() || Observer.ordered_inputs()) {
         stream.result.following_inputs.push(AfterInput { count: stream.closed_inputs, part: move part })
-    } else { Observer.on_model_part(part)? }
+    } else { stream.show(part)? }
+}
+
+// The error of a broken tool choice shows the answer in the order in which it came. A call has its place there.
+priv fn Stream.note_arrival(mut stream: Stream, part: std.json.Value) {
+    if stream.parts && stream.choice.is_some() { stream.result.arrived.push(part.clone()) }
+}
+
+priv fn close_input(mut stream: Stream) {
+    stream.closed_inputs += 1
+    stream.note_arrival(with_field(.Null,"type",.Str("tool-call")))
+}
+
+// A transport reports through the Observer that it was given, so a layer around the call does not see these parts.
+priv fn Stream.show(mut stream: Stream, part: std.json.Value) needs { Observer } fails { Error } {
+    if stream.keeps_parts { stream.kept_parts.push(part.clone()) }
+    Observer.on_model_part(part)?
 }
 
 priv fn Stream.output_delta(mut stream: Stream, move delta: str) needs { Observer } fails { Error } {
@@ -1508,15 +1544,15 @@ priv fn local_part_id(serial: u64) -> str {
 
 // Delivered steering messages follow the request that contains them.
 priv fn Stream.emit_steering(mut stream: Stream) needs { Observer } fails { Error } {
-    for part in std.mem.take(mut stream.steering) { Observer.on_model_part(part)? }
+    for part in std.mem.take(mut stream.steering) { stream.show(part)? }
 }
 
 priv fn Stream.begin_step(mut stream: Stream) needs { Observer } fails { Error } {
     stream.emit_steering()?
     if !stream.started_step {
         if stream.parts {
-            if stream.agent_start is .Some(part) { Observer.on_model_part(part)? }
-            else { Observer.on_model_part(with_field(.Null, "type", .Str("start-step")))? }
+            let part = stream.agent_start.clone() ?? with_field(.Null, "type", .Str("start-step"))
+            stream.show(part)?
         }
         stream.started_step = true
     }

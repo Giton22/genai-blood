@@ -37,8 +37,13 @@ pub service UIMessageStream {
     /// The run ended with an error that the client gets no chunk for.
     fn broke(_error: SDKError) {}
     fn broken() -> Option<SDKError> { .None }
-    /// The steps so far, before and after the transforms.
-    fn told_steps() -> Vec<ToldStep> { [] }
+    /// The step that just ended, if a transform changed it. The stream then holds the end of the step until settle_step.
+    fn changed_step() -> Option<ToldStep> { .None }
+    /// Calls whose results a transform changed or still holds. Their outputs are converted at the end of the step.
+    fn unsettled_outputs() -> Vec<str> { [] }
+    fn settle_step(_step: Generation) fails { Error } {}
+    /// The finish part, if a transform changed it.
+    fn changed_finish() -> std.json.Value { .Null }
     /// The run has produced its first part.
     fn started() -> bool
     /// A generation step ended. Its finish-step part follows.
@@ -71,7 +76,10 @@ pub layer UIMessages(move options: UIMessageStreamOptions): UIMessageStream need
     fn broke(error: SDKError) { state.with { mut run => break_message_run(mut run, error) } }
     fn broken() -> Option<SDKError> { state.with { run => run.broken.clone() } }
     fn started() -> bool { state.with { run => run.started } }
-    fn told_steps() -> Vec<ToldStep> { state.with { run => run.told.clone() } }
+    fn changed_step() -> Option<ToldStep> { state.with { run => if run.waiting.is_empty() { Option<ToldStep>.None } else { .Some(run.ended.clone()) } } }
+    fn unsettled_outputs() -> Vec<str> { state.with { mut run => note_unsettled(mut run.current) } }
+    fn settle_step(step: Generation) fails { Error } { settle_message_step(state, options.chunk, step)? }
+    fn changed_finish() -> std.json.Value { state.with { run => if is_deep_equal_data(run.source_end, run.told_end) { std.json.Value.Null } else { run.told_end.clone() } } }
     fn generated(step: Generation) { state.with { mut run => run.generated = .Some(step.clone()) } }
     fn limit(timeout: std.json.Value, held: bool) -> bool { limit_message_run(limits, timeout, held) }
     fn watch(part: std.json.Value) { watch_message_part(state, limits, part) }
@@ -91,6 +99,10 @@ pub layer UIMessageObserver: Observer needs { UISink, UIMessageStream } {
     fn on_model_finish(step: Generation, _started_step: bool) fails { Error } { UIMessageStream.generated(step) }
     fn on_stream_error(error: SDKError) fails { Error } { UIMessageStream.source_error(error.json()) }
     fn on_broken_stream(error: SDKError) fails { Error } { UIMessageStream.broke(error) }
+    fn changed_step() -> Option<ToldStep> { UIMessageStream.changed_step() }
+    fn settle_step(step: Generation) fails { Error } { UIMessageStream.settle_step(step)? }
+    fn unsettled_outputs() -> Vec<str> { UIMessageStream.unsettled_outputs() }
+    fn changed_finish() -> std.json.Value { UIMessageStream.changed_finish() }
     fn cancelled() -> bool { UISink.cancelled() || UIMessageStream.overdue().is_some() }
 }
 
@@ -113,19 +125,35 @@ priv fn watch_message_part(state: std.sync.Mutex<UIMessageRun>, limits: std.sync
 
 priv fn watch_told(mut run: UIMessageRun, part: std.json.Value) {
     // A retry starts the step again.
-    if part.is_null() { run.current = ToldStep {} } else { let _ = tell_part(mut run.current.source, part) }
+    if part.is_null() { run.current = ToldStep {}; return }
+    if json_text(part, "type") == "finish" { run.source_end = part.clone() }
+    let _ = tell_part(mut run.current.source, part)
 }
 
-// Ends the step in the record and returns it as the transforms left it.
-priv fn end_told(mut run: UIMessageRun) -> Option<Generation> {
+// Ends the step in the record. Returns the generation to report now. A step
+// that a transform changed waits for settle_message_step.
+priv fn end_told(mut run: UIMessageRun, part: std.json.Value) -> Option<Generation> {
     let step = run.current.clone()
+    let _ = tell_part(mut step.told, part)
     run.current = ToldStep {}
-    let generated = std.mem.take(mut run.generated)
-    let kept = if was_changed(step) { step.clone() } else { ToldStep {} }
-    let retold: Option<Generation> = if generated is .Some(value) { .Some(retold_step(step, value)) } else { .None }
-    if retold is .Some(value) { silence_step(mut kept, value) }
-    run.told.push(move kept)
-    retold
+    if run.generated.is_some() && was_changed(step) {
+        run.ended = move step
+        run.waiting.push(part.clone())
+        return .None
+    }
+    std.mem.take(mut run.generated)
+}
+
+// Reports the step, and then sends its end and the parts that followed it.
+priv fn settle_message_step(state: std.sync.Mutex<UIMessageRun>, options: UIChunkOptions, step: Generation) needs { UISink, UIMessageHooks } fails { Error } {
+    let parts = state.with { mut run =>
+        run.generated = .None
+        std.mem.take(mut run.waiting)
+    }
+    if parts.is_empty() { return }
+    UIMessageHooks.on_generation_step(step)
+    send_message_part(state, options, parts[0])?
+    for i in 1..parts.len() { write_message_part(state, options, parts[i])? }
 }
 
 priv fn limit_message_run(limits: std.sync.Mutex<RunLimits>, timeout: std.json.Value, late: bool) -> bool needs { UIMessageHooks } {
@@ -162,9 +190,14 @@ priv struct UIMessageRun {
     broken: Option<SDKError> = .None,
     /// The parts of this step, and of the steps that ended.
     current: ToldStep = ToldStep {},
-    told: Vec<ToldStep> = [],
+    ended: ToldStep = ToldStep {},
     /// The step whose finish-step part follows.
     generated: Option<Generation> = .None,
+    /// The finish-step part of a changed step, and the parts after it.
+    waiting: Vec<std.json.Value> = [],
+    /// The finish part before and after the transforms.
+    source_end: std.json.Value = .Null,
+    told_end: std.json.Value = .Null,
 }
 
 priv fn break_message_run(mut run: UIMessageRun, error: SDKError) {
@@ -239,10 +272,28 @@ priv fn write_message_part(state: std.sync.Mutex<UIMessageRun>, options: UIChunk
 {
     // A part that the client no longer reads does not belong in its reply.
     if UISink.cancelled() { fail .Cancelled }
-    let ended = json_text(part, "type") == "finish-step"
-    let generated: Option<Generation> = if ended { state.with { mut run => end_told(mut run) } } else { .None }
-    if generated is .Some(step) { UIMessageHooks.on_generation_step(step) }
-    let issue: Option<str> = if ended { .None } else { state.with { mut run => tell_part(mut run.current.told, part) } }
+    if state.with({ run => !run.waiting.is_empty() }) {
+        state.with { mut run => run.waiting.push(part.clone()) }
+        return
+    }
+    let issue: Option<str> = .None
+    match json_text(part, "type") {
+        "finish-step" => {
+            let generated: Option<Generation> = state.with { mut run => end_told(mut run, part) }
+            if generated is .Some(step) { UIMessageHooks.on_generation_step(step) }
+            if state.with({ run => !run.waiting.is_empty() }) { return }
+        },
+        "finish" => state.with { mut run => run.told_end = part.clone() },
+        _ => issue = state.with { mut run => tell_part(mut run.current.told, part) },
+    }
+    send_message_part(state, options, part)?
+    // The SDK reports a block that a transform did not start.
+    if issue is .Some(text) { write_message_part(state, options, with_field(with_field(.Null, "type", .Str("error")), "error", .Str(text.clone())))? }
+}
+
+priv fn send_message_part(state: std.sync.Mutex<UIMessageRun>, options: UIChunkOptions, part: std.json.Value)
+    needs { UISink, UIMessageHooks } fails { Error }
+{
     let metadata = UIMessageHooks.metadata(part)
     let chunks = state.with { mut run => converted_part(mut run, options, part, metadata) } catch { err => {
         state.with { mut run => note_refused_part(mut run) }
@@ -256,8 +307,6 @@ priv fn write_message_part(state: std.sync.Mutex<UIMessageRun>, options: UIChunk
         }
         write_agent_chunk(chunk)?
     }
-    // The SDK reports a block that a transform did not start.
-    if issue is .Some(text) { write_message_part(state, options, with_field(with_field(.Null, "type", .Str("error")), "error", .Str(text.clone())))? }
 }
 
 priv fn finish_message_run(state: std.sync.Mutex<UIMessageRun>, gone: bool) -> bool needs { UIMessageHooks } {
@@ -291,15 +340,11 @@ pub fn DirectChatTransport.stream(client: DirectChatTransport, request: ChatRequ
     let now = StreamTransport.monotonic_ns()
     let clock = std.sync.Mutex.new(RunClock { started: now, step: now })
     defer drop_run_clock(move clock)
-    let turns = std.sync.Mutex.new(ToldTurns {})
-    defer drop_told_turns(move turns)
     let prompt = with_field(.Null, "prompt", .List(call.messages.items.clone()))
     try {
-        let run = provide { TimedTransport(call.timeout.clone(), !exact, !exact || !late, clock), RetoldTurns(turns) } { stream_text_with_tools(call.agent.model, prompt, config)? }
+        let run = provide { TimedTransport(call.timeout.clone(), !exact, !exact || !late, clock) } { stream_text_with_tools(call.agent.model, prompt, config)? }
         end_message_stream(.None, false)?
-        let retold = move run
-        retell_run(turns, mut retold)
-        retold
+        run
     } catch {
         SDKError { name, message, details, kind } => {
             let issue = SDKError { name, message, details, kind }

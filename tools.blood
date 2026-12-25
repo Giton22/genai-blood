@@ -65,11 +65,65 @@ pub shareable service Tools {
 
 pub struct ToolSession {
     priv consumed: Set<str>,
+    priv uses: Map<str,u64>,
 }
 
 pub fn ToolSession.new() -> ToolSession {
-    ToolSession { consumed: Set.new() }
+    ToolSession { consumed: Set.new(), uses: Map.new() }
 }
+
+/// Counts the calls of a run with the same ID, and returns how many came before this one.
+priv fn count_call(mut session: ToolSession, id: str) -> u64 {
+    let before = session.uses.lookup(id) ?? 0
+    session.uses.insert(id.clone(), before + 1)
+    before
+}
+
+// Names one call of a run, also when a server repeats its IDs.
+// The names of one ID sort in the order of its calls.
+priv fn slot_name(id: str, occurrence: u64) -> str {
+    if occurrence == 0 { return id.clone() }
+    let digits = "$occurrence"
+    let zeros = "000000"
+    "$id\n${zeros[std.num.min(digits.len(),zeros.len())..zeros.len()]}$digits"
+}
+
+priv fn slot_id(slot: str) -> str { slot.split("\n")[0].clone() }
+
+priv fn call_slot(call: ToolCall) -> str { slot_name(call.id,call.occurrence) }
+
+priv fn result_slot(result: ToolResult) -> str { slot_name(result.id,result.occurrence) }
+
+priv fn first_calls(calls: Vec<ToolCall>) -> Vec<ToolCall> {
+    let shown: Vec<ToolCall> = []
+    for call in calls {
+        let first = for other in calls { if other.id == call.id { break other.clone() } } else { call.clone() }
+        shown.push(move first)
+    }
+    shown
+}
+
+// The SDK sends the results of a step in the order of the IDs of its calls. Results of one ID have the order of the
+// content: for a buffered step invalid calls, other results, refusals, and results of calls with an answered approval.
+priv fn group_results(calls: Vec<ToolCall>, mut results: Vec<ToolResult>, approvals: Vec<ApprovalEvent>, streaming: bool) {
+    let ids: Vec<str> = []
+    for call in calls { if !ids.contains(call.id) { ids.push(call.id.clone()) } }
+    if ids.len() == calls.len() { return }
+    let ordered: Vec<ToolResult> = []
+    for id in ids {
+        let answered = approvals.any { event => event.request.call_id == id && event.decision.status != .UserApproval }
+        for rank in 0..4 {
+            for result in results {
+                let place: u64 = if streaming || result.input_failed { 0 } else if result.kind == .Denied { 2 } else if answered { 3 } else { 1 }
+                if result.id == id && place == rank { ordered.push(result.clone()) }
+            }
+        }
+    }
+    for result in results { if !ids.contains(result.id) { ordered.push(result.clone()) } }
+    results = move ordered
+}
+
+priv fn answers_call(result: ToolResult, call: ToolCall) -> bool { result.id == call.id && result.occurrence == call.occurrence }
 
 priv fn checked_call(tools: Vec<Tool>, call: ToolCall, legacy: bool) -> ToolCall needs { Tools } fails { Error } {
     for tool in tools {
@@ -113,14 +167,14 @@ priv fn tool_failure(call: ToolCall, err: Error) -> ToolResult needs { Tools } f
     if err == .Cancelled || err == .ConsumerFailed { fail err.clone() }
     let .Some(value) = Tools.execution_error(call, err) else { fail err.clone() }
     let text = if value.is_null() { "unknown error" } else { value.as_str() ?? value.encode() }
-    ToolResult { id: call.id.clone(), name: call.name.clone(), json: std.json.encode(text),
+    ToolResult { occurrence: call.occurrence, id: call.id.clone(), name: call.name.clone(), json: std.json.encode(text),
         dynamic: call.dynamic, provider_metadata: call.provider_metadata.clone(), tool_metadata: call.tool_metadata.clone(), kind: .ErrorText, execution_error: .Some(value.clone()) }
 }
 
 priv fn local_tool_result(call: ToolCall, json: str) -> ToolResult fails { Error } {
     let output = std.json.Value.parse(json) catch { _ => fail .InvalidOutput }
     let kind: ToolOutputKind = if output.is_str() { .Text } else { .Json }
-    ToolResult { id: call.id.clone(), name: call.name.clone(), json: json.clone(), kind,
+    ToolResult { occurrence: call.occurrence, id: call.id.clone(), name: call.name.clone(), json: json.clone(), kind,
         dynamic: call.dynamic, provider_metadata: call.provider_metadata.clone(), tool_metadata: call.tool_metadata.clone() }
 }
 

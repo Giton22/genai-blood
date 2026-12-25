@@ -57,7 +57,7 @@ priv fn given_prompt(input: std.json.Value, options: Options, trusted: bool) -> 
     let read: Option<std.json.Value> = try {
         let prompt = readable_prompt(input, trusted) ?? standardize_prompt(input, trusted)?
         let system = prompt_instructions(input, options)?
-        let out = with_field(.Null, "messages", json_list(prompt.messages))
+        let out = with_field(.Null, "messages", json_rows(prompt.messages))
         if system.is_null() { out } else { with_field(out, "instructions", system) }
     }
     read ?? .Null
@@ -110,9 +110,7 @@ priv fn unprepared_events(model: Model, config: AgentOptions, input: std.json.Va
     [step_start(model, options, whole, config, config.options.active_tools, initial_context(config), 0)?, call_start(model, options, whole)?]
 }
 
-priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value { .List(items.clone().items) }
-
-priv fn json_texts(items: Vec<str>) -> std.json.Value { .List(items.map { text => std.json.Value.Str(text.clone()) }.items) }
+priv fn json_rows(items: Vec<std.json.Value>) -> std.json.Value { .List(items.clone().items) }
 
 priv fn json_count(value: u64) -> std.json.Value { .Number(std.json.Number { text: "$value" }) }
 
@@ -127,7 +125,7 @@ priv fn text_events(mut log: TextLog, name: str, event: std.json.Value) -> Vec<T
             log.start = whole.clone()
         },
         "onStepStart" | "reopen" => {
-            whole = with_field(whole, "steps", json_list(log.steps))
+            whole = with_field(whole, "steps", json_rows(log.steps))
             if log.steps.is_empty() {
                 let messages = json_items(whole.get("messages") ?? .Null)
                 let known = (log.start.get("messages") ?? .Null).len()
@@ -151,7 +149,7 @@ priv fn text_events(mut log: TextLog, name: str, event: std.json.Value) -> Vec<T
         },
         "onEnd" => {
             log.closed = true
-            return [ToldEvent { name: "onEnd", event: ended_text(log, whole) }]
+            return [ToldEvent { name: "onEnd", event: ended_run(log.steps, log.initial, whole) }]
         },
         "failure" => {
             if log.issue.is_null() { log.issue = event.get("error") ?? .Null }
@@ -186,7 +184,7 @@ priv fn failed_text(mut log: TextLog) -> Vec<ToldEvent> {
     }
     if log.closed { return [ToldEvent { name: "onError", event: with_field(event.finish(), "error", error) }] }
     if log.streamed && json_text(error, "name") == "AbortError" {
-        event.push("steps", json_list(log.steps))
+        event.push("steps", json_rows(log.steps))
         event.push("reason", error)
         let known = event.finish()
         out.push(ToldEvent { name: "onAbort", event: known.clone() })
@@ -203,13 +201,13 @@ priv fn failed_text(mut log: TextLog) -> Vec<ToldEvent> {
 }
 
 /// The end event repeats the last step and collects the content of all steps.
-priv fn ended_text(log: TextLog, event: std.json.Value) -> std.json.Value {
-    let last = if log.steps.is_empty() { std.json.object().finish() } else { log.steps[log.steps.len() - 1].clone() }
+priv fn ended_run(steps: Vec<std.json.Value>, initial: Vec<std.json.Value>, event: std.json.Value) -> std.json.Value {
+    let last = if steps.is_empty() { std.json.object().finish() } else { steps[steps.len() - 1].clone() }
     let out = overlay(project_fields(last, ["stepNumber", "model", "runtimeContext", "toolsContext", "finishReason", "rawFinishReason", "request", "response", "providerMetadata"]), event)
     let content: Vec<std.json.Value> = []
     let warnings: Vec<std.json.Value> = []
-    let messages = log.initial.clone()
-    for step in log.steps {
+    let messages = initial.clone()
+    for step in steps {
         for part in json_items(step.get("content") ?? .Null) { content.push(part.clone()) }
         for warning in json_items(step.get("warnings") ?? .Null) { warnings.push(warning.clone()) }
         for message in json_items((step.get("response") ?? .Null).get("messages") ?? .Null) { messages.push(message.clone()) }
@@ -219,17 +217,17 @@ priv fn ended_text(log: TextLog, event: std.json.Value) -> std.json.Value {
     out = with_field(out, "text", .Str(text))
     let files: Vec<std.json.Value> = []
     for part in content { if json_text(part, "type") == "file" { files.push(part.get("file") ?? .Null) } }
-    out = with_field(out, "files", json_list(files))
+    out = with_field(out, "files", json_rows(files))
     for pair in [("sources", "source"), ("toolCalls", "tool-call"), ("toolResults", "tool-result")] {
         let rows = content.filter { part => json_text(part, "type") == pair.1 }
-        out = with_field(out, pair.0, json_list(rows))
+        out = with_field(out, pair.0, json_rows(rows))
         if pair.0 == "sources" { continue }
         let suffix = if pair.0 == "toolCalls" { "ToolCalls" } else { "ToolResults" }
-        out = with_field(out, "static$suffix", json_list(rows.filter { part => !json_flag(part, "dynamic") }))
-        out = with_field(out, "dynamic$suffix", json_list(rows.filter { part => json_flag(part, "dynamic") }))
+        out = with_field(out, "static$suffix", json_rows(rows.filter { part => !json_flag(part, "dynamic") }))
+        out = with_field(out, "dynamic$suffix", json_rows(rows.filter { part => json_flag(part, "dynamic") }))
     }
-    out = with_field(with_field(out, "content", json_list(content)), "warnings", json_list(warnings))
-    out = with_field(with_field(out, "responseMessages", json_list(messages)), "steps", json_list(log.steps))
+    out = with_field(with_field(out, "content", json_rows(content)), "warnings", json_rows(warnings))
+    out = with_field(with_field(out, "responseMessages", json_rows(messages)), "steps", json_rows(steps))
     with_field(out, "finalStep", last)
 }
 
@@ -237,7 +235,7 @@ priv fn ended_text(log: TextLog, event: std.json.Value) -> std.json.Value {
 priv fn start_run(operation: str, model: Model, history: Vec<Message>, config: AgentOptions) needs { Middleware } {
     trace_run(operation, .Start, model, config.options)
     if !observed() { return }
-    let started: Result<std.json.Value, Error> = try run_start(operation, model, history, config)
+    let started: Result<std.json.Value, Error> = try { run_start(operation, model, config, text_prompt(history, config.options)?)? }
     if started is .Ok(event) { tell("onStart", event) }
 }
 
@@ -256,8 +254,8 @@ priv fn text_settings(options: Options, given: Vec<Tool>, active: Option<Vec<str
         .Required => event.push("toolChoice", .Str("required")),
         .Named(_) => event.push("toolChoice", options.tool_choice.json()),
     }
-    if active is .Some(names) { event.push("activeTools", json_texts(names)) }
-    if options.tool_order is .Some(names) { event.push("toolOrder", json_texts(names)) }
+    if active is .Some(names) { event.push("activeTools", names_value(names)) }
+    if options.tool_order is .Some(names) { event.push("toolOrder", names_value(names)) }
     if !options.provider_settings.is_null() { event.push("providerOptions", options.provider_settings) }
     if options.output is .Some(spec) {
         event.push("output", with_field(with_field(.Null, "name", .Str(spec.mode_name())), "responseFormat", spec.response_format()))
@@ -265,10 +263,11 @@ priv fn text_settings(options: Options, given: Vec<Tool>, active: Option<Vec<str
     event.finish()
 }
 
-priv fn run_start(operation: str, model: Model, history: Vec<Message>, config: AgentOptions) -> std.json.Value fails { Error } {
+/// The settings of a run, before its first request.
+priv fn run_start(operation: str, model: Model, config: AgentOptions, prompt: StandardizedPrompt) -> std.json.Value fails { Error } {
     let options = config.options.clone()
     options.tools.clear()
-    let event = with_field(call_start(model, options, text_prompt(history, options)?)?, "operationId", .Str("ai.$operation"))
+    let event = with_field(call_start(model, options, prompt)?, "operationId", .Str("ai.$operation"))
     event = overlay(event, text_settings(options, config.options.tools, options.active_tools)?)
     event = with_field(event, "maxRetries", json_count(options.max_retries))
     if !options.timeout.is_null() { event = with_field(event, "timeout", options.timeout) }
@@ -311,7 +310,7 @@ priv fn tool_set(tools: Vec<Tool>) -> std.json.Value fails { Error } {
         if tool.strict is .Some(strict) { item.push("strict", .Bool(strict)) }
         if !tool.metadata.is_null() { item.push("metadata", tool.metadata) }
         if !tool.provider_options.is_null() { item.push("providerOptions", tool.provider_options) }
-        if tool.input_examples is .Some(examples) { item.push("inputExamples", json_list(examples)) }
+        if tool.input_examples is .Some(examples) { item.push("inputExamples", json_rows(examples)) }
         if tool.approval { item.push("needsApproval", .Bool(true)) }
         if tool.provider_tool.is_none() {
             let schema = std.json.Value.parse(tool.schema) catch { std.json.Bad { .. } => fail .InvalidTool(tool.name.clone()) }
@@ -339,13 +338,16 @@ priv fn step_start(model: Model, options: Options, prompt: StandardizedPrompt, c
     event = with_field(event, "runtimeContext", object_or_empty(context.runtime_context))
     event = with_field(event, "toolsContext", object_or_empty(context.tools_context))
     let review = PromptReview {}
-    let read: Option<Vec<std.json.Value>> = try {
-        let messages = checked_prompt_messages(prompt, options.prompt_assets, mut review)?
-        current_tool_files(messages, object_provider(model, options).split(".")[0], options.prompt_assets)?
-    }
+    let read: Option<Vec<std.json.Value>> = try model_messages(model, options, prompt, mut review)
     // The call tells why it cannot read the messages.
     let converted: Vec<std.json.Value> = if read is .Some(messages) { messages } else { [] }
-    with_field(event, "promptMessages", json_list(converted))
+    with_field(event, "promptMessages", json_rows(converted))
+}
+
+/// The prompt of a step as its model receives it.
+priv fn model_messages(model: Model, options: Options, prompt: StandardizedPrompt, mut review: PromptReview) -> Vec<std.json.Value> fails { Error, SDKError } {
+    let messages = checked_prompt_messages(prompt, options.prompt_assets, mut review)?
+    current_tool_files(messages, object_provider(model, options).split(".")[0], options.prompt_assets)?
 }
 
 /// The start event of a model call, or null if no integration receives it.
@@ -362,7 +364,7 @@ priv fn end_call(model: Model, options: Options, answer: Generation, calls: Vec<
     step.calls = calls.clone()
     let ended: Result<std.json.Value, Error> = try {
         let finish = model_call_finish(model, options, step, step.request_metadata)?
-        with_field(finish.get("event") ?? .Null, "content", json_list(model_content(step, streaming, false)?))
+        with_field(finish.get("event") ?? .Null, "content", json_rows(model_content(step, streaming, false)?))
     }
     if ended is .Ok(event) { tell("onLanguageModelCallEnd", event) }
 }
@@ -387,46 +389,55 @@ priv fn tell_ended_tool(calls: Vec<ToolCall>, output: ToolResult) needs { Middle
 }
 
 /// The content of an answer with its checked calls. A stream shows the approval of a call directly after the call.
-priv fn model_content(step: Generation, streaming: bool, decided: bool) -> Vec<std.json.Value> fails { Error } {
+priv fn answer_content(step: Generation, calls: Vec<ToolCall>, provided: Vec<std.json.Value>, streaming: bool, decided: bool) -> Vec<std.json.Value> fails { Error } {
     let content = step.custom_content.map { part => with_metadata(part) }
-    // Each source of a stream follows the parts that had started before it.
-    let placed = streaming && step.source_places.len() == step.sources.len()
-    let (next, calls, items): (u64, u64, u64) = (0, 0, 0)
+    // Each source follows the parts that came before it. A source without a place follows all of them.
+    let next: u64 = 0
+    let (called, items, parts): (u64, u64, u64) = (0, 0, 0)
     let has_text = step.response_text.any { item => item.reasoning_provider.is_none() && item.custom_kind.is_none() }
     if !has_text && !step.text.is_empty() {
-        while placed && next < step.sources.len() && step.source_places[next] == (0, 0) { content.push(step.sources[next].clone()); next += 1 }
+        while streaming && source_due(step, next, true, 0, 0) { content.push(step.sources[next].clone()); next += 1 }
         content.push(extracted_part("text", step.text))
         items = 1
     }
-    for slot in content_order(step.calls.len(), step.provider_results, step.response_text) {
-        while placed && next < step.sources.len() && step.source_places[next].0 <= calls && step.source_places[next].1 <= items {
-            content.push(step.sources[next].clone())
-            next += 1
-        }
-        match slot { .Call(_) => calls += 1, .Item(_) => items += 1, .Result(_) => {} }
+    for slot in content_order(calls.len(), step.provider_results, step.response_text) {
+        while source_due(step, next, streaming, if streaming { called } else { parts }, items) { content.push(step.sources[next].clone()); next += 1 }
+        parts += 1
+        match slot { .Call(_) => called += 1, .Item(_) => items += 1, .Result(_) => {} }
         match slot {
-            .Result(i) => for part in responses_provider_parts([step.provider_results[i].clone()], step.calls, streaming)? { content.push(part.clone()) },
+            .Result(i) => content.push(provided[i].clone()),
             .Item(i) => {
                 let item = step.response_text[i]
                 if item.file is .Some(file) { content.push(generated_file_part(item, file)) }
                 else {
                     let part = with_metadata(assistant_content(item))
-                    content.push(if item.citations.is_empty() { part } else { with_field(part, "citations", json_list(item.citations)) })
+                    content.push(if item.citations.is_empty() { part } else { with_field(part, "citations", json_rows(item.citations)) })
                 }
             },
             .Call(i) => {
-                let part = step.calls[i].part()?
+                let part = calls[i].part()?
                 content.push(part.clone())
                 for request in step.provider_approval_requests {
                     if request.after_calls == i + 1 { content.push(with_field(without_fields(responses_approval_request_part(request), ["toolCallId"]), "toolCall", part)) }
                 }
                 if !streaming || !decided { continue }
-                for event in step.approvals { if event.request.call_id == step.calls[i].id { for item in approval_parts(event, part) { content.push(item.clone()) } } }
+                for event in step.approvals { if event.request.call_id == calls[i].id { for item in approval_parts(event, part) { content.push(item.clone()) } } }
             },
         }
     }
     for i in next..step.sources.len() { content.push(step.sources[i].clone()) }
     content
+}
+
+/// A stream counts calls and items apart, a buffered answer counts its parts.
+priv fn source_due(step: Generation, next: u64, streaming: bool, before: u64, items: u64) -> bool {
+    if next >= step.sources.len() { return false }
+    if streaming { return step.source_starts.len() == step.sources.len() && step.source_starts[next].0 <= before && step.source_starts[next].1 <= items }
+    next < step.source_places.len() && step.source_places[next] <= before
+}
+
+priv fn model_content(step: Generation, streaming: bool, decided: bool) -> Vec<std.json.Value> fails { Error } {
+    answer_content(step, step.calls, responses_provider_parts(step.provider_results, step.calls, streaming)?, streaming, decided)?
 }
 
 priv fn approval_parts(event: ApprovalEvent, call: std.json.Value) -> Vec<std.json.Value> {
@@ -435,8 +446,8 @@ priv fn approval_parts(event: ApprovalEvent, call: std.json.Value) -> Vec<std.js
     parts
 }
 
-/// The complete content of a step. The outputs of approved calls follow the approvals.
-priv fn step_content(step: Generation, streaming: bool) -> Vec<std.json.Value> fails { Error } {
+/// The content of a complete step: the answer, the outputs, and then the approvals with the outputs that they allowed.
+priv fn told_content(step: Generation, streaming: bool) -> Vec<std.json.Value> fails { Error } {
     let content = model_content(step, streaming, true)?
     let outputs = step.tool_outputs.filter { part => !json_flag(part, "providerExecuted") }
     if streaming { for part in outputs { content.push(part.clone()) }; return content }
@@ -444,12 +455,10 @@ priv fn step_content(step: Generation, streaming: bool) -> Vec<std.json.Value> f
     for part in outputs { if !answered.contains(json_text(part, "toolCallId")) { content.push(part.clone()) } }
     let (requests, responses): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
     for event in step.approvals {
-        for call in step.calls {
-            if call.id != event.request.call_id { continue }
-            let parts = approval_parts(event, call.part()?)
-            requests.push(parts[0].clone())
-            if parts.len() > 1 { responses.push(parts[1].clone()) }
-        }
+        let .Some(call) = step.calls.find { call => call.id == event.request.call_id } else { continue }
+        let parts = approval_parts(event, call.part()?)
+        requests.push(parts[0].clone())
+        if parts.len() > 1 { responses.push(parts[1].clone()) }
     }
     for part in requests { content.push(part.clone()) }
     for part in responses { content.push(part.clone()) }
@@ -464,22 +473,22 @@ priv fn end_step(model: Model, options: Options, step: Generation, shown: Genera
     whole.model_id = shown.model_id.clone()
     whole.response_timestamp = shown.response_timestamp.clone()
     whole.provider_metadata = shown.provider_metadata.clone()
-    let ended: Result<std.json.Value, Error> = try step_event(model, options, whole, index, steered, streaming)
+    let ended: Result<std.json.Value, Error> = try { step_event(model, options, whole, index, steered, told_content(whole, streaming)?)? }
     if ended is .Ok(event) { tell("onStepEnd", event) }
 }
 
-priv fn step_event(model: Model, options: Options, step: Generation, index: u64, steered: Vec<std.json.Value>, streaming: bool) -> std.json.Value fails { Error } {
+priv fn step_event(model: Model, options: Options, step: Generation, index: u64, steered: Vec<std.json.Value>, content: Vec<std.json.Value>) -> std.json.Value fails { Error } {
     let event = std.json.object()
     event.push("stepNumber", json_count(index))
     event.push("model", with_field(with_field(.Null, "provider", .Str(object_provider(model, options))), "modelId", .Str(model.id.clone())))
     event.push("runtimeContext", object_or_empty(step.runtime_context))
     event.push("toolsContext", object_or_empty(step.tools_context))
-    event.push("content", json_list(step_content(step, streaming)?))
+    event.push("content", json_rows(content))
     event.push("finishReason", .Str(step.finish_reason_label()))
     if step.finish_reason is .Some(reason) { event.push("rawFinishReason", .Str(reason.clone())) }
     event.push("usage", step.sdk_usage(model.provider)?)
     if !step.performance.is_null() { event.push("performance", step.performance) }
-    event.push("warnings", json_list(step.sdk_warnings))
+    event.push("warnings", json_rows(step.sdk_warnings))
     event.push("request", object_or_empty(step.request_metadata))
     let response = std.json.object()
     if step.response_id is .Some(id) { response.push("id", .Str(id.clone())) }
@@ -487,10 +496,10 @@ priv fn step_event(model: Model, options: Options, step: Generation, index: u64,
     response.push("modelId", .Str(step.model_id.clone() ?? model.id.clone()))
     if !step.response_headers.is_null() { response.push("headers", step.response_headers) }
     if !step.response_body.is_null() { response.push("body", step.response_body) }
-    response.push("messages", json_list(step.response_messages))
+    response.push("messages", json_rows(step.response_messages))
     event.push("response", response.finish())
     if !step.provider_metadata.is_null() { event.push("providerMetadata", step.provider_metadata) }
-    if !steered.is_empty() { event.push("experimental_steeringMessages", json_list(steered)) }
+    if !steered.is_empty() { event.push("experimental_steeringMessages", json_rows(steered)) }
     event.finish()
 }
 
@@ -521,7 +530,7 @@ priv fn run_event(run: AgentRun, model: Model) -> std.json.Value fails { Error, 
     event.push("totalUsage", total)
     let last = run.steps[run.steps.len() - 1]
     let reasoning = last.sdk_reasoning()
-    event.push("reasoning", json_list(reasoning))
+    event.push("reasoning", json_rows(reasoning))
     if !reasoning.is_empty() { event.push("reasoningText", .Str(std.text.join(reasoning.map { part => json_text(part, "text") }, ""))) }
     event.finish()
 }

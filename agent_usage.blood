@@ -2,6 +2,8 @@ namespace genai
 
 /// SDK token usage keeps missing measurements distinct from zero.
 pub fn Generation.sdk_usage(step: Generation, provider: Provider) -> std.json.Value fails { Error } {
+    if !step.reported_usage.is_null() { return step.reported_usage.clone() }
+    if !step.model_usage.is_null() { return step.model_usage.clone() }
     // Anthropic publishes step usage at message_stop. Keep provisional
     // measurements on Generation for the native ledger only.
     if provider is .Anthropic && (step.stream_error.is_some() || step.interrupted) &&
@@ -18,16 +20,26 @@ pub fn Generation.sdk_usage(step: Generation, provider: Provider) -> std.json.Va
     let writer = std.json.Writer.new()
     write_text_usage(mut writer, name, step)?
     let value = std.json.Value.parse(writer.finish()) catch { _ => fail .InvalidResponse }
-    if provider is .OpenAI | .Compatible { .. } && step.raw_usage.is_some() {
+    if provider is .OpenAI | .Compatible { .. } | .Responses | .Gemini && step.raw_usage.is_some() {
         let cached = token_sum(step.cached_tokens ?? 0,step.cache_write_tokens ?? 0)?
-        if cached > (step.input_tokens ?? 0) { return chat_cache_balance(value)? }
+        if cached > (step.input_tokens ?? 0) { value = signed_cache_balance(value)? }
+        // The other adapters stop at zero.
+        if provider is .Responses && (step.reasoning_tokens ?? 0) > (step.output_tokens ?? 0) { value = signed_text_balance(value) }
     }
     value
 }
 
-// Chat adapters subtract both cache counts even if the server omitted
-// prompt_tokens. Keep the signed difference out of the unsigned ledger.
-priv fn chat_cache_balance(usage: std.json.Value) -> std.json.Value fails { Error } {
+// The adapters subtract the parts of a count even if the server reported a smaller
+// total. Keep the signed difference out of the unsigned ledger.
+priv fn signed_text_balance(usage: std.json.Value) -> std.json.Value {
+    let details = usage.get("outputTokenDetails") ?? .Null
+    let reasoning = (details.get("reasoningTokens") ?? .Null).as_u64() ?? 0
+    let total = (usage.get("outputTokens") ?? .Null).as_u64() ?? 0
+    let count = if reasoning > total { "-${reasoning-total}" } else { "${total-reasoning}" }
+    with_field(usage,"outputTokenDetails",with_field(details,"textTokens",.Number(std.json.Number { text: move count })))
+}
+
+priv fn signed_cache_balance(usage: std.json.Value) -> std.json.Value fails { Error } {
     let details = usage.get("inputTokenDetails") ?? .Null
     let read = (details.get("cacheReadTokens") ?? .Null).as_u64() ?? 0
     let written = (details.get("cacheWriteTokens") ?? .Null).as_u64() ?? 0
@@ -41,20 +53,20 @@ priv fn chat_cache_balance(usage: std.json.Value) -> std.json.Value fails { Erro
 priv fn merge_token_fields(a: std.json.Value, b: std.json.Value, keys: Vec<str>) -> std.json.Value fails { Error } {
     let values = std.json.object()
     for key in keys {
-        let left = (a.get(key) ?? .Null).as_u64()
-        let right = (b.get(key) ?? .Null).as_u64()
-        if left.is_some() || right.is_some() {
-            let count = token_sum(left ?? 0, right ?? 0)?
-            values.push(key, .Number(std.json.Number { text: "$count" }))
+        let left = a.get(key) ?? .Null
+        let right = b.get(key) ?? .Null
+        if left.is_null() && right.is_null() { continue }
+        let count = if (left.as_i64() ?? 0) < 0 || (right.as_i64() ?? 0) < 0 {
+            // A provider's own total was too small for its parts.
+            let sum = (left.as_i64() ?? 0) + (right.as_i64() ?? 0)
+            "$sum"
+        } else {
+            let sum = token_sum(left.as_u64() ?? 0, right.as_u64() ?? 0)?
+            "$sum"
         }
+        values.push(key, .Number(std.json.Number { text: move count }))
     }
     values.finish()
-}
-
-priv fn negative_cache_balance(value: std.json.Value) -> bool {
-    let .Some(details) = value.get_view("inputTokenDetails") else { return false }
-    let .Some(count) = details.get_view("noCacheTokens") else { return false }
-    (count.as_i64() ?? 0) < 0
 }
 
 priv fn empty_usage(value: std.json.Value) -> bool {
@@ -76,7 +88,6 @@ priv fn add_step_usage(a: std.json.Value, b: std.json.Value) -> std.json.Value f
         ["textTokens","reasoningTokens"])?
     output = with_field(output, "inputTokenDetails", prompt)
     output = with_field(output, "outputTokenDetails", completion)
-    if negative_cache_balance(a) || negative_cache_balance(b) { return chat_cache_balance(output)? }
     output
 }
 
@@ -86,6 +97,11 @@ pub fn AgentRun.sdk_total_usage(run: AgentRun, provider: Provider) -> std.json.V
     if run.steps.is_empty() { fail SDKError.no_output_generated(.Some("No output generated. Check the stream for errors.")) }
     let total = Generation { text: "" }.sdk_usage(provider)?
     if run.start_error.is_some() { return total }
-    for step in run.steps { total = add_step_usage(total, step.sdk_usage(provider)?)? }
+    if run.changed_finish.get_view("totalUsage") is .Some(changed) { return changed.to_owned() }
+    for step in run.steps {
+        // The SDK adds up what the models reported, before any transform.
+        let usage = if step.source_finish.get_view("usage") is .Some(own) { own.to_owned() } else { step.sdk_usage(provider)? }
+        total = add_step_usage(total, usage)?
+    }
     total
 }

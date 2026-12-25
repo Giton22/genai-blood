@@ -33,7 +33,7 @@ priv fn named_violation(step: Generation, calls: Vec<ToolCall>, options: Options
 // The SDK checks the choice each time that a message of Claude stops. The
 // error describes the reply up to that stop.
 priv fn stopped_violation(stream: Stream, given: StreamChoice, reason: Option<str>) -> SDKError {
-    let step = finish_endpoint("anthropic", Generation { text: stream.result.text.clone(), finish_reason: reason.clone(),
+    let step = finish_endpoint("anthropic", Generation { text: stream.result.text.clone(), finish_reason: reason.clone(), arrived: stream.result.arrived.clone(),
         response_text: stream.result.response_text.clone(), custom_content: stream.result.custom_content.clone(), sources: stream.result.sources.clone(),
         provider_results: stream.result.provider_results.clone(), calls: stopped_calls(stream) })
     SDKError.tool_choice_violation(given.choice,raw_content(step),step.finish_reason_label(),given.provider,given.model_id)
@@ -89,18 +89,39 @@ priv fn end_recheck(mut step: Generation) {
     }
 }
 
+// Some calls have no end of their own in the stream. They follow the other parts.
+priv fn placed_calls(step: Generation, count: u64) -> Vec<std.json.Value> {
+    let parts = step.arrived.clone()
+    let placed = parts.filter({ part => json_text(part,"type") == "tool-call" }).len()
+    while placed < count {
+        parts.push(with_field(.Null,"type",.Str("tool-call")))
+        placed += 1
+    }
+    parts
+}
+
 /// The answer as the provider returned it, before tools are parsed.
 priv fn raw_content(step: Generation) -> Vec<std.json.Value> {
+    if !step.arrived.is_empty() { return call_content(placed_calls(step,step.calls.len()),.List(step.calls.map { call => raw_call(call) }.items)) }
     let content = step.custom_content.map { part => with_metadata(part) }
     let has_text = step.response_text.any { item => item.reasoning_provider.is_none() && item.custom_kind.is_none() }
     if !has_text && !step.text.is_empty() { content.push(extracted_part("text",step.text)) }
+    let source: u64 = 0
+    let parts: u64 = 0
     for slot in content_order(step.calls.len(),step.provider_results,step.response_text) {
+        while source < step.source_places.len() && step.source_places[source] <= parts {
+            content.push(step.sources[source].clone())
+            source += 1
+        }
+        parts += 1
         match slot {
             .Result(i) => content.push(raw_provider_result(step.provider_results[i])),
             .Item(i) => {
                 let item = step.response_text[i]
                 if item.file is .Some(file) { content.push(raw_file(generated_file_part(item,file))); continue }
-                content.push(with_metadata(assistant_content(item)))
+                let part = with_metadata(assistant_content(item))
+                if !step.source_places.is_empty() && !item.citations.is_empty() { part = with_field(part,"citations",.List(item.citations.clone().items)) }
+                content.push(part)
             },
             .Call(i) => {
                 content.push(raw_call(step.calls[i]))
@@ -110,7 +131,7 @@ priv fn raw_content(step: Generation) -> Vec<std.json.Value> {
             },
         }
     }
-    for source in step.sources { content.push(source.clone()) }
+    for i in source..step.sources.len() { content.push(step.sources[i].clone()) }
     content
 }
 
@@ -139,6 +160,16 @@ priv fn raw_provider_result(result: ProviderResult) -> std.json.Value {
 priv fn choice_checked(model: Model, history: Vec<Message>, options: Options, defer_output: bool, agent: bool, warned: bool = true)
     -> Generation needs { Transport } fails { Error, SDKError }
 {
+    let broken: Option<SDKError> = .None
+    let step = checked_answer(model,history,options,defer_output,agent,warned,mut broken)?
+    if broken is .Some(issue) { fail issue.clone() }
+    step
+}
+
+/// As choice_checked, but an answer that breaks the choice comes back with its error.
+priv fn checked_answer(model: Model, history: Vec<Message>, options: Options, defer_output: bool, agent: bool, warned: bool, mut broken: Option<SDKError>)
+    -> Generation needs { Transport } fails { Error, SDKError }
+{
     let request = prepare(model,history,options)?
     if warned { add_prompt_warnings(mut request,history) }
     if agent && !reads_choice(options) { return run_checked_request(model,history,options,move request,defer_output)? }
@@ -146,10 +177,7 @@ priv fn choice_checked(model: Model, history: Vec<Message>, options: Options, de
     if reads_choice(options) { reading.tool_choice = .Auto }
     let step = run_checked_request(model,history,reading,move request,true)?
     if reads_choice(options) && choice_violation(step,options.tool_choice,object_provider(model,options),model.id,agent) is .Some(issue) {
-        if !agent { fail issue.clone() }
-        // An agent tells the answer first. Then the run ends without a step.
-        step.step_started = false
-        step.stream_error = .Some(issue)
+        broken = .Some(issue.clone())
         return step
     }
     // An agent checks this itself, after it reports the step.
@@ -177,6 +205,8 @@ priv fn hide_calls(mut step: Generation) {
     step.call_stages.clear()
     step.provider_results.clear()
     step.provider_approval_requests.clear()
+    // The rest of the answer no longer follows a call.
+    for item in mut step.response_text { item.after_calls = 0 }
     step.following_inputs = step.following_inputs.filter { item => !withheld_part(item.part) }
 }
 
@@ -209,7 +239,8 @@ priv layer ChoiceView(move choice: ToolChoice, move provider: str, move model_id
         Observer.on_event(event)?
     }
     fn on_model_part(part: std.json.Value) fails { Error } {
-        if choice is .None && withheld_part(part) { return }
+        // A denial belongs to a call of the prompt.
+        if choice is .None && withheld_part(part) && json_text(part,"type") != "tool-output-denied" { return }
         Observer.on_model_part(part)?
     }
     fn on_model_finish(step: Generation, started_step: bool) fails { Error } {
@@ -252,6 +283,7 @@ priv layer ChoiceView(move choice: ToolChoice, move provider: str, move model_id
     fn retry_stream(error: SDKError) -> bool { Observer.retry_stream(error) }
     fn on_stream_error(error: SDKError) fails { Error } { Observer.on_stream_error(error)? }
     fn on_broken_stream(error: SDKError) fails { Error } { Observer.on_broken_stream(error)? }
+    fn stream_broke() -> bool { Observer.stream_broke() }
     fn cancelled() -> bool { Observer.cancelled() }
 }
 
@@ -287,16 +319,43 @@ priv fn report_named(mut step: Generation, issue: SDKError) -> bool needs { Obse
     true
 }
 
+priv fn failed_start(move issue: SDKError) -> Generation {
+    Generation { text: "", step_started: false, stream_error: .Some(issue) }
+}
+
 /// Text generation fails with the SDK error instead of InvalidOutput.
 priv layer TextDriver: AgentDriver needs { AgentDriver } {
     fn settles() -> bool { AgentDriver.settles() }
     fn silent() -> bool { AgentDriver.silent() }
     fn clock_ns() -> Option<u64> { AgentDriver.clock_ns() }
+    fn step_started() { AgentDriver.step_started() }
+    fn overdue() -> bool { AgentDriver.overdue() }
     fn complete(mut step: Generation, model: Model, options: Options, mut ids: Set<str>) fails { Error } { AgentDriver.complete(mut step, model, options, mut ids)? }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
         AgentDriver.generate(model,history,options,mut ids,steering,mut previews)?
     }
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
         if run.start_error.is_none() { AgentDriver.finish_run(mut run,model)? }
+    }
+}
+
+/// Text generation keeps the SDK error of an output that does not parse.
+priv layer OutputDriver(move output: Option<Output>): AgentDriver needs { AgentDriver, Middleware } {
+    fn complete(mut step: Generation, model: Model, options: Options, mut ids: Set<str>) fails { Error } { AgentDriver.complete(mut step, model, options, mut ids)? }
+    fn settles() -> bool { AgentDriver.settles() }
+    fn silent() -> bool { AgentDriver.silent() }
+    fn clock_ns() -> Option<u64> { AgentDriver.clock_ns() }
+    fn step_started() { AgentDriver.step_started() }
+    fn overdue() -> bool { AgentDriver.overdue() }
+    fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
+        AgentDriver.generate(model,history,options,mut ids,steering,mut previews)?
+    }
+    fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
+        if run.start_error.is_some() || run.steps.is_empty() { return }
+        let last = run.steps.len() - 1
+        resolve_output(mut run.steps[last], model, Options { output: output.clone() }) catch {
+            SDKError { name, message, kind, details } => run.start_error = .Some(noted(SDKError { name, message, kind, details })),
+            _ => ?,
+        }
     }
 }
