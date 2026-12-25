@@ -2,7 +2,7 @@
 import { EventEmitter } from 'node:events';
 import * as ai from 'ai';
 import { changeCases, made, mixedCases } from './stream-transform.mjs';
-import { plain, retryRows, streamRows, streamRun, streamView } from './stream-run.mjs';
+import { plain, retryRows, streamRows, streamRun, streamView, testStreamAborts } from './stream-run.mjs';
 
 const problem = error => ({ name: error.name, message: error.message });
 const all = async stream => { const items = []; for await (const item of stream) items.push(item); return items; };
@@ -124,4 +124,9 @@ export async function testLowMemory(compare, count = 1200, seed = 307) {
 export async function testLowMemoryTransforms(compare, count = 600, seed = 409) {
   const names = ['stream', 'text', 'textResponse'], rows = [...changeCases(), ...mixedCases(count, seed)].map((row, at) => JSON.stringify({ ...row, partials: undefined, low: names[at % names.length] }));
   for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), text => streamRun(text, made), streamView);
+}
+
+/** Low-memory runs that the caller aborts, at each place of testStreamAborts. */
+export async function testLowMemoryAborts(compare, count = 800, seed = 503) {
+  await testStreamAborts(compare, count, seed, viewRows(count, seed).map(text => JSON.stringify({ ...JSON.parse(text), views: undefined, low: 'parts' })));
 }

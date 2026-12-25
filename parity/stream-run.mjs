@@ -105,14 +105,20 @@ export async function streamRun(text, transforms, wrap = model => model) {
         // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
       } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
       if (input.low) {
-        const refusal = await readOnce(run, input, note);
+        const parts = input.low === 'parts';
+        if (parts) for await (const part of run.stream) note('part', shown(part));
+        const refusal = !parts && await readOnce(run, input, note);
+        if (input.abort) await settled();
         // The SDK starts the run before it refuses the view. Blood refuses first.
         if (refusal) return ['run', [input.low, refusal], ['kept', null]];
         waits();
         const kept = {};
         for (const name of ['finishReason', 'rawFinishReason', 'usage', 'totalUsage']) try { kept[name] = plain(await run[name]); } catch (error) { kept[name] = { rejected: plain(problem(error)) }; }
         assert.deepEqual(Object.keys(run).sort(), lowMemoryNames);
-        note('kept', kept);
+        if (caller.signal.aborted && Object.values(kept).every(value => value?.rejected !== undefined)) {
+          assert.ok(Object.values(kept).every(({ rejected }) => JSON.stringify(rejected) === JSON.stringify(plain(problem(caller.signal.reason)))));
+          note('ended', 'Cancelled');
+        } else note('kept', kept);
         return trace;
       }
       for await (const part of run.fullStream) note('part', shown(part));
