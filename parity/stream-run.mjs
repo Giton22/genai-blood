@@ -384,3 +384,36 @@ export async function testRefusedRetries(compare, count = 1200, seed = 2) {
   };
   await testStreamRetries((operation, rows, run, view) => compare(operation, rows.map(refuse), run, view), count, seed);
 }
+
+/** Replies without a part or metadata. Their step starts with the end of the model call, so after its callback, and an abort in the callback leaves no step. */
+export async function testSilentReplies(compare, count = 600, seed = 44) {
+  const { pick, chance } = randoms(seed), rows = [], told = [];
+  const silent = (provider, named) => {
+    // Some of them tell who answers. That already starts the step.
+    const head = !named ? {} : provider === 'google' ? pick([{ responseId: 'r9' }, { modelVersion: 'gemini-answer' }]) : pick([{ id: 'r9' }, { model: 'gpt-answer' }, { created: 1700000002 }]);
+    if (provider === 'google') return sse([{ ...head, candidates: [{ ...(chance(0.5) && { content: { role: 'model', parts: [] } }), finishReason: pick(['STOP', 'MAX_TOKENS', 'SAFETY']) }], ...(chance(0.5) && { usageMetadata: { promptTokenCount: 3, totalTokenCount: 3 } }) }]);
+    if (provider === 'responses') return sse([...(named ? [{ type: 'response.created', response: { id: 'r9', created_at: 1700000002, model: 'gpt-answer' } }] : []), { type: pick(['response.completed', 'response.incomplete']), response: { usage: { input_tokens: 3, output_tokens: 0 }, ...(chance(0.3) && { incomplete_details: { reason: 'max_output_tokens' } }) } }]);
+    const row = (delta, end = null) => ({ ...head, choices: [{ index: 0, delta, finish_reason: end }] });
+    return sse([...(chance(0.7) ? [row({ role: 'assistant', content: '' })] : []), row({}, pick(['stop', 'length', 'content_filter'])), ...(chance(0.5) ? [{ ...head, choices: [], usage: { prompt_tokens: 3, completion_tokens: 0, total_tokens: 3 } }] : [])]) + 'data: [DONE]\n\n';
+  };
+  for (const text of streamRows(count * 5, seed)) {
+    const row = JSON.parse(text), good = row.replies.map((reply, at) => reply.status === undefined || reply.status === 200 ? at : -1).filter(at => at >= 0 && at < 3);
+    if (rows.length + told.length === count || row.provider === 'anthropic' || !good.length) continue;
+    // Waiting for onChunk keeps the first part back, so its place among the callbacks would not be fixed.
+    row.quiet = true;
+    const named = chance(0.3);
+    const at = pick(good);
+    row.replies[at] = { body: silent(row.provider, named) };
+    const trace = (await streamRun(JSON.stringify(row))).slice(1), ends = trace.filter(([kind]) => kind === 'onLanguageModelCallEnd');
+    // The run can end before this reply.
+    if (trace.filter(([kind]) => kind === 'post').length <= at) continue;
+    const places = ends.flatMap(([, { content }], at) => content.length ? [] : [at]);
+    if (!places.length) continue;
+    if (chance(0.6)) row.abort = { at: 'onLanguageModelCallEnd', turn: pick(places), late: true, ...pick(abortReasons) };
+    // A raw part or metadata is on its way when the callback comes, so only the other steps have a fixed place among the callbacks.
+    (named || row.settings.include?.rawChunks || places.length > 1 ? told : rows).push(JSON.stringify(row));
+  }
+  const view = trace => ({ ...streamView(trace), starts: trace.slice(1).flatMap(([kind, value]) => kind === 'onLanguageModelCallEnd' && !value.content.length ? ['end'] : kind === 'part' && value.type === 'start-step' ? ['start'] : []) });
+  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, view);
+  for (let i = 0; i < told.length; i += 200) await compare('stream-run', told.slice(i, i + 200), streamRun, streamView);
+}
