@@ -1,0 +1,128 @@
+namespace genai
+
+/// What telemetry receives of one call.
+pub struct TelemetrySettings {
+    /// False sends no telemetry event and no trace of the call.
+    pub enabled: bool = true,
+    /// None records and leaves the choice out of the events.
+    pub record_inputs: Option<bool> = .None,
+    pub record_outputs: Option<bool> = .None,
+    pub function_id: Option<str> = .None,
+    /// The names of the runtime context that events may carry. Without a name they carry none.
+    pub include_runtime_context: Vec<str> = [],
+}
+
+/// The event as a telemetry integration receives it: the settings of the call, no refused content and no download address.
+priv fn telemetry_view(event: std.json.Value, settings: TelemetrySettings) -> std.json.Value {
+    let out = event.clone()
+    if settings.record_inputs is .Some(on) { out = with_field(out, "recordInputs", .Bool(on)) }
+    if settings.record_outputs is .Some(on) { out = with_field(out, "recordOutputs", .Bool(on)) }
+    if settings.function_id is .Some(id) { out = with_field(out, "functionId", .Str(id.clone())) }
+    out = with_field(out, "aiVersion", .Str("7.1.20"))
+    if out.get_view("runtimeContext") is .Some(context) {
+        out = with_field(out, "runtimeContext", object_or_empty(project_fields(context, settings.include_runtime_context)))
+    }
+    out = telemetry_filtered(out, settings.record_inputs == .Some(false), settings.record_outputs == .Some(false))
+    if out.get_view("error") is .Some(error) { out = with_field(out, "error", telemetry_error(error)) }
+    out
+}
+
+priv fn object_or_empty(value: std.json.Value) -> std.json.Value { if value.is_object() { value.clone() } else { std.json.object().finish() } }
+
+/// A failed download names the address of a private file.
+priv fn telemetry_error(error: std.json.Value) -> std.json.Value {
+    if json_text(error, "name") == "AI_DownloadError" {
+        let known = project_fields(error, ["name", "statusCode", "statusText"])
+        return with_field(with_field(known, "url", .Str("[redacted]")), "message", .Str("Failed to download a file."))
+    }
+    let out = error.clone()
+    for name in ["cause", "lastError"] {
+        if out.get_view(name) is .Some(inner) && inner.is_object() { out = with_field(out, name, telemetry_error(inner)) }
+    }
+    if out.get_view("errors") is .Some(errors) && errors is .List(rows) {
+        let safe: Vec<std.json.Value> = []
+        for i in 0..rows.len() { safe.push(telemetry_error(rows[i])) }
+        out = with_field(out, "errors", .List(safe.items))
+    }
+    out
+}
+
+/// Empties the fields that hold what a user sent or a model answered. The keys are those of the SDK events.
+priv fn telemetry_filtered(event: std.json.Value, hide_inputs: bool, hide_outputs: bool) -> std.json.Value {
+    if !event.is_object() || !(hide_inputs || hide_outputs) { return event.clone() }
+    let speech = json_text(event, "operationId") == "ai.generateSpeech"
+    let out = event.clone()
+    if hide_inputs {
+        out = without_fields(out, ["instructions", "system", "prompt", "tools", "stepTools", "schema", "schemaName", "schemaDescription", "referenceDate"])
+        out = emptied(out, ["messages", "promptMessages", "experimental_steeringMessages", "values", "documents"], "[]")
+        out = emptied(out, ["value", "query"], "\"\"")
+        out = emptied(out, ["providerOptions", "questions", "fields"], "{}")
+        if (out.get("output") ?? .Null).is_object() { out = without_fields(out, ["output"]) }
+        let state = out.get("state") ?? .Null
+        out = emptied(out, ["state"], if state.is_array() { "[]" } else if state.is_str() { "\"\"" } else { "{}" })
+        if speech { out = emptied(out, ["text"], "\"\"") }
+        for name in ["toolCall", "toolOutput"] {
+            if out.get_view(name) is .Some(tool) && tool.is_object() { out = with_field(out, name, without_fields(tool, ["input"])) }
+        }
+        if out.get_view("ranking") is .Some(ranking) && ranking is .List(rows) {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..rows.len() {
+                let document = rows[i].get("document") ?? .Null
+                kept.push(emptied(rows[i], ["document"], if document.is_str() { "\"\"" } else { "{}" }))
+            }
+            out = with_field(out, "ranking", .List(kept.items))
+        }
+    }
+    if hide_outputs {
+        let reasoning = out.get("reasoning") ?? .Null
+        out = without_fields(out, ["reasoningText", "object"])
+        out = if reasoning.is_array() { emptied(out, ["reasoning"], "[]") } else { without_fields(out, ["reasoning"]) }
+        out = emptied(out, ["content", "files", "sources", "toolCalls", "staticToolCalls", "dynamicToolCalls", "toolResults", "staticToolResults",
+            "dynamicToolResults", "responseMessages", "embedding", "embeddings", "ranking", "segments", "words"], "[]")
+        out = emptied(out, ["objectText"], "\"\"")
+        out = emptied(out, ["answers"], "{}")
+        if !speech { out = emptied(out, ["text"], "\"\"") }
+        if out.get_view("toolOutput") is .Some(tool) && tool.is_object() { out = with_field(out, "toolOutput", without_fields(tool, ["output", "error"])) }
+    }
+    // Metadata and errors of a provider can hold both.
+    out = hidden_details(out)
+    for name in ["toolCall", "toolOutput"] {
+        if out.get_view(name) is .Some(tool) && tool.is_object() { out = with_field(out, name, hidden_details(tool)) }
+    }
+    for name in ["request", "response"] {
+        let .Some(value) = out.get_view(name) else { continue }
+        let hidden = if name == "request" { hide_inputs } else { hide_outputs }
+        out = with_field(out, name, if value is .List(rows) {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..rows.len() { kept.push(hidden_metadata(rows[i], hidden)) }
+            std.json.Value.List(kept.items)
+        } else { hidden_metadata(value, hidden) })
+    }
+    if out.get_view("steps") is .Some(steps) && steps is .List(rows) {
+        let kept: Vec<std.json.Value> = []
+        for i in 0..rows.len() { kept.push(telemetry_filtered(rows[i], hide_inputs, hide_outputs)) }
+        out = with_field(out, "steps", .List(kept.items))
+    }
+    if out.get_view("finalStep") is .Some(step) { out = with_field(out, "finalStep", telemetry_filtered(step, hide_inputs, hide_outputs)) }
+    out
+}
+
+priv fn hidden_details(value: std.json.Value) -> std.json.Value {
+    let out = without_fields(value, ["providerMetadata"])
+    if !(out.get("error") ?? .Null).is_null() { out = with_field(out, "error", SDKError { name: "Error", message: "AI SDK operation failed" }.json()) }
+    out
+}
+
+priv fn hidden_metadata(value: std.json.Value, hidden: bool) -> std.json.Value {
+    if !value.is_object() { return value.clone() }
+    let out = without_fields(value, ["body"])
+    if hidden { emptied(without_fields(out, ["instructions"]), ["messages"], "[]") } else { out }
+}
+
+/// Replaces only the fields that the event has.
+priv fn emptied(value: std.json.Value, names: Vec<str>, text: str) -> std.json.Value {
+    let out = value.clone()
+    let empty = std.json.Value.parse(text) ?? .Null
+    for name in names { if out.get_view(name).is_some() { out = with_field(out, name, empty) } }
+    out
+}
