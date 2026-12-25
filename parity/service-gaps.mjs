@@ -1032,7 +1032,13 @@ function gatewayModelCases() {
   for (const type of ['authentication_error', 'invalid_request_error', 'forbidden']) add('image', { prompt: 'Hi' }, [failure(type === 'authentication_error' ? 401 : 400, type)], { model: true });
   for (const bad of ['', 'oops', '[]', 'null']) add('image', { prompt: 'Hi' }, [{ status: 200, body: bad }], { model: true, maxRetries: 0 });
   // Metadata of a provider without its images list makes generateImage fail with a TypeError, so it is left out.
-  // A reply without images is asked for again. generate_image_checked does not retry Gateway failures yet, so those are left out.
+  const drawn = reply({ images: [png] }), down = failure(503, 'internal_server_error');
+  for (const replies of [[down, drawn], [{ ...down, headers: { 'retry-after': '3' } }, drawn], [{ ...failure(429, 'rate_limit_exceeded'), headers: { 'retry-after-ms': '1500' } }, drawn],
+    [failure(500, 'internal_server_error'), down, drawn], [down, down, down], [down, failure(400, 'invalid_request_error')], [down, reply({ images: [] }), drawn], [reply({ images: [] }), down, drawn]]) {
+    for (const maxRetries of [undefined, 0, 1]) add('image', { prompt: 'Hi' }, replies, { model: true, maxRetries });
+    add('image', { prompt: 'Hi', n: 2 }, replies, { model: true });
+  }
+  // A reply without images is asked for again.
   add('image', { prompt: 'Hi', n: 2 }, [reply({ images: [] }), reply({ images: [png], usage: { totalTokens: 2 } })], { model: true });
   picture({}, { images: [png] }, { observability: gatewayAbout, headers: ['X-Host: h'], callHeaders: ['X-Call: c'], team: 't' });
 
