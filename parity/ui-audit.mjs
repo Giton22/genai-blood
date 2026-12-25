@@ -46,7 +46,8 @@ const parts = [
   {type:'file',file:{mediaType:'a/b',base64:'QQ=='}},{type:'reasoning-file',file:{mediaType:'a/b',base64:'QQ=='}},{type:'custom',kind:'a.b'},
   {type:'source',sourceType:'url',id:'s',url:'u',title:'t'},{type:'source',sourceType:'document',id:'s',mediaType:'a/b',title:'t'},
   {type:'steering-message',id:'n',message:{role:'user',content:'go'}},{type:'steering-message',id:'n',message:{role:'user',content:[{type:'file',data:'QQ==',mediaType:'a/b'}]}},
-  {type:'error',error:'one'},{type:'error',error:{name:'Two',message:'two'}},{type:'raw',rawValue:1},{type:'ping'},{type:'future'},
+  {type:'error',error:'one'},{type:'error',error:{name:'Two',message:'two'}},{type:'raw',rawValue:1},{type:'ping'},
+  {type:'tool-error',...call,providerExecuted:true,error:null},{type:'tool-error',...call,providerExecuted:true,error:{code:null,list:[1.5,'é']}},{type:'future'},
 ];
 const metadataValues = [null,null,0,'',false,'text',{},{a:1},{a:{b:1}},{a:{c:[1]}},{a:null},[1],[]];
 const histories = [undefined,undefined,[],[{id:'u',role:'user',parts:[]}],
@@ -57,7 +58,7 @@ const histories = [undefined,undefined,[],[{id:'u',role:'user',parts:[]}],
 // Short runs that are valid on their own. Random mixes reach the later parts.
 const runs = [
   [parts[1]],[parts[2]],[parts[3]],[parts[4]],[parts[5]],[parts[10],parts[12],parts[14]],[parts[11],parts[13],parts[15]],[parts[16],parts[17],parts[18]],
-  [parts[19],parts[22],parts[23],parts[27]],[parts[20],parts[24],parts[28]],[parts[21],parts[25],parts[32]],[parts[27],parts[33]],[parts[27],parts[34],parts[33]],
+  [parts[19],parts[22],parts[23],parts[27]],[parts[20],parts[24],parts[28]],[parts[21],parts[25],parts[32]],[parts[27],parts[33]],[parts[27],parts[34],parts[33]],[parts[29],parts.at(-3)],[parts[29],parts.at(-2)],
   [parts[28],parts[35]],[parts[29],parts[36]],[parts[30],parts[37]],[parts[31],parts[38]],[parts[27],parts[38]],[parts[29],parts[39]],[parts[28],parts[40]],
   [parts[27],parts[41],parts[43],parts[33]],[parts[28],parts[42],parts[44]],[parts[27],parts[41],{...parts[43],approved:false},parts[45]],
   ...parts.slice(46,55).map(part=>[part]),
@@ -288,7 +289,7 @@ export async function testUIAudit(compare,compareAsync) {
   await compareAsync('ui-gaps',[undefined,[],[{id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}],[{id:'r',role:'assistant',parts:[]}]].flatMap(originalMessages=>[true,false].map(track=>({what:'writer',generate:'default',track,
     ...(originalMessages ? {originalMessages} : {}),actions:[{op:'write',chunk:{type:'start'}},{op:'write',chunk:{type:'finish-step'}},{op:'return'}]}))),sdkWriter,named);
   // The SDK crashes when it merges metadata with items into a number, string or boolean.
-  const cases = await usable(streamCases(),sdkStream,/^Cannot use 'in' operator to search for /,256);
+  const cases = await usable(streamCases(),sdkStream,/^Cannot use 'in' operator to search for /,271);
   for (let at=0;at<cases.length;at+=2000) await compareAsync('ui-gaps',cases.slice(at,at+2000),sdkStream);
   await compareAsync('ui-gaps',cases.filter(item=>item.settings.track).slice(0,800).map((item,n)=>({...item,only:n%2 ? 'end' : 'step'})),sdkStream);
 }
