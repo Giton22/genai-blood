@@ -25,6 +25,9 @@ async function reference(input) {
         if (input.extra) embeddings.push([42]);
         const tokens = call.values.reduce((n,v)=>n+Buffer.byteLength(v),0);
         const first = call.values[0];
+        const at = input.values?.indexOf(first) ?? 0;
+        if (input.vector) embeddings.fill(input.vector);
+        if (input.metas) return {embeddings,usage:{tokens},providerMetadata:input.metas[at],warnings:input.warns?.[at],response:{body:{at}}};
         const providerMetadata = input.metaNull ? null
           : input.rich ? {mock:{latest:first,[first]:true,nested:{[first]:true}}} : undefined;
         const response = input.responseNull ? null : input.rich ? call : undefined;
@@ -105,6 +108,19 @@ export async function testEmbeddings(compare) {
     cases.push({value:'x',...settings});
     cases.push({values:['a','b'],count:1,transform:true,...settings});
     cases.push({values:['a','b'],...settings});
+  }
+  const metas = [
+    [{a:{x:1}},{b:{y:1}},{a:{x:2,z:1}}], [undefined,{a:{x:1}},undefined], [{},{a:{x:1}},{}], [{},{},{}], [{a:{}},{a:{x:null}},{a:{}}],
+    [{a:{n:{p:1}}},{a:{n:{q:1}}},{a:{n:[1]}}], [null,{a:{x:1}},null], [{b:{x:1},a:{x:1}},{a:{y:1}},{c:{x:1}}], [{constructor:{x:1}},{constructor:{y:1}},{toString:{x:1}}],
+    [{a:null},{a:{x:1}},{a:null}], [{a:{x:1}},{a:null},undefined],
+  ];
+  const warning = message=>[{type:'other',message}];
+  for (const row of metas) for (const count of [1,undefined]) for (const parallel of [false,true]) {
+    cases.push({values:['a','b','c'],count,parallel,metas:row,absent:row.map(meta=>meta===undefined),warns:[warning('1'),undefined,warning('3')]});
+  }
+  for (const row of metas) cases.push({value:'x',metas:row,absent:row.map(meta=>meta===undefined)});
+  for (const vector of [[],[0],[1e21,1e-7,0.1,-1.5],[9007199254740993,5e-324],[0.30000000000000004,123456789.125]]) {
+    cases.push({value:'x',vector},{values:['a','b'],vector},{values:['a','b'],count:1,vector});
   }
   const old = globalThis.AI_SDK_LOG_WARNINGS;
   try {

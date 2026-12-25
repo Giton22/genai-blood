@@ -1,0 +1,160 @@
+namespace genai
+
+/// Parts that a provider sends while its model streams.
+pub struct MediaFeed {
+    priv stream: MediaStream,
+    priv issue: Option<MediaStreamError> = .None,
+}
+
+/// A provider opens one streamed media call. `params` holds the SDK call options
+/// as JSON. The provider reads live input audio from its own source.
+pub service StreamingMediaModel {
+    fn supports(_endpoint: Endpoint, _operation: MediaOperation) -> bool { true }
+    fn stream(endpoint: Endpoint, operation: MediaOperation, params: std.json.Value, mut feed: MediaFeed) fails { SDKError }
+    fn wall_ms() -> i64 { 0 }
+}
+
+/// Receives the parts of a streamed media call.
+pub service MediaSink {
+    fn on_part(part: std.json.Value) fails { SDKError }
+    /// A provider error in a speech stream. The stream can still finish.
+    fn on_error(_error: std.json.Value) {}
+    fn cancelled() -> bool { false }
+}
+
+pub struct SpeechText {
+    pub text: str,
+    pub voice: Option<str> = .None,
+    pub provider_options: std.json.Value = .Null,
+}
+
+pub struct SpeechStreamOptions {
+    pub voice: Option<str> = .None,
+    pub output_format: std.json.Value = .Null,
+    pub instructions: Option<str> = .None,
+    pub speed: Option<f64> = .None,
+    pub language: Option<str> = .None,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    pub include_raw_chunks: Option<bool> = .None,
+}
+
+pub struct TranscriptionStreamOptions {
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    pub include_raw_chunks: Option<bool> = .None,
+}
+
+pub struct TranslationStreamOptions {
+    pub source_language: Option<str> = .None,
+    pub output_audio_format: std.json.Value = .Null,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    pub include_raw_chunks: Option<bool> = .None,
+}
+
+/// Report the response metadata when the provider accepts the call.
+pub fn MediaFeed.open(mut feed: MediaFeed, response: std.json.Value) {
+    let base = feed.stream.response.clone()
+    for key in ["timestamp","modelId","headers","body"] {
+        if key == "body" && feed.stream.operation != .Speech { continue }
+        if response.get_view(key) is .Some(value) && (!value.is_null() || key == "headers" || key == "body") { base = with_field(base,key,value) }
+    }
+    feed.stream.response = move base
+}
+
+/// Send one V4 stream part. A failure ends the call.
+pub fn MediaFeed.push(mut feed: MediaFeed, part: std.json.Value) needs { MediaSink } fails { SDKError } {
+    if MediaSink.cancelled() { fail SDKError.abort() }
+    let event = feed.stream.push(part) catch {
+        issue => {
+            feed.issue = .Some(issue.clone())
+            fail issue.sdk_error()
+        },
+    }
+    if event is .Some(value) {
+        MediaSink.on_part(value)?
+        if feed.stream.operation == .Speech && json_text(value,"type") == "error" { MediaSink.on_error(value.get("error") ?? .Null) }
+    }
+}
+
+priv fn media_call_text(mut params: std.json.ObjectBuilder, name: str, value: Option<str>) {
+    if value is .Some(text) { params.push(name,.Str(text.clone())) }
+}
+
+priv fn media_call_value(mut params: std.json.ObjectBuilder, name: str, value: std.json.Value) {
+    if !value.is_null() { params.push(name,value) }
+}
+
+priv fn media_call_common(mut params: std.json.ObjectBuilder, endpoint: Endpoint, headers: std.json.Value, options: std.json.Value, raw: Option<bool>) fails { Error } {
+    let common = media_params(endpoint,headers,options)?
+    params.push("headers",common.get("headers") ?? .Null)
+    params.push("providerOptions",common.get("providerOptions") ?? .Null)
+    if raw is .Some(wanted) { params.push("includeRawChunks",.Bool(wanted)) }
+}
+
+/// Stream speech for the text parts. The result has the usage, warnings, responses and provider metadata.
+pub fn stream_speech(endpoint: Endpoint, text: Vec<SpeechText>, options: SpeechStreamOptions = SpeechStreamOptions {})
+    -> std.json.Value needs { StreamingMediaModel, MediaSink } fails { Error, SDKError, MediaStreamError }
+{
+    let params = std.json.object()
+    let parts: Vec<std.json.Value> = []
+    for item in text {
+        let part = std.json.object()
+        part.push("type",.Str("text"))
+        part.push("text",.Str(item.text.clone()))
+        media_call_text(mut part,"voice",item.voice)
+        media_call_value(mut part,"providerOptions",item.provider_options)
+        parts.push(part.finish())
+    }
+    params.push("text",.List(parts.items))
+    media_call_text(mut params,"voice",options.voice)
+    media_call_value(mut params,"outputFormat",options.output_format)
+    media_call_text(mut params,"instructions",options.instructions)
+    if options.speed is .Some(speed) { params.push("speed",json_number(speed)) }
+    media_call_text(mut params,"language",options.language)
+    media_call_common(mut params,endpoint,options.headers,options.provider_options,options.include_raw_chunks)?
+    run_media_stream(endpoint,.Speech,params.finish())?
+}
+
+/// Stream the transcript of live audio in the given SDK audio format.
+pub fn stream_transcription(endpoint: Endpoint, input_audio_format: std.json.Value, options: TranscriptionStreamOptions = TranscriptionStreamOptions {})
+    -> std.json.Value needs { StreamingMediaModel, MediaSink } fails { Error, SDKError, MediaStreamError }
+{
+    let params = std.json.object()
+    params.push("inputAudioFormat",input_audio_format)
+    media_call_common(mut params,endpoint,options.headers,options.provider_options,options.include_raw_chunks)?
+    run_media_stream(endpoint,.Transcription,params.finish())?
+}
+
+/// Stream the translation of live audio in the given SDK audio format.
+pub fn stream_speech_translation(endpoint: Endpoint, input_audio_format: std.json.Value, target_language: str,
+    options: TranslationStreamOptions = TranslationStreamOptions {})
+    -> std.json.Value needs { StreamingMediaModel, MediaSink } fails { Error, SDKError, MediaStreamError }
+{
+    let params = std.json.object()
+    params.push("inputAudioFormat",input_audio_format)
+    params.push("targetLanguage",.Str(target_language.clone()))
+    media_call_text(mut params,"sourceLanguage",options.source_language)
+    media_call_value(mut params,"outputAudioFormat",options.output_audio_format)
+    media_call_common(mut params,endpoint,options.headers,options.provider_options,options.include_raw_chunks)?
+    run_media_stream(endpoint,.Translation,params.finish())?
+}
+
+// The SDK does not repeat a streamed media call.
+priv fn run_media_stream(endpoint: Endpoint, operation: MediaOperation, params: std.json.Value)
+    -> std.json.Value needs { StreamingMediaModel, MediaSink } fails { SDKError, MediaStreamError }
+{
+    if !StreamingMediaModel.supports(endpoint,operation) {
+        let name = match operation { .Speech => "streaming speech", .Transcription => "streaming transcription", .Translation => "streaming translation" }
+        fail SDKError.unsupported_functionality(name,.Some("The ${endpoint.provider} model \"${endpoint.model}\" does not support $name."))
+    }
+    if MediaSink.cancelled() { fail SDKError.abort() }
+    let response = with_field(.Null,"timestamp",.Str(image_response_date(StreamingMediaModel.wall_ms())))
+    let feed = MediaFeed { stream: MediaStream.new(operation,with_field(response,"modelId",.Str(endpoint.model.clone()))) }
+    let outcome = try StreamingMediaModel.stream(endpoint,operation,params,mut feed)
+    if feed.issue is .Some(issue) { fail issue.clone() }
+    if outcome is .Err(issue) { fail issue.clone() }
+    if MediaSink.cancelled() { fail SDKError.abort() }
+    feed.stream.finish()?
+}

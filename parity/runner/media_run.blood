@@ -1,0 +1,78 @@
+namespace parity
+
+priv layer RunSink(move input: std.json.Value, move seen: std.sync.Atomic<u64>): genai.MediaSink needs { std.sys.Stdio } {
+    fn on_part(part: std.json.Value) { completion_event("part",part); let _ = seen.fetch_add(1,.AcqRel) }
+    fn on_error(error: std.json.Value) { completion_event("onError",error) }
+    fn cancelled() -> bool {
+        let .Some(limit) = (input.get("cancelAfter") ?? .Null).as_u64() else { return false }
+        seen.load(.Acquire) >= limit
+    }
+}
+
+priv layer RunModel(move input: std.json.Value): genai.StreamingMediaModel needs { genai.MediaSink, std.sys.Stdio } {
+    fn supports(_endpoint: genai.Endpoint, _operation: genai.MediaOperation) -> bool { !fixture_flag(input,"unsupported") }
+    fn stream(_endpoint: genai.Endpoint, _operation: genai.MediaOperation, params: std.json.Value, mut feed: genai.MediaFeed) fails { genai.SDKError } {
+        completion_event("call",params)
+        if fixture_flag(input,"refused") { fail run_refusal() }
+        if input.get_view("response") is .Some(response) { feed.open(response.to_owned()) }
+        for part in gap_items(input,"parts") {
+            if gap_text(part,"type") == "break" { fail run_refusal() }
+            feed.push(part)?
+        }
+    }
+}
+
+priv fn run_refusal() -> genai.SDKError {
+    genai.SDKError.api_call("busy",std.json.Value.parse(r#"{"url":"mock","requestBodyValues":{},"statusCode":429}"#) ?? .Null)
+}
+
+priv fn run_media(input: std.json.Value) -> std.json.Value needs { genai.StreamingMediaModel, genai.MediaSink }
+    fails { genai.Error, genai.SDKError, genai.MediaStreamError }
+{
+    let model = genai.Endpoint { provider: "mock", model: "m" }
+    let options = input.get("options") ?? .Null
+    let headers = options.get("headers") ?? .Null
+    let provider_options = options.get("providerOptions") ?? .Null
+    let raw = (options.get("includeRawChunks") ?? .Null).as_bool()
+    let format = options.get("inputAudioFormat") ?? .Null
+    match gap_text(input,"family") {
+        "speech" => {
+            let texts: Vec<genai.SpeechText> = []
+            if options.get_view("text") is .Some(value) && value.is_str() { texts.push(genai.SpeechText { text: gap_text(options,"text") }) }
+            else {
+                for item in gap_items(options,"text") {
+                    if item.as_str() is .Some(text) { texts.push(genai.SpeechText { text: text.clone() }); continue }
+                    texts.push(genai.SpeechText { text: gap_text(item,"text"), voice: (item.get("voice") ?? .Null).as_str(), provider_options: item.get("providerOptions") ?? .Null })
+                }
+            }
+            genai.stream_speech(model,texts,genai.SpeechStreamOptions { voice: (options.get("voice") ?? .Null).as_str(),
+                output_format: options.get("outputFormat") ?? .Null, instructions: (options.get("instructions") ?? .Null).as_str(),
+                speed: (options.get("speed") ?? .Null).as_f64(), language: (options.get("language") ?? .Null).as_str(),
+                headers, provider_options, include_raw_chunks: raw })?
+        },
+        "translate" => genai.stream_speech_translation(model,format,gap_text(options,"targetLanguage"),genai.TranslationStreamOptions {
+            source_language: (options.get("sourceLanguage") ?? .Null).as_str(), output_audio_format: options.get("outputAudioFormat") ?? .Null,
+            headers, provider_options, include_raw_chunks: raw })?,
+        _ => genai.stream_transcription(model,format,genai.TranscriptionStreamOptions { headers, provider_options, include_raw_chunks: raw })?,
+    }
+}
+
+priv fn gap_media_run(input: std.json.Value) needs { std.sys.Stdio } fails { genai.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("[\"media-run\"")?
+    provide { RunSink(input.clone(),std.sync.Atomic.new<u64>(0)), RunModel(input.clone()) } {
+        let failed: Option<std.json.Value> = .None
+        let value = run_media(input) catch {
+            genai.SDKError { name, kind, message, details } => {
+                failed = .Some(genai.SDKError { name, kind, message, details }.json())
+                .Null
+            },
+            genai.MediaStreamError { name, message, cause, response } => {
+                failed = .Some(genai.MediaStreamError { name, message, cause, response }.failure_value())
+                .Null
+            },
+            _ => ?,
+        }
+        if failed is .Some(issue) { completion_event("error",issue) } else { completion_event("result",value) }
+    }
+    print_line("]")?
+}

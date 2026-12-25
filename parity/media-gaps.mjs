@@ -470,6 +470,90 @@ function skillReplyCases() {
   ];
 }
 
+const streamCalls = { speech: ai.experimental_streamSpeech, transcribe: ai.streamTranscription, translate: ai.streamSpeechTranslation };
+
+/**
+ * One streamed media call over a scripted model that honours the abort signal. Live input audio
+ * reaches a Blood provider from its own source, so the audio is not traced.
+ */
+async function mediaRun(input) {
+  const trace = ['media-run'];
+  const stop = new AbortController();
+  const abort = () => stop.abort(new DOMException('The operation was aborted.', 'AbortError'));
+  if (input.cancelAfter === 0) abort();
+  const refusal = () => new ai.APICallError({ message: 'busy', url: 'mock', requestBodyValues: {}, statusCode: 429 });
+  const doStream = async ({ abortSignal, audio, text, ...params }) => {
+    abortSignal.throwIfAborted();
+    trace.push(['call', plain({ ...params, ...(text ? { text: await Array.fromAsync(text) } : {}) })]);
+    if (input.refused) throw refusal();
+    const parts = [...input.parts];
+    return { response: input.response, stream: new ReadableStream({
+      async pull(controller) {
+        await turn();
+        if (abortSignal.aborted) controller.error(abortSignal.reason);
+        else if (!parts.length) controller.close();
+        else if (parts[0].type === 'break') controller.error(refusal());
+        else controller.enqueue(structuredClone(parts.shift()));
+      },
+    }, { highWaterMark: 0 }) };
+  };
+  const model = { specificationVersion: 'v4', provider: 'mock', modelId: 'm', ...(input.unsupported ? {} : { doStream }) };
+  let seen = 0;
+  try {
+    const result = streamCalls[input.family]({ ...input.options, model, audio: new ReadableStream(), abortSignal: stop.signal,
+      onError: ({ error }) => { trace.push(['onError', error]); }, _internal: { currentDate: () => new Date(0) } });
+    for await (const part of result.fullStream) {
+      // Parts that were read before the abort can still arrive.
+      if (stop.signal.aborted) continue;
+      trace.push(['part', part.audio instanceof Uint8Array ? { ...part, audio: Array.from(part.audio) } : part]);
+      if (++seen === input.cancelAfter) abort();
+    }
+    const summary = {};
+    for (const key of Object.keys(result)) if (!key.endsWith('Stream')) summary[key] = await result[key];
+    trace.push(['result', plain(summary)]);
+  } catch (error) {
+    trace.push(['error', error instanceof Error || error instanceof DOMException ? plain(failure(error)) : error]);
+  }
+  return trace;
+}
+
+// The SDK starts onError in a later microtask than the part.
+const splitErrors = trace => [trace.filter(([name]) => name !== 'onError'), trace.filter(([name]) => name === 'onError')];
+
+function mediaRunCases() {
+  const cases = [];
+  const pcm = { type: 'audio/pcm', rate: 24000 };
+  const start = { type: 'stream-start', warnings: [{ type: 'other', message: 'w' }] };
+  const families = {
+    speech: [{ text: 'Hi' }, [{ type: 'audio', id: 'a', audio: 'AQI=', audioFormat: pcm }, { type: 'audio', audio: 'Aw==', audioFormat: pcm, providerMetadata: { x: { n: 1 } } }],
+      { type: 'finish', usage: { seconds: 1 }, providerMetadata: { x: { y: 1 } } },
+      [{ text: [] }, { text: '' }, { text: ['a', { text: 'b', voice: 'v', providerOptions: { x: { a: 1 } } }, { text: '', voice: '' }, { text: 'c', voice: null, providerOptions: null }] },
+        { voice: 'alto', outputFormat: { type: 'audio/mpeg' }, instructions: 'slow', speed: 1.5, language: 'en' }, { voice: '', instructions: '', speed: 0, language: '' }]],
+    transcribe: [{ inputAudioFormat: pcm }, [{ type: 'transcript-delta', id: '1', delta: 'h' }, { type: 'transcript-partial', id: '1', text: 'hi' }, { type: 'transcript-final', id: '1', text: 'hi', startSecond: 0 }],
+      { type: 'finish', text: 'hi', segments: [{ text: 'hi', startSecond: 0, endSecond: 1 }], language: 'en', durationInSeconds: 1 }, [{ inputAudioFormat: { type: 'audio/pcmu' } }]],
+    translate: [{ inputAudioFormat: pcm, targetLanguage: 'fr' }, [{ type: 'source-transcript-delta', delta: 'h' }, { type: 'output-text-delta', delta: 's' }, { type: 'audio', audio: 'AQI=', audioFormat: pcm }],
+      { type: 'finish', sourceText: 'hi', outputText: 'salut', durationInSeconds: 1, usage: { inputTokens: 1 } }, [{ sourceLanguage: 'en', outputAudioFormat: pcm }, { sourceLanguage: '' }]],
+  };
+  for (const [family, [basic, body, finish, extras]] of Object.entries(families)) {
+    const add = (parts, extra = {}, options = {}) => cases.push({ op: 'media-run', family, options: { ...basic, ...options }, parts, ...extra });
+    const whole = [start, ...body, finish];
+    const shared = [{}, { headers: { 'X-A': ' 1 ', 'User-Agent': 'app' } }, { headers: {} }, { providerOptions: {} }, { providerOptions: { mock: { a: [1, null] } } }, { includeRawChunks: true }, { includeRawChunks: false }];
+    for (const options of [...shared, ...extras]) add(whole, {}, options);
+    for (const response of [{}, { timestamp: '2020-01-01T00:00:00.000Z', modelId: 'served', headers: { h: '1' }, body: { b: 1 } }, { modelId: 'served' }, { headers: { h: '1' } }, { timestamp: null, modelId: null, headers: null, body: null }]) {
+      add(whole, { response });
+      add([start, { type: 'response-metadata', modelId: 'late', headers: { z: '2' } }, ...body, finish], { response });
+      add([start], { response });
+    }
+    const fault = { type: 'error', error: { message: 'odd', code: 5 } };
+    for (const parts of [[], [start], [finish], [...body, finish], [start, ...body], [start, fault], [start, ...body, fault], [start, fault, ...body, finish], [fault, fault, ...body, finish],
+      [{ type: 'break' }], [start, body[0], { type: 'break' }], [...whole, { type: 'break' }], [start, fault, { type: 'break' }], [start, { type: 'raw', rawValue: { a: 1 } }, ...body, finish]]) add(parts);
+    add(whole, { refused: true });
+    if (family !== 'translate') add(whole, { unsupported: true });
+    for (const cancelAfter of [0, 1, 2]) add(whole, { cancelAfter });
+  }
+  return cases;
+}
+
 export async function testMediaGaps(compareAsync) {
   const old = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;
@@ -479,6 +563,7 @@ export async function testMediaGaps(compareAsync) {
     const sounds = soundCallCases();
     for (let i = 0; i < sounds.length; i += 80) await compareAsync('model-gaps', sounds.slice(i, i + 80), soundCall);
     await compareAsync('model-gaps', skillReplyCases(), skillReply);
+    await compareAsync('model-gaps', mediaRunCases(), mediaRun, splitErrors);
     const native = nativeMediaCases();
     for (let i = 0; i < native.length; i += 80) await compareAsync('model-gaps', native.slice(i, i + 80), nativeMedia, refusedReply);
     await compareAsync('model-gaps', ['openai', 'anthropic'].flatMap(provider => signatures.flatMap(bytes =>

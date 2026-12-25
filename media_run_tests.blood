@@ -1,0 +1,48 @@
+namespace genai
+
+priv layer VoiceModel(broken: bool): StreamingMediaModel needs { MediaSink } {
+    fn supports(_endpoint: Endpoint, operation: MediaOperation) -> bool { operation != .Transcription }
+    fn stream(_endpoint: Endpoint, operation: MediaOperation, params: std.json.Value, mut feed: MediaFeed) fails { SDKError } {
+        assert params.get_view("providerOptions") is .Some(options) && options.is_object()
+        assert json_text(params.get("headers") ?? .Null,"user-agent").starts_with("ai/")
+        if operation == .Speech { assert (params.get("text") ?? .Null).len() == 2 && json_text(params,"voice") == "alto" }
+        feed.open(with_field(.Null,"modelId",.Str("served")))
+        feed.push(std.json.Value.parse(r#"{"type":"audio","audio":"AQI=","audioFormat":{"type":"pcm"}}"#) ?? .Null)?
+        if broken { return }
+        feed.push(std.json.Value.parse(r#"{"type":"finish","usage":{"seconds":1},"outputText":"salut"}"#) ?? .Null)?
+    }
+}
+
+priv layer QuietSink(stop: bool): MediaSink {
+    fn on_part(part: std.json.Value) { assert json_text(part,"type") == "audio" }
+    fn cancelled() -> bool { stop }
+}
+
+priv fn voice_error(stop: bool, broken: bool, operation: MediaOperation) -> str fails { Error } {
+    let model = Endpoint { provider: "mock", model: "m" }
+    let format = with_field(.Null,"type",.Str("pcm"))
+    provide { QuietSink(stop), VoiceModel(broken) } {
+        let summary = try {
+        match operation {
+            .Speech => stream_speech(model,[SpeechText { text: "a" }, SpeechText { text: "b" }],SpeechStreamOptions { voice: .Some("alto") })?,
+            .Transcription => stream_transcription(model,format)?,
+            .Translation => stream_speech_translation(model,format,"fr")?,
+        }
+        } catch {
+            SDKError { name, .. } => return name.clone(),
+            MediaStreamError { name, .. } => return name.clone(),
+            _ => ?,
+        }
+        let response = if operation == .Speech { (summary.get("responses") ?? .Null).at(0) ?? .Null } else { summary.get("response") ?? .Null }
+        json_text(response,"modelId")
+    }
+}
+
+test "streamed media calls pass their options and report one failure" {
+    assert voice_error(false,false,.Speech)? == "served"
+    assert voice_error(false,false,.Translation)? == "served"
+    assert voice_error(false,true,.Speech)? == "AI_StreamProviderError"
+    assert voice_error(false,true,.Translation)? == "AI_NoTranslationGeneratedError"
+    assert voice_error(false,false,.Transcription)? == "AI_UnsupportedFunctionalityError"
+    assert voice_error(true,false,.Speech)? == "AbortError"
+}
