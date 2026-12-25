@@ -9,7 +9,7 @@ const modes = {
   segment:new Intl.Segmenter('ja',{granularity:'grapheme'}),
 };
 
-async function paced({chunks,mode,delayInMs,hideAt}) {
+export async function paced({chunks,mode,delayInMs,hideAt}) {
   const events = ['pace'];
   let now = 0;
   const previous = Object.getOwnPropertyDescriptor(globalThis,'document');

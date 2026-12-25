@@ -9,7 +9,9 @@ import { Experimental_DecisionMockModelV4, Experimental_ExtractionMockModelV4, M
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
 import { accountCases, accountReference, projectWebhook, webhookCases, webhookClockCases, webhookClockReference, webhookReference } from './account-jobs.mjs';
-import { gatewayLogin, oidcToken, withOidc, batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
+import { providerResultsCases, providerResultsReference } from './batch-results.mjs';
+import { providerStartCases, providerStartReference } from './provider-batches.mjs';
+import { gatewayLogin, numberTexts, oidcToken, withOidc, batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
 
 const opt = value => value ?? null;
 
@@ -290,7 +292,6 @@ const headerLines = lines => Object.fromEntries(lines.map(line => {
 }));
 
 // The text of every number in a JSON body, which JSON.parse would hide: 3.0 is not what the SDK sends for 3.
-const numberTexts = text => (text.match(/"(?:\\.|[^"\\])*"|-?\d[\d.eE+-]*/g) ?? []).filter(part => part[0] !== '"').sort();
 
 // Header lines and serialized bodies become objects. Every value stays as sent.
 // As in the reference, the user agent (it names the runtime) and the clock time of a response are left out.
@@ -337,13 +338,13 @@ const gatewayFailure = error => {
 };
 
 // JSON schemas come without a validator. This one checks what the fixtures use.
-const batchToolSet = tools => tools && Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, {
+export const batchToolSet = tools => tools && Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, {
   ...tool, ...(tool.inputSchema && { inputSchema: ai.jsonSchema(tool.inputSchema, { validate: value =>
     value !== null && typeof value === 'object' && !Array.isArray(value) && (tool.inputSchema.required ?? []).every(key => key in value)
       ? { success: true, value } : { success: false, error: new Error('Input does not match the tool schema.') } }) }) }]));
 
 // As output_fixture in the runner. A schema without a validator accepts every value.
-const batchOutput = ({ kind, schema, options, minItems, maxItems, name, description }) => {
+export const batchOutput = ({ kind, schema, options, minItems, maxItems, name, description }) => {
   const base = { ...(name !== undefined && { name }), ...(description !== undefined && { description }) };
   if (kind === 'text') return ai.Output.text();
   if (kind === 'json') return ai.Output.json(base);
@@ -697,10 +698,15 @@ async function gatewayCall(input) {
       if (input.operation.startsWith('batch-')) return { trace, ...(await batchCall(input, api, settings)) };
       if (input.operation.startsWith('video')) {
         const model = api.video('openai/demo');
-        const { response, ...result } = input.operation === 'video-status'
+        const result = input.operation === 'video-status'
           ? await ai.experimental_getVideoStatus(model, { ...settings, ...input.payload })
           : input.operation === 'video-start' ? await ai.experimental_startVideo({ ...settings, model, ...input.payload })
           : await ai.experimental_generateVideo({ ...settings, model, ...input.payload });
+        if (input.operation !== 'video') {
+          assert.ok(result.response.timestamp instanceof Date);
+          // videoJobCases compare the time.
+          result.response.timestamp = '2026-01-01T00:00:00.000Z';
+        }
         return { trace, result: input.operation !== 'video' ? JSON.parse(JSON.stringify(result))
           : { data: result.video.base64, mediaType: result.video.mediaType } };
       }
@@ -712,6 +718,8 @@ async function gatewayCall(input) {
       }
       return { trace, result: ranking.map(entry => ({ index: entry.originalIndex, score: entry.score })) };
     } catch (error) {
+      // The functions for batches, started videos and texts also report the text of an abort.
+      if (error.name === 'AbortError' && /^(?:batch-|video-|text$)/.test(input.operation)) return { trace, error: { name: error.name, message: error.message } };
       return { trace, error: gatewayFailure(error) };
     }
   });
@@ -1615,6 +1623,8 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', gatewayModelCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', batchJobCases(), batchJobReference, projectJob);
+    await compareAsync('service-gap', providerStartCases(), providerStartReference, projectJob);
+    await compareAsync('service-gap', providerResultsCases(), providerResultsReference, projectJob);
     await compareAsync('webhook-full', webhookCases(), webhookReference, projectWebhook);
     await compareAsync('service-gap', webhookClockCases(), webhookClockReference);
     await compareAsync('service-gap', accountCases(), accountReference, projectJob);

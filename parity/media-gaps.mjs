@@ -55,7 +55,7 @@ async function mediaCall(input) {
     return { embeddings: reply.empty ? [] : params.values.map(() => [group, 1]), usage: { tokens: 1 }, warnings: [] };
   };
   const model = { specificationVersion: 'v4', provider: 'mock', modelId: 'm', [invoke[family]]: call,
-    ...(family === 'embedMany' ? { maxEmbeddingsPerCall: 1, supportsParallelCalls: !!parallel } : {}) };
+    ...(family === 'embedMany' ? { maxEmbeddingsPerCall: input.limitless ? undefined : 1, supportsParallelCalls: !!parallel } : {}) };
   return withRetryClock(0, async waits => {
     const push = waits.push.bind(waits);
     waits.push = ms => {
@@ -93,11 +93,13 @@ function mediaCallCases() {
   for (const family of ['embed', 'embedMany', 'rerank', 'image']) {
     const add = extra => cases.push({ op: 'media-call', family, values: ['a'], maxRetries: 2, ...extra });
     for (const abort of aborts) for (const maxRetries of [0, 2]) {
-      for (const replies of [[ok, ok], [busy, ok], [busy, busy, busy], [bad], [{ empty: true }, ok, ok]]) add({ abort, maxRetries, replies: [replies] });
+      for (const replies of [[ok, ok], [busy, ok], [busy, busy, busy], [bad], [{ empty: true }, ok, ok], [busy, { empty: true }, ok]]) add({ abort, maxRetries, replies: [replies] });
     }
     if (family !== 'embedMany') continue;
     for (const abort of [...aborts, 'during-3', 'after-3']) {
       for (const replies of [[[ok], [ok], [ok]], [[ok], [busy, ok], [ok]], [[ok], [bad], [ok]], [[ok], [{ empty: true }], [ok]]]) add({ abort, values: ['a', 'b', 'c'], replies });
+      // Without a limit, one call takes every value.
+      for (const replies of [[ok, ok], [busy, ok], [bad]]) add({ abort, limitless: true, values: ['a', 'b', 'c'], replies: [replies] });
     }
   }
   // Every order of arrival. The failure that arrives first is reported, wherever it stands in the input.

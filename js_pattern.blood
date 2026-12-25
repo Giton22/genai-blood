@@ -1,0 +1,637 @@
+namespace genai
+
+// A JavaScript regular expression for schema patterns. The matcher backtracks
+// with its own stack and stops after a fixed number of steps.
+
+priv enum PatternPart {
+    Class { ranges: Vec<u32>, negate: bool },
+    Start, End, Word { inside: bool },
+    Sequence(Vec<PatternPart>),
+    Choice(Vec<PatternPart>),
+    Group { index: u64, body: Vec<PatternPart> },
+    Repeat { body: Vec<PatternPart>, least: u64, most: u64, greedy: bool, first: u64, last: u64 },
+    Look { body: Vec<PatternPart>, behind: bool, negate: bool },
+    Again(u64),
+}
+
+@derive(Copy)
+priv enum PatternStep {
+    Class { index: u64, back: bool },
+    Again { group: u64, back: bool },
+    Split { first: u64, second: u64 },
+    Jump(u64), Save(u64), Clear { first: u64, last: u64 }, Moved(u64),
+    Start, End, Word { inside: bool },
+    Look { end: u64, negate: bool },
+    Done,
+}
+
+priv struct PatternClass { ranges: Vec<u32>, negate: bool }
+
+@derive(Copy)
+priv struct PatternFlags { fold: bool = false, lines: bool = false, any: bool = false, unicode: bool = false }
+
+pub struct Pattern {
+    pub source: str,
+    pub flags: str = "",
+    priv steps: Vec<PatternStep> = [],
+    priv classes: Vec<PatternClass> = [],
+    priv slots: u64 = 0,
+    priv modes: PatternFlags = PatternFlags {},
+}
+
+priv struct PatternReader { text: Vec<u32>, at: u64 = 0, groups: u64 = 0, total: u64 = 0, names: Vec<str>, modes: PatternFlags }
+
+priv fn pattern_units(text: str, points: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for one in text.chars() {
+        let ch: u32 = one
+        if ch < 65536 || points { out.push(ch) }
+        else { out.push(55296 + (ch - 65536) / 1024); out.push(56320 + (ch - 65536) % 1024) }
+    }
+    out
+}
+
+priv fn PatternReader.peek(r: PatternReader) -> u32 { if r.at < r.text.len() { r.text[r.at] } else { 0 } }
+priv fn PatternReader.more(r: PatternReader) -> bool { r.at < r.text.len() }
+priv fn PatternReader.take(mut r: PatternReader, c: u32) -> bool {
+    if r.more() && r.peek() == c { r.at += 1; return true }
+    false
+}
+priv fn PatternReader.word(mut r: PatternReader, text: str) -> bool {
+    let n: u64 = 0
+    for c in text.chars() {
+        if r.at + n >= r.text.len() || r.text[r.at + n] != c { return false }
+        n += 1
+    }
+    r.at += n
+    true
+}
+
+priv fn PatternReader.number(mut r: PatternReader) -> Option<u64> {
+    let start = r.at
+    let n: u64 = 0
+    while r.more() && r.peek() >= '0' && r.peek() <= '9' {
+        n = std.num.min(n * 10 + (r.peek() - '0').to_u64(), 1000000000)
+        r.at += 1
+    }
+    if r.at == start { .None } else { .Some(n) }
+}
+
+// Bounds of a counted repeat, or None when the brace is plain text.
+priv fn PatternReader.counted(mut r: PatternReader) -> Option<(u64, u64)> {
+    let start = r.at
+    r.at += 1
+    if r.number() is .Some(least) {
+        let most = least
+        if r.take(',') { most = r.number() ?? std.u64.MAX }
+        if r.take('}') { return .Some((least, most)) }
+    }
+    r.at = start
+    .None
+}
+
+priv fn PatternReader.choice(mut r: PatternReader, depth: u64) -> PatternPart fails { Error } {
+    if depth > 64 { fail .InvalidInput("pattern") }
+    let branches: Vec<PatternPart> = []
+    loop {
+        let parts: Vec<PatternPart> = []
+        while r.more() && r.peek() != '|' && r.peek() != ')' { parts.push(r.term(depth)?) }
+        branches.push(.Sequence(move parts))
+        if !r.take('|') { break }
+    }
+    .Choice(move branches)
+}
+
+priv fn PatternReader.term(mut r: PatternReader, depth: u64) -> PatternPart fails { Error } {
+    let first = r.groups
+    let fixed = false
+    let c = r.peek()
+    if c == '*' || c == '+' || c == '?' { fail .InvalidInput("pattern") }
+    r.at += 1
+    let part = PatternPart.Start
+    if c == '^' { return .Start }
+    if c == '$' { return .End }
+    if c == '(' {
+        if r.word("?:") { part = r.choice(depth + 1)? }
+        else if r.word("?=") { part = .Look { body: [r.choice(depth + 1)?], behind: false, negate: false } }
+        else if r.word("?!") { part = .Look { body: [r.choice(depth + 1)?], behind: false, negate: true } }
+        else if r.word("?<=") { part = .Look { body: [r.choice(depth + 1)?], behind: true, negate: false }; fixed = true }
+        else if r.word("?<!") { part = .Look { body: [r.choice(depth + 1)?], behind: true, negate: true }; fixed = true }
+        else {
+            if r.word("?<") { let _ = r.group_name()? }
+            else if r.peek() == '?' { fail .InvalidInput("pattern") }
+            r.groups += 1
+            let index = r.groups
+            part = .Group { index, body: [r.choice(depth + 1)?] }
+        }
+        if !r.take(')') { fail .InvalidInput("pattern") }
+        if r.modes.unicode && (part is .Look { .. }) { fixed = true }
+    } else if c == '[' {
+        part = r.class()?
+    } else if c == '.' {
+        let ranges: Vec<u32> = if r.modes.any { [] } else { [10, 10, 13, 13, 8232, 8233] }
+        part = .Class { ranges, negate: true }
+    } else if c == '\\' {
+        if r.take('b') { return .Word { inside: true } }
+        if r.take('B') { return .Word { inside: false } }
+        part = r.escaped()?
+    } else if c == '{' {
+        r.at -= 1
+        if r.modes.unicode || r.counted().is_some() { fail .InvalidInput("pattern") }
+        r.at += 1
+        part = .Class { ranges: [c, c], negate: false }
+    } else {
+        if r.modes.unicode && (c == '}' || c == ']') { fail .InvalidInput("pattern") }
+        part = .Class { ranges: [c, c], negate: false }
+    }
+    let least: u64 = 1
+    let most: u64 = 1
+    if r.take('*') { least = 0; most = std.u64.MAX }
+    else if r.take('+') { most = std.u64.MAX }
+    else if r.take('?') { least = 0 }
+    else if r.more() && r.peek() == '{' {
+        let .Some(bounds) = r.counted() else {
+            if r.modes.unicode { fail .InvalidInput("pattern") }
+            return part
+        }
+        least = bounds.0
+        most = bounds.1
+        if least > most { fail .InvalidInput("pattern") }
+    } else { return part }
+    if fixed { fail .InvalidInput("pattern") }
+    let greedy = !r.take('?')
+    .Repeat { body: [move part], least, most, greedy, first: first + 1, last: r.groups }
+}
+
+priv fn PatternReader.group_name(mut r: PatternReader) -> str fails { Error } {
+    let name = ""
+    while r.more() && r.peek() != '>' {
+        if std.text.Char.check(r.peek()) is .Some(ch) { name.push_char(ch) }
+        r.at += 1
+    }
+    if !r.take('>') || name.is_empty() { fail .InvalidInput("pattern") }
+    name
+}
+
+priv fn PatternReader.hex(mut r: PatternReader, count: u64) -> Option<u32> {
+    if r.at + count > r.text.len() { return .None }
+    let n: u32 = 0
+    for i in 0..count {
+        let c = r.text[r.at + i]
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        n = n * 16 + digit
+    }
+    r.at += count
+    .Some(n)
+}
+
+priv fn pattern_shorthand(c: u32) -> Option<Vec<u32>> {
+    if c == 'd' || c == 'D' { return .Some(['0', '9']) }
+    if c == 'w' || c == 'W' { return .Some(['0', '9', 'A', 'Z', '_', '_', 'a', 'z']) }
+    if c == 's' || c == 'S' {
+        return .Some([9, 13, 32, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288, 65279, 65279])
+    }
+    .None
+}
+
+// Everything outside sorted ranges.
+priv fn pattern_outside(ranges: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let next: u32 = 0
+    let i: u64 = 0
+    while i < ranges.len() {
+        if ranges[i] > next { out.push(next); out.push(ranges[i] - 1) }
+        next = ranges[i + 1] + 1
+        i += 2
+    }
+    out.push(next)
+    out.push(1114111)
+    out
+}
+
+priv fn emoji_ranges() -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..GRAPHEME_RANGES.len() / 8 {
+        if grapheme_hex(i * 8 + 6, 2) / 64 % 2 == 0 { continue }
+        out.push(grapheme_hex(i * 8, 6))
+        out.push(grapheme_hex(i * 8 + 8, 6) - 1)
+    }
+    out
+}
+
+// The Unicode classes that the schema formats use.
+priv fn PatternReader.property(mut r: PatternReader) -> Vec<u32> fails { Error } {
+    if r.word("{Extended_Pictographic}") { return emoji_ranges() }
+    if r.word("{Emoji_Component}") {
+        return [35, 35, 42, 42, 48, 57, 8205, 8205, 8419, 8419, 65039, 65039, 127462, 127487, 127995, 127999,
+            129456, 129459, 917536, 917631]
+    }
+    fail .InvalidInput("pattern")
+}
+
+// One character escape, after the backslash and outside the class shorthands.
+priv fn PatternReader.character(mut r: PatternReader) -> u32 fails { Error } {
+    if !r.more() { fail .InvalidInput("pattern") }
+    let c = r.peek()
+    r.at += 1
+    if c == 't' { return 9 }
+    if c == 'n' { return 10 }
+    if c == 'v' { return 11 }
+    if c == 'f' { return 12 }
+    if c == 'r' { return 13 }
+    if c == 'c' {
+        let letter = r.peek()
+        if (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') { r.at += 1; return letter % 32 }
+        if r.modes.unicode { fail .InvalidInput("pattern") }
+        r.at -= 1
+        return '\\'
+    }
+    if c == 'x' {
+        if r.hex(2) is .Some(n) { return n }
+        if r.modes.unicode { fail .InvalidInput("pattern") }
+        return c
+    }
+    if c == 'u' {
+        if r.modes.unicode && r.take('{') {
+            let n: u32 = 0
+            let digits: u64 = 0
+            while r.hex(1) is .Some(d) { n = n * 16 + d; digits += 1; if n > 1114111 { fail .InvalidInput("pattern") } }
+            if digits == 0 || !r.take('}') { fail .InvalidInput("pattern") }
+            return n
+        }
+        if r.hex(4) is .Some(n) {
+            if r.modes.unicode && n >= 55296 && n < 56320 {
+                let saved = r.at
+                if r.word("\\u") {
+                    if r.hex(4) is .Some(low) && low >= 56320 && low < 57344 { return 65536 + (n - 55296) * 1024 + low - 56320 }
+                }
+                r.at = saved
+            }
+            return n
+        }
+        if r.modes.unicode { fail .InvalidInput("pattern") }
+        return c
+    }
+    if c >= '0' && c <= '7' {
+        if r.modes.unicode {
+            if c != '0' || (r.peek() >= '0' && r.peek() <= '9') { fail .InvalidInput("pattern") }
+            return 0
+        }
+        let n = c - '0'
+        for _ in 0..2 {
+            if r.more() && r.peek() >= '0' && r.peek() <= '7' && n * 8 + r.peek() - '0' < 256 { n = n * 8 + r.peek() - '0'; r.at += 1 }
+            else { break }
+        }
+        return n
+    }
+    if r.modes.unicode {
+        for allowed in "^$\\.*+?()[]{}|/".chars() { if c == allowed { return c } }
+        fail .InvalidInput("pattern")
+    }
+    c
+}
+
+priv fn PatternReader.escaped(mut r: PatternReader) -> PatternPart fails { Error } {
+    if !r.more() { fail .InvalidInput("pattern") }
+    let c = r.peek()
+    if pattern_shorthand(c) is .Some(ranges) {
+        r.at += 1
+        return .Class { ranges: ranges.clone(), negate: c < 'a' }
+    }
+    if r.modes.unicode && (c == 'p' || c == 'P') {
+        r.at += 1
+        return .Class { ranges: r.property()?, negate: c == 'P' }
+    }
+    if c >= '1' && c <= '9' {
+        let start = r.at
+        let n = r.number() ?? 0
+        if n <= r.total { return .Again(n) }
+        if r.modes.unicode { fail .InvalidInput("pattern") }
+        r.at = start
+        if c > '7' { r.at += 1; return .Class { ranges: [c, c], negate: false } }
+    }
+    if c == 'k' {
+        let start = r.at
+        r.at += 1
+        // Without named groups an old pattern reads \\k as the letter.
+        let named = r.names.find_index { name => !name.is_empty() }.is_some()
+        if named || r.modes.unicode {
+            if !r.take('<') { fail .InvalidInput("pattern") }
+            let name = r.group_name()?
+            for i in 0..r.names.len() { if r.names[i] == name { return .Again(i + 1) } }
+            fail .InvalidInput("pattern")
+        }
+        r.at = start
+    }
+    let code = r.character()?
+    .Class { ranges: [code, code], negate: false }
+}
+
+priv fn PatternReader.class(mut r: PatternReader) -> PatternPart fails { Error } {
+    let negate = r.take('^')
+    let ranges: Vec<u32> = []
+    while !r.take(']') {
+        if !r.more() { fail .InvalidInput("pattern") }
+        let low = r.class_member(mut ranges)?
+        if r.at + 1 < r.text.len() && r.peek() == '-' && r.text[r.at + 1] != ']' {
+            r.at += 1
+            let high = r.class_member(mut ranges)?
+            if low is .Some(a) && high is .Some(b) {
+                if a > b { fail .InvalidInput("pattern") }
+                ranges.push(a)
+                ranges.push(b)
+                continue
+            }
+            if r.modes.unicode { fail .InvalidInput("pattern") }
+            for one in [low, .Some('-'), high] { if one is .Some(code) { ranges.push(code); ranges.push(code) } }
+            continue
+        }
+        if low is .Some(code) { ranges.push(code); ranges.push(code) }
+    }
+    .Class { ranges, negate }
+}
+
+// One code, or None after adding a whole shorthand class.
+priv fn PatternReader.class_member(mut r: PatternReader, mut ranges: Vec<u32>) -> Option<u32> fails { Error } {
+    let c = r.peek()
+    r.at += 1
+    if c != '\\' { return .Some(c) }
+    if !r.more() { fail .InvalidInput("pattern") }
+    let kind = r.peek()
+    if kind == 'b' { r.at += 1; return .Some(8) }
+    if kind == '-' { r.at += 1; return .Some('-') }
+    if pattern_shorthand(kind) is .Some(members) {
+        r.at += 1
+        for n in if kind < 'a' { pattern_outside(members) } else { members.clone() } { ranges.push(n) }
+        return .None
+    }
+    if r.modes.unicode && (kind == 'p' || kind == 'P') {
+        r.at += 1
+        let members = r.property()?
+        for n in if kind == 'P' { pattern_outside(members) } else { members.clone() } { ranges.push(n) }
+        return .None
+    }
+    .Some(r.character()?)
+}
+
+priv fn Pattern.compile(mut p: Pattern, part: PatternPart, back: bool) fails { Error } {
+    if p.steps.len() > 100000 { fail .InvalidInput("pattern size") }
+    match part {
+        .Class { ranges, negate } => {
+            p.classes.push(PatternClass { ranges: ranges.clone(), negate })
+            p.steps.push(.Class { index: p.classes.len() - 1, back })
+        },
+        .Start => p.steps.push(.Start),
+        .End => p.steps.push(.End),
+        .Word { inside } => p.steps.push(.Word { inside }),
+        .Again(group) => p.steps.push(.Again { group, back }),
+        .Sequence(parts) => {
+            for i in 0..parts.len() { p.compile(parts[if back { parts.len() - 1 - i } else { i }], back)? }
+        },
+        .Choice(branches) => {
+            let exits: Vec<u64> = []
+            for i in 0..branches.len() {
+                if i + 1 == branches.len() { p.compile(branches[i], back)?; break }
+                let split = p.steps.len()
+                p.steps.push(.Done)
+                p.compile(branches[i], back)?
+                exits.push(p.steps.len())
+                p.steps.push(.Done)
+                p.steps[split] = .Split { first: split + 1, second: p.steps.len() }
+            }
+            for exit in exits { p.steps[exit] = .Jump(p.steps.len()) }
+        },
+        .Group { index, body } => {
+            p.steps.push(.Save(index * 2 + (if back { 1u64 } else { 0u64 })))
+            for one in body { p.compile(one, back)? }
+            p.steps.push(.Save(index * 2 + (if back { 0u64 } else { 1u64 })))
+        },
+        .Look { body, behind, negate } => {
+            let start = p.steps.len()
+            p.steps.push(.Done)
+            for one in body { p.compile(one, behind)? }
+            p.steps.push(.Done)
+            p.steps[start] = .Look { end: p.steps.len(), negate }
+        },
+        .Repeat { body, least, most, greedy, first, last } => {
+            for _ in 0..least {
+                if last >= first { p.steps.push(.Clear { first, last }) }
+                for one in body { p.compile(one, back)? }
+            }
+            let endless = most == std.u64.MAX
+            let extra = if endless { 1 } else { most - least }
+            let splits: Vec<u64> = []
+            for _ in 0..extra {
+                let mark = p.slots
+                p.slots += 1
+                let split = p.steps.len()
+                splits.push(split)
+                p.steps.push(.Done)
+                p.steps.push(.Save(mark))
+                if last >= first { p.steps.push(.Clear { first, last }) }
+                for one in body { p.compile(one, back)? }
+                // JavaScript rejects an optional round that matches nothing.
+                p.steps.push(.Moved(mark))
+                if endless { p.steps.push(.Jump(split)) }
+            }
+            for split in splits {
+                p.steps[split] = if greedy { PatternStep.Split { first: split + 1, second: p.steps.len() } }
+                    else { PatternStep.Split { first: p.steps.len(), second: split + 1 } }
+            }
+        },
+    }
+}
+
+/// Compile a JavaScript pattern. The flags i, m, s, u, g and y are known. Of the
+/// Unicode classes only Extended_Pictographic and Emoji_Component are supported.
+pub fn Pattern.new(source: str, flags: str = "") -> Pattern fails { Error } {
+    let modes = PatternFlags {}
+    let seen: Vec<u32> = []
+    for flag in flags.chars() {
+        if seen.contains(flag) { fail .InvalidInput("pattern flags") }
+        let known: u32 = flag
+        seen.push(known)
+        if flag == 'i' { modes.fold = true } else if flag == 'm' { modes.lines = true }
+        else if flag == 's' { modes.any = true } else if flag == 'u' { modes.unicode = true }
+        else if flag != 'g' && flag != 'y' { fail .InvalidInput("pattern flags") }
+    }
+    let text = pattern_units(source, modes.unicode)
+    let names: Vec<str> = []
+    let in_class = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == '\\' { i += 1 } else if c == '[' { in_class = true } else if c == ']' { in_class = false }
+        else if c == '(' && !in_class {
+            let next = if i + 1 < text.len() { text[i + 1] } else { 0 }
+            let kind = if i + 2 < text.len() { text[i + 2] } else { 0 }
+            let after = if i + 3 < text.len() { text[i + 3] } else { 0 }
+            if next != '?' || (kind == '<' && after != '=' && after != '!') {
+                let name = ""
+                if next == '?' {
+                    let at = i + 3
+                    while at < text.len() && text[at] != '>' {
+                        if std.text.Char.check(text[at]) is .Some(ch) { name.push_char(ch) }
+                        at += 1
+                    }
+                    if names.contains(name) { fail .InvalidInput("pattern") }
+                }
+                names.push(name)
+            }
+        }
+        i += 1
+    }
+    let r = PatternReader { text: move text, total: names.len(), names, modes }
+    let tree = r.choice(0)?
+    if r.more() { fail .InvalidInput("pattern") }
+    let p = Pattern { source: source.clone(), flags: flags.clone(), slots: (r.groups + 1) * 2, modes }
+    p.compile(tree, false)?
+    p.steps.push(.Done)
+    p
+}
+
+priv fn pattern_word(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+priv fn pattern_contains(ranges: Vec<u32>, c: u32) -> bool {
+    let i: u64 = 0
+    while i < ranges.len() {
+        if c >= ranges[i] && c <= ranges[i + 1] { return true }
+        i += 2
+    }
+    false
+}
+
+// The other case of a letter in the Latin, Greek and Cyrillic ranges.
+priv fn pattern_other_case(c: u32) -> u32 {
+    if c >= 'a' && c <= 'z' { return c - 32 }
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if (c >= 224 && c <= 254 && c != 247) || (c >= 945 && c <= 971 && c != 962) || (c >= 1072 && c <= 1103) { return c - 32 }
+    if (c >= 192 && c <= 222 && c != 215) || (c >= 913 && c <= 939 && c != 930) || (c >= 1040 && c <= 1071) { return c + 32 }
+    if c >= 1104 && c <= 1119 { return c - 80 }
+    if c >= 1024 && c <= 1039 { return c + 80 }
+    if c == 255 { return 376 }
+    if c == 376 { return 255 }
+    c
+}
+
+priv fn Pattern.accepts(p: Pattern, index: u64, c: u32) -> bool {
+    let kind = p.classes[index]
+    let found = pattern_contains(kind.ranges, c) || (p.modes.fold && pattern_contains(kind.ranges, pattern_other_case(c)))
+    found != kind.negate
+}
+
+priv fn Pattern.ends_line(c: u32) -> bool { c == 10 || c == 13 || c == 8232 || c == 8233 }
+
+// Each entry is a place to continue from, or a slot to put back.
+@derive(Copy)
+priv struct PatternRetry { step: u64, at: u64, slot: Option<u64> = .None, saved: i64 = -1 }
+
+priv fn Pattern.run(p: Pattern, text: Vec<u32>, from_step: u64, from_at: u64, mut slots: Vec<i64>, mut budget: u64) -> bool fails { Error } {
+    let retries: Vec<PatternRetry> = []
+    let step = from_step
+    let at = from_at
+    loop {
+        if budget == 0 { fail .InvalidInput("pattern steps") }
+        budget -= 1
+        let ok = true
+        match p.steps[step] {
+            .Done => return true,
+            .Jump(to) => { step = to; continue },
+            .Split { first, second } => {
+                retries.push(PatternRetry { step: second, at })
+                step = first
+                continue
+            },
+            .Save(slot) => {
+                retries.push(PatternRetry { step: 0, at: 0, slot: .Some(slot), saved: slots[slot] })
+                slots[slot] = at.to_i64()
+            },
+            .Clear { first, last } => {
+                for slot in first * 2..last * 2 + 2 {
+                    retries.push(PatternRetry { step: 0, at: 0, slot: .Some(slot), saved: slots[slot] })
+                    slots[slot] = -1
+                }
+            },
+            .Moved(slot) => { ok = slots[slot] != at.to_i64() },
+            .Start => { ok = at == 0 || (p.modes.lines && Pattern.ends_line(text[at - 1])) },
+            .End => { ok = at == text.len() || (p.modes.lines && Pattern.ends_line(text[at])) },
+            .Word { inside } => {
+                let before = at > 0 && pattern_word(text[at - 1])
+                let after = at < text.len() && pattern_word(text[at])
+                ok = (before != after) == inside
+            },
+            .Class { index, back } => {
+                if back {
+                    ok = at > 0 && p.accepts(index, text[at - 1])
+                    if ok { at -= 1 }
+                } else {
+                    ok = at < text.len() && p.accepts(index, text[at])
+                    if ok { at += 1 }
+                }
+            },
+            .Again { group, back } => {
+                let start = slots[group * 2]
+                let end = slots[group * 2 + 1]
+                if start >= 0 && end >= 0 {
+                    let length = (end - start).to_u64()
+                    if back { ok = at >= length } else { ok = at + length <= text.len() }
+                    if ok {
+                        let base = if back { at - length } else { at }
+                        for i in 0..length {
+                            let a = text[start.to_u64() + i]
+                            let b = text[base + i]
+                            if a != b && !(p.modes.fold && pattern_other_case(a) == b) { ok = false }
+                        }
+                        if ok { at = if back { base } else { at + length } }
+                    }
+                }
+            },
+            .Look { end, negate } => {
+                let inner = slots.clone()
+                let found = p.run(text, step + 1, at, mut inner, mut budget)?
+                ok = found != negate
+                if ok {
+                    if found {
+                        for slot in 0..slots.len() {
+                            if slots[slot] != inner[slot] {
+                                retries.push(PatternRetry { step: 0, at: 0, slot: .Some(slot), saved: slots[slot] })
+                                slots[slot] = inner[slot]
+                            }
+                        }
+                    }
+                    step = end
+                    continue
+                }
+            },
+        }
+        if ok { step += 1; continue }
+        let resumed = false
+        while !retries.is_empty() {
+            let last = retries[retries.len() - 1]
+            retries.truncate(retries.len() - 1)
+            if last.slot is .Some(slot) { slots[slot] = last.saved; continue }
+            step = last.step
+            at = last.at
+            resumed = true
+            break
+        }
+        if !resumed { return false }
+    }
+}
+
+/// Whether the pattern occurs anywhere in the text, as RegExp.prototype.test.
+/// A search of more than ten million steps fails.
+pub fn Pattern.test(p: Pattern, text: str) -> bool fails { Error } {
+    let units = pattern_units(text, p.modes.unicode)
+    let budget: u64 = 10000000
+    for start in 0..units.len() + 1 {
+        let slots: Vec<i64> = []
+        for _ in 0..p.slots { slots.push(-1) }
+        if p.run(units, 0, start, mut slots, mut budget)? { return true }
+        if p.flags.contains("y") { return false }
+    }
+    false
+}

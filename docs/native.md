@@ -13,7 +13,7 @@ Use `Model` with `chat`, `stream_text` or `run_agent` when you need message hist
 | `mistral` | Text and embeddings |
 | `cohere` | Text, embeddings and reranking |
 | `groq` | Text |
-| `gateway` | Text, embeddings, reranking, images, speech, transcription, decision, evaluation, extraction, video generation/start/status and text batch start/status/cancel/results |
+| `gateway` | Text, embeddings, reranking, images, speech, transcription, decision, evaluation, extraction, video generation/start/status and batch start/status/cancel/results |
 
 Call `endpoint.capabilities()?` to inspect the backend's operation names. Availability depends on the selected model and provider. See the [provider fixtures](../bridge/tests/native.mjs) for exact payloads, response projections and tested options. Tests use synthetic inputs with injected responses. No hosted account, model availability or quota was tested.
 
@@ -83,7 +83,7 @@ registry.register_custom("team", move models)
 let endpoint = registry.resolve(.Language, "team:fast")?
 ```
 
-For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. The resolved endpoint retains the model specification version. Set `ModelAlias.version` for explicitly registered models and `ProviderEntry.version` for fallback factories.
+For files and skills, set the alias ID to the empty string and pass the provider name alone to `resolve`. Use `ModelFamily.from_method` to normalize SDK factory names, including the deprecated evaluation name. The resolved endpoint retains the model specification version. Set `ModelAlias.version` for explicitly registered models and `ProviderEntry.version` for fallback factories. Decision and extraction models must have version v4, whoever provides them. `ProviderEntry.refuses` lists families whose factory exists but refuses every model ID that is not an alias. The error then names the ID without the provider prefix.
 
 Set `registry.middleware` before calling `registry.model` to apply language or image hooks after model selection. Use `resolve` when you need the original endpoint.
 
@@ -96,7 +96,7 @@ assert selected.identity("text").model == "assistant"
 assert selected.endpoint.model == "gpt-4.1-mini"
 ```
 
-For a single provider, `ProviderMiddleware.select` returns an optional wrapped model for the factories exposed by `wrapProvider`. For direct embedding middleware, use `WrappedModel` with `family: .Some(.Embedding)`. Set `WrappedModel.capabilities` to a JSON object with the underlying model's supported URLs, batch limits or input flags. Each hook can supply `capabilities` or a pure `describe` callback that receives the inner model and returns overrides. An omitted key inherits its value. A null image file or mask flag clears it. Model IDs and provider names affect visible metadata only. The backend receives the original endpoint.
+For a single provider, `ProviderMiddleware.select` returns an optional wrapped model for the factories exposed by `wrapProvider`. `ProviderMiddleware.resolve` fails with `AI_NoSuchModelError` when the provider does not have the model. For direct embedding middleware, use `WrappedModel` with `family: .Some(.Embedding)`. Set `WrappedModel.capabilities` to a JSON object with the underlying model's supported URLs, batch limits or input flags. Each hook can supply `capabilities` or a pure `describe` callback that receives the inner model and returns overrides. An omitted key inherits its value. A null image file or mask flag clears it. Model IDs and provider names affect visible metadata only. The backend receives the original endpoint.
 
 ### Calling the next model from a hook
 
@@ -236,6 +236,6 @@ File results are JSON with the provider reference, media type, name and size, pl
 
 ## Client and streaming boundaries
 
-[ChatState](../chat_state.blood) manages edits, regeneration, stop and error state. Pass explicit message IDs, or create them with `create_id_generator`. Set `ChatState.schema` to check message metadata and data parts as they arrive; a refused value fails the response. `WebSocketChatClient.abort` takes a `SocketAbort` reason. [HttpChatTransport](../chat_transport.blood) buffers HTTP responses. For incremental delivery, feed byte chunks into `ChatDecoder` and finish it at EOF. Direct chat streams through an agent and a UI sink. Browser rendering and framework hooks stay in the host.
+[ChatState](../chat_state.blood) manages edits, regeneration, stop and error state. Pass explicit message IDs, or create them with `create_id_generator`. Set `ChatState.schema` to check message metadata and data parts as they arrive; a refused value fails the response. After a stop during a resume request, the status changes when the transport's answer arrives. `ui_message_warnings(messages)` returns the SDK's warning for the old `rawInput` field, and your application logs it. `WebSocketChatClient.abort` takes a `SocketAbort` reason, and `protocols` names the subprotocols for your socket. [HttpChatTransport](../chat_transport.blood) buffers HTTP responses. For incremental delivery, feed byte chunks into `ChatDecoder` and finish it at EOF. Direct chat streams through an agent and a UI sink. Browser rendering and framework hooks stay in the host.
 
 [RealtimeSession](../realtime.blood) maps OpenAI realtime events and manages connection state. Supply a `RealtimeSocket` implementation for network I/O. The session keeps the conversation in `messages`. Answer the calls from `take_calls()` with `add_tool_output`, and read reported errors with `take_problems()`. `status` is `Connected` as soon as the socket opens, while `phase()` returns `connected` only after the server created or updated the session. For a connection without conversation state, use `connect_realtime(session, key)?`. It returns a `RealtimeConnection` with `next`, `send`, `close` and `stop`, and reports abnormal close codes if your socket implements `closed_with`. Use [the worker](advanced.md#optional-sdk-worker) for additional operations outside the table. The library never automatically switches a failing native call to the worker.

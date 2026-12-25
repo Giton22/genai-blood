@@ -100,3 +100,42 @@ test "string file IDs need a provider name" {
     let file = (part.get("value") ?? .Null).at(0) ?? .Null
     assert file.encode() == r#"{"type":"file","data":{"type":"reference","reference":{"openai":"f"}},"mediaType":"image"}"#
 }
+
+test "an empty list of stop sequences is sent only when it is present" {
+    let models: Vec<Model> = [
+        Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" },
+        Model { provider: .Anthropic, id: "claude-sonnet-4-5", api_key: "test" },
+        Model { provider: .Gemini, id: "gemini-2.5-flash", api_key: "test" },
+        Model { provider: .Responses, id: "gpt-4.1-mini", api_key: "test" },
+    ]
+    for model in models {
+        let options = Options.sdk()
+        let plain = prepare(model, [Message { role: .User, text: "Hi" }], options)?
+        assert !plain.body.contains("stop") && plain.sdk_warnings.is_empty()
+        options.stop_sequences_present = true
+        let empty = prepare(model, [Message { role: .User, text: "Hi" }], options)?
+        // The Responses API has no stop sequences, so it warns also about an empty list.
+        if model.provider is .Responses { assert empty.sdk_warnings.len() == 1 && empty.body == plain.body }
+        else { assert empty.body.contains("\"stop\":[]") || empty.body.contains("\"stop_sequences\":[]") || empty.body.contains("\"stopSequences\":[]") }
+    }
+}
+
+test "a provider result has the tool metadata of its call" {
+    let owner = with_field(.Null,"owner",.Str("me"))
+    let call = ToolCall { id: "c", name: "finder", arguments: "{\"q\":\"a\"}", tool_metadata: owner.clone() }
+    let part = std.json.Value.parse(r#"{"type":"tool-result","toolCallId":"c","toolName":"finder","output":1}"#)?
+    let described = checked_result_input(part,[call.clone()])
+    assert described.get_view("toolMetadata") == .Some(owner) && described.get_view("input").is_none()
+    let stated = with_field(part,"toolMetadata",.Null)
+    assert checked_result_input(stated,[call.clone()]) == stated
+    call.id = "d"
+    assert checked_result_input(part,[call]) == part
+}
+
+test "the raw result of a Claude MCP call states whether it failed" {
+    let mcp = std.json.Value.parse(r#"{"toolCallId":"c","toolName":"echo","output":1,"providerMetadata":{"anthropic":{"type":"mcp-tool-use","serverName":"s"}}}"#)?
+    assert raw_result(mcp,false).encode().contains("\"isError\":false")
+    let plain = std.json.Value.parse(r#"{"toolCallId":"c","toolName":"finder","output":1,"error":2}"#)?
+    assert raw_result(plain,false).get_view("isError").is_none()
+    assert raw_result(plain,true).encode().contains("\"isError\":true")
+}

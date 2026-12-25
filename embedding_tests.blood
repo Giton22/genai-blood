@@ -222,3 +222,64 @@ test "an abort between embedding calls keeps the finished call and starts no req
         }
     }
 }
+
+// Each value costs its own count. The third call reports none.
+priv layer CountedEmbeddings: EmbeddingModel {
+    fn limits(_endpoint: Endpoint) -> EmbeddingLimits { EmbeddingLimits { max_values: .Some(1) } }
+    fn do_embed(_endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        let batch = EmbeddingBatch { embeddings: [[1.0]] }
+        batch.count_tokens(std.json.Value.parse(call.values[0]) ?? .Null)
+        batch
+    }
+}
+
+test "embedding token counts add fractions and lose an unknown count" {
+    provide { std.sys.Host, CountedEmbeddings, std.tasks.PoolTasks } {
+        let endpoint = Endpoint { provider: "demo", model: "test" }
+        let part = embed_many_checked(endpoint, ["1.5", "2"])?
+        assert part.tokens.is_none() && part.token_count == .Some(3.5)
+        assert part.json().get("usage")?.encode() == "{\"tokens\":3.5}"
+        let whole = embed_many_checked(endpoint, ["0.5", "0.5"])?
+        assert whole.tokens == .Some(1) && whole.token_count.is_none()
+        let unknown = embed_many_checked(endpoint, ["1.5", "null", "2"])?
+        assert unknown.tokens.is_none() && unknown.token_count.is_none()
+        assert unknown.json().get("usage")?.encode() == "{\"tokens\":null}"
+    }
+}
+
+test "embeddings refuse an unsupported model version before the retry limit" {
+    provide { std.sys.Host, CountedEmbeddings, std.tasks.PoolTasks } {
+        let options = EmbeddingOptions.parse(std.json.Value.parse(r#"{"maxRetries":-1}"#)?)?
+        let refused: Vec<Vec<str>> = [["v1", "AI_UnsupportedModelVersionError"], ["v4", "AI_InvalidArgumentError"]]
+        for row in refused {
+            let endpoint = Endpoint { provider: "demo", model: "test", specification_version: row[0].clone() }
+            let seen = false
+            let _ = embed_checked(endpoint, "1", options) catch {
+                SDKError { name, .. } => { assert name == row[1]; seen = true; EmbeddingResult { values: [] } },
+                _ => ?,
+            }
+            assert seen
+        }
+        assert embed_checked(Endpoint { provider: "demo", model: "test", specification_version: "v2" }, "1")?.tokens == .Some(1)
+    }
+}
+
+priv layer EmptyAfterRetry: EmbeddingModel {
+    fn do_embed(_endpoint: Endpoint, call: EmbeddingCall) -> EmbeddingBatch fails { SDKError } {
+        if call.attempt == 0 { fail SDKError.api_call("busy", std.json.Value.parse(r#"{"statusCode":503}"#) ?? .Null) }
+        EmbeddingBatch { embeddings: [] }
+    }
+}
+
+test "an empty embedding after a retry reports every attempt" {
+    provide { std.sys.Host, EmptyAfterRetry, std.tasks.PoolTasks } {
+        embed_checked(Endpoint { provider: "demo", model: "test" }, "x") catch {
+            SDKError { name, message, .. } => {
+                assert name == "AI_RetryError" && message.contains("No embedding generated.")
+                return
+            },
+            _ => ?,
+        }
+        fail Error.InvalidResponse
+    }
+}

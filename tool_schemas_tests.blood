@@ -1,0 +1,76 @@
+namespace genai
+
+priv layer PlainTools: Tools { fn execute(_call: ToolCall) -> str { "null" } }
+
+priv fn accepts(schema: str, text: str) -> bool { (try validate_json(schema, text)).is_ok() }
+
+test "a tool with a shape receives defaults and loses unknown fields" {
+    let shape = Shape.object()
+    shape.field("city",Shape.scalar("string").trimmed()?.bounded(.Some(1.0),.None)?)?
+    shape.field("days",Shape.scalar("integer").default_value(json_number(3.0)))?
+    let tool = Tool.shaped("forecast","Weather",shape)
+    assert tool.schema.contains(r#""additionalProperties":false"#)
+    let session = ToolSession.new()
+    provide { PlainTools } {
+        let calls: Vec<ToolCall> = [ToolCall { id: "a", name: "forecast", arguments: r#"{"city":" Rome ","x":1}"# }]
+        assert session.authorize([tool.clone()],calls)?[0].arguments == r#"{"city":"Rome","days":3}"#
+        let bad: Vec<ToolCall> = [ToolCall { id: "b", name: "forecast", arguments: r#"{"city":" "}"# }]
+        assert (try session.authorize([tool],bad)).is_err()
+    }
+}
+
+test "an unchecked tool sends any schema and keeps the input" {
+    let schema = r#"{"type":"object","x-order":[2],"$ref":"https://example.com/s.json"}"#
+    let options = Options { tools: [Tool.unchecked("any","",schema)] }
+    let model = Model { provider: .Anthropic, id: "demo", api_key: "test" }
+    assert prepare(model,[Message { role: .User, text: "x" }],options)?.body.contains(schema)
+    options.tools = [Tool { name: "any", schema: schema.clone() }]
+    assert (try prepare(model,[Message { role: .User, text: "x" }],options)).is_err()
+    let session = ToolSession.new()
+    provide { PlainTools } {
+        let calls: Vec<ToolCall> = [ToolCall { id: "a", name: "any", arguments: r#"{"q":[1]}"# }]
+        assert session.authorize([Tool.unchecked("any","",schema)],calls)?[0].arguments == r#"{"q":[1]}"#
+    }
+}
+
+test "OpenAI tools lose keywords that the API refuses" {
+    let tool = Tool.unchecked("any","",r#"{"type":"object","propertyNames":{"pattern":"^a"},"properties":{"x":{"type":"string","pattern":"(?=a)"}}}"#)
+    for responses in [false,true] {
+        let request = prepare(Model { provider: if responses { .Responses } else { .OpenAI }, id: "gpt-5", api_key: "test" },[Message { role: .User, text: "x" }],Options { tools: [tool.clone()] })?
+        assert !request.body.contains("propertyNames") && !request.body.contains("pattern")
+        assert request.sdk_warnings.len() == 2
+    }
+}
+
+test "JSON Schema keywords are checked" {
+    assert accepts(r##"{"$ref":"#/$defs/n","$defs":{"n":{"type":["object","null"],"properties":{"next":{"$ref":"#/$defs/n"}},"additionalProperties":false}}}"##,r#"{"next":{"next":null}}"#)
+    assert !accepts(r##"{"$ref":"#/$defs/n","$defs":{"n":{"type":["object","null"],"properties":{"next":{"$ref":"#/$defs/n"}},"additionalProperties":false}}}"##,r#"{"next":{"x":null}}"#)
+    let rows: Vec<(str,str,str)> = [
+        (r#"{"exclusiveMinimum":1,"exclusiveMaximum":3}"#,"2","3"),
+        (r#"{"multipleOf":0.1}"#,"0.3","0.35"),
+        (r#"{"pattern":"^\\d+$"}"#,r#""12""#,r#""1a""#),
+        (r#"{"oneOf":[{"type":"integer"},{"minimum":2}]}"#,"1","3"),
+        (r#"{"allOf":[{"type":"number"},{"minimum":2}]}"#,"2","1"),
+        (r#"{"not":{"type":"null"}}"#,"1","null"),
+        (r#"{"if":{"type":"string"},"then":{"minLength":2},"else":{"type":"null"}}"#,r#""ab""#,"1"),
+        (r#"{"items":[{"type":"string"}],"additionalItems":false}"#,r#"["a"]"#,r#"["a",1]"#),
+        (r#"{"prefixItems":[{"type":"string"}],"items":{"type":"number"}}"#,r#"["a",1]"#,r#"["a","b"]"#),
+        (r#"{"uniqueItems":true}"#,"[1,2]","[1,1]"),
+        (r#"{"contains":{"type":"null"},"maxContains":1}"#,"[1,null]","[null,null]"),
+        (r#"{"patternProperties":{"^x":{"type":"number"}},"additionalProperties":false}"#,r#"{"xa":1}"#,r#"{"a":1}"#),
+        (r#"{"propertyNames":{"maxLength":1},"maxProperties":2}"#,r#"{"a":1}"#,r#"{"ab":1}"#),
+        (r#"{"dependentRequired":{"a":["b"]}}"#,r#"{"b":1}"#,r#"{"a":1}"#),
+        (r#"{"dependentSchemas":{"a":{"required":["b"]}}}"#,r#"{"a":1,"b":1}"#,r#"{"a":1}"#),
+        (r#"{"properties":{"a":true,"b":false}}"#,r#"{"a":1}"#,r#"{"b":1}"#),
+    ]
+    for (schema,good,bad) in rows { assert accepts(schema,good) && !accepts(schema,bad) }
+}
+
+test "schemas that cannot be checked are refused" {
+    for schema in [r#"{"unevaluatedProperties":false}"#,r##"{"$ref":"#/missing"}"##,r#"{"$ref":"https://example.com/s.json"}"#,r#"{"pattern":"("}"#,
+        r#"{"multipleOf":0}"#,r#"{"type":[]}"#,r#"{"not":{"x":1}}"#] {
+        assert (try validate_json(schema,"1")).err() == .Some(Error.InvalidInput("schema"))
+    }
+    // A reference to itself never ends, so the value is refused, also inside `not`.
+    assert !accepts(r##"{"$ref":"#"}"##,"1") && !accepts(r##"{"not":{"$ref":"#"}}"##,"1")
+}

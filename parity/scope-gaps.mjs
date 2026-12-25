@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import * as ai from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 import { z } from 'zod';
+import { webhookCause } from './account-jobs.mjs';
 
 async function testValidation(compare) {
   const cases = [];
@@ -78,7 +79,7 @@ async function testValidation(compare) {
   await compare('validate', cases, ([messages, allowSystemMessages, allowTrailingPendingToolCalls,
     previousMessages]) => ai.validateModelMessages({
     messages, allowSystemMessages, allowTrailingPendingToolCalls, previousMessages,
-  }).issues.map(({ message: _message, ...issue }) => issue));
+  }).issues);
 }
 
 async function testShapes(compareAsync) {
@@ -323,7 +324,7 @@ async function testWebhooks(compareAsync) {
         if (!ai.GatewayWebhookVerificationError.isInstance(error)) throw error;
         return {
           statusCode: error.statusCode, name: error.name, type: error.type,
-          isRetryable: error.isRetryable, message: error.message,
+          isRetryable: error.isRetryable, message: error.message, cause: webhookCause(error.cause),
         };
       }
     });

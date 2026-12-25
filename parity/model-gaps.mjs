@@ -22,6 +22,10 @@ const checkCity = value => value && Object.keys(value).join() === 'city' && type
 const plainFile = part => part.file ? { ...part, file: { base64: part.file.base64, mediaType: part.file.mediaType } } : part;
 
 /** The complete event trace of one call: prompt, request, parts, end event and result. */
+// Provider tools with the metadata of the application.
+const describedHosted = input => Object.fromEntries(Object.entries(hostedTools(input)).filter(([name]) => input.hosted[name].metadata)
+  .map(([name, tool]) => [name, { ...tool, metadata: input.hosted[name].metadata }]));
+
 async function modelCall(input) {
   const trace = ['call'];
   const controller = new AbortController();
@@ -40,19 +44,19 @@ async function modelCall(input) {
     const result = await ai.experimental_streamLanguageModelCall({
       model, ...input.source, allowSystemInMessages: input.trusted, toolChoice: choice, includeRawChunks: input.raw,
       tools: input.tools || input.hosted ? {
-        ...(input.tools ? { lookup: ai.tool({ inputSchema: jsonSchema(citySchema, { validate: checkCity }) }) } : {}), ...hostedTools(input),
-      } : input.toolset && Object.fromEntries(input.toolset.map(({ name, dynamic, ...rest }) =>
-        [name, { ...rest, ...(dynamic ? { type: 'dynamic' } : {}), inputSchema: jsonSchema(citySchema, { validate: checkCity }) }])),
-      toolOrder: input.toolOrder, headers: input.callHeaders, providerOptions: input.providerOptions, callId: input.callId,
+        ...(input.tools ? { lookup: ai.tool({ inputSchema: jsonSchema(citySchema, { validate: checkCity }) }) } : {}), ...hostedTools(input), ...describedHosted(input),
+      } : input.toolset && Object.fromEntries(input.toolset.map(({ name, dynamic, describe, ...rest }) =>
+        [name, { ...rest, ...(dynamic ? { type: 'dynamic' } : {}), ...(describe ? { description: ({ context }) => 'for ' + (context?.user ?? 'nobody') } : {}), inputSchema: jsonSchema(citySchema, { validate: checkCity }) }])),
+      toolOrder: input.toolOrder, toolsContext: input.toolsContext, headers: input.callHeaders, providerOptions: input.providerOptions, callId: input.callId,
       output: input.output ? outputFixture(input.output) : undefined,
       ...JSON.parse(JSON.stringify({ maxOutputTokens, temperature, topP, topK, presencePenalty, frequencyPenalty, stopSequences, seed, reasoning })),
       abortSignal: controller.signal,
-      _internal: { generateId: () => 'generated', generateCallId: () => 'call', now: () => ++sample * 4 },
+      _internal: { generateId: () => 'generated', generateCallId: () => 'call', now: () => input.times ? input.times[sample++] ?? 1000 : ++sample * 4 },
       onStart: event => { trace.push(['prompt', JSON.parse(JSON.stringify(event))]); },
       onLanguageModelCallStart: event => { trace.push(['start', JSON.parse(JSON.stringify(event))]); },
       onLanguageModelCallEnd: event => { trace.push(['end', { ...event, content: event.content.map(plainFile) }]); },
-      repairToolCall: async ({ toolCall }) => {
-        trace.push(['repair', toolCall.toolCallId]);
+      repairToolCall: async ({ toolCall, error, messages }) => {
+        trace.push(['repair', [toolCall.toolCallId, error.name, messages.map(message => message.role)]]);
         if (toolCall.toolCallId === 'tear') throw new Error('repair failed');
         return toolCall.toolCallId === 'mend' ? { ...toolCall, toolName: 'lookup', input: '{"city":"Oslo"}' } : null;
       },
@@ -158,7 +162,7 @@ function modelCallCases() {
     const add = (blocks, extra = {}) => cases.push({ provider, id, source: { prompt: 'Hi' }, tools: true, ...extra, attempts: [stream(provider, blocks)] });
     const own = provider === 'gemini' ? 'google' : provider === 'anthropic' ? provider : 'openai';
     for (const callHeaders of [{}, { 'x-a': '1' }, { 'X-A': '  padded\t' }, { 'User-Agent': 'mine/1' }, { Authorization: 'Bearer own' }, { 'x-api-key': 'own' }, { 'x-a': null, 'x-b': '' }]) add(['ok'], { callHeaders });
-    for (const extra of [{ topK: 3 }, { stopSequences: ['END', 'x'] }, { reasoning: 'low' }, { reasoning: 'provider-default' }, { callId: 'mine' }, { callId: '' },
+    for (const extra of [{ topK: 3 }, { stopSequences: ['END', 'x'] }, { stopSequences: [] }, { stopSequences: [''] }, { reasoning: 'low' }, { reasoning: 'provider-default' }, { callId: 'mine' }, { callId: '' },
       { temperature: 0, topP: 0, maxOutputTokens: 1, seed: 0 }, { providerOptions: {} }, { providerOptions: { [own]: {} } },
       { providerOptions: own === 'openai' ? { openai: { user: 'u' } } : own === 'google' ? { google: { responseModalities: ['TEXT'] } } : { anthropic: { effort: 'low' } } }]) add(['ok'], extra);
     const named = (name, extra = {}) => ({ name, ...extra });
@@ -170,6 +174,8 @@ function modelCallCases() {
       if (provider !== 'gemini') for (const args of ['{"city":3}', '{"city":', '{"city":"explode"}', '{"city":"refine"}'])
         add([{ id: 'bad', args: [args] }], { tools: false, toolset });
     }
+    if (provider !== 'gemini') add([{ id: 'mend', args: ['{'] }], { source: { system: 'Be brief', messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Yes?' }, { role: 'user', content: 'Go' }] } });
+    for (const toolsContext of [undefined, {}, { lookup: { user: 'Ada' } }, { other: { user: 'Ada' } }]) add(['ok'], { tools: false, toolset: [named('lookup', { describe: true }), named('b')], toolsContext });
     if (provider !== 'gemini') for (const [id, args] of [['tear', '{"city":3}'], ['tear', '{'], ['tear', '{"city":"Rome"}'], ['tear', '{"city":"explode"}'], ['mend', '{"city":"explode"}'], ['mend', '']])
       add(['ok', { id, args: [args] }]);
     for (const cancelAfter of [1, 2, 3, 4, 5, 6]) add(['one', 'two', { id: 'a', args: ['{"city":"Rome"}'] }], { cancelAfter });
@@ -219,6 +225,9 @@ function modelCallCases() {
     add('gemini', google([{ text: 'plan', thought: true }, { text: 'say' }], 'MAX_TOKENS', undefined, true));
     add('gemini', google([{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }, { text: 'see' }]), { choice: 'required' });
     add('gemini', [named[0]]);
+    add('gemini', google([{ text: 'plan', thought: true, thoughtSignature: 'c2ln' }, { text: 'say', thoughtSignature: 'c2lo' }, { functionCall: { id: 'a', name: 'lookup', args: { city: 'Rome' } }, thoughtSignature: 'c2lp' }], 'STOP', undefined, true));
+    const inlineData = { mimeType: 'image/png', data: 'iVBORw0KGgo=' };
+    add('gemini', google([{ inlineData, thought: true }, { inlineData, thoughtSignature: 'c2ln' }, { text: 'see' }], 'STOP', undefined, true));
     const url = 'https://example.com/a', start_index = 0, end_index = 2;
     const cited = google([{ text: 'one' }, { text: 'two' }], 'STOP', undefined, true);
     for (const frame of cited) frame.candidates[0].groundingMetadata = { groundingChunks: [{ web: { uri: url, title: 'A' } }, { web: { uri: url + 'b' } },
@@ -234,16 +243,60 @@ function modelCallCases() {
       ...deltas.map(delta => ({ type: 'content_block_delta', delta })), { type: 'content_block_stop' }];
     const say = block({ type: 'text', text: '' }, { type: 'text_delta', text: 'Looking' });
     const think = block({ type: 'thinking', thinking: '' }, { type: 'thinking_delta', thinking: 'plan' }, { type: 'signature_delta', signature: 's' });
+    // Each number is one reading of the clock: before the call, at each output and at the end.
+    const words = (...list) => block({ type: 'text', text: '' }, ...list.map(text => ({ type: 'text_delta', text })));
+    for (const times of [[3, 3, 3, 3, 3], [10, 10, 10, 10, 10], [0, 9, 10, 40, 41], [0, 5, 45, 50, 53, 73, 75, 85, 86, 90, 130, 131]])
+      for (const list of [[], ['a'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']]) {
+        const [start, ...end] = claude([]);
+        add('anthropic', [start, ...(list.length ? words(...list) : []).map(event => ({ ...event, index: 0 })), ...end], { times });
+      }
     const local = block({ type: 'tool_use', id: 'a', name: 'lookup', input: {} }, { type: 'input_json_delta', partial_json: '{"city":"Rome"}' });
     const search = [...block({ type: 'server_tool_use', id: 'ws', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":"x"}' }),
       ...block({ type: 'web_search_tool_result', tool_use_id: 'ws', content: { type: 'web_search_tool_result_error', error_code: 'unavailable' } })];
     const [head, ...tail] = claude([]);
-    for (const list of [[think, say], [search, say], [search, local], [local, search, say], [think, local, say]]) for (const choice of [undefined, 'none', 'required']) {
+    const numbered = list => { let index = -1; return list.flat().map(event => ({ ...event, index: event.type === 'content_block_start' ? ++index : index })); };
+    const answers = is_error => [block({ type: 'mcp_tool_use', id: 'mc', name: 'echo', server_name: 'tools', input: { a: 1 } }), block({ type: 'mcp_tool_result', tool_use_id: 'mc', is_error, content: [{ type: 'text', text: 'hey' }] })];
+    const metadata = { owner: 'me' }, web = { id: 'anthropic.web_search_20250305', args: {}, metadata };
+    const found = block({ type: 'web_search_tool_result', tool_use_id: 'ws', content: [{ type: 'web_search_result', url, title: 'A', encrypted_content: 'e', page_age: null }] });
+    const code = block({ type: 'server_tool_use', id: 'ce', name: 'code_execution', input: {} }, { type: 'input_json_delta', partial_json: '{"code":"1"}' });
+    for (const choice of [undefined, 'none', 'required', 'other']) {
+      const [start, ...end] = claude([]), put = (list, hosted) => add('anthropic', [start, ...numbered(list), ...end], { choice, hosted });
+      for (const is_error of [false, true]) put([...answers(is_error), say]);
+      put([search, say], { web_search: web });
+      put([block({ type: 'server_tool_use', id: 'ws', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":"x"}' }), found, say], { web_search: web });
+      put([code, say], { web_search: { ...web, id: 'anthropic.web_search_20260209' } });
+      put([block({ type: 'text', text: '' }), say]);
+      put([words('')]);
+      put([words('', 'a', '', 'b', ''), local, words('')]);
+      put([think, words('', '')]);
+      for (const late of [{ type: 'text_delta', text: '' }, { type: 'text_delta', text: 'late' }, { type: 'thinking_delta', thinking: 'late' }]) for (const list of [[say], [think, say], [say, local]])
+        add('anthropic', [start, ...numbered(list), { type: 'content_block_delta', index: 0, delta: late }, ...end], { choice });
+      add('anthropic', [start, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+        ...['', 'b', ''].flatMap(text => [1, 0].map(index => ({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } }))),
+        { type: 'content_block_stop', index: 1 }, { type: 'content_block_stop', index: 0 }, ...end], { choice });
+      // The start of a block gives its place, also when a later block has text first.
+      add('anthropic', [start, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'second' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'first' } },
+        { type: 'content_block_stop', index: 0 }, { type: 'content_block_stop', index: 1 }, ...end], { choice });
+      put([block({ type: 'redacted_thinking', data: 'hidden' }), think, say]);
+      const thought = { type: 'reasoning', id: 'rs', encrypted_content: null };
+      add('responses', [created, { type: 'response.output_item.added', output_index: 0, item: thought }, { type: 'response.reasoning_summary_part.added', item_id: 'rs', summary_index: 0 },
+        { type: 'response.reasoning_summary_text.delta', item_id: 'rs', summary_index: 0, delta: 'plan' },
+        { type: 'response.output_item.done', output_index: 0, item: { ...thought, encrypted_content: 'secret', summary: [{ type: 'summary_text', text: 'plan' }] } }, ...responses(['see'])], { choice });
+      add('gemini', google([{ inlineData, thought: true }, { inlineData }, { text: 'see' }], 'STOP', undefined, true), { choice });
+      for (const provider of ['anthropic', 'responses', 'gemini', 'chat']) cases.push({ provider, id: ids[provider], tools: true, choice, topK: 3, presencePenalty: 0.5, seed: 3,
+        source: { messages: [{ role: 'user', content: [{ type: 'image', image: 'iVBORw0KGgo=', mediaType: 'image/png' }] }] }, attempts: [stream(provider, ['ok'])] });
+    }
+    const wrong = block({ type: 'server_tool_use', id: 'wx', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":3}' });
+    for (const list of [[wrong, say], [think, say], [search, say], [search, local], [local, search, say], [think, local, say]]) for (const choice of [undefined, 'none', 'required']) {
       let index = -1;
       const body = list.flat().map(event => ({ ...event, index: event.type === 'content_block_start' ? ++index : index }));
       add('anthropic', [head, ...body, ...tail], { choice, hosted: { web_search: { id: 'anthropic.web_search_20250305', args: {} } } });
     }
     const item = { type: 'mcp_approval_request', id: 'ar_1', server_label: 'srv', name: 'foo', arguments: '{"a":1}', approval_request_id: 'req_1' };
+    const image = { type: 'image_generation_call', id: 'ig_1' }, part = data => ({ type: 'response.image_generation_call.partial_image', output_index: 0, item_id: 'ig_1', partial_image_b64: data });
+    for (const choice of [undefined, 'none']) add('responses', [created, { type: 'response.output_item.added', output_index: 0, item: image }, part('P1'), part('P2'),
+      { type: 'response.output_item.done', output_index: 0, item: { ...image, result: 'done' } }, ...responses([])], { choice, hosted: { image_generation: { id: 'openai.image_generation', args: {} } } });
     for (const choice of [undefined, 'none']) add('responses', [created, { type: 'response.output_item.added', output_index: 0, item: { type: item.type, id: item.id } },
       { type: 'response.output_item.done', output_index: 0, item }, ...responses([])], { choice, hosted: { mcp: { id: 'openai.mcp', args: { serverLabel: 'srv', serverUrl: 'https://example.com' } } } });
   }
@@ -386,7 +439,7 @@ async function settled(promise) {
 }
 
 // Replies are taken in order. The provider's own user agent suffix names the JS runtime, so it is cut.
-async function objectCall(input) {
+async function objectCall(input, partials) {
   const trace = ['object'];
   const stop = new AbortController();
   const abort = () => stop.abort(new DOMException('The operation was aborted.', 'AbortError'));
@@ -396,6 +449,8 @@ async function objectCall(input) {
     const headers = Object.fromEntries(new Headers(init.headers));
     headers['user-agent'] = headers['user-agent'].replace(/ ?ai-sdk-.*$/, '');
     if (!headers['user-agent']) delete headers['user-agent'];
+    // An abort between two attempts ends the wait, so no second request starts.
+    if (init.signal?.aborted && sent) trace.push(['late', sent]);
     init.signal?.throwIfAborted();
     const reply = input.replies[sent++];
     trace.push(['post', { headers, body: JSON.parse(init.body) }]);
@@ -413,7 +468,9 @@ async function objectCall(input) {
     return new Response(body, { status: reply.status ?? 200, headers: reply.headers });
   });
   const config = {
-    model, ...settings(input, trace), ...(input.messages ? { prompt: undefined, messages: input.messages } : {}), topK: input.topK, maxRetries: input.maxRetries, headers: input.callHeaders,
+    model, ...settings(input, trace), ...(input.messages ? { prompt: undefined, messages: input.messages } : {}), topK: input.topK, ...input.more, maxRetries: input.maxRetries, headers: input.callHeaders,
+    experimental_download: input.remote ? async list => list.map(({ isUrlSupportedByModel }) =>
+      isUrlSupportedByModel ? null : { data: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), mediaType: 'image/png' }) : undefined,
     providerOptions: input.providerOptions, abortSignal: stop.signal,
     repairText: ({ text, error }) => {
       trace.push(['repair', [text, JSON.parse(JSON.stringify(error))]]);
@@ -428,7 +485,7 @@ async function objectCall(input) {
     waits.push = ms => {
       trace.push(['wait', ms]);
       elapsed += ms;
-      if (input.abort === 'waiting') abort();
+      if (input.abort === 'waiting') queueMicrotask(abort);
       return push(ms);
     };
     try {
@@ -440,6 +497,10 @@ async function objectCall(input) {
         // A DOMException serializes to {}, which hides its name.
         trace.push(['onError', { error: error instanceof DOMException ? { name: error.name } : error }]);
       } });
+      if (partials) {
+        for await (const object of result.partialObjectStream) trace.push(['object', object]);
+        return trace;
+      }
       for await (const part of result.fullStream) {
         if (part.type === 'object') {
           trace.push(['object', part.object]);
@@ -456,11 +517,16 @@ async function objectCall(input) {
     } catch (error) {
       // Such a call has no result to compare: the SDK's promises stay open.
       if (input.unsettled && error.message === 'unsettled') return trace;
-      trace.push(['result', { failed: failure(error) }]);
+      // Blood ends an aborted stream with Error.Cancelled, which has no text.
+      trace.push(['result', { failed: input.stream && error.name === 'AbortError' ? { name: error.name } : failure(error) }]);
     }
     return trace;
   });
 }
+
+// A downloaded file is a byte array, which JSON would write as an object. Blood has its base64 text.
+const plainBytes = value => value instanceof Uint8Array ? Buffer.from(value).toString('base64') : Array.isArray(value) ? value.map(plainBytes)
+  : value && Object.getPrototypeOf(value) === Object.prototype ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plainBytes(item)])) : value;
 
 // The parts reader and the callbacks run independently, so only the order within each is fixed.
 const objectParts = ['object', 'text-delta', 'finish', 'stream-error'];
@@ -507,6 +573,42 @@ function objectCallCases() {
       { 'User-Agent': 'mine/1' }, { 'user-agent': '' }, { 'x-a': '1', 'X-A': '2' }, { 'Content-Type': 'text/x' }, { 'content-type': 'text/y' },
       { 'x-a': null, 'x-b': '' }, { Authorization: null }, { authorization: null }, { 'x-api-key': 'own' }, { 'x-api-key': null }, { 'x-goog-api-key': 'own' }]) add([ok], { callHeaders });
     for (const providerOptions of [{}, null, own[key], { unknown: { a: 1 } }]) for (const sampling of [false, true]) add([ok], { providerOptions, sampling, topK: sampling ? 3 : undefined });
+    // The events leave these settings out, but the request has them.
+    for (const more of [{ stopSequences: ['END'] }, { stopSequences: [] }, { reasoning: 'low' }, { reasoning: 'none' }, { reasoning: 'provider-default' }]) add([ok], { more });
+    if (stream) {
+      // Reasoning is not part of the object, and a later response part without an ID keeps the earlier one.
+      const rows = objectRows(key, ['{"x"', ':1', '}']);
+      const blocks = (index, ...list) => [{ type: 'content_block_start', index, content_block: list[0] }, ...list.slice(1).map(delta => ({ type: 'content_block_delta', index, delta })), { type: 'content_block_stop', index }];
+      const [start, ...rest] = claude([]);
+      add([{ ...ok, body: events({ chat: rows, google: google([{ text: 'plan', thought: true }, { text: good }], 'STOP', undefined, true),
+        compatible: [{ ...rows[0], choices: [{ index: 0, delta: { reasoning_content: 'plan' }, finish_reason: null }] }, ...rows],
+        anthropic: [start, ...blocks(0, { type: 'thinking', thinking: '' }, { type: 'thinking_delta', thinking: 'plan' }), ...blocks(1, { type: 'text', text: '' }, { type: 'text_delta', text: good }), ...rest],
+        responses: [rows[0], { type: 'response.output_item.added', output_index: 9, item: { type: 'reasoning', id: 'rs' } },
+          { type: 'response.reasoning_summary_text.delta', item_id: 'rs', summary_index: 0, delta: 'plan' },
+          { type: 'response.output_item.done', output_index: 9, item: { type: 'reasoning', id: 'rs', summary: [{ type: 'summary_text', text: 'plan' }] } }, ...rows.slice(1)] }[key]).body }]);
+      if (key === 'google') for (const ids of [['g1', 'g1', 'g1'], ['g1'], [undefined, 'g2'], ['g1', 'g2', 'g3']])
+        add([{ ...ok, body: events(rows.map((row, i) => ({ ...row, responseId: ids[i] }))).body }]);
+      if (key === 'chat' || key === 'compatible') for (const gone of [['id'], ['model'], ['id', 'model', 'created']])
+        add([{ ...ok, body: events(rows.map(row => Object.fromEntries(Object.entries(row).filter(([name]) => !gone.includes(name))))).body }]);
+    }
+    for (const result of ['yes', 'maybe', 'ye', 'x', '']) add([answer(key, stream, JSON.stringify({ result }))], { kind: 'choice', schema: undefined, options: ['yes', 'no', 'yet'] });
+    // A choice that starts well and then fits no option any more.
+    if (stream) for (const pieces of [['{"result":"y', 'x', '"}'], ['{"result":"y', 'e', 'x', 's"}']])
+      add([{ ...ok, body: events(objectRows(key, pieces)).body }], { kind: 'choice', schema: undefined, options: ['yes', 'no', 'yet'] });
+    // The definitions of an element schema move to the top of the array schema.
+    for (const more of [{ definitions: { size: { type: 'number' } } }, { $defs: { size: { type: 'number' } } }, { definitions: {}, $defs: { a: true } }]) {
+      add([answer(key, stream, '{"elements":[{"x":1}]}')], { kind: 'array', schema: { ...spec.schema, ...more } });
+    }
+    if (stream) {
+      // The reading goes on after an error part. Each error is reported, and the first one decides the result.
+      const rows = objectRows(key, ['{"x"', ':1', '}']), head = key === 'responses' ? 2 : 1;
+      const wrong = { chat: message => ({ error: { message, code: 400 } }), compatible: message => ({ error: { message, code: 400 } }),
+        anthropic: message => ({ type: 'error', error: { type: 'overloaded_error', message } }),
+        responses: message => ({ type: 'error', sequence_number: 1, code: 'x', message, param: null }), google: message => ({ candidates: message }) }[key];
+      for (const at of [0, head, rows.length - 1, rows.length]) for (const list of [[wrong('first')], [wrong('first'), wrong('second')]])
+        for (const repair of [undefined, good]) add([{ ...ok, body: events([...rows.slice(0, at), ...list, ...rows.slice(at)]).body }, ok], { repair });
+      add([{ ...ok, body: events([rows[0], wrong('first'), ...rows.slice(1, -1), wrong('second'), ...rows.slice(-1)]).body }, ok]);
+    }
     for (const repair of [undefined, good]) {
       add([answer(key, stream, '')], { repair });
       if (stream) {
@@ -536,6 +638,26 @@ function objectCallCases() {
     // Unlike text calls, objects do not report deprecated prompt content.
     for (const type of ['image', 'file']) for (const topK of [undefined, 3]) {
       add([ok], { messages: [{ role: 'user', content: [{ type: 'text', text: 'Look' }, { type, [type === 'image' ? 'image' : 'data']: 'iVBORw0KGgo=', mediaType: 'image/png' }] }], topK });
+    }
+    // The model reads some URLs itself. The others are downloaded before the call.
+    for (const [url, mediaType] of [['https://files.test/a.png', 'image/png'], ['http://files.test/a.png', 'image/png'], ['https://youtube.com/watch?v=a', 'video/mp4'], ['https://files.test/a.pdf', 'application/pdf']]) {
+      add([ok], { remote: { png: true, mime: 'image/png' }, messages: [{ role: 'user', content: [{ type: 'file', data: url, mediaType }] }] });
+    }
+    // An uploaded file of a tool result has an ID for each provider.
+    for (const fileId of ['f1', { openai: 'f1', anthropic: 'f2', google: 'f3', demo: 'f4' }]) {
+      add([ok], { messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'c', toolName: 'lookup', input: {} }] },
+        { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c', toolName: 'lookup', output: { type: 'content', value: [{ type: 'image-file-id', fileId }] } }] }] });
+    }
+    // Providers that get a result as JSON text see its fields in the caller's order.
+    for (const item of [{ text: 'a', type: 'text' }, { mediaType: 'image', type: 'file', data: { reference: { openai: 'f1', anthropic: 'f2', google: 'f3', demo: 'f4' }, type: 'reference' } },
+      { type: 'file', filename: 'a.png', data: { type: 'data', data: 'aGk=' }, mediaType: 'image/png' }, { type: 'file-data', filename: 'a.pdf', mediaType: 'application/pdf', data: 'aGk=' },
+      { type: 'image-data', mediaType: 'image/png', data: 'aGk=' }, { type: 'custom', providerOptions: { openai: {} } },
+      { type: 'file-data', mediaType: 'text/plain', data: 'aGk=' }, { type: 'file', mediaType: 'text/plain', data: { type: 'text', text: 'hi' } }, { type: 'custom', other: 1, providerOptions: { anthropic: { type: 'tool-reference', toolName: 'lookup' } } }]) {
+      add([ok], { messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'c', toolName: 'lookup', input: {} }] },
+        { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c', toolName: 'lookup', output: { type: 'content', value: [item] } }] }] });
+    }
+    for (const reference of [{ openai: 'f1', anthropic: 'f2', google: 'https://files.test/f3', mock: 'f4', demo: 'f5' }, { other: 'f6' }]) {
+      add([ok], { messages: [{ role: 'user', content: [{ type: 'file', data: { type: 'reference', reference }, mediaType: 'image/png' }] }] });
     }
     if (key === 'anthropic') {
       for (const anthropicBeta of [undefined, ['opt'], ['opt', 'user-a']]) {
@@ -600,7 +722,10 @@ export async function testModelGaps(compare, compareAsync) {
   for (let i = 0; i < calls.length; i += 80) await compareAsync('model-gaps', calls.slice(i, i + 80).map(row => ({ kind: 'model-call', ...row })), modelCall, stableCallIds);
 
   const objects = objectCallCases();
-  for (let i = 0; i < objects.length; i += 80) await compareAsync('model-gaps', objects.slice(i, i + 80), objectCall, splitObjectTrace);
+  for (let i = 0; i < objects.length; i += 80) await compareAsync('model-gaps', objects.slice(i, i + 80), async input => plainBytes(await objectCall(input)), splitObjectTrace);
+  // The stream of partial objects alone.
+  const snapshots = objects.filter(({ stream, abort, replies }) => stream && !abort && replies.length === 1);
+  await compareAsync('model-gaps', snapshots, input => objectCall(input, true), trace => trace.filter(([name]) => name === 'object'));
 
   await testMediaGaps(compareAsync);
   await testCallSettings(compareAsync);

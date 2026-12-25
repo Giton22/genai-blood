@@ -73,8 +73,12 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
         provide { StreamAttemptTrace(span, sent) } { choice_step(sent, model, history, options, mut ids, mut previews, steering)? }
     }
 
-    fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, _redact: bool, following: Vec<AfterInput>) fails { Error } {
-        if Observer.agent_parts() { agent_input_parts(calls, events, following)? }
+    fn input_call(call: ToolCall, _redact: bool) fails { Error } { if Observer.agent_parts() { agent_input_call(call)? } }
+    fn input_approval(event: ApprovalEvent, call: ToolCall) fails { Error } {
+        if Observer.agent_parts() { agent_input_approval(event, call)? }
+    }
+    fn input_after(part: std.json.Value, calls: Vec<ToolCall>) fails { Error } {
+        if Observer.agent_parts() { emit_agent_part(checked_result_input(part, calls))? }
     }
     fn progress(part: std.json.Value) fails { Error } {
         Observer.on_preliminary_tool_result(part)?
@@ -188,30 +192,25 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
         provide { StreamAttemptTrace(span, sent) } { choice_step(sent, model, history, options, mut ids, mut previews, steering)? }
     }
 
-    fn inputs(calls: Vec<ToolCall>, events: Vec<ApprovalEvent>, redact: bool, following: Vec<AfterInput>) fails { Error } {
-        let cursor: u64 = 0
-        send_after_input(following, 0, mut cursor)?
-        let emitted_events: Set<str> = Set.new()
-        for i in 0..calls.len() {
-            let call = calls[i]
-            let part = call.part()?
-            if call.input_error is .Some(issue) {
-                part = with_field(part, "error", .Str(issue.text()))
-                if !call.dynamic { part = without_fields(part, ["dynamic"]) }
-            }
-            write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { redact_tool_errors: .Some(redact) }))?
-            for event in events {
-                if event.request.call_id != call.id { continue }
-                if !emitted_events.insert(event.request.id.clone()) { continue }
-                write_agent_chunk(event.request_chunk())?
-                if event.response_chunk() is .Some(chunk) { write_agent_chunk(chunk)? }
-                if event.decision.status == .Denied {
-                    let denied = with_field(.Null, "type", .Str("tool-output-denied"))
-                    write_agent_chunk(with_field(denied, "toolCallId", .Str(call.id.clone())))?
-                }
-            }
-            send_after_input(following, i + 1, mut cursor)?
+    fn input_call(call: ToolCall, redact: bool) fails { Error } {
+        let part = call.part()?
+        if call.input_error is .Some(issue) {
+            part = with_field(part, "error", .Str(issue.text()))
+            if !call.dynamic { part = without_fields(part, ["dynamic"]) }
         }
+        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { redact_tool_errors: .Some(redact) }))?
+    }
+    fn input_approval(event: ApprovalEvent, call: ToolCall) fails { Error } {
+        write_agent_chunk(event.request_chunk())?
+        if event.response_chunk() is .Some(chunk) { write_agent_chunk(chunk)? }
+        if event.decision.status == .Denied {
+            let denied = with_field(.Null, "type", .Str("tool-output-denied"))
+            write_agent_chunk(with_field(denied, "toolCallId", .Str(call.id.clone())))?
+        }
+    }
+    fn input_after(part: std.json.Value, _calls: Vec<ToolCall>) fails { Error } {
+        if UISink.cancelled() { fail .Cancelled }
+        write_model_part(part)?
     }
 
     fn progress(part: std.json.Value) fails { Error } {

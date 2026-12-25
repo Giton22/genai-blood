@@ -60,6 +60,8 @@ Once the current request settles, `state.continue_chat(fallback_id)?` prepares a
 
 Wrap a chat in [ChatQueue](../chat_queue.blood) to opt into queued sends. Existing `ChatState.submit` still rejects overlap. Supply user messages with an ID, role and parts, plus a fallback assistant ID. The optional `ChatRequestOptions` carries body, headers and request metadata.
 
+Set `ChatQueue.concurrent` to send at once while a reply is live, as the SDK does without its queue. Call `start_resume` to ask the server for a running reply, and report its answer with `resume_found`, `resume_missing` or `resume_failed`. `can_resume` tells whether a lost reply is worth asking for. [ChatDraft](../chat_draft.blood) builds a message from text and files. `ChatCallbacks` receives tool calls and data parts. `ChatState.trust_messages` accepts messages with any role, so set it only for messages from your own code.
+
 1. Call `queue.submit(message, response_id, options)?`. A returned `ChatDispatch` contains the next request and its generation. A missing dispatch means the message is waiting.
 2. Pass each UI chunk to `queue.push(dispatch.generation, chunk)?`. Call `queue.finish(dispatch.generation, next_id)?` on normal EOF and send any returned dispatch. On failure call `queue.failed(dispatch.generation, error)?`.
 3. To record a local tool update, call the tool method on `queue.state` and pass its returned message ID to `queue.after_tool(matched, next_id, options)?`. Set `queue.send_automatically_when = .Some(genai.complete_with_tool_calls)` to continue completed tools before sending queued user turns. Use `genai.complete_with_approval_responses` for approval decisions.

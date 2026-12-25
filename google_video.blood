@@ -13,14 +13,11 @@ pub struct GoogleVideo {
     pub max_retries: u64 = 2,
 }
 
-/// Start videos. The input has the prompt, frameImages, inputReferences, n, aspectRatio, resolution,
-/// duration, seed and providerOptions of the SDK. Give the operation of the result to google_video_status.
+/// Start videos. The input has the prompt, frameImages, inputReferences, n, maxVideosPerCall, aspectRatio,
+/// resolution, duration, seed and providerOptions of the SDK. Give the operation of the result to google_video_status.
 /// A new idempotency key of the Transport makes a retry safe.
 pub fn google_start_video(service: GoogleVideo, input: std.json.Value) -> std.json.Value needs { Transport } fails { Error, SDKError } {
-    let count = video_count(input)?
-    if count > 4 {
-        fail SDKError { name: "Error", message: "Video model ${service.model} supports at most 4 video(s) per call, but $count were requested. Split the batch across multiple startVideo calls." }
-    }
+    let count = started_count(input, service.model, 4)?
     let media = video_inputs(input)?
     let started = google_job_start(service, input, media, count)?
     let warnings = media.warnings.clone()
@@ -38,8 +35,11 @@ priv fn google_job_start(service: GoogleVideo, input: std.json.Value, media: Vid
     if service.model.is_empty() || !is_visible(service.model) || service.model.contains("..") { fail .InvalidInput("model") }
     for part in ["/", "?", "#", "\\", "%"] { if service.model.contains(part) { fail .InvalidInput("model") } }
     let url = "${google_video_base(service)?}/models/${service.model}:predictLongRunning"
-    if gateway_line(headers, "idempotency-key").is_none() {
-        if Transport.new_idempotency_key(body.encode()) is .Some(token) { headers.push("idempotency-key: aisdk_vid_$token") }
+    // Only a key of this call replaces the new one, as in the SDK.
+    if gateway_line(service.call_headers, "idempotency-key").is_none() {
+        if Transport.new_idempotency_key(body.encode()) is .Some(token) {
+            headers = gateway_merge_headers(headers, ["idempotency-key: aisdk_vid_$token"])?
+        }
     }
     headers = gateway_merge_headers(["Content-Type: application/json"], headers)?
     let answer = google_video_call(service, Request { url, headers, body: body.encode(), capture_headers: true })?
@@ -102,13 +102,47 @@ pub fn google_video_status(service: GoogleVideo, operation: std.json.Value) -> s
 
 priv fn google_video_error(message: str) -> SDKError { SDKError.base("GOOGLE_VIDEO_GENERATION_ERROR", message) }
 
-priv fn video_count(input: std.json.Value) -> u64 fails { SDKError } {
-    let n = input.get("n") ?? .Null
-    if input.get_view("n").is_none() { return 1 }
-    if !is_js_integer(n) || (n.as_f64() ?? 0.0) < 1.0 {
-        fail SDKError { name: "Error", message: "Invalid n: expected a positive integer, received ${js_json(n)}." }
+/// The videos of one start. A start is never split, so the limit of the model or the caller counts.
+priv fn started_count(input: std.json.Value, model: str, limit: u64) -> u64 fails { SDKError } {
+    let n = if input.get_view("n") is .Some(given) { given.to_owned() } else { std.json.Value.Number(std.json.Number { text: "1" }) }
+    let count = n.as_f64() ?? 0.0
+    if !is_js_integer(n) || count < 1.0 { fail video_number_error("n", n) }
+    let known = input.get("maxVideosPerCall") ?? .Null
+    if known.is_null() { known = .Number(std.json.Number { text: "$limit" }) }
+    let .Some(most) = known.as_f64() else { fail video_number_error("maxVideosPerCall", known) }
+    if count > most {
+        fail SDKError { name: "Error", message: "Video model $model supports at most ${js_json(known)} video(s) per call, but ${js_json(n)} were requested. Split the batch across multiple startVideo calls." }
     }
-    (n.as_f64() ?? 1.0).to_u64()
+    video_total("n", n)?
+}
+
+/// The videos of each call. Zero or fewer videos need no call, as in the SDK.
+priv fn video_batches(input: std.json.Value, limit: u64) -> Vec<u64> fails { SDKError } {
+    let counts: Vec<u64> = []
+    let known = input.get("maxVideosPerCall") ?? .Null
+    let most = if known.is_null() { limit } else { video_total("maxVideosPerCall", known)? }
+    let left: u64 = 1
+    if input.get_view("n") is .Some(given) {
+        let n = given.to_owned()
+        if n.is_null() || (n.as_f64() ?? 1.0) <= 0.0 { return counts }
+        left = video_total("n", n)?
+    }
+    while left > 0 {
+        let count = if left < most { left } else { most }
+        counts.push(count)
+        left -= count
+    }
+    counts
+}
+
+priv fn video_total(name: str, value: std.json.Value) -> u64 fails { SDKError } {
+    let count = value.as_f64() ?? 0.0
+    if !is_js_integer(value) || count < 1.0 || count > 9007199254740991.0 { fail video_number_error(name, value) }
+    count.to_u64()
+}
+
+priv fn video_number_error(name: str, value: std.json.Value) -> SDKError {
+    SDKError { name: "Error", message: "Invalid $name: expected a positive integer, received ${js_json(value)}." }
 }
 
 priv fn google_video_base(service: GoogleVideo) -> str fails { Error } {
@@ -138,7 +172,7 @@ priv fn google_video_call(service: GoogleVideo, move request: Request) -> JobAns
     let nodes = wire_nodes(r#"["string"],["number"],["boolean"],["nullable",0],["optional",3],["nullable",1],["optional",5],["nullable",2],["optional",7],["loose",{"code":6,"message":0,"status":4}],["nullable",9],["optional",10],["loose",{"uri":4}],["nullable",12],["optional",13],["loose",{"video":14}],["array",15],["nullable",16],["optional",17],["loose",{"generatedSamples":18}],["nullable",19],["optional",20],["loose",{"generateVideoResponse":21}],["nullable",22],["optional",23],["loose",{"name":4,"done":8,"error":11,"response":24}]"#)
     let retry = RetryState.new(service.max_retries)
     loop {
-        if Transport.cancelled() { fail SDKError.abort() }
+        if Transport.cancelled() { fail realtime_abort() }
         let sent = if request.body.is_empty() { try Transport.get(request) } else { try Transport.post(request) }
         match move (try { google_video_reply(request, job_reply(request, move sent)?, nodes)? }) {
             .Ok(answer) => return answer,

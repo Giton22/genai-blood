@@ -194,6 +194,14 @@ priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Va
         let body = gateway_batch_request(settings, e, key, op, input)?
         return if op == "batch-results" { batch_results(body)? } else { body }
     }
+    gateway_exchange(e, key, op, input, settings)?.body
+}
+
+/// The result of an operation and the headers of the reply that it came from.
+priv struct GatewayReply { body: str, headers: std.json.Value }
+
+priv fn gateway_exchange(e: Endpoint, key: str, op: str, input: std.json.Value, settings: GatewaySettings) -> GatewayReply
+    needs { Transport } fails { Error, GatewayError } {
     let family = match op {
         "embed" => "embedding",
         "rerank" => "reranking",
@@ -202,7 +210,7 @@ priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Va
         "image" => "image",
         "speech" => "speech",
         "transcribe" => "transcription",
-        "video" | "video-start" | "video-status" => "video",
+        "video" | "video-start" | "video-status" | "video-result" => "video",
         _ => fail .Unsupported(op.clone()),
     }
     let validation: Option<AnswerSchema> = .None
@@ -228,7 +236,7 @@ priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Va
         "ai-model-id: ${e.model}", "ai-${family}-model-specification-version: 4",
     ]
     let headers = gateway_observed(gateway_merge_headers(gateway_merge_headers(resolved, settings.call_headers)?, model_headers)?, settings.observability)?
-    if op == "video" { headers.push("accept: text/event-stream") }
+    if op == "video" || op == "video-result" { headers = gateway_merge_headers(headers, ["accept: text/event-stream"])? }
     let w = std.json.Writer.new()
     w.begin_object()
     if op == "image" {
@@ -265,7 +273,7 @@ priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Va
             w.field_str("prompt", json_text(input, "prompt"))
             w.field_u64("n", 1)
         },
-        "video" | "video-start" => {
+        "video" | "video-start" | "video-result" => {
             let media = video_inputs(input)?
             if !media.prompt.is_null() { w.field("prompt", media.prompt) }
             if !media.image.is_null() { w.field("image", media.image) }
@@ -315,10 +323,13 @@ priv fn gateway_call_settings(e: Endpoint, key: str, op: str, input: std.json.Va
     }
     w.end_object()
     let payload = w.finish()
-    if op == "video-start" {
-        if Transport.new_idempotency_key(payload) is .Some(token) { headers.push("idempotency-key: aisdk_vid_$token") }
+    // Only a key of this call replaces the new one, as in the SDK.
+    if op == "video-start" && gateway_line(settings.call_headers, "idempotency-key").is_none() {
+        if Transport.new_idempotency_key(payload) is .Some(token) {
+            headers = gateway_merge_headers(headers, ["idempotency-key: aisdk_vid_$token"])?
+        }
     }
-    gateway_attempts(Request { url, headers, body: payload, capture_headers: settings.max_retries > 0 }, auth_method,
+    gateway_attempts(Request { url, headers, body: payload, capture_headers: settings.max_retries > 0 || family == "video" }, auth_method,
         settings.max_retries, op, input, validation)?
 }
 
@@ -326,6 +337,7 @@ priv fn gateway_reply(op: str, response: Response, input: std.json.Value, valida
     fails { Error }
 {
     if op == "video" { return video_result(response.body)? }
+    if op == "video-result" { return gateway_video_event(response.body)?.encode() }
     if op.starts_with("batch-") { return batch_reply(response.body, op)? }
     if op == "text" {
         let _ = parse_json(response.body) catch { SDKError { .. } => fail .InvalidResponse }
@@ -394,7 +406,7 @@ priv fn gateway_reply(op: str, response: Response, input: std.json.Value, valida
                 }
                 return out.finish().encode()
             }
-            return gateway_video_status(reply)?.encode()
+            return gateway_video_state(reply)?.encode()
         },
         _ => {
             let .Some(schema) = validation else { fail .InvalidResponse }
@@ -406,26 +418,50 @@ priv fn gateway_reply(op: str, response: Response, input: std.json.Value, valida
     }
 }
 
+/// Nothing after the first event counts, not even data that cannot be read.
+priv fn first_event(body: str) -> Option<std.json.Value> fails { Error } {
+    let decoder = EventDecoder.new()
+    let lines = body.split("\n")
+    for i in 0..lines.len() {
+        let line = if i + 1 < lines.len() { "${lines[i]}\n" } else { lines[i].clone() }
+        let events = decoder.feed(std.bytes.of_str(line).view_of())?
+        if !events.is_empty() { return .Some(events[0].clone()) }
+    }
+    .None
+}
+
 /// Returns the first event when it is a valid error event.
 priv fn gateway_video_failure(body: str) -> Option<std.json.Value> fails { Error } {
-    let decoder = EventDecoder.new()
-    let events = decoder.feed(std.bytes.of_str(body).view_of()) catch {
+    let first = first_event(body) catch {
         // video_result reports an event that is not JSON.
         Error.InvalidResponse => return .None,
         _ => ?,
     }
-    if events.is_empty() { return .None }
-    let event = events[0]
+    let .Some(event) = first else { return .None }
     let valid = json_text(event, "type") == "error" && string_fields(event, ["message","errorType"]) &&
         (event.get("statusCode") ?? .Null).as_f64().is_some()
-    if valid { .Some(event.clone()) } else { .None }
+    if valid { .Some(event) } else { .None }
+}
+
+priv fn result_event(body: str) -> std.json.Value fails { Error } {
+    let .Some(event) = first_event(body)? else { fail .InvalidResponse }
+    if json_text(event, "type") != "result" { fail .InvalidResponse }
+    event
+}
+
+/// Every video of the result event with its warnings and metadata.
+priv fn gateway_video_event(body: str) -> std.json.Value fails { Error } {
+    let event = result_event(body)?
+    gateway_provider_metadata(event, false, "videos")?
+    let out = std.json.object()
+    out.push("videos", gateway_video_list(event.get("videos") ?? .Null)?)
+    out.push("warnings", gateway_response_warnings(event, false)?)
+    if event.get_view("providerMetadata") is .Some(meta) { out.push("providerMetadata", meta.to_owned()) }
+    out.finish()
 }
 
 priv fn video_result(body: str) -> str fails { Error } {
-    let decoder = EventDecoder.new()
-    let events = decoder.feed(std.bytes.of_str(body).view_of())?
-    if events.is_empty() || json_text(events[0], "type") != "result" { fail .InvalidResponse }
-    let event = events[0]
+    let event = result_event(body)?
     gateway_response_warnings(event, false)?
     gateway_provider_metadata(event, false, "videos")?
     let .Some(raw_videos) = event.get_view("videos") else { fail .InvalidResponse }
@@ -479,7 +515,7 @@ priv fn gateway_video_list(videos: std.json.Value) -> std.json.Value fails { Err
     .List(rows.items)
 }
 
-priv fn gateway_video_status(reply: std.json.Value) -> std.json.Value fails { Error } {
+priv fn gateway_video_state(reply: std.json.Value) -> std.json.Value fails { Error } {
     if !reply.is_object() { fail .InvalidResponse }
     gateway_provider_metadata(reply, true, "videos")?
     let status = json_text(reply, "status")

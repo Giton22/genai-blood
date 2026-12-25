@@ -19,7 +19,7 @@ export function testDataUrls(compare){
       'data:;charset="utf8','data:;nocharset=utf-8','data:;charset="utf;8"','data:;charset=',
       'data:;\ufeffChaRseT\u2003=\tutf-8 ','charset=utf8:foo','data:;charset=utf-7',
       'data:;charset=windows-1252','data:;charset=unicodefffe','data:;charset=\u3000utf8',
-      'data:;charset=utf16','data:;charset=iso-8859-1','data:;charset=iso_8859-1:1987']){
+      'data:;charset','data:;charset ','data:;charsetx=utf-16','data:;charset utf-16','data:;charset;charset=utf-16','data:;charset=utf16','data:;charset=iso-8859-1','data:;charset=iso_8859-1:1987']){
     formats.push(header);
     for(const payload of ['','A','AA','AA=','AB==','AA===','YQ,###','YQ=\f=','YQ\v==','YQ==,',
         'Y Q =  =','-__','_g==','8J+Mjg==','77u/YWJj','/w==','gJ+Apw==','***','é','\0']){

@@ -1,0 +1,120 @@
+namespace genai
+
+/// The refusal of one provider's options. Its cause names each option that does not follow the shape.
+priv fn options_refusal(provider: str, value: std.json.Value, shape: str) -> SDKError {
+    let refusal = provider_options_argument("invalid $provider provider options")
+    if shape_refusal(value, shape) is .Some(issue) { caused_by(mut refusal.details, .Sdk(issue)) }
+    refusal
+}
+
+/// The type validation error of a value, or none if a union in the shape does not say which part is wrong.
+priv fn shape_refusal(value: std.json.Value, shape: str) -> Option<SDKError> {
+    let out: Vec<std.json.Value> = []
+    if !shape_issues(.Some(value.clone()), std.json.Value.parse(shape) ?? .Null, [], mut out) || out.is_empty() { return .None }
+    .Some(issues_refusal(value, out))
+}
+
+priv fn issues_refusal(value: std.json.Value, issues: Vec<std.json.Value>) -> SDKError {
+    let text = std.json.Value.List(issues.clone().items).encode()
+    let message = std.json.format_pretty(text) ?? text.clone()
+    let fields = with_field(with_field(.Null, "name", .Str("ZodError")), "message", .Str(message.clone()))
+    SDKError.type_validation(value, .Custom { name: "ZodError", message, fields })
+}
+
+priv fn option_type_issue(expected: str, value: Option<std.json.Value>, path: Vec<std.json.Value>) -> std.json.Value {
+    let found = match value {
+        .None => "undefined", .Some(.Null) => "null", .Some(.Bool(_)) => "boolean", .Some(.Str(_)) => "string",
+        .Some(.List(_)) => "array", .Some(.Object { .. }) => "object", .Some(_) => "number",
+    }
+    let out = with_field(.Null, "expected", .Str(expected.clone()))
+    if expected == "int" { out = with_field(out, "format", .Str("safeint")) }
+    out = with_field(with_field(out, "code", .Str("invalid_type")), "path", .List(path.clone().items))
+    with_field(out, "message", .Str("Invalid input: expected $expected, received $found"))
+}
+
+priv fn outside_limit(origin: str, limit: std.json.Value, over: bool, path: Vec<std.json.Value>, units: str = "") -> std.json.Value {
+    let kind = if over { "big" } else { "small" }
+    let out = with_field(with_field(.Null, "origin", .Str(origin.clone())), "code", .Str("too_$kind"))
+    out = with_field(with_field(out, if over { "maximum" } else { "minimum" }, limit), "inclusive", .Bool(true))
+    let verb = if origin == "number" { "be" } else { "have" }
+    let bound = "${if over { "<=" } else { ">=" }}${limit.encode()}$units"
+    with_field(with_field(out, "path", .List(path.clone().items)), "message", .Str("Too $kind: expected $origin to $verb $bound"))
+}
+
+priv fn wrong_choice(rule: std.json.Value, path: Vec<std.json.Value>) -> std.json.Value {
+    // JavaScript lists whole numbers first.
+    let names: Vec<std.json.Value> = []
+    for numbers in [true, false] {
+        for i in 0..rule.len() {
+            let entry = rule.at(i) ?? .Null
+            if decimal_digits(entry.as_str() ?? "") == numbers { names.push(entry) }
+        }
+    }
+    let shown: Vec<str> = names.map { name => name.encode() }
+    let out = with_field(with_field(.Null, "code", .Str("invalid_value")), "values", .List(names.items))
+    out = with_field(out, "path", .List(path.clone().items))
+    with_field(out, "message", .Str(if shown.len() == 1 { "Invalid input: expected ${shown[0]}" } else { "Invalid option: expected one of ${std.text.join(shown, "|")}" }))
+}
+
+/// Adds the issues of a value in the words of the SDK's schema library. False if one cannot be told.
+priv fn shape_issues(value: Option<std.json.Value>, shape: std.json.Value, path: Vec<std.json.Value>, mut out: Vec<std.json.Value>) -> bool {
+    if value is .Some(given) && shaped(given, shape).is_some() { return true }
+    if shape.as_str() is .Some(kind) {
+        let name = match kind { "bool" => "boolean", "str" => "string", "num" | "int" => "number", "record" => "record", _ => return false }
+        let whole = kind == "int" && value is .Some(.Number(_))
+        out.push(option_type_issue(if whole { "int" } else { name }, value, path))
+        return true
+    }
+    let .Object { keys, values } = shape else { return false }
+    let rule = values[0].clone()
+    let given = value.clone() ?? .Null
+    match keys[0].clone() {
+        "in" => out.push(wrong_choice(rule, path)),
+        "range" | "whole" => {
+            let .Some(number) = given.as_f64() else { out.push(option_type_issue("number", value, path)); return true }
+            if keys[0] == "whole" && !whole_number(given) { out.push(option_type_issue("int", value, path)); return true }
+            let over = number > ((rule.at(1) ?? .Null).as_f64() ?? 0.0)
+            out.push(outside_limit("number", rule.at(if over { 1 } else { 0 }) ?? .Null, over, path))
+        },
+        "text" => out.push(if given.is_str() { outside_limit("string", rule, false, path, " characters") } else { option_type_issue("string", value, path) }),
+        "list" => {
+            if !given.is_array() { out.push(option_type_issue("array", value, path)); return true }
+            for i in 0..given.len() { if !shape_issues((try given.at(i)).ok(), rule, inner_path(path, json_number(i.to_f64())), mut out) { return false } }
+        },
+        "map" => {
+            let .Object { keys: names, values: entries } = given else { out.push(option_type_issue("record", value, path)); return true }
+            for i in 0..names.len() { if !shape_issues(.Some(entries[i].clone()), rule, inner_path(path, .Str(names[i].clone())), mut out) { return false } }
+        },
+        "obj" | "loose" => {
+            if !given.is_object() { out.push(option_type_issue("object", value, path)); return true }
+            let .Object { keys: names, values: rules } = rule else { return false }
+            for i in 0..names.len() {
+                if names[i].ends_with("!") { return false }
+                let name = names[i].replace("?", "")
+                let item = (try given.get(name)).ok()
+                let absent = item.is_none() || (item is .Some(.Null) && names[i].ends_with("??"))
+                if absent && name != names[i] { continue }
+                if !shape_issues(item, rules[i], inner_path(path, .Str(name)), mut out) { return false }
+            }
+        },
+        "or" => {
+            // The library reports the one member whose type fits, if only a limit is wrong there.
+            let fitting: Vec<Vec<std.json.Value>> = []
+            for i in 0..rule.len() {
+                let found: Vec<std.json.Value> = []
+                if !shape_issues(value, rule.at(i) ?? .Null, path, mut found) { return false }
+                if found.all({ issue => json_text(issue, "code").starts_with("too_") }) { fitting.push(found) }
+            }
+            if fitting.len() != 1 { return false }
+            for issue in fitting[0] { out.push(issue.clone()) }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn inner_path(path: Vec<std.json.Value>, step: std.json.Value) -> Vec<std.json.Value> {
+    let out = path.clone()
+    out.push(step.clone())
+    out
+}

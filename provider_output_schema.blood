@@ -30,50 +30,75 @@ priv fn provider_output_schema(schema: std.json.Value, anthropic: bool, depth: u
     -> std.json.Value fails { Error }
 {
     if depth > 64 { fail .InvalidInput("output schema depth") }
-    if schema is .List(items) {
-        let mapped: Vec<std.json.Value> = []
-        for i in 0..items.len() { mapped.push(provider_output_schema(items[i],anthropic,depth+1)?) }
-        return .List(mapped.items)
+    if !schema.is_object() {
+        // The SDK spreads a boolean root schema, which gives an empty object.
+        return if depth == 0 && schema.is_bool() { std.json.object().finish() } else { schema.clone() }
     }
-    if !schema.is_object() { return schema.clone() }
-    let result = without_fields(schema,["const"])
-    let maps: Vec<str> = [r#"$defs"#,"properties"]
-    let children: Vec<str> = ["items","anyOf","oneOf","additionalProperties"]
-    if anthropic {
-        maps.push("definitions")
-        if !(schema.get(r#"$ref"#) ?? .Null).is_null() {
-            result = project_fields(schema,[r#"$ref"#])
-            maps = [r#"$defs"#,"definitions"]
-            children = []
-        } else {
-            result = project_fields(schema,[r#"$schema"#,r#"$id"#,"title","description","default","const","enum","type"])
-            if json_text(schema,"type") == "object" || schema.get_view("properties").is_some() {
-                result = with_field(result,"additionalProperties",.Bool(false))
-                copy_json_field(mut result,schema,"required")
-            }
-            children = ["items","allOf",if schema.get_view("anyOf").is_some() { "anyOf" } else { "oneOf" }]
-            anthropic_constraints(schema,mut result)
+    if anthropic { claude_schema(schema, depth)? } else { google_schema(schema, depth)? }
+}
+
+// A child list or a child schema.
+priv fn provider_child(value: std.json.Value, anthropic: bool, depth: u64) -> std.json.Value fails { Error } {
+    let .List(items) = value else { return provider_output_schema(value, anthropic, depth + 1)? }
+    let mapped: Vec<std.json.Value> = []
+    for i in 0..items.len() { mapped.push(provider_output_schema(items[i], anthropic, depth + 1)?) }
+    .List(mapped.items)
+}
+
+priv fn provider_entries(value: std.json.Value, anthropic: bool, depth: u64) -> std.json.Value fails { Error } {
+    let .Object { keys, values } = value else { return value.clone() }
+    let fields = std.json.object()
+    for i in 0..keys.len() { fields.push(keys[i], provider_output_schema(values[i], anthropic, depth + 1)?) }
+    fields.finish()
+}
+
+priv fn google_schema(schema: std.json.Value, depth: u64) -> std.json.Value fails { Error } {
+    let result = without_fields(schema, ["const","properties","items","additionalProperties","anyOf","oneOf"])
+    if (try schema.get("const")) is .Ok(value) {
+        let only: Vec<std.json.Value> = [value.clone()]
+        result = with_field(result, "enum", .List(only.items))
+    }
+    for key in ["properties","items","additionalProperties","anyOf","oneOf",r#"$defs"#] {
+        let .Some(child) = schema.get_view(key) else { continue }
+        if child.is_null() { continue }
+        result = with_field(result, key, if key == "properties" || key == r#"$defs"# { provider_entries(child, false, depth)? } else { provider_child(child, false, depth)? })
+    }
+    result
+}
+
+priv fn claude_schema(schema: std.json.Value, depth: u64) -> std.json.Value fails { Error } {
+    let result: std.json.Value = .Null
+    let linked = false
+    if schema.get_view(r#"$ref"#) is .Some(link) && !link.is_null() {
+        result = with_field(.Null, r#"$ref"#, link)
+        linked = true
+    }
+    if !linked {
+        result = std.json.object().finish()
+        for key in [r#"$schema"#,r#"$id"#,"title","description","default","const","enum","type"] {
+            let .Some(value) = schema.get_view(key) else { continue }
+            if !value.is_null() || key == "default" || key == "const" { result = with_field(result, key, value) }
         }
-    } else if (try schema.get("const")) is .Ok(value) {
-        let choices: Vec<std.json.Value> = [value.clone()]
-        result = with_field(result,"enum",.List(choices.items))
+        let choices = schema.get("anyOf") ?? .Null
+        if choices.is_null() { choices = schema.get("oneOf") ?? .Null }
+        if !choices.is_null() { result = with_field(result, "anyOf", provider_child(choices, true, depth)?) }
+        let parts = schema.get("allOf") ?? .Null
+        if !parts.is_null() { result = with_field(result, "allOf", provider_child(parts, true, depth)?) }
     }
-    for key in maps {
-        if schema.get_view(key) is .Some(entries) {
-            if entries is .Object { keys, values } {
-                let fields = std.json.object()
-                for i in 0..keys.len() {
-                    fields.push(keys[i],provider_output_schema(values[i],anthropic,depth+1)?)
-                }
-                result = with_field(result,key,fields.finish())
-            }
-        }
+    for key in ["definitions",r#"$defs"#] {
+        let entries = schema.get(key) ?? .Null
+        if !entries.is_null() { result = with_field(result, key, provider_entries(entries, true, depth)?) }
     }
-    for key in children {
-        if schema.get_view(key) is .Some(child) {
-            let name = if anthropic && key == "oneOf" { "anyOf" } else { key.clone() }
-            result = with_field(result,name,provider_output_schema(child,anthropic,depth+1)?)
-        }
+    if linked { return result }
+    let properties = schema.get("properties") ?? .Null
+    if json_text(schema, "type") == "object" || !properties.is_null() {
+        if !properties.is_null() { result = with_field(result, "properties", provider_entries(properties, true, depth)?) }
+        result = with_field(result, "additionalProperties", .Bool(false))
+        let required = schema.get("required") ?? .Null
+        if !required.is_null() { result = with_field(result, "required", required) }
     }
+    let items = schema.get("items") ?? .Null
+    if !items.is_null() { result = with_field(result, "items", provider_child(items, true, depth)?) }
+    anthropic_constraints(schema, mut result)
     result
 }
