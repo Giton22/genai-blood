@@ -442,3 +442,28 @@ test "Claude blocks that are open at the same time stay apart in start order" {
         for i in 0..items.len() { assert reply.response_text[i].text == items[i] }
     }
 }
+
+test "a route for an unknown tool is the SDK's invalid argument, and native runs keep InvalidTool" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let tool = lookup_tool()
+    let plan = ToolRoutes { definitions: [], routes: [ToolRoute { name: "lookup", callers: [DIRECT_TOOL_CALL] }, ToolRoute { name: "gone", callers: ["lookup"] }] }
+    let config = AgentOptions.for_text(Options { tools: [tool.clone()] })
+    config.callers = .Some(plan.clone())
+    let refused = ("AI_InvalidArgumentError", "Invalid argument for parameter experimental_toolCallers: unknown tool \"gone\".")
+    let direct = try { plan.validate([tool.clone()])?; ("", "") } catch { SDKError { name, message, .. } => (name, message), _ => ? }
+    assert direct == refused
+    provide { TwoSteps, PromptExecutionGuard, DefaultMiddleware, std.tasks.PoolTasks } {
+        // The route is refused before the empty prompt.
+        for source in [r#"{"prompt":"Hi"}"#, r#"{"messages":[]}"#] {
+            let (issue, value) = try { let _ = generate_text_with_tools(model, std.json.Value.parse(source)?, config)?; (("", ""), std.json.Value.Null) } catch {
+                SDKError { name, message, details, .. } => ((name, message), details.get("value") ?? .Null),
+                _ => ?,
+            }
+            assert issue == refused && value == std.json.Value.parse(r#"{"lookup":["AI_SDK_DIRECT_TOOL_CALL"],"gone":["lookup"]}"#)?
+        }
+        assert (try run_agent(model, [Message { role: .User, text: "Hi" }], config)).err() == .Some(Error.InvalidTool("gone"))
+    }
+    let twice = ToolRoutes { definitions: [], routes: [ToolRoute { name: "lookup", callers: [] }, ToolRoute { name: "lookup", callers: [] }] }
+    let repeated = try { twice.validate([tool.clone()])?; "" } catch { Error.InvalidTool(name) => name, _ => ? }
+    assert repeated == "lookup"
+}

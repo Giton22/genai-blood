@@ -1,5 +1,5 @@
 import {anthropic} from '@ai-sdk/anthropic';
-import {generateText,jsonSchema,stepCountIs,streamText,tool} from 'ai';
+import {ToolLoopAgent,generateText,jsonSchema,stepCountIs,streamText,tool} from 'ai';
 import {run,project} from './replay-agent.mjs';
 import {compareRequests} from './provider-options.mjs';
 import {fixtureModel} from './provider-http.mjs';
@@ -338,6 +338,33 @@ export async function testDoneEvents(compare){
   for(let i=0;i<parts.length;i+=100)await compare('agent-parts',parts.slice(i,i+100),capture,partsOnly);
 }
 
+/** Tool callers that name a tool which does not exist. The SDK checks them before the prompt. */
+export async function testToolRoutes(compare){
+  const direct='AI_SDK_DIRECT_TOOL_CALL',a={name:'a'},b={name:'b'},late={name:'late',deferred:true},hi=[user('Hi')];
+  const route=(name,...callers)=>({name,callers});
+  const sets=[[[a],[route('gone','a')]],[[a],[route('gone')]],[[a],[route('a',direct),route('gone','x','y'),route('off','z')]],[[a,b],[route('b',direct),route('a','gone')]],[[a],[route('a','gone')]],[[a],[route('A',direct)]],
+    [[a,b],[route('b','a',direct),route('',direct)]],[[a],[route('toString',direct)]],[[a],[route('a"b',direct)]],[[a,late],[route('late','a')]],[[a,late],[route('late','a'),route('gone','a')]],[[a,late],[route('late',direct)]],[[a],[]]];
+  const chat=json({id:'r',created:1,model:'m',choices:[{index:0,message:{role:'assistant',content:'ok'},finish_reason:'stop'}]});
+  const rows=sets.flatMap(([tools,routes])=>['generate','stream','agent','agent-stream'].flatMap(entry=>[hi,[]].map(messages=>
+    ({provider:'chat',id:models.chat,entry,tools,routes,messages,first:{attempts:[entry.endsWith('stream')?answers('chat'):chat]}}))));
+  await compare('tool-routes',rows,async input=>{
+    const trace=['tool-routes'],model=fixtureModel(input.provider,input.id,async(url,init)=>{trace.push(['post',{url:String(url),body:JSON.parse(init.body)}]);const reply=input.first.attempts[0];return new Response(reply.body,{status:reply.status,headers:reply.headers});});
+    const tools=Object.fromEntries(input.tools.map(({name,deferred})=>[name,tool({inputSchema:jsonSchema({type:'object'}),...(deferred&&{deferLoading:true})})]));
+    const settings={model,tools,maxRetries:0,experimental_toolCallers:Object.fromEntries(input.routes.map(({name,callers})=>[name,callers]))};
+    try{
+      if(input.entry==='generate'){const {text}=await generateText({...settings,messages:input.messages});return [...trace,text];}
+      if(input.entry==='agent'){const {text}=await new ToolLoopAgent(settings).generate({messages:input.messages});return [...trace,text];}
+      let failure;const onError=({error})=>{failure=error;};
+      const result=input.entry==='stream'?streamText({...settings,messages:input.messages,onError}):await new ToolLoopAgent({...settings,onError}).stream({messages:input.messages});
+      await result.consumeStream();if(failure)throw failure;
+      return [...trace,await result.text];
+    }catch(error){
+      if(error instanceof TypeError||error instanceof RangeError)throw error;
+      return [...trace,{name:error.name,message:error.message,parameter:error.parameter??null,value:error.value??null}];
+    }
+  });
+}
+
 /** Text and reasoning deltas that are empty, for every provider. */
 export async function testEmptyDeltas(compare){
   const rows=[],spreads=[[],['a'],[''],['',''],['','a'],['a',''],['a','','b'],['','a','','b','']];
@@ -427,6 +454,7 @@ export async function testWireGaps(compare){
   await testHistoryGaps(compare);
   await testRepeatedSavedCalls(compare);
   await testOverlappingBlocks(compare);
+  await testToolRoutes(compare);
   await testCompatibleQuery(compare);
   await testNesting(compare);
   await testDoneEvents(compare);
