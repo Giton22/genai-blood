@@ -19,6 +19,12 @@ priv fn google_system_turn(rules: GoogleModel, options: Options) -> Option<str> 
     .Some("${std.text.join(blocks, "\n\n")}\n\n")
 }
 
+// A turn with nothing but tool results or approval answers.
+priv fn only_results(message: Message) -> bool {
+    message.role == .User && !message.system && message.text.is_empty() &&
+        (!message.results.is_empty() || !message.provider_approvals.is_empty())
+}
+
 priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, options: Options, mut state: ToolEncoding) fails { Error } {
     let rules = google_model(id)
     let config: std.json.Value = .Null
@@ -42,7 +48,8 @@ priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, op
     w.begin_array()
     state.google_signatures = rules.signatures
     let opening = google_system_turn(rules, options)
-    for message in messages {
+    for i in 0..messages.len() {
+        let message = messages[i]
         if message.system { fail .Unsupported("system messages are only supported at the beginning of the conversation") }
         if message.role == .Assistant && (!message.calls.is_empty() || !message.provider_results.is_empty() ||
             (!message.response_text.is_empty() && current_response_items(message))) {
@@ -51,7 +58,22 @@ priv fn write_gemini(mut w: std.json.Writer, id: str, messages: Vec<Message>, op
             continue
         }
         if !message.results.is_empty() || !message.provider_approvals.is_empty() {
-            write_exchange(mut w, .Gemini, message, mut state)?
+            // The SDK joins the tool messages of consecutive steps, for example when a transform dropped the calls between them.
+            if i == 0 || !only_results(message) || !only_results(messages[i-1]) {
+                w.begin_object()
+                w.field_str("role", "user")
+                w.key("parts")
+                w.begin_array()
+                if !message.text.is_empty() {
+                    w.begin_object()
+                    w.field_str("text", message.text)
+                    w.end_object()
+                }
+            }
+            for result in message.results { write_tool_result(mut w, .Gemini, result, mut state)? }
+            if i+1 < messages.len() && only_results(message) && only_results(messages[i+1]) { continue }
+            w.end_array()
+            w.end_object()
             continue
         }
         w.begin_object()
