@@ -22,6 +22,8 @@ pub struct UIWriterOptions {
     pub track: bool = false,
     /// Error text for the client. The default hides server details.
     pub on_error: Option<fn(std.json.Value) -> str> = .None,
+    /// Like `on_error`, for a handler that can fail. A failure ends the stream.
+    pub checked_on_error: Option<fn(std.json.Value) -> Result<str, SDKError>> = .None,
 }
 
 /// Combine application chunks and merged streams into one UI message stream.
@@ -32,6 +34,7 @@ pub struct UIMessageWriter {
     priv original: std.json.Value,
     priv track: bool,
     priv on_error: Option<fn(std.json.Value) -> str>,
+    priv checked_on_error: Option<fn(std.json.Value) -> Result<str, SDKError>> = .None,
     priv reader: UIReader,
     priv sources: u64 = 1,
     priv outcome: UIOutcome = .Unknown,
@@ -39,6 +42,7 @@ pub struct UIMessageWriter {
     priv processing: Option<SDKError> = .None,
     priv aborted: bool = false,
     priv finished: bool = false,
+    priv handler: Option<SDKError> = .None,
 }
 
 pub fn UIMessageWriter.new(move options: UIWriterOptions) -> UIMessageWriter fails { Error } {
@@ -52,11 +56,41 @@ pub fn UIMessageWriter.new(move options: UIWriterOptions) -> UIMessageWriter fai
         reply_id = .None
     }
     let reader = if options.track { tracked_reader(last, reply_id)? } else { UIReader.new() }
-    UIMessageWriter { message_id: move message_id, original, track: options.track, on_error: options.on_error, reader: move reader }
+    UIMessageWriter { message_id: move message_id, original, track: options.track, on_error: options.on_error,
+        checked_on_error: options.checked_on_error, reader: move reader }
+}
+
+/// Create a writer with a new ID for the reply, as the SDK does. Set
+/// `message_id` and use `new` to choose the ID.
+pub fn UIMessageWriter.with_id(move options: UIWriterOptions, ids: IdGenerator = IdGenerator {}) -> UIMessageWriter
+    needs { std.sys.Random } fails { Error }
+{
+    options.message_id = ids.next()?
+    UIMessageWriter.new(move options)?
+}
+
+/// The client text for an error. Use it for streams that you merge, so an
+/// error is hidden once. A handler that fails gives its own error.
+pub fn UIMessageWriter.error_text(writer: UIMessageWriter, error: std.json.Value) -> str fails { SDKError } {
+    if writer.checked_on_error is .Some(format) {
+        match format(error) {
+            .Ok(text) => return text.clone(),
+            .Err(issue) => fail issue.clone(),
+        }
+    }
+    if writer.on_error is .Some(format) { return format(error).clone() }
+    "An error occurred."
+}
+
+/// Why the stream failed: a chunk without its part, or a failed error handler.
+/// Fail the client stream with this error.
+pub fn UIMessageWriter.failure(writer: UIMessageWriter) -> Option<SDKError> {
+    if writer.processing.is_some() { return writer.processing.clone() }
+    writer.handler.clone()
 }
 
 pub fn UIMessageWriter.is_open(writer: UIMessageWriter) -> bool {
-    !writer.finished && writer.processing.is_none() && writer.sources > 0
+    !writer.finished && writer.processing.is_none() && writer.handler.is_none() && writer.sources > 0
 }
 
 /// Return the chunk to send, or none after the stream closed. A tracked
@@ -76,6 +110,14 @@ pub fn UIMessageWriter.write(mut writer: UIMessageWriter, chunk: std.json.Value)
         }
     }
     if kind == "abort" { writer.aborted = true }
+    // A tracked stream reports error chunks to the handler too.
+    if writer.track && kind == "error" {
+        let text = SDKError { name: "Error", message: json_text(chunk, "errorText") }
+        let _ = writer.error_text(text.json()) catch { issue => {
+            writer.processing = .Some(issue.clone())
+            fail issue
+        } }
+    }
     if writer.track && kind != "error" {
         let _ = writer.reader.push_checked(output) catch { issue => {
             writer.processing = .Some(issue.clone())
@@ -99,12 +141,19 @@ pub fn UIMessageWriter.end_source(mut writer: UIMessageWriter) {
 }
 
 /// The application callback or a merged stream failed. Return the error chunk
-/// and end that source. Other sources continue.
+/// and end that source. Other sources continue. If the error handler fails,
+/// there is no chunk and `failure` has its error.
 pub fn UIMessageWriter.fail_source(mut writer: UIMessageWriter, error: std.json.Value) -> Option<std.json.Value> {
     if !writer.is_open() { return .None }
     writer.outcome = .Failed
     writer.error = error.clone()
-    let text = if writer.on_error is .Some(format) { format(error).clone() } else { "An error occurred." }
+    let text = writer.error_text(error) catch {
+        issue => {
+            writer.error = issue.json()
+            writer.handler = .Some(issue.clone())
+            return .None
+        },
+    }
     writer.end_source()
     .Some(with_field(with_field(.Null, "type", .Str("error")), "errorText", .Str(text)))
 }
@@ -116,10 +165,24 @@ pub fn UIMessageWriter.set_outcome(mut writer: UIMessageWriter, outcome: UIOutco
     writer.error = error.clone()
 }
 
-/// The step event. Read it after writing a finish-step chunk.
+/// The step event. Read it after writing a finish-step chunk and handle it
+/// before you send that chunk.
 pub fn UIMessageWriter.snapshot(writer: UIMessageWriter) -> Option<std.json.Value> {
     if !writer.track { return .None }
     .Some(ui_message_event(writer.original, writer.reader))
+}
+
+/// Your step callback failed. The error handler sees the error, and true means
+/// that the stream continues. False means that the handler failed too: do not
+/// send the finish-step chunk. `failure` has the error and no end event follows.
+pub fn UIMessageWriter.step_failed(mut writer: UIMessageWriter, error: std.json.Value) -> bool {
+    if !writer.track { return true }
+    let _ = writer.error_text(error) catch { issue => {
+        writer.handler = .Some(issue.clone())
+        writer.finished = true
+        return false
+    } }
+    true
 }
 
 /// The end event, once. It needs every source to end, a processing failure,

@@ -480,14 +480,27 @@ priv fn uig_sent(mut frames: Vec<str>, chunk: Option<std.json.Value>) {
     if chunk is .Some(value) { frames.push(value.encode()) }
 }
 
-priv fn uig_writer(input: std.json.Value) -> str fails { genai.Error } {
+priv fn uig_checked(error: std.json.Value) -> Result<str, genai.SDKError> {
+    let text = uig_seen(error)
+    if text.contains("lost") { return .Err(genai.SDKError { name: "Error", message: "handler failed" }) }
+    .Ok(text)
+}
+
+priv fn uig_writer(input: std.json.Value) -> str needs { std.sys.Random } fails { genai.Error } {
     let options = genai.UIWriterOptions {
         message_id: (input.get("id") ?? .Null).as_str() ?? "reply",
         original_messages: input.get("originalMessages") ?? .Null,
         track: (input.get("track") ?? .Null).as_bool() ?? false,
     }
     if (input.get("custom") ?? .Null).as_bool() ?? false { options.on_error = .Some(uig_seen) }
-    let writer = genai.UIMessageWriter.new(move options)?
+    if (input.get("checked") ?? .Null).as_bool() ?? false { options.checked_on_error = .Some(uig_checked) }
+    let generate = input.get("generate") ?? .Null
+    let writer = if generate.as_str() == .Some("default") { genai.UIMessageWriter.with_id(move options)? }
+        else if generate.is_object() {
+            let ids = genai.IdGenerator { alphabet: uig_text(generate, "alphabet"), size: (generate.get("size") ?? .Null).as_u64() ?? 16, prefix: (generate.get("prefix") ?? .Null).as_str() }
+            genai.UIMessageWriter.with_id(move options, ids)?
+        } else { genai.UIMessageWriter.new(move options)? }
+    let step_error = input.get("stepError") ?? .Null
     let frames: Vec<str> = []
     let steps: Vec<std.json.Value> = []
     let failure: std.json.Value = .Null
@@ -506,10 +519,11 @@ priv fn uig_writer(input: std.json.Value) -> str fails { genai.Error } {
                     .Ok(sent) => {
                         if sent.is_some() && (chunk.get("type") ?? .Null).as_str() == .Some("finish-step") {
                             if writer.snapshot() is .Some(step) { steps.push(step.clone()) }
+                            if !step_error.is_null() && !writer.step_failed(step_error) { continue }
                         }
                         uig_sent(mut frames, sent)
                     },
-                    .Err(issue) => failure = issue.json(),
+                    .Err(_) => {},
                 }
             },
             "merge" => if writer.merge() { live.push(id.clone()) },
@@ -529,7 +543,14 @@ priv fn uig_writer(input: std.json.Value) -> str fails { genai.Error } {
             _ => fail .InvalidInput("op"),
         }
     } else { false }
+    if writer.failure() is .Some(issue) { failure = issue.json() }
     let out = std.json.object()
+    if input.get_view("ask") is .Some(error) {
+        match (try writer.error_text(error.to_owned())) {
+            .Ok(text) => out.push("asked", .Str(text.clone())),
+            .Err(issue) => out.push("asked", issue.json()),
+        }
+    }
     out.push("frames", std.json.Value.parse(std.json.encode(frames)) catch { _ => fail .InvalidOutput })
     out.push("steps", .List(steps.items))
     out.push("end", writer.finish(cancelled) ?? .Null)

@@ -25,7 +25,7 @@ export async function sdkWriter(input) {
     else if (action.op === 'throw') returned.reject(action.error);
     else throw Error('unknown action ' + action.op);
   };
-  const options = {generateId:()=>input.id ?? 'reply',execute:w=>{
+  const options = {...(input.generate === 'default' ? {} : {generateId:input.generate ? ai.createIdGenerator(input.generate) : ()=>input.id ?? 'reply'}),execute:w=>{
     writer = w.writer;
     if (!input.sync) return returned.promise;
     for (const action of input.actions) {
@@ -36,8 +36,13 @@ export async function sdkWriter(input) {
   }};
   if ('originalMessages' in input) options.originalMessages = structuredClone(input.originalMessages);
   if (input.custom) options.onError = seen;
+  if (input.checked) options.onError = error => {
+    const text = seen(plain(error));
+    if (text.includes('lost')) throw new Error('handler failed');
+    return text;
+  };
   if (input.track) {
-    options[input.legacy ? 'onStepFinish' : 'onStepEnd'] = event => { result.steps.push(plain(event)); };
+    options[input.legacy ? 'onStepFinish' : 'onStepEnd'] = event => { result.steps.push(plain(event)); if (input.stepError) throw input.stepError; };
     options[input.legacy ? 'onFinish' : 'onEnd'] = event => { result.end = plain(event); };
   }
   const reader = ai.createUIMessageStream(options).getReader();
@@ -57,6 +62,10 @@ export async function sdkWriter(input) {
     await settle();
   }
   await reading;
+  // The writer hands out the handler, for streams that the application merges.
+  if (input.ask !== undefined) {
+    try { result.asked = writer.onError(input.ask); } catch (error) { result.asked = plain(error); }
+  }
   return result;
 }
 

@@ -194,7 +194,7 @@ function writerCases() {
   const start = {type:'tool-input-start',toolCallId:'c',toolName:'run'}, ready = {type:'tool-input-available',toolCallId:'c',toolName:'run',input:{a:1}};
   const groups = [
     [{type:'start'}],[{type:'start',messageId:'n',messageMetadata:{a:{b:1}}}],[{type:'start-step'}],[{type:'finish-step'}],[{type:'reset-step'}],[{type:'start-step'},{type:'finish-step'}],
-    [{type:'finish'}],[{type:'finish',finishReason:'length',messageMetadata:{a:{c:2}}}],[{type:'abort',reason:'r'}],[{type:'error',errorText:'e'}],[{type:'message-metadata',messageMetadata:{k:[1]}}],
+    [{type:'finish'}],[{type:'finish',finishReason:'length',messageMetadata:{a:{c:2}}}],[{type:'abort',reason:'r'}],[{type:'error',errorText:'e'}],[{type:'error',errorText:'lost'}],[{type:'message-metadata',messageMetadata:{k:[1]}}],
     [{type:'text-start',id:'t'},{type:'text-delta',id:'t',delta:'Hi'},{type:'text-end',id:'t',providerMetadata:meta}],[{type:'text-start',id:'t',providerMetadata:meta},{type:'text-delta',id:'t',delta:'é🌍'}],
     [{type:'reasoning-start',id:'t'},{type:'reasoning-delta',id:'t',delta:'why'},{type:'reasoning-end',id:'t'}],[{type:'data-x',id:'d',data:1}],[{type:'data-x',id:'d',data:{n:2}}],[{type:'data-x',data:3,transient:true}],
     [start,{type:'tool-input-delta',toolCallId:'c',inputTextDelta:'{"a":'},{type:'tool-input-delta',toolCallId:'c',inputTextDelta:'[1,'}],[{...start,dynamic:true,title:'T'}],[{...start,toolCallId:'d',inputEncoding:'text'},{type:'tool-input-delta',toolCallId:'d',inputTextDelta:'raw'}],
@@ -204,7 +204,7 @@ function writerCases() {
     [{type:'steering-message',id:'n',parts:[{type:'text',text:'go'}]}],[{type:'finish-step',runningToolResults:[{type:'tool-result',toolCallId:'c',toolName:'run',output:{type:'text',value:'busy'}}]}],
   ];
   const cases = [];
-  for (let n=0;n<1500;n++) {
+  for (let n=0;n<3000;n++) {
     const actions = [], open = [], waiting = [[]];
     for (let k=1+Math.floor(next()*6);k>0;k--) pick(waiting).push(...pick(groups));
     if (chance(0.5)) waiting.push([...pick(groups),...pick(groups)]);
@@ -218,12 +218,13 @@ function writerCases() {
       actions.push(at ? {op:'push',id:'m'+at,chunk} : {op:'write',chunk});
       if (chance(0.04)) actions.push({op:'outcome',outcome:pick([{status:'completed'},{status:'aborted'},{status:'failed',error:'x'}])});
       if (at && chance(0.05)) { actions.push({op:'fail',id:'m'+at,error:pick(['lost',{code:1}])}); open.splice(open.indexOf('m'+at),1); }
-      if (!returned && open.length && chance(0.08)) { actions.push(pick([{op:'return'},{op:'throw',error:'broke'}])); returned = true; }
+      if (!returned && open.length && chance(0.08)) { actions.push(pick([{op:'return'},{op:'throw',error:pick(['broke','lost'])}])); returned = true; }
       if (chance(0.01)) break;
     }
     if (chance(0.1)) actions.push({op:'cancel'});
     else { for (const id of open) actions.push({op:'close',id}); if (!returned) actions.push({op:'return'}); }
-    cases.push({what:'writer',track:chance(0.85),custom:chance(0.5),...(histories[n%histories.length] ? {originalMessages:histories[n%histories.length]} : {}),actions});
+    cases.push({what:'writer',track:chance(0.85),...(chance(0.4) ? {checked:true} : {custom:chance(0.5)}),...(chance(0.15) ? {stepError:pick(['step','step lost'])} : {}),...(chance(0.2) ? {ask:pick(['a','lost',{code:2}])} : {}),
+      ...(chance(0.3) ? {generate:pick([{alphabet:'z',size:4},{alphabet:'y',size:0},{alphabet:'z',size:2,prefix:'p'}])} : {}),...(histories[n%histories.length] ? {originalMessages:histories[n%histories.length]} : {}),actions});
   }
   return cases;
 }
@@ -275,6 +276,10 @@ export async function testUIAudit(compare,compareAsync) {
   await compareAsync('ui-gaps',chunkCases(),sdkChunk);
   await compareAsync('ui-gaps',responseCases(),sdkResponse);
   await compareAsync('ui-gaps',writerCases(),sdkWriter);
+  // The default ID is random. Both sides name it once, so its form and every use of it count.
+  const named = value => { const text = JSON.stringify(value), id = /"messageId\\":\\"([0-9A-Za-z]{16})\\"/.exec(text)?.[1]; return JSON.parse(id ? text.replaceAll(id,'<id>') : text); };
+  await compareAsync('ui-gaps',[undefined,[],[{id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}],[{id:'r',role:'assistant',parts:[]}]].flatMap(originalMessages=>[true,false].map(track=>({what:'writer',generate:'default',track,
+    ...(originalMessages ? {originalMessages} : {}),actions:[{op:'write',chunk:{type:'start'}},{op:'write',chunk:{type:'finish-step'}},{op:'return'}]}))),sdkWriter,named);
   // The SDK crashes when it merges metadata with items into a number, string or boolean.
   const cases = await usable(streamCases(),sdkStream,/^Cannot use 'in' operator to search for /,256);
   for (let at=0;at<cases.length;at+=2000) await compareAsync('ui-gaps',cases.slice(at,at+2000),sdkStream);

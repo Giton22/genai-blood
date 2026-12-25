@@ -69,3 +69,34 @@ test "later metadata merges into lists and ignores scalars" {
     }
     assert reader.snapshot().get("metadata")?.encode() == r#"{"0":1,"k":2}"#
 }
+
+priv fn fragile_handler(error: std.json.Value) -> Result<str, SDKError> {
+    if error.as_str() == .Some("lost") { return .Err(SDKError { name: "Error", message: "handler failed" }) }
+    .Ok("seen ${error.encode()}")
+}
+
+test "a UI writer generates a reply ID and keeps the ID of a last assistant message" {
+    provide { std.sys.Host } {
+        let ids = IdGenerator { alphabet: "z", size: 3 }
+        let writer = UIMessageWriter.with_id(UIWriterOptions { track: true }, ids)?
+        assert json_text(writer.write(audit_json(r#"{"type":"start"}"#))? ?? .Null, "messageId") == "zzz"
+        let history = audit_json(r#"[{"id":"r","role":"assistant","parts":[]}]"#)
+        let next = UIMessageWriter.with_id(UIWriterOptions { original_messages: history }, ids)?
+        assert json_text(next.write(audit_json(r#"{"type":"start"}"#))? ?? .Null, "messageId") == "r"
+    }
+}
+
+test "a failed error handler ends a UI writer with its own error" {
+    let writer = UIMessageWriter.new(UIWriterOptions { track: true, checked_on_error: .Some(fragile_handler) })?
+    assert writer.error_text(.Bool(true))? == "seen true"
+    assert writer.step_failed(.Str("step"))
+    assert writer.fail_source(.Str("lost")).is_none()
+    assert !writer.is_open()
+    assert (writer.failure() ?? SDKError { name: "", message: "" }).message == "handler failed"
+    let end = writer.finish(false) ?? .Null
+    assert json_text(end.get("outcome")?.get("error")?, "message") == "handler failed"
+
+    let silent = UIMessageWriter.new(UIWriterOptions { track: true, checked_on_error: .Some(fragile_handler) })?
+    assert !silent.step_failed(.Str("lost"))
+    assert silent.finish(false).is_none()
+}
