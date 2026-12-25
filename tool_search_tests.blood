@@ -54,6 +54,31 @@ test "deferred tools respect mapped output types when restoring history" {
     assert loaded.contains("other") && !loaded.contains("hidden")
 }
 
+test "results inside assistant messages load deferred tools" {
+    let source = std.json.Value.parse(r#"[{"role":"user","content":[{"type":"text","text":"Hi"}]},{"role":"assistant","content":[
+        {"type":"tool-call","toolCallId":"a","toolName":"direct","input":{},"providerExecuted":true},
+        {"type":"tool-result","toolCallId":"a","toolName":"direct","output":{"type":"text","value":"ok"}},
+        {"type":"tool-call","toolCallId":"b","toolName":"discover","input":{},"providerExecuted":true},
+        {"type":"tool-result","toolCallId":"b","toolName":"discover","output":{"type":"json","value":{"tools":[{"name":"found"}]}}},
+        {"type":"tool-result","toolCallId":"c","toolName":"late","output":{"type":"text","value":"ok"}},
+        {"type":"tool-call","toolCallId":"c","toolName":"late","input":{},"providerExecuted":true}]}]"#)?
+    let config = AgentOptions { searches: [ToolSearch { name: "discover" }] }
+    for claude in [false, true] {
+        let model = Model { provider: if claude { .Anthropic } else { .OpenAI }, id: "demo", api_key: "test" }
+        for repeated in [false, true] {
+            let items: Vec<std.json.Value> = [source.at(0)?, source.at(1)?]
+            if repeated { items.push(source.at(1)?) }
+            let options = Options.sdk()
+            let messages = native_prompt(model, items, mut options)?
+            let loaded: Set<str> = Set.new()
+            restore_tools(mut loaded, messages, config)
+            assert loaded.contains("direct") && loaded.contains("found") && loaded.contains("discover")
+            // A result counts only after its call. The repeated message has the call before it.
+            assert loaded.contains("late") == repeated
+        }
+    }
+}
+
 priv layer PruneDiscovery: Middleware {
     fn prepare(step: u64, mut messages: Vec<Message>, mut _options: Options) {
         if step == 1 { messages = [Message { role: .User, text: "again" }] }
@@ -83,6 +108,29 @@ test "discovery lasts for one run even if a step prunes the search result" {
         }
         config.callers = .Some(ToolRoutes { definitions: [], routes: [ToolRoute { name: "lookup", callers: ["unregistered"] }] })
         assert (try run_agent(model, history(), config)).err() == .Some(Error.InvalidInput("tool discovery route"))
+    }
+}
+
+test "a provider result of an earlier step loads its deferred tool unless it failed" {
+    for failed in [false, true] {
+        let call = ToolCall { id: "p", name: "hosted", arguments: "{}", provider_executed: true }
+        let result = ProviderResult { id: "p", name: "hosted", is_error: failed }
+        let loaded: Set<str> = Set.new()
+        restore_tools(mut loaded, [Message { role: .Assistant, calls: [call], provider_results: [result] }], AgentOptions {})
+        assert loaded.contains("hosted") == !failed
+    }
+}
+
+test "a call of an unknown tool lists index names of tools and searches first" {
+    for sdk in [false, true] {
+        let options = if sdk { Options.sdk() } else { Options {} }
+        options.tools = [Tool { name: "work", schema: "{}" }, Tool { name: "7", schema: "{}" }]
+        let messages: Vec<Message> = []
+        let loaded: Set<str> = Set.new()
+        let config = AgentOptions { searches: [ToolSearch { name: "5" }] }
+        let tools = agent_tools(mut options, mut messages, mut loaded, config)?
+        let names = tools.authorized.map { tool => tool.name.clone() }
+        assert std.text.join(names, ",") == if sdk { "5,7,work" } else { "work,7,5" }
     }
 }
 

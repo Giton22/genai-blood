@@ -8,6 +8,7 @@ pub struct ValidationOptions {
 
 pub struct MessageIssue {
     pub code: str,
+    pub message: str = "",
     pub message_index: Option<u64> = .None,
     pub part_index: Option<u64> = .None,
     pub tool_call_id: Option<str> = .None,
@@ -18,6 +19,7 @@ pub fn MessageIssue.json(issue: MessageIssue) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("code", issue.code)
+    w.field_str("message", issue.message)
     w.field_opt("messageIndex", issue.message_index)
     w.field_opt("partIndex", issue.part_index)
     w.field_opt("toolCallId", issue.tool_call_id)
@@ -39,32 +41,63 @@ priv fn json_truthy_field(value: std.json.Value, key: str) -> bool {
     true
 }
 
-priv fn valid_model_part(role: str, part: std.json.Value) -> bool {
+// The problem with the shape of a part, if there is one.
+priv fn model_part_problem(role: str, part: std.json.Value) -> Option<str> {
     let kind = json_text(part, "type")
-    let assistant = role == "assistant"
+    let allowed = match role {
+        "user" => kind is "text" | "image" | "file",
+        "tool" => kind is "tool-result" | "tool-approval-response",
+        _ => kind is "text" | "custom" | "file" | "reasoning" | "reasoning-file" | "tool-call" | "tool-result" | "tool-approval-request",
+    }
+    if !allowed { return .Some("Part type \"$kind\" is not valid in a \"$role\" message.") }
     let has_call = !json_text(part, "toolCallId").is_empty()
     let named = !json_text(part, "toolName").is_empty()
     let approval = !json_text(part, "approvalId").is_empty()
     match kind {
-        "text" => role != "tool" && string_fields(part, ["text"]),
-        "image" => role == "user" && part.get_view("image").is_some(),
-        "reasoning" => assistant && string_fields(part, ["text"]),
-        "custom" => assistant && !json_text(part, "kind").is_empty(),
-        "file" | "reasoning-file" => (assistant || (role == "user" && kind == "file")) &&
-            part.get_view("data").is_some() && string_fields(part, ["mediaType"]),
-        "tool-call" => assistant && has_call && named,
-        "tool-approval-request" => assistant && approval && has_call,
-        "tool-approval-response" => role == "tool" && approval && (part.get("approved") ?? .Null).is_bool(),
-        "tool-result" => {
-            if role == "user" || !has_call || !named { return false }
-            let .Some(output) = part.get_view("output") else { return false }
-            match json_text(output, "type") {
-                "json" | "text" | "execution-denied" | "error-text" | "error-json" | "content" => true,
-                _ => false,
+        "text" | "reasoning" => if !string_fields(part, ["text"]) { return .Some("\"$kind\" part must have a string \"text\" field.") },
+        "image" => if part.get_view("image").is_none() { return .Some("\"image\" part must have an \"image\" field.") },
+        "custom" => if json_text(part, "kind").is_empty() { return .Some("\"custom\" part must have a non-empty string \"kind\" field.") },
+        "file" | "reasoning-file" => if part.get_view("data").is_none() || !string_fields(part, ["mediaType"]) {
+            return .Some("\"$kind\" part must have \"data\" and a string \"mediaType\".")
+        },
+        "tool-call" => if !has_call || !named { return .Some("\"tool-call\" part must have non-empty string \"toolCallId\" and \"toolName\".") },
+        "tool-approval-request" => if !approval || !has_call {
+            return .Some("\"tool-approval-request\" part must have non-empty \"approvalId\" and \"toolCallId\".")
+        },
+        "tool-approval-response" => if !approval || !(part.get("approved") ?? .Null).is_bool() {
+            return .Some("\"tool-approval-response\" part must have a non-empty \"approvalId\" and boolean \"approved\".")
+        },
+        _ => {
+            let output = json_text(part.get("output") ?? .Null, "type")
+            let known = output is "json" | "text" | "execution-denied" | "error-text" | "error-json" | "content"
+            if !has_call || !named || !known {
+                return .Some("\"tool-result\" part must have non-empty \"toolCallId\", \"toolName\", and a valid \"output\" object.")
             }
         },
-        _ => false,
     }
+    .None
+}
+
+// The input of a pending call must stay the same data. Every key counts, unlike in is_deep_equal_data.
+priv fn same_input(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, .. } {
+        if !b.is_object() || distinct_keys(a) != distinct_keys(b) { return false }
+        for i in 0..keys.len() {
+            let .Some(one) = a.get_view(keys.get(i)) else { return false }
+            let .Some(other) = b.get_view(keys.get(i)) else { return false }
+            if !same_input(one, other) { return false }
+        }
+        return true
+    }
+    if a is .List(items) {
+        if !b.is_array() || items.len() != b.len() { return false }
+        for i in 0..items.len() {
+            let .Some(other) = b.at_view(i) else { return false }
+            if !same_input(items.get(i), other) { return false }
+        }
+        return true
+    }
+    is_deep_equal_data(a, b)
 }
 
 priv struct ModelChecks {
@@ -78,7 +111,13 @@ priv struct ModelChecks {
 
 priv fn ModelChecks.accept(mut checks: ModelChecks, role: str, part: std.json.Value, i: u64, j: u64) {
     let location = MessageIssue { code: "invalid-schema", message_index: .Some(i), part_index: .Some(j) }
-    if !valid_model_part(role, part) {
+    if !(part.get("type") ?? .Null).is_str() {
+        location.message = "Message at index $i part $j must be an object with a string \"type\"."
+        checks.issues.push(move location)
+        return
+    }
+    if model_part_problem(role, part) is .Some(problem) {
+        location.message = problem.clone()
         checks.issues.push(move location)
         return
     }
@@ -88,7 +127,7 @@ priv fn ModelChecks.accept(mut checks: ModelChecks, role: str, part: std.json.Va
     match json_text(part, "type") {
         "tool-call" => {
             if checks.pending.contains(id) {
-                checks.issues.push(MessageIssue { code: "duplicate-tool-call", ..location.clone() })
+                checks.issues.push(MessageIssue { code: "duplicate-tool-call", message: "Duplicate unresolved tool call \"$id\" at message index $i.", ..location.clone() })
                 return
             }
             let _ = checks.results.remove(id)
@@ -97,23 +136,27 @@ priv fn ModelChecks.accept(mut checks: ModelChecks, role: str, part: std.json.Va
         },
         "tool-result" => {
             let .Some(call) = checks.calls.get_view(id) else {
-                checks.issues.push(MessageIssue { code: "orphaned-tool-result", ..location.clone() })
+                checks.issues.push(MessageIssue { code: "orphaned-tool-result", message: "Tool result \"$id\" at message index $i has no matching preceding tool call.", ..location.clone() })
                 return
             }
-            if json_text(call, "toolName") != json_text(part, "toolName") {
-                checks.issues.push(MessageIssue { code: "tool-name-mismatch", ..location.clone() })
+            let (called, answered) = (json_text(call, "toolName"), json_text(part, "toolName"))
+            if called != answered {
+                checks.issues.push(MessageIssue { code: "tool-name-mismatch",
+                    message: "Tool result \"$id\" has toolName \"$answered\" but call had \"$called\".", ..location.clone() })
             }
             if role == "assistant" && !json_flag(call, "providerExecuted") {
-                checks.issues.push(MessageIssue { code: "orphaned-tool-result", ..location.clone() })
+                checks.issues.push(MessageIssue { code: "orphaned-tool-result",
+                    message: "Client-executed tool call \"$id\" must receive its tool result in a \"tool\" message, not an \"assistant\" message.", ..location.clone() })
             }
             if !checks.results.insert(id.clone()) {
-                checks.issues.push(MessageIssue { code: "duplicate-tool-result", ..location.clone() })
+                checks.issues.push(MessageIssue { code: "duplicate-tool-result", message: "Duplicate tool result for \"$id\" at message index $i.", ..location.clone() })
             }
             let _ = checks.pending.shift_remove(id)
         },
         "tool-approval-request" => {
             if !checks.calls.contains(id) {
-                checks.issues.push(MessageIssue { code: "orphaned-approval-request", approval_id: .Some(approval.clone()), ..location.clone() })
+                checks.issues.push(MessageIssue { code: "orphaned-approval-request", approval_id: .Some(approval.clone()),
+                    message: "Tool approval request \"$approval\" references unknown tool call \"$id\".", ..location.clone() })
             } else {
                 let _ = checks.responses.remove(approval)
                 let _ = checks.requests.insert(approval.clone())
@@ -123,19 +166,22 @@ priv fn ModelChecks.accept(mut checks: ModelChecks, role: str, part: std.json.Va
             location.approval_id = .Some(approval.clone())
             location.tool_call_id = .None
             if !checks.requests.contains(approval) && !json_truthy_field(part, "providerExecuted") {
-                checks.issues.push(MessageIssue { code: "orphaned-approval-response", ..location.clone() })
+                checks.issues.push(MessageIssue { code: "orphaned-approval-response", message: "Tool approval response \"$approval\" at message index $i has no matching approval request.", ..location.clone() })
             } else if !checks.responses.insert(approval.clone()) {
-                checks.issues.push(MessageIssue { code: "duplicate-approval-response", ..location.clone() })
+                checks.issues.push(MessageIssue { code: "duplicate-approval-response", message: "Duplicate tool approval response for \"$approval\" at message index $i.", ..location.clone() })
             }
         },
         _ => (),
     }
 }
 
-priv fn ModelChecks.missing(mut checks: ModelChecks, boundary: Option<u64>) {
+// The role is that of the next message. Without one, the calls are the last ones of the history.
+priv fn ModelChecks.missing(mut checks: ModelChecks, boundary: Option<u64>, role: str) {
     for id in checks.pending.keys_view() {
         let index = boundary ?? (checks.pending.get(id) ?? 0)
-        checks.issues.push(MessageIssue { code: "missing-tool-result", tool_call_id: .Some(id.clone()), message_index: .Some(index) })
+        let message = if boundary.is_some() { "Tool call \"$id\" has no tool result before $role message at index $index." }
+            else { "Trailing tool call \"$id\" at message index $index has no matching tool result." }
+        checks.issues.push(MessageIssue { code: "missing-tool-result", message, tool_call_id: .Some(id.clone()), message_index: .Some(index) })
     }
 }
 
@@ -160,49 +206,76 @@ priv fn ModelChecks.compare_pending(mut checks: ModelChecks, previous: Vec<std.j
         let index = checks.pending.lookup(id)
         if index.is_none() || json_text(old, "toolName") != json_text(now, "toolName") ||
             old.get_view("input").is_some() != now.get_view("input").is_some() ||
-            !is_deep_equal_data(old.get("input") ?? .Null, now.get("input") ?? .Null) {
-            checks.issues.push(MessageIssue { code: "pending-tool-call-changed", message_index: index, tool_call_id: .Some(id.clone()) })
+            !same_input(old.get("input") ?? .Null, now.get("input") ?? .Null) {
+            let problem = if index.is_none() { "must remain pending after rewriting." } else { "was modified during rewriting." }
+            checks.issues.push(MessageIssue { code: "pending-tool-call-changed", message: "Pending tool call \"$id\" from previous history $problem",
+                message_index: index, tool_call_id: .Some(id.clone()) })
         }
     }
     for id in checks.pending.keys_view() {
         if !before.contains(id) {
-            checks.issues.push(MessageIssue { code: "pending-tool-call-changed", message_index: checks.pending.lookup(id), tool_call_id: .Some(id.clone()) })
+            checks.issues.push(MessageIssue { code: "pending-tool-call-changed", message: "Tool call \"$id\" became pending after rewriting history.",
+                message_index: checks.pending.lookup(id), tool_call_id: .Some(id.clone()) })
         }
     }
 }
 
 /// Validate SDK model-message JSON and return every issue in encounter order.
 pub fn validate_model_messages(messages: std.json.Value, options: ValidationOptions) -> Vec<MessageIssue> {
-    let .List(items) = messages else { return [MessageIssue { code: "invalid-schema" }] }
+    let .List(items) = messages else { return [MessageIssue { code: "invalid-schema", message: "messages must be an array." }] }
     let checks = ModelChecks { calls: Map.new(), pending: Map.new(), results: Set.new(), requests: Set.new(), responses: Set.new() }
     if options.previous is .Some(history) {
-        if !history.is_empty() && items.len() == 0 { checks.issues.push(MessageIssue { code: "empty-history" }) }
+        if !history.is_empty() && items.len() == 0 {
+            checks.issues.push(MessageIssue { code: "empty-history", message: "Rewritten history cannot be empty when the previous history was non-empty." })
+        }
     }
     for i in 0..items.len() {
         let message = items.get(i)
         let role = json_text(message, "role")
         let content = message.get("content") ?? .Null
         let invalid = MessageIssue { code: "invalid-schema", message_index: .Some(i) }
-        if role == "system" {
-            if !options.allow_system { checks.issues.push(MessageIssue { code: "system-message-disallowed", message_index: .Some(i) }) }
-            if !content.is_str() { checks.issues.push(invalid.clone()) }
-        } else if !(role == "assistant" || role == "user" || role == "tool") {
-            checks.issues.push(invalid.clone())
+        if !(message.get("role") ?? .Null).is_str() {
+            invalid.message = "Message at index $i must be an object with a string \"role\"."
+            checks.issues.push(move invalid)
             continue
         }
+        let title = match role {
+            "system" => "System",
+            "user" => "User",
+            "assistant" => "Assistant",
+            "tool" => "Tool",
+            _ => {
+                invalid.message = "Unsupported message role \"$role\" at index $i."
+                checks.issues.push(move invalid)
+                continue
+            },
+        }
+        if role == "system" {
+            if !options.allow_system {
+                checks.issues.push(MessageIssue { code: "system-message-disallowed", message_index: .Some(i),
+                    message: "System message at index $i is not allowed when allowSystemMessages is false." })
+            }
+            if !content.is_str() {
+                invalid.message = "System message at index $i must have string content."
+                checks.issues.push(invalid.clone())
+            }
+        }
         if (role == "system" || role == "user") && checks.pending.len() > 0 {
-            checks.missing(.Some(i))
+            checks.missing(.Some(i), role)
             checks.pending = Map.new()
         }
         if role == "system" || (role != "tool" && content.is_str()) { continue }
         let .List(parts) = content else {
-            checks.issues.push(invalid.clone())
+            invalid.message = "$title message at index $i must have ${if role == "tool" { "array" } else { "string or array" }} content."
+            checks.issues.push(move invalid)
             continue
         }
-        if parts.len() == 0 { checks.issues.push(MessageIssue { code: "empty-message", message_index: .Some(i) }) }
+        if parts.len() == 0 {
+            checks.issues.push(MessageIssue { code: "empty-message", message: "$title message at index $i has empty content.", message_index: .Some(i) })
+        }
         for j in 0..parts.len() { checks.accept(role, parts.get(j), i, j) }
     }
-    if !options.allow_trailing { checks.missing(.None) }
+    if !options.allow_trailing { checks.missing(.None, "") }
     if options.previous is .Some(history) { checks.compare_pending(history) }
     checks.issues
 }
