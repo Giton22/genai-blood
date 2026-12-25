@@ -8,7 +8,7 @@ import { createGateway } from '@ai-sdk/gateway';
 import { randoms } from './core-audit.mjs';
 import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
-import { gatewayLogin } from './provider-jobs.mjs';
+import { gatewayLogin, problem } from './provider-jobs.mjs';
 export { gatewayLogin };
 
 const wall = 1234, OriginalDate = Date;
@@ -29,8 +29,6 @@ const plain = value => JSON.parse(JSON.stringify(value, (_, item) => {
   }
   return item;
 }));
-export const problem = error => ai.RetryError.isInstance(error) ? { ...error, name: error.name, message: error.message, errors: error.errors.map(problem), lastError: problem(error.lastError) }
-  : { name: error.name, message: error.message, ...error, ...Object.fromEntries(['cause', 'validationError'].filter(key => error.name.startsWith('Gateway') && error[key]).map(key => [key, problem(error[key])])) };
 const agent = `ai/${ai.VERSION ?? '7.1.20'}`;
 
 /** The tool set, the output specification and the timeouts are the application's own objects, so Blood's events leave them out. */

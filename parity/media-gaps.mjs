@@ -1,8 +1,9 @@
 import * as ai from 'ai';
 import { createAnthropic } from '@ai-sdk/anthropic';
-import { createGateway } from '@ai-sdk/gateway';
+import { createGateway, GatewayError } from '@ai-sdk/gateway';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createXai } from '../bridge/node_modules/@ai-sdk/xai/dist/index.js';
+import { problem } from './provider-jobs.mjs';
 import { diagnostic, withRetryClock } from './retry.mjs';
 
 const failure = error => ({ name: error.name, ...diagnostic(error) });
@@ -352,6 +353,7 @@ function refusedReply(value) {
 
 // JSON leaves out the message of an error, also of the errors that caused it.
 function chain(error) {
+  if (GatewayError.isInstance(error)) return problem(error);
   const view = failure(error);
   if (error.name === 'InvalidCharacterError') view.code = error.code;
   if (error.cause instanceof Error) view.cause = chain(error.cause);
@@ -662,7 +664,10 @@ export async function testMediaGaps(compareAsync) {
     await compareAsync('model-gaps', skillReplyCases(), skillReply);
     await compareAsync('model-gaps', mediaRunCases(), mediaRun, splitErrors);
     const native = nativeMediaCases();
-    for (let i = 0; i < native.length; i += 80) await compareAsync('model-gaps', native.slice(i, i + 80), nativeMedia, refusedReply);
+    // The Gateway's schemas are Blood's own, so their reasons are compared as well.
+    for (const [rows, projection] of [[native.filter(row => row.provider === 'gateway')], [native.filter(row => row.provider !== 'gateway'), refusedReply]]) {
+      for (let i = 0; i < rows.length; i += 80) await compareAsync('model-gaps', rows.slice(i, i + 80), nativeMedia, projection);
+    }
     await compareAsync('model-gaps', ['openai', 'anthropic'].flatMap(provider => signatures.flatMap(bytes =>
       [undefined, null].map(mediaType => ({ op: 'upload-type', provider, bytes, mediaType })))), uploadType);
     const image = (bytes, format, outputFormat) => ({ op: 'image-type', outputFormat,

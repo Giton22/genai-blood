@@ -272,6 +272,7 @@ priv layer ServiceModelTape(move input: std.json.Value, move log: std.sync.Share
     move count: std.sync.Atomic<u64>, move stopped: std.sync.Shared<std.sync.Mutex<bool>>): genai.ParallelTransport
 {
     fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        if input.get_view("together").is_some() { return service_together(input, log, count, request)? }
         let reply = service_gateway_post(input, log, count, stopped, request)?
         reply.headers = service_reply_headers(reply.headers)
         reply
@@ -281,13 +282,44 @@ priv layer ServiceModelTape(move input: std.json.Value, move log: std.sync.Share
     fn cancelled() -> bool { std.sync.Shared.with_mutex(stopped) { mut value => value } }
 }
 
+// Every request waits until all requests of its group have arrived, so calls in turn never get a reply.
+// Threads start in no order. The record therefore has the order of the values.
+priv fn service_together(input: std.json.Value, log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, count: std.sync.Atomic<u64>, request: genai.Request)
+    -> genai.Response fails { genai.Error }
+{
+    let replies = input.get("replies") ?? .Null
+    let first = (((std.json.Value.parse(request.body) ?? .Null).get("values") ?? .Null).at(0) ?? .Null).as_str() ?? "v0"
+    let index = (std.num.parse_u64(first[1..first.len()]) ?? 0) / 2048
+    let size = std.num.min((input.get("together") ?? .Null).as_u64() ?? 1, replies.len())
+    let needed = std.num.min((index / size + 1) * size, replies.len())
+    let _ = count.fetch_add(1, .AcqRel)
+    let row = std.json.object()
+    row.push("url", .Str(request.url.clone()))
+    row.push("headers", .List(request.headers.map { line => std.json.Value.Str(line.clone()) }.items))
+    row.push("body", .Str(request.body.clone()))
+    let text = row.finish().encode()
+    for _ in 0..10000 {
+        let turn = count.load(.Acquire) >= needed && std.sync.Shared.with_mutex(log) { mut rows =>
+            let mine = rows.len() == index
+            if mine { rows.push(text.clone()) }
+            mine
+        }
+        if turn {
+            let own = replies.at(index) ?? .Null
+            return genai.Response { status: (own.get("status") ?? .Null).as_u64() ?? 200, body: service_text(own, "body"), headers: service_reply_headers(own.get("headers") ?? .Null) }
+        }
+        real_pause(1)
+    }
+    fail .Timeout
+}
+
 // "cancelled" asks for a stop after the first reply, to test a wait between attempts.
 priv layer ServiceGatewayTape(input: view std.json.Value, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     count: view std.sync.Atomic<u64>, stopped: view std.sync.Shared<std.sync.Mutex<bool>>): genai.Transport
 {
     fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
         let reply = service_gateway_post(input, log, count, stopped, request)?
-        if request.capture_headers && (input.get_view("vendor").is_some() || service_text(input, "operation").starts_with("video-")) { reply.headers = service_reply_headers(reply.headers) }
+        if request.capture_headers { reply.headers = service_reply_headers(reply.headers) }
         reply
     }
     fn get(request: genai.Request) -> genai.Response fails { genai.Error } {
@@ -626,8 +658,8 @@ priv fn service_gateway(input: std.json.Value) needs { std.sys.Stdio, std.sys.Ra
         }
     } else { provide { ServiceGatewayTape(input, log, count, stopped) } {
         try { "\"result\":${gateway_attempt(input)?.encode()}" } catch {
-            genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
-                let issue = genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry }
+            genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry, origin } => {
+                let issue = genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry, origin }
                 let known = if issue.retry is .Some(wrapped) { wrapped.json() } else { issue.json() }
                 if service_text(input, "operation").starts_with("batch-") || service_text(input, "operation") == "text" {
                     let live = (input.get("production") ?? .Null).as_bool() ?? false
@@ -1067,8 +1099,8 @@ priv fn service_connect(input: std.json.Value) needs { std.sys.Stdio } fails { s
     let next = std.sync.Atomic.new<u64>(0)
     let played = std.sync.Atomic.new<u64>(0)
     let phase = std.sync.Atomic.new<u64>(0)
-    let session = genai.RealtimeSession.openai("gpt-realtime", (input.get("transcription") ?? .Null).as_bool() ?? false)
-    session.protocol = service_protocol(input)
+    let session = service_session(input)
+    session.transcription = (input.get("transcription") ?? .Null).as_bool() ?? false
     let reads: Vec<str> = []
     let refused = ""
     let steps = input.get("steps") ?? .Null
@@ -1125,6 +1157,17 @@ priv layer RealtimeToolbox(input: view std.json.Value): genai.RealtimeTools {
         if tool.get_view("output") is .Some(output) { return .Some(output.to_owned()) }
         .None
     }
+}
+
+priv fn service_session(input: std.json.Value) -> genai.RealtimeSession {
+    if input.get_view("gateway") is .Some(view) {
+        let given = view.to_owned()
+        let socket: Option<genai.GatewaySocket> = match service_text(given, "api") { "live" => .Some(.Live), "realtime" => .Some(.Realtime), _ => .None }
+        return genai.gateway_realtime(gateway_settings(given), service_text(given, "model"), gateway_key(given), socket) ?? genai.RealtimeSession.openai("refused", false)
+    }
+    let session = genai.RealtimeSession.openai("gpt-realtime", false)
+    session.protocol = service_protocol(input)
+    session
 }
 
 priv fn service_protocol(input: std.json.Value) -> genai.RealtimeProtocol {
@@ -1195,8 +1238,7 @@ priv fn service_realtime(input: std.json.Value) needs { std.sys.Stdio } fails { 
 
 /// Plays the steps and gives everything besides the socket.
 priv fn realtime_play(input: std.json.Value, next: std.sync.Atomic<u64>) -> str needs { genai.RealtimeSocket, genai.RealtimeSetup, genai.RealtimeTools } {
-    let session = genai.RealtimeSession.openai("gpt-realtime", false)
-    session.protocol = service_protocol(input)
+    let session = service_session(input)
     session.max_events = (input.get("maxEvents") ?? .Null).as_u64() ?? 500
     let config: Option<std.json.Value> = if input.get_view("sessionConfig") is .Some(given) { .Some(given.to_owned()) } else { .None }
     let errors: Vec<str> = []
@@ -1219,7 +1261,9 @@ priv fn realtime_play(input: std.json.Value, next: std.sync.Atomic<u64>) -> str 
             let reading = ["server", "raw", "closed", "timeout", "fatal", "settled"].any { name => step.get_view(name).is_some() }
             let opening = input.get_view("api").is_some() && service_text(step, "act") == "connect" && err != .InvalidInput("already connected")
             let row: Vec<std.json.Value> = [.Number(std.json.Number { text: "$i" }), .Str(if reading || opening { "ended" } else { realtime_refusal(err) })]
-            if !opening || !broken { refused.push(.List(row.items)) }
+            // The SDK sends commands without a caller that waits. An event that the route refuses is then a problem of the session.
+            if realtime_refusal(err).starts_with("'AI Gateway Live") && step.get_view("event").is_none() { errors.push(realtime_refusal(err)) }
+            else if !opening || !broken { refused.push(.List(row.items)) }
         }
         let arrived = if input.get_view("tools").is_some() {
             let seen = session.pending_calls()

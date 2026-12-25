@@ -1,0 +1,152 @@
+namespace genai
+
+// Realtime sessions of the Vercel AI Gateway. It speaks the events of the SDK itself, so only the Live route has rules of its own.
+
+/// A session with a realtime model of the Gateway, on the server that has the key. Without a socket, the model selects Realtime or Live.
+/// A browser connects with connect_token and the secret of gateway_client_secret. Use a session without a key there.
+pub fn gateway_realtime(settings: GatewaySettings, model: str, key: str = "", socket: Option<GatewaySocket> = .None) -> RealtimeSession fails { Error } {
+    let route = socket ?? GatewaySocket.for_model(model)
+    if route != .Realtime && route != .Live { fail .InvalidInput("AI Gateway realtime api must be \"live\" or \"realtime\".") }
+    let headers: Option<Vec<str>> = .None
+    if missing_login(settings, key).is_none() {
+        let login = gateway_login(settings, key) catch { GatewayError { .. } => fail .InvalidInput("api_key"), _ => ? }
+        // A socket has no body, so only a type that the application gave stays.
+        login.retain { line => line != "Content-Type: application/json" || settings.headers.contains(line) }
+        headers = .Some(move login)
+    }
+    let live = route == .Live
+    let connections: Vec<str> = ["client-secret-websocket", "server-websocket"]
+    let transports: Vec<str> = ["websocket"]
+    let protocol = RealtimeProtocol { normalized: true, starts_session: live, closes_session: live, continuous: live, gateway: .Some(route),
+        url: .Some(gateway_socket_url(settings, model, route)?), headers, connections: .Some(connections), transports: .Some(transports), secret: .Gateway(settings.team.clone()) }
+    RealtimeSession { model: model.clone(), protocol }
+}
+
+/// An event of the application as the route accepts it. The Realtime route takes every event unchanged.
+priv fn gateway_client_event(session: RealtimeSession, event: std.json.Value) -> std.json.Value fails { SDKError } {
+    if gateway_intent(session) is .Some(text) { fail SDKError { name: "Error", message: text } }
+    if session.protocol.gateway == .Some(.Live) { gateway_live_event(session.model, event)? } else { event.clone() }
+}
+
+/// An event of the application as the Live route accepts it.
+priv fn gateway_live_event(model: str, event: std.json.Value) -> std.json.Value fails { SDKError } {
+    let kind = json_text(event, "type")
+    let out = with_field(.Null, "type", .Str(kind.clone()))
+    match kind {
+        "session-start" => {
+            out = with_field(out, "modelId", .Str(model.clone()))
+            out = with_field(out, "config", gateway_live_config(event.get("config") ?? .Null)?)
+        },
+        "session-close" | "input-audio-mute" | "input-audio-unmute" => {},
+        "input-audio-append" => copy_json_field(mut out, event, "audio"),
+        "context-append" => {
+            let options = event.get("providerOptions") ?? .Null
+            let nodes = r#"[["values",["commentary","instructions","thinking"]],["optional",0],["strict",{"channel":1}],["optional",2],["strict",{"openai":3}]]"#
+            if !options.is_null() && invalid_wire(std.json.Value.parse(nodes) ?? .Null, options).is_some() {
+                fail SDKError.unsupported_functionality("AI Gateway Live context options other than openai.channel commentary, instructions, or thinking")
+            }
+            copy_json_field(mut out, event, "content")
+            copy_json_field(mut out, event, "delegationId")
+            if !options.is_null() { out = with_field(out, "providerOptions", options) }
+        },
+        _ => fail SDKError.unsupported_functionality("AI Gateway Live client event: $kind"),
+    }
+    let id = event.get("eventId") ?? .Null
+    if id.is_null() { out } else { with_field(out, "eventId", id) }
+}
+
+priv fn gateway_live_config(config: std.json.Value) -> std.json.Value fails { SDKError } {
+    let out = std.json.object().finish()
+    if config is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].is_null() { continue }
+            let known: Vec<str> = ["instructions", "voice", "inputAudioFormat", "outputAudioFormat", "providerOptions"]
+            if !known.contains(keys[i]) { fail SDKError.unsupported_functionality("AI Gateway Live session setting: ${keys[i]}") }
+            out = with_field(out, keys[i], values[i])
+        }
+    }
+    check_live_options(config.get("providerOptions") ?? .Null)?
+    let input = config.get("inputAudioFormat") ?? .Null
+    let output = config.get("outputAudioFormat") ?? .Null
+    for (name, format) in [("inputAudioFormat", input.clone()), ("outputAudioFormat", output.clone())] {
+        if format.is_null() || live_format(format) { continue }
+        let rate = format.get("rate") ?? .Null
+        let shown = if rate.as_f64() is .Some(hertz) { ui_js_number_string(hertz) } else { "an unspecified" }
+        fail SDKError.unsupported_functionality("AI Gateway Live $name ${json_text(format, "type")} at $shown Hz; use audio/pcm at 16000 or 24000 Hz, or audio/pcma or audio/pcmu at 8000 Hz")
+    }
+    let same = json_text(input, "type") == json_text(output, "type") && (input.get("rate") ?? .Null).as_f64() == (output.get("rate") ?? .Null).as_f64()
+    if !input.is_null() && !output.is_null() && !same {
+        fail live_argument("outputAudioFormat", "AI Gateway Live requires the same input and output audio format.")
+    }
+    out
+}
+
+/// The Gateway names the argument in its error, but not in the text.
+priv fn live_argument(argument: str, message: str) -> SDKError {
+    SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError", message: message.clone(), details: with_field(.Null, "argument", .Str(argument.clone())) }
+}
+
+priv fn live_format(format: std.json.Value) -> bool {
+    let rate = (format.get("rate") ?? .Null).as_f64() ?? 0.0
+    match json_text(format, "type") {
+        "audio/pcm" => rate == 16000.0 || rate == 24000.0,
+        "audio/pcma" | "audio/pcmu" => rate == 8000.0,
+        _ => false,
+    }
+}
+
+// The Gateway checks its own options. Those of OpenAI are only for this socket.
+priv fn check_live_options(options: std.json.Value) fails { SDKError } {
+    if options.is_null() { return }
+    let .Object { keys, values } = options else { fail live_argument("providerOptions", "providerOptions must be an object.") }
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        if name != "gateway" && name != "openai" { fail SDKError.unsupported_functionality("AI Gateway Live provider options namespace: $name") }
+        if !values[i].is_object() { fail live_argument("providerOptions.$name", "providerOptions.$name must be an object.") }
+    }
+    let .Object { keys: names, values: given } = options.get("openai") ?? .Null else { return }
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let value = given[i].clone()
+        let (nodes, message) = match name {
+            "delegation" => (r#"[["values",["client"]],["strict",{"type":0}],["nullable",1]]"#, ""),
+            "input" => (r#"[["string"],["values",["message"]],["values",["developer","user"]],["values",["input_text"]],["strict",{"type":3,"text":0}],["array",4],["strict",{"type":1,"role":2,"content":5}],["values",["assistant"]],["values",["text","output_text"]],["strict",{"type":8,"text":0}],["array",9],["strict",{"type":1,"role":7,"content":10}],["tag",{"developer":6,"user":6,"assistant":11},"role"],["array",12]]"#,
+                "input must be at most 128 messages, each { type: \"message\", role, content: [{ type, text }] }."),
+            "speechEagerness" => (r#"[["values",["low","medium","high"]]]"#, "speechEagerness must be \"low\", \"medium\", or \"high\"."),
+            "store" => (r#"[["boolean"]]"#, "store must be a boolean."),
+            "voice" => (r#"[["string"],["strict",{"id":0}]]"#, "voice must be { id: string } with a nonempty id."),
+            _ => fail SDKError.unsupported_functionality("AI Gateway Live OpenAI option: $name"),
+        }
+        let valid = invalid_wire(std.json.Value.parse(nodes) ?? .Null, value).is_none()
+        if name == "voice" && json_text(value, "id").is_empty() { valid = false }
+        if name == "input" {
+            if value.len() > 128 { valid = false }
+            for j in 0..value.len() { if ((value.at(j) ?? .Null).get("content") ?? .Null).len() != 1 { valid = false } }
+        }
+        if valid { continue }
+        if name == "delegation" { fail SDKError.unsupported_functionality("AI Gateway Live delegation other than { type: \"client\" } or null") }
+        fail live_argument("providerOptions.openai.$name", message)
+    }
+}
+
+/// The two routes of the Gateway hold conversations only.
+priv fn gateway_intent(session: RealtimeSession) -> Option<str> {
+    let .Some(route) = session.protocol.gateway else { return .None }
+    if !session.transcription { return .None }
+    .Some(if route == .Live { "AI Gateway Live does not support the 'transcription' session intent." }
+        else { "AI Gateway realtime does not support the 'transcription' session intent on the normalized realtime route." })
+}
+
+/// An event of the Live route. A frame that is no event becomes an error event.
+priv fn gateway_live_reply(frame: std.json.Value) -> std.json.Value {
+    if !frame.is_object() || !string_fields(frame, ["type"]) {
+        let issue = std.json.object()
+        issue.push("type", .Str("error"))
+        issue.push("code", .Str("invalid_server_event"))
+        issue.push("message", .Str("Invalid AI Gateway Live server event."))
+        issue.push("raw", frame)
+        return issue.finish()
+    }
+    if json_text(frame, "type") == "error" && frame.get_view("raw").is_none() { return with_field(frame, "raw", frame) }
+    frame.clone()
+}

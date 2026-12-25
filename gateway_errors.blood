@@ -34,6 +34,8 @@ pub struct GatewayError {
     pub cause: Option<Error> = .None,
     /// The SDK's RetryError with every attempt, when more than one was made.
     pub retry: Option<SDKError> = .None,
+    /// The cause, response and validationError of the SDK error. The response is what the Gateway sent.
+    pub origin: std.json.Value = .Null,
 }
 
 pub fn GatewayError.json(error: GatewayError) -> std.json.Value { error.sdk_error().json() }
@@ -68,7 +70,104 @@ priv fn GatewayError.sdk_error(error: GatewayError) -> SDKError {
     for name in ["modelId", "ruleId", "policyIds", "removedModels", "removedProviders"] {
         if error.details.get_view(name) is .Some(value) { out.push(name, value.to_owned()) }
     }
+    if error.origin is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys[i], values[i]) }
+        if (error.origin.get("response") ?? .Null).get_view("generationId") is .Some(id) && id.is_null() { out.push("generationId", .Null) }
+    }
     SDKError { name: error.name.clone(), message: error.message.clone(), details: out.finish() }
+}
+
+/// The error with what caused it. An answer that is no Gateway error also tells what it was.
+priv fn gateway_caused(error: GatewayError, cause: SDKError, response: std.json.Value) -> GatewayError {
+    let origin = with_field(.Null, "cause", cause.json())
+    if error.name == "GatewayResponseError" {
+        origin = with_field(origin, "response", response)
+        if invalid_wire(gateway_error_nodes(), response) is .Some(reason) { origin = with_field(origin, "validationError", reason.json()) }
+    }
+    let known = error.clone()
+    known.origin = origin
+    known
+}
+
+priv fn gateway_error_nodes() -> std.json.Value {
+    std.json.Value.parse(r#"[["string"],["number"],["any"],["nullable",0],["optional",3],["nullable",2],["optional",5],["union",[0,1]],["nullable",7],["optional",8],["loose",{"message":0,"type":4,"param":6,"code":9}],["loose",{"error":10,"generationId":4}]]"#) ?? .Null
+}
+
+// A request without a body tells an empty one.
+priv fn gateway_request_fields(fields: std.json.Value) -> std.json.Value {
+    if fields.get_view("requestBodyValues").is_some() { fields.clone() } else { with_field(fields, "requestBodyValues", std.json.object().finish()) }
+}
+
+/// The error of a request that got no reply. None for a failure of the caller.
+priv fn gateway_unsent(request: Request, err: Error) -> Option<GatewayError> {
+    let .Some(issue) = gateway_transport_error(err) else { return .None }
+    issue.is_retryable = true
+    let reason = if err == .Timeout { "Request timed out" } else { "transport failed" }
+    let fields = with_field(gateway_request_fields(request_fields(request)), "isRetryable", .Bool(true))
+    .Some(gateway_caused(issue, SDKError.api_call("Cannot connect to API: $reason", fields, .Exception { name: "Error", message: reason }), std.json.object().finish()))
+}
+
+/// The error of a reply that the Gateway refused or that does not follow the schema of the operation.
+/// The SDK reads a reply that it cannot use as an error body.
+priv fn gateway_refused(request: Request, reply: Response, method: Option<str>, nodes: std.json.Value = .Null) -> GatewayError {
+    let success = reply.status >= 200 && reply.status < 300
+    let cause = if success { invalid_http_json(request, reply, nodes) } else { gateway_refusal(request, reply) }
+    cause.details = gateway_request_fields(cause.details)
+    let data = cause.details.get("data") ?? .Null
+    if data.is_null() { data = parse_json(reply.body) ?? .Str(reply.body.clone()) }
+    let issue = gateway_caused(gateway_parse_http_error(reply.status, reply.body, method), cause, data)
+    if success { issue.cause = .Some(.InvalidResponse) }
+    issue
+}
+
+/// The error of a video reply whose first event is missing, damaged or a failure.
+priv fn gateway_refused_video(request: Request, reply: Response, method: Option<str>) -> GatewayError {
+    let fields = with_field(request_fields(request), "statusCode", .Number(std.json.Number { text: "${reply.status}" }))
+    let message = "SSE stream ended without a data event"
+    let cause: ErrorCause = .Absent
+    if (first_event_text(reply.body) ?? .None) is .Some(text) {
+        message = "Failed to parse video SSE event"
+        let read = try parse_json(text)
+        match read {
+            .Err(issue) => { cause = .Sdk(issue.clone()) },
+            .Ok(event) => {
+                if invalid_wire(gateway_reply_nodes("video"), event) is .Some(issue) { cause = .Sdk(issue) }
+                else if json_text(event, "type") == "error" {
+                    let status = event.get("statusCode") ?? .Null
+                    let known = project_fields(event, ["type", "message", "errorType", "statusCode", "param"])
+                    let error = with_field(project_fields(event, ["message", "param"]), "type", event.get("errorType") ?? .Null)
+                    let data = with_field(.Null, "error", error)
+                    let own = with_field(response_fields(request, reply), "statusCode", status)
+                    own = with_field(with_field(own, "responseBody", .Str(known.encode())), "data", data)
+                    return gateway_caused(gateway_parse_http_error(status.as_u64() ?? 500, data.encode(), method), SDKError.api_call(json_text(event, "message"), own), data)
+                }
+            },
+        }
+    }
+    let nothing = std.json.object().finish()
+    let issue = gateway_caused(gateway_parse_http_error(reply.status, "{}", method), SDKError.api_call(message, fields, cause), nothing)
+    issue.cause = .Some(.InvalidResponse)
+    issue
+}
+
+/// The schema of a successful reply. Null if the SDK only parses it.
+priv fn gateway_reply_nodes(op: str) -> std.json.Value {
+    let text = match op {
+        "embed" | "embedding" => gateway_embedding_schema(),
+        "rerank" | "reranking" => gateway_reranking_schema(),
+        "image" => gateway_image_schema(),
+        "speech" => gateway_speech_schema(),
+        "transcribe" | "transcription" => gateway_transcription_schema(),
+        "decision" | "evaluation" => gateway_decision_schema(),
+        "extraction" => gateway_extraction_schema(),
+        "video" | "video-result" => gateway_video_schema(),
+        "video-start" => gateway_video_start_schema(),
+        "video-status" => gateway_video_status_schema(),
+        "batch-start" => gateway_batch_start_schema(),
+        "batch-status" | "batch-cancel" => gateway_batch_status_schema(),
+        _ => return .Null,
+    }
+    std.json.Value.parse(text) ?? .Null
 }
 
 /// The failure of a model call. The reply headers only set the delay of the next attempt.
@@ -221,24 +320,19 @@ priv fn gateway_attempts(move request: Request, auth_method: Option<str>, max_re
         let empty = false
         let issue = match move sent {
             .Err(err) => {
-                let .Some(found) = gateway_transport_error(err) else { fail err }
+                let .Some(found) = gateway_unsent(request, err) else { fail err }
                 found
             },
             .Ok(reply) => {
-                let cause: Option<Error> = .None
-                if reply.status >= 200 && reply.status < 300 && (op == "video" || op == "video-result") {
-                    // A video job reports a failure as an event in a successful response.
-                    if gateway_video_failure(reply.body)? is .Some(event) {
-                        reply.status = (event.get("statusCode") ?? .Null).as_u64() ?? 500
-                        let error = project_fields(event, ["message","param"])
-                        error = with_field(error, "type", event.get("errorType") ?? .Null)
-                        reply.body = with_field(.Null, "error", error).encode()
-                    }
-                }
+                let found: Option<GatewayError> = .None
                 if reply.status >= 200 && reply.status < 300 {
                     let result = gateway_reply(op, reply, input, validation) catch {
                         // The SDK reads a reply that it cannot use as an error body.
-                        Error.InvalidResponse => { cause = .Some(.InvalidResponse); "" },
+                        Error.InvalidResponse => {
+                            found = .Some(if op == "video" || op == "video-result" { gateway_refused_video(request, reply, auth_method) }
+                                else { gateway_refused(request, reply, auth_method, gateway_reply_nodes(op)) })
+                            ""
+                        },
                         Error.NoImage => {
                             let root = std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
                             if (root.get("isRetryable") ?? .Null).as_bool() == .Some(false) { fail .NoImage }
@@ -247,12 +341,10 @@ priv fn gateway_attempts(move request: Request, auth_method: Option<str>, max_re
                         },
                         _ => ?,
                     }
-                    if cause.is_none() && !empty { return GatewayReply { body: result, headers: reply.headers.clone() } }
+                    if found.is_none() && !empty { return GatewayReply { body: result, headers: reply.headers.clone() } }
                 }
                 reply_headers = reply.headers.clone()
-                let found = gateway_parse_http_error(reply.status, reply.body, auth_method)
-                found.cause = move cause
-                found
+                found ?? gateway_refused(request, reply, auth_method)
             },
         }
         let known = if empty { SDKError { name: "RetryableNoImageResultError", message: "No image generated." } } else { issue.sdk_error() }

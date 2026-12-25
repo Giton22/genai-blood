@@ -35,7 +35,8 @@ pub struct GatewayModelCache {
 
 priv fn missing_login(settings: GatewaySettings, key: str) -> Option<GatewayError> {
     if !key.is_empty() || !(settings.oidc_token ?? "").is_empty() { return .None }
-    .Some(gateway_error("GatewayAuthenticationError", "authentication_error", 401, gateway_auth_message(.None)))
+    let issue = gateway_error("GatewayAuthenticationError", "authentication_error", 401, gateway_auth_message(.None))
+    .Some(gateway_caused(issue, SDKError.load_api_key("AI Gateway API key must be a non-empty string."), .Null))
 }
 
 /// The headers of a Gateway request before those of the call, the model and the deployment.
@@ -103,9 +104,9 @@ pub fn GatewayModelCache.get(mut cache: GatewayModelCache, settings: GatewaySett
             cache.models = .Some(gateway_available_models(settings, key)?)
             cache.problem = .None
         } catch {
-            GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
+            GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry, origin } => {
                 cache.problem = .Some(GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw,
-                    message, details, cause, retry })
+                    message, details, cause, retry, origin })
             },
             // Refused settings and a cancellation do not count as a request.
             _ => ?,
@@ -204,7 +205,7 @@ pub fn gateway_client_secret(settings: GatewaySettings, key: str, model: str, so
     let request = Request { url: "${gateway_origin(settings)?}/v1/realtime/client-secrets", headers,
         body: body.finish().encode(), capture_headers: true }
     if Transport.cancelled() { fail Error.Cancelled }
-    let reply = account_reply(try Transport.post(request), auth_method, account_nodes(r#"["loose",{"token":0,"expiresAt":6}]"#))?
+    let reply = account_reply(request, try Transport.post(request), auth_method, account_nodes(r#"["loose",{"token":0,"expiresAt":6}]"#))?
     let out = project_fields(reply, ["token"])
     out = with_field(out, "url", .Str(gateway_socket_url(settings, model, used)?))
     let expiry = reply.get("expiresAt") ?? .Null
@@ -238,25 +239,24 @@ priv fn gateway_account_get(settings: GatewaySettings, key: str, url: str, nodes
     headers.retain { line => header_name(line) != "content-type" }
     if Transport.cancelled() { fail Error.Cancelled }
     // The SDK explains a refused key here as if none was given.
-    account_reply(try Transport.get(Request { url: url.clone(), headers, body: "", capture_headers: true }), .None, nodes)?
+    let request = Request { url: url.clone(), headers, body: "", capture_headers: true }
+    account_reply(request, try Transport.get(request), .None, nodes)?
 }
 
-priv fn account_reply(move sent: Result<Response,Error>, auth_method: Option<str>, nodes: std.json.Value)
+priv fn account_reply(request: Request, move sent: Result<Response,Error>, auth_method: Option<str>, nodes: std.json.Value)
     -> std.json.Value fails { Error, GatewayError }
 {
     let reply = match move sent {
         .Ok(reply) => move reply,
         .Err(err) => {
-            if gateway_transport_error(err) is .Some(issue) { fail issue.clone() }
+            if gateway_unsent(request, err) is .Some(issue) { fail issue }
             fail err
         },
     }
     if reply.status >= 200 && reply.status < 300 {
         if (try parse_json(reply.body)) is .Ok(value) && invalid_wire(nodes, value).is_none() { return value.clone() }
     }
-    let issue = gateway_parse_http_error(reply.status, reply.body, auth_method)
-    if reply.status >= 200 && reply.status < 300 { issue.cause = .Some(.InvalidResponse) }
-    fail issue
+    fail gateway_refused(request, reply, auth_method, nodes)
 }
 
 // encodeURIComponent keeps five marks that std encodes.

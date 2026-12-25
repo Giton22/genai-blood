@@ -1,0 +1,74 @@
+namespace genai
+
+/// Notes what goes out and gives the prepared frames.
+priv layer GatewayTape(writes: view std.sync.Channel<str>, reads: view std.sync.Channel<str>): RealtimeSocket {
+    fn open(url: str, headers: Vec<str>) { assert writes.send("$url ${std.text.join(headers, " | ")}").is_ok() }
+    fn write(text: str) fails { Error } { assert writes.send(text.clone()).is_ok() }
+    fn read() -> Option<str> fails { Error } { live_read(reads)? }
+    fn close(_code: u64) { assert writes.send("close").is_ok() }
+}
+
+priv fn refused_live(session: RealtimeSession, event: str) -> str {
+    match (try gateway_client_event(session, std.json.Value.parse(event) ?? .Null)) {
+        .Ok(sent) => sent.encode(),
+        .Err(issue) => issue.message.clone(),
+    }
+}
+
+test "a Gateway session opens the route of its model with the login of the server" {
+    let writes = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move writes)
+    let reads = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move reads)
+    provide { GatewayTape(writes, reads) } {
+        let turns = connect_realtime(gateway_realtime(GatewaySettings { team: .Some("team_1") }, "openai/gpt-realtime", "synthetic")?, "")?
+        let opened = writes.try_recv().ok() ?? ""
+        assert opened.starts_with("wss://ai-gateway.vercel.sh/v4/ai/realtime-model?ai-model-id=openai%2Fgpt-realtime ")
+        assert opened.contains("Authorization: Bearer synthetic") && opened.contains("team_1") && !opened.contains("Content-Type")
+        assert (writes.try_recv().ok() ?? "") == r#"{"type":"session-update","config":{}}"#
+        // One frame can hold several events, or none.
+        assert reads.send("[]").is_ok() && reads.send(r#"[{"type":"a"},{"type":"b"}]"#).is_ok()
+        assert json_text(turns.next()? ?? .Null, "type") == "a" && json_text(turns.next()? ?? .Null, "type") == "b"
+        let live = connect_realtime(gateway_realtime(GatewaySettings {}, "openai/gpt-live-1", "synthetic")?, "")?
+        assert (writes.try_recv().ok() ?? "").starts_with("wss://ai-gateway.vercel.sh/v4/ai/live-model?")
+        assert (writes.try_recv().ok() ?? "") == r#"{"type":"session-start","modelId":"openai/gpt-live-1","config":{}}"#
+        assert reads.send(r#"{"kind":"odd"}"#).is_ok()
+        let odd = live.next()? ?? .Null
+        assert json_text(odd, "code") == "invalid_server_event" && json_text(odd.get("raw") ?? .Null, "kind") == "odd"
+        // Without a login, nothing opens.
+        assert (try connect_realtime(gateway_realtime(GatewaySettings {}, "openai/gpt-live-1")?, "own-key")).err().is_some()
+        assert writes.try_recv().ok().is_none()
+    }
+}
+
+test "the Live route refuses settings that it does not know" {
+    let live = gateway_realtime(GatewaySettings {}, "openai/gpt-live-1", "synthetic")?
+    assert refused_live(live, r#"{"type":"session-start","config":{"tools":[]}}"#).contains("AI Gateway Live session setting: tools")
+    assert refused_live(live, r#"{"type":"session-start","config":{"inputAudioFormat":{"type":"audio/pcm","rate":8000}}}"#).contains("audio/pcm at 8000 Hz")
+    assert refused_live(live, r#"{"type":"session-start","config":{"providerOptions":{"openai":{"store":"yes"}}}}"#) == "store must be a boolean."
+    assert refused_live(live, r#"{"type":"response-create"}"#).contains("AI Gateway Live client event: response-create")
+    assert refused_live(live, r#"{"type":"input-audio-append","audio":"AQI=","extra":1,"eventId":"e"}"#) == r#"{"type":"input-audio-append","audio":"AQI=","eventId":"e"}"#
+    let turns = gateway_realtime(GatewaySettings {}, "openai/gpt-live-1", "synthetic", .Some(.Realtime))?
+    assert refused_live(turns, r#"{"type":"response-create","extra":1}"#) == r#"{"type":"response-create","extra":1}"#
+    turns.transcription = true
+    assert refused_live(turns, r#"{"type":"response-create"}"#).contains("'transcription' session intent")
+    assert (try gateway_realtime(GatewaySettings {}, "m", "synthetic", .Some(.Speech))).is_err()
+}
+
+test "a Live session tells why its settings were refused" {
+    let writes = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move writes)
+    let reads = std.sync.Channel.new<str>(32)
+    defer std.sync.Channel.release(move reads)
+    let session = gateway_realtime(GatewaySettings {}, "openai/gpt-live-1", "synthetic")?
+    provide { GatewayTape(writes, reads) } {
+        assert (try session.connect("", .Some(std.json.Value.parse(r#"{"tools":[]}"#)?))).is_err()
+    }
+    assert session.phase() == "error" && session.take_problems() == ["'AI Gateway Live session setting: tools' functionality not supported."]
+}
+
+test "a refused number tells that it was infinite" {
+    let nodes = std.json.Value.parse(r#"[["number"],["loose",{"tokens":0}]]"#)?
+    let .Some(issue) = invalid_wire(nodes, std.json.Value.parse(r#"{"tokens":1e400}"#)?) else { fail Error.InvalidInput("tokens") }
+    assert issue.message.contains(r#"{"tokens":null}"#) && issue.message.contains("\"received\": \"Infinity\"")
+}

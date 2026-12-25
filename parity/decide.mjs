@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as ai from 'ai';
 import * as mocks from 'ai/test';
 import { createGateway, GatewayError } from '@ai-sdk/gateway';
+import { problem } from './provider-jobs.mjs';
 import { withRetryClock } from './retry.mjs';
 import { audiences } from './telemetry-events.mjs';
 
@@ -16,8 +17,9 @@ function failure(error) {
   if (error.name === 'AbortError') return { name: error.name, message: error.message };
   // Only fetch fails with a TypeError here, and the Gateway wraps it.
   assert(!(error instanceof TypeError || error instanceof RangeError), error);
-  const { cause: _cause, errors, lastError, validationError: _validation, response: _response, ...fields } = error;
-  return plain({ ...(GatewayError.isInstance(error) && { type: error.type }), ...fields, name: error.name, message: error.message,
+  if (GatewayError.isInstance(error)) return plain(problem(error));
+  const { cause: _cause, errors, lastError, ...fields } = error;
+  return plain({ ...fields, name: error.name, message: error.message,
     ...(errors && { errors: errors.map(failure), lastError: failure(lastError) }) });
 }
 

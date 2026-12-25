@@ -12,7 +12,7 @@ import { withRetryClock } from './retry.mjs';
 import { accountCases, accountReference, projectWebhook, webhookCases, webhookClockCases, webhookClockReference, webhookReference } from './account-jobs.mjs';
 import { providerResultsCases, providerResultsReference } from './batch-results.mjs';
 import { providerStartCases, providerStartReference } from './provider-batches.mjs';
-import { gatewayLogin, numberTexts, oidcToken, withOidc, batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
+import { gatewayLogin, numberTexts, oidcToken, plain, problem, withOidc, batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
 
 const opt = value => value ?? null;
 
@@ -294,10 +294,18 @@ const headerLines = lines => Object.fromEntries(lines.map(line => {
 
 // The text of every number in a JSON body, which JSON.parse would hide: 3.0 is not what the SDK sends for 3.
 
+// A text request names the client in its body, which the cause of a failure repeats.
+const withoutClient = error => {
+  const { 'user-agent': _agent, ...headers } = error.cause?.requestBodyValues?.headers ?? {};
+  return { ...error, ...(error.cause?.requestBodyValues?.headers && { cause: { ...error.cause, requestBodyValues: { ...error.cause.requestBodyValues, headers } } }),
+    ...(error.errors && { errors: error.errors.map(withoutClient), lastError: withoutClient(error.lastError) }) };
+};
+
 // Header lines and serialized bodies become objects. Every value stays as sent.
 // As in the reference, the user agent (it names the runtime) and the clock time of a response are left out.
-const projectBloodGateway = value => {
-  if (!value.trace) return value;
+const projectBloodGateway = given => {
+  if (!given.trace) return given;
+  const value = given.error ? { ...given, error: withoutClient(withInfinity(given.error)) } : given;
   const trace = value.trace.map(entry => {
     if (!Array.isArray(entry.headers)) return entry;
     const { 'user-agent': _agent, ...headers } = headerLines(entry.headers);
@@ -306,7 +314,7 @@ const projectBloodGateway = value => {
     return { ...entry, headers, body, numbers: numberTexts(entry.body) };
   });
   // The cause of an error is compared by its own units.
-  if (value.error?.response) {
+  if (value.error?.response && !value.error.name.startsWith('Gateway')) {
     const { cause: _cause, ...error } = value.error;
     return { ...value, trace, error: { ...error, response: { modelId: error.response.modelId } } };
   }
@@ -333,10 +341,11 @@ const gatewayFailure = error => {
   if (!GatewayError.isInstance(error)) {
     return { kind: error.name === 'AbortError' ? 'Cancelled' : ai.NoImageGeneratedError.isInstance(error) ? 'NoImage' : error.message };
   }
-  const { name, message, type, statusCode, isRetryable, generationId, modelId, ruleId, policyIds, removedModels, removedProviders } = error;
-  return { name, message, type, statusCode, isRetryable, generationId: generationId ?? undefined,
-    modelId, ruleId, policyIds, removedModels, removedProviders };
+  return withInfinity(problem(error));
 };
+
+// JSON text such as 1e400 is Infinity, which JSON cannot write. Both sides name it.
+const withInfinity = value => JSON.parse(JSON.stringify(value, (_key, item) => item === Infinity ? 'Infinity as a number' : item));
 
 // JSON schemas come without a validator. This one checks what the fixtures use.
 export const batchToolSet = tools => tools && Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, {
@@ -608,6 +617,7 @@ async function gatewayCall(input) {
   const trace = [];
   const abort = new AbortController();
   let index = 0, jobKey;
+  const groups = [];
   const fetch = async (url, init) => {
     const headers = Object.fromEntries(new Headers(init.headers));
     // The user agent names the runtime, so it differs by design.
@@ -624,12 +634,19 @@ async function gatewayCall(input) {
     if (input.operation === 'text') delete body.headers['user-agent'];
     trace.push({ url: String(url), headers, body, numbers: numberTexts(init.body) });
     const reply = input.replies[index++];
+    if (input.together) {
+      // The replies of a group come after its last request, so calls in turn never get one.
+      const group = groups[Math.floor((index - 1) / input.together)] ??= Promise.withResolvers();
+      if (index % input.together === 0 || index === input.replies.length) group.resolve();
+      await group.promise;
+    }
     if (input.abort === 'request') abort.abort();
     if (reply.status === 0) {
       // A fetch that is under way fails with the reason of the abort.
       if (input.network === 'aborted') throw init.signal.reason;
-      throw new TypeError('fetch failed', { cause: Object.assign(new Error('Request timed out'),
-        { code: input.network === 'timeout' ? 'UND_ERR_HEADERS_TIMEOUT' : 'ECONNREFUSED' }) });
+      throw new TypeError('fetch failed', { cause: Object.defineProperty(new Error(input.network === 'timeout' ? 'Request timed out' : 'transport failed'),
+        // The code belongs to the network library of the runtime, so the JSON form of the error leaves it out.
+        'code', { value: input.network === 'timeout' ? 'UND_ERR_HEADERS_TIMEOUT' : 'ECONNREFUSED' }) });
     }
     return new Response(reply.body, { status: reply.status, headers: { 'content-type': 'application/json', ...reply.headers } });
   };
@@ -990,6 +1007,12 @@ function gatewayModelCases() {
       }), { model: true });
     }
     both('embed', { values: texts(total), maxParallelCalls: 1 }, [replies[0], busy, ...replies.slice(1)]);
+    // Calls at the same time: all of them, or groups of two.
+    for (const maxParallelCalls of [undefined, 2, 5]) for (const counts of [[2, 3, 4], [0.1, 0.2, 0.3], [0.3, null, 0.1]]) for (const failed of [undefined, 0, 1]) {
+      add('embed', { values: texts(total), maxParallelCalls }, replies.map((item, at) => at === failed ? failure(400, 'invalid_request_error')
+        : reply({ ...JSON.parse(item.body), usage: counts[at] === null ? null : { tokens: counts[at] }, providerMetadata: { gateway: { at, [`call${at}`]: 1 } }, warnings: [{ type: 'other', message: `m${at}` }] }, { 'x-call': `${at}` })),
+      { model: true, together: maxParallelCalls ?? replies.length });
+    }
     both('embed', { values: texts(total), maxParallelCalls: 1 }, [replies[0], failure(400, 'invalid_request_error')]);
   }
   both('embed', { values: [] }, []);
@@ -1492,6 +1515,10 @@ const secretModels = {
   google: createGoogle({ apiKey: 'synthetic' }).experimental_realtime('gemini-live'), gateway: createGateway({ apiKey: 'synthetic' }).experimental_realtime('openai/gpt-realtime'),
   team: createGateway({ apiKey: 'synthetic', teamIdOrSlug: 'my-team/ä?' }).experimental_realtime('openai/gpt-realtime') };
 
+/** A realtime model of the Gateway from the settings of a case. */
+const gatewayRealtime = ({ model, api, baseURL, headers, ...login }) => createGateway({ ...gatewayLogin(login), baseURL,
+  headers: headers && Object.fromEntries(headers.map(line => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()])) }).experimental_realtime(model, api && { api });
+
 // A model for a case that chooses its connection. Its provider transport follows the steps.
 function connectedModel(input, log, transport) {
   const model = scriptedRealtime(input.capabilities);
@@ -1534,7 +1561,7 @@ async function realtimeReference(input) {
   // The time limits run out only in a step that waits for them.
   const limit = input.steps.some(step => step.timeout) ? { startupTimeoutMs: 60, closeTimeoutMs: 60 } : {};
   const session = new ReferenceSession({
-    model: input.api ? connectedModel(input, sent, transport) : input.capabilities ? scriptedRealtime({ connections: ['client-secret-websocket'], ...input.capabilities })
+    model: input.gateway ? gatewayRealtime(input.gateway) : input.api ? connectedModel(input, sent, transport) : input.capabilities ? scriptedRealtime({ connections: ['client-secret-websocket'], ...input.capabilities })
       : createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime'),
     api: input.api ?? { token: 'https://example.invalid/setup' }, sessionConfig: input.sessionConfig, maxEvents: input.maxEvents, ...limit,
     onToolCall: ({ toolCall }) => {
@@ -1857,7 +1884,7 @@ async function connectReference(input) {
       });
     }
   }
-  const model = input.capabilities ? scriptedRealtime(input.capabilities) : createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime');
+  const model = input.gateway ? gatewayRealtime(input.gateway) : input.capabilities ? scriptedRealtime(input.capabilities) : createOpenAI({ apiKey: 'synthetic' }).experimental_realtime('gpt-realtime');
   let connection;
   try {
     connection = await ai.experimental_connectRealtime({ model, webSocket: PlayedSocket, abortSignal: caller.signal,
@@ -1889,6 +1916,68 @@ async function connectReference(input) {
 
 const projectConnect = value => ({ ...value, socket: value.socket.map(entry => !Array.isArray(entry.headers) ? entry
   : { ...entry, headers: headerLines(entry.headers) }) });
+
+// The two routes of the Gateway as experimental_connectRealtime uses them: address, headers, every event in both directions.
+function gatewayConnectCases() {
+  const cases = [], live = { model: 'openai/gpt-live-1' }, turns = { model: 'openai/gpt-realtime' };
+  const add = (gateway, steps, fields) => cases.push({ kind: 'connect', open: 'open', gateway, steps, sessionConfig: false, ...fields });
+  const started = { server: { type: 'session-started', sessionId: 's', delegationMode: 'client' } };
+  for (const model of ['openai/gpt-realtime', 'openai/gpt-live-1', 'openai/gpt-live-1.1', 'openai/gpt-live-1.2', 'openai/gpt-live-2', "a b/ü+&'()*~!"]) for (const api of [undefined, 'live', 'realtime'])
+    for (const transcription of [false, true]) add({ model, api }, [started], { transcription, sessionConfig: {} });
+  for (const login of [{ key: '' }, { key: '', oidc: oidcToken }, { oidc: oidcToken }, { team: 'team_1' }, { headers: ['X-A: 1', 'authorization: Bearer own', 'Content-Type: text/x'] }, { baseURL: 'https://example.invalid/v4/ai/' }, { baseURL: 'http://localhost:9/v4/ai' }])
+    for (const { model } of [live, turns]) add({ model, ...login }, [started], { sessionConfig: {} });
+
+  const pcm = rate => ({ type: 'audio/pcm', rate }), message = extra => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'a' }], ...extra });
+  const options = [null, {}, 'x', [], { gateway: {} }, { gateway: { order: ['a'] } }, { gateway: 'x' }, { gateway: null }, { openai: null }, { openai: [] }, { other: {} }, { other: null }, { openai: { extra: 1 } }, { openai: { delegation: null } }, { openai: { extra: 1 }, other: {} },
+    ...[{ type: 'client' }, { type: 'provider' }, {}, 'client', { type: 'client', extra: 1 }].map(delegation => ({ openai: { delegation } })), ...['low', 'medium', 'high', 'none', 1, null].map(speechEagerness => ({ openai: { speechEagerness } })),
+    ...[true, false, 'yes', null].map(store => ({ openai: { store } })), ...[{ id: 'v' }, { id: '' }, {}, 'v', { id: 1 }, { id: 'v', extra: 1 }, null].map(voice => ({ openai: { voice } })),
+    ...[[], [message()], [message({ role: 'developer' })], [message({ role: 'assistant' })], [message({ role: 'assistant', content: [{ type: 'text', text: 'a' }] })], [message({ role: 'assistant', content: [{ type: 'output_text', text: 'a' }] })], [message({ role: 'system' })],
+      [message({ content: [] })], [message({ content: 'a' })], [message({ content: [{ type: 'input_text', text: 'a' }, { type: 'input_text', text: 'b' }] })], [message({ content: [{ type: 'input_text', text: 1 }] })], [message({ content: [{ type: 'input_text', text: 'a', extra: 1 }] })],
+      [message({ extra: 1 })], [message({ type: 'item' })], ['x'], 'x', null, {}, Array(128).fill(message()), Array(129).fill(message()), [message(), {}]].map(input => ({ openai: { input } }))];
+  const configs = [{}, { instructions: 'Be short', voice: 'v' }, { instructions: null, voice: '' }, ...['outputModalities', 'inputAudioTranscription', 'turnDetection', 'tools', 'extra'].flatMap(key => [{ [key]: null }, { [key]: [] }]),
+    { outputModalities: ['text'], providerOptions: 'x' }, { providerOptions: 'x', inputAudioFormat: pcm(1) }, ...options.map(providerOptions => ({ providerOptions })),
+    ...[null, pcm(16000), pcm(24000), pcm(8000), pcm(22050.5), pcm(undefined), { type: 'audio/pcma', rate: 8000 }, { type: 'audio/pcmu', rate: 8000 }, { type: 'audio/pcmu', rate: 16000 }, { type: 'audio/pcmu' }, { type: 'audio/opus', rate: 24000 }]
+      .flatMap(format => [{ inputAudioFormat: format }, { outputAudioFormat: format }, { inputAudioFormat: format, outputAudioFormat: format }, { inputAudioFormat: format, outputAudioFormat: pcm(16000) }, { inputAudioFormat: pcm(24000), outputAudioFormat: format }])];
+  for (const gateway of [live, turns]) {
+    for (const sessionConfig of configs) {
+      add(gateway, [started], { sessionConfig });
+      add(gateway, [{ send: { type: 'session-start', config: sessionConfig, eventId: 'e' } }]);
+    }
+    const events = [...['session-close', 'input-audio-mute', 'input-audio-unmute'].map(type => ({ type, extra: 1 })), { type: 'input-audio-append', audio: 'AQI=', extra: 1 }, { type: 'input-audio-append' },
+      ...['session-update', 'input-audio-commit', 'input-audio-clear', 'conversation-item-create', 'conversation-item-truncate', 'response-create', 'response-cancel', 'input-video-append', 'other'].map(type => ({ type, config: {} })),
+      ...[undefined, null, {}, 'x', { openai: {} }, { openai: null }, { openai: { extra: 1 } }, { gateway: {} }, ...['commentary', 'instructions', 'thinking', 'other', null, 1].map(channel => ({ openai: { channel } }))]
+        .flatMap(providerOptions => [{ type: 'context-append', content: 'c', delegationId: 'd', providerOptions, extra: 1 }, { type: 'context-append', content: [{ type: 'text', text: 'c' }], providerOptions }])];
+    for (const event of events) for (const eventId of [undefined, null, 'e1', '']) add(gateway, [{ send: { ...event, eventId } }]);
+    for (const event of events.slice(0, 6)) add(gateway, [{ send: event }], { transcription: true });
+    const frames = [null, 7, 'x', [], {}, { type: 5 }, { type: 'error' }, { type: 'error', message: 'm', code: 'c' }, { type: 'error', raw: null }, { type: 'error', raw: { a: 1 } }, { type: 'other', a: 1 }, { type: 'audio-chunk', audio: 'AQI=' }, started.server];
+    // An empty list has no event, so nothing is read for it.
+    for (const server of frames) add(gateway, Array.isArray(server) && gateway === turns ? [{ server, reads: 0 }, started] : [{ server }]);
+    for (const list of [[started.server], [started.server, { type: 'other' }, 7], [[], 1]]) add(gateway, [{ server: list, reads: gateway === turns ? list.length : 1 }, started, { act: 'close', reads: 2 }]);
+  }
+  return cases;
+}
+
+// Browser sessions with a client secret of the Gateway.
+function gatewaySessionCases() {
+  const cases = [], started = { server: { type: 'session-started', sessionId: 's', delegationMode: 'client' } };
+  const created = { server: { type: 'session-created', sessionId: 's' } }, usage = { server: { type: 'session-closed', reason: 'client-close', usage: { inputTokens: 1 } } };
+  const add = (gateway, steps, sessionConfig) => cases.push({ kind: 'realtime', api: { token: 'https://example.invalid/setup' }, gateway, steps, sessionConfig });
+  // A team header holds visible ASCII in Blood, so the other name is for a browser, which has no login.
+  for (const [team, key] of [[undefined], ['team_1'], ['a?>~>>>/b'], ['my-team/ä?', ''], ['']]) {
+    const live = { model: 'openai/gpt-live-1', team, key }, turns = { model: 'openai/gpt-realtime', team, key };
+    for (const config of [undefined, {}, { instructions: 'Be short' }, { voice: 'v', inputAudioFormat: { type: 'audio/pcm', rate: 16000 } }, { tools: [] }, { outputAudioFormat: { type: 'audio/pcm', rate: 16000 } }]) {
+      add(live, [started, { act: 'audio' }, { event: { type: 'input-audio-mute' } }, { act: 'finish' }, usage], config);
+      add(turns, [created, { text: 'Hi' }, { act: 'audio' }, { act: 'commit' }, { act: 'respond' }, { act: 'cancel' }, { act: 'close' }], config);
+    }
+    for (const step of [{ text: 'Hi' }, { act: 'respond' }, { act: 'cancel' }, { act: 'commit' }, { act: 'clear' }, { event: { type: 'session-update', config: { instructions: 'x' } } }, { event: { type: 'context-append', content: 'c' } },
+      { event: { type: 'context-append', content: 'c', providerOptions: { other: 1 } } }, { server: { type: 'error', message: 'm' } }, { server: { type: 5 } }, { server: null }, { raw: '{bad' }]) {
+      add(live, [started, step, { act: 'close' }]);
+      // The SDK reads a field of null here and ends with a TypeError.
+      if (step.server !== null) add(turns, [created, step, { act: 'close' }]);
+    }
+  }
+  return cases;
+}
 
 function connectCases() {
   const cases = [];
@@ -1972,6 +2061,8 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);
     await compareAsync('service-gap', realtimeConnectionCases(), realtimeReference, projectRealtime);
     await compareAsync('service-gap', connectCases(), connectReference, projectConnect);
+    await compareAsync('service-gap', gatewayConnectCases(), input => withOidc(input.gateway.oidc, () => connectReference(input)), projectConnect);
+    await compareAsync('service-gap', gatewaySessionCases(), realtimeReference, projectRealtime);
     await compareAsync('experimental', batchResultsCases(), batchResultsReference, projectBatchResults);
   } finally {
     if (logging === undefined) delete globalThis.AI_SDK_LOG_WARNINGS;

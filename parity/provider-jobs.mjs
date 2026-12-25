@@ -49,17 +49,17 @@ function formBody(text, boundary) {
 
 export const plain = value => JSON.parse(JSON.stringify(value));
 
+/** An error with its text, and a Gateway error also with the texts of its cause and of the reason why the reply is no Gateway error. */
+export const problem = error => ai.RetryError.isInstance(error) ? { ...error, name: error.name, message: error.message, errors: error.errors.map(problem), lastError: problem(error.lastError) }
+  : { name: error.name, message: error.message, ...error, ...Object.fromEntries(['cause', 'validationError'].filter(key => error.name.startsWith('Gateway') && error[key]).map(key => [key, problem(error[key])])) };
+
 // Every own field of an error, and its cause as the SDK serializes it.
 export function failure(error) {
   if (error.name === 'AbortError') return { name: error.name, message: error.message };
   // Only fetch itself fails with a TypeError here, and the SDK wraps it.
   assert(!(error instanceof TypeError || error instanceof RangeError), error);
+  if (GatewayError.isInstance(error)) return plain(problem(error));
   const { cause, errors, lastError, value, ...fields } = error;
-  // Blood keeps the cause of a Gateway failure as one of its own errors.
-  if (GatewayError.isInstance(error)) {
-    const { validationError: _validation, response: _response, ...known } = fields;
-    return plain({ ...known, name: error.name, message: error.message });
-  }
   return plain({ ...fields, name: error.name, message: error.message,
     ...(cause !== undefined && { cause: plain(cause) }),
     ...(value !== undefined && { value: error.parameter === 'provider' ? value.provider : value }),

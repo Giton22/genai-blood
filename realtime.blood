@@ -43,6 +43,13 @@ pub struct RealtimeProtocol {
     /// websocket or webrtc. None does not limit the connections.
     pub transports: Option<Vec<str>> = .None,
     pub secret: RealtimeSecret = .OpenAI,
+    /// The route of the Vercel AI Gateway, from gateway_realtime. Live refuses the events and settings that it does not know.
+    pub gateway: Option<GatewaySocket> = .None,
+}
+
+/// An event of the server in its SDK form.
+pub fn RealtimeProtocol.event(p: RealtimeProtocol, frame: std.json.Value) -> std.json.Value {
+    if p.gateway == .Some(.Live) { gateway_live_reply(frame) } else if p.normalized { frame.clone() } else { openai_realtime_event(frame) }
 }
 
 priv fn keeps_state(p: RealtimeProtocol) -> bool { p.starts_session || p.closes_session }
@@ -99,7 +106,7 @@ pub fn RealtimeSession.url(session: RealtimeSession) -> str {
 
 pub fn RealtimeSession.connect(mut s: RealtimeSession, key: str, config: Option<std.json.Value>) needs { RealtimeSocket } fails { Error } {
     if s.open { fail .InvalidInput("already connected") }
-    if (s.protocol.headers.is_none() && (key.is_empty() || !is_visible(key))) || s.model.is_empty() {
+    if (s.protocol.headers.is_none() && (s.protocol.gateway.is_some() || key.is_empty() || !is_visible(key))) || s.model.is_empty() {
         s.status = .Error
         fail .InvalidInput("credentials")
     }
@@ -111,6 +118,10 @@ pub fn RealtimeSession.connect(mut s: RealtimeSession, key: str, config: Option<
         fail .InvalidInput("sessionConfig")
     }
     if s.max_events == 0 { fail .InvalidInput("max_events") }
+    if gateway_intent(s) is .Some(text) {
+        s.status = .Error
+        fail .InvalidInput(text)
+    }
     let headers: Vec<str> = if s.protocol.headers is .Some(own) { own.clone() } else { ["Authorization: Bearer $key"] }
     RealtimeSocket.open(s.url(), headers) catch {
         err => {
@@ -140,6 +151,8 @@ priv fn begin_realtime(mut s: RealtimeSession, config: std.json.Value) {
 priv fn start_realtime(mut s: RealtimeSession, config: std.json.Value) needs { RealtimeSocket } fails { Error } {
     write_realtime(s, with_field(realtime_start_event(s.protocol), "config", config)) catch {
         err => {
+            // The model refuses the settings, which the application also reads from take_problems.
+            if err is .Unsupported(_) || err is .InvalidInput(_) { s.problems.push(realtime_problem(err)) }
             s.close()
             s.status = .Error
             fail err
@@ -289,7 +302,7 @@ pub fn RealtimeSession.receive(mut s: RealtimeSession) -> Option<std.json.Value>
             fail .InvalidResponse
         },
     }
-    let event = if s.protocol.normalized || s.provided { value } else { openai_realtime_event(value) }
+    let event = if s.provided { value } else { s.protocol.event(value) }
     let kind = json_text(event, "type")
     if kind == "session-started" && json_text(event, "delegationMode") == "provider" {
         fail s.unsupported("Provider delegation mode; this realtime runtime supports client delegation only")
@@ -454,6 +467,12 @@ priv fn realtime_config(session: RealtimeSession, config: std.json.Value) -> std
 }
 
 pub fn RealtimeSession.serialize(session: RealtimeSession, event: std.json.Value) -> std.json.Value fails { Error } {
+    if session.protocol.gateway.is_some() {
+        return gateway_client_event(session, event) catch {
+            SDKError { kind: .Some(.UnsupportedFunctionality), details, .. } => fail .Unsupported(json_text(details, "functionality")),
+            SDKError { message, .. } => fail .InvalidInput(message),
+        }
+    }
     if session.protocol.normalized { return event.clone() }
     let kind = json_text(event,"type")
     if kind == "input-video-append" { return .Null }

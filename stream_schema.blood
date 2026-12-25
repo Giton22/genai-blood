@@ -46,6 +46,18 @@ priv fn wrong_type(mut out: WireIssues, expected: str, actual: str, tagged: bool
     false
 }
 
+// JSON text such as 1e400 is Infinity in JavaScript, which no number schema accepts.
+priv fn finite_number(value: std.json.Value, mut out: WireIssues) -> bool {
+    let shown = ui_js_string(value)
+    if shown != "Infinity" && shown != "-Infinity" { return true }
+    if out.collect {
+        let issue = with_field(.Null,"expected",.Str("number"))
+        issue = with_field(issue,"code",.Str("invalid_type"))
+        out.add(with_field(issue,"received",.Str(shown)),"Invalid input: expected number, received number")
+    }
+    false
+}
+
 priv fn wire_contains(items: std.json.Value, value: std.json.Value) -> bool {
     if items is .List(values) {
         for i in 0..values.len() { if values[i] == value { return true } }
@@ -66,7 +78,18 @@ priv fn check_wire(nodes: std.json.Value, index: u64, value: std.json.Value, mis
     let kind = (node.at(0) ?? .Null).as_str() ?? ""
     let actual = wire_kind(value,missing)
     if kind == "any" { return true }
-    let .Some(arg) = node.at_view(1) else { return actual == kind || wrong_type(mut out,kind,actual) }
+    // Bytes of the application, which no JSON reply holds.
+    if kind == "instance" {
+        if out.collect {
+            let issue = with_field(.Null,"code",.Str("invalid_type"))
+            out.add(with_field(issue,"expected",.Str("Uint8Array")),"Invalid input: expected Uint8Array, received $actual")
+        }
+        return false
+    }
+    let .Some(arg) = node.at_view(1) else {
+        if actual != kind { return wrong_type(mut out,kind,actual) }
+        return kind != "number" || finite_number(value,mut out)
+    }
     if kind == "optional" || kind == "nullable" || kind == "default" || kind == "stringOnly" {
         if ((kind == "optional" || kind == "default") && missing) || (kind == "nullable" && !missing && value.is_null()) { return true }
         return check_wire(nodes,arg.as_u64() ?? 0,value,missing,mut out)
@@ -116,9 +139,10 @@ priv fn check_wire(nodes: std.json.Value, index: u64, value: std.json.Value, mis
         }
         return valid
     }
-    if !value.is_object() { return wrong_type(mut out,"object",actual,kind == "tag") }
+    if !value.is_object() { return wrong_type(mut out,if kind == "record" { "record" } else { "object" },actual,kind == "tag") }
     if kind == "tag" {
-        if (arg.get(json_text(value,"type")) ?? .Null).as_u64() is .Some(child) {
+        let field = (node.at(2) ?? .Null).as_str() ?? "type"
+        if (arg.get(json_text(value,field)) ?? .Null).as_u64() is .Some(child) {
             return check_wire(nodes,child,value,false,mut out)
         }
         if out.collect {
@@ -127,8 +151,8 @@ priv fn check_wire(nodes: std.json.Value, index: u64, value: std.json.Value, mis
             let empty: Vec<std.json.Value> = []
             issue.push("errors",.List(empty.items))
             issue.push("note",.Str("No matching discriminator"))
-            issue.push("discriminator",.Str("type"))
-            out.path.push(.Str("type"))
+            issue.push("discriminator",.Str(field.clone()))
+            out.path.push(.Str(field))
             out.add(issue.finish(),"Invalid input")
             assert (try out.path.pop()).is_ok()
         }

@@ -6,8 +6,8 @@ priv fn capture_embed_error(response: Response) -> GatewayError fails { Error } 
     let found: Option<GatewayError> = .None
     provide { MockTransport(response.clone()) } {
         let _: Vec<Vec<f64>> = gateway_embed(settings, endpoint, "synthetic", ["x"]) catch {
-            GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
-                found = .Some(GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry })
+            GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry, origin } => {
+                found = .Some(GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry, origin })
                 Vec.new<Vec<f64>>()
             },
             _ => ?,
@@ -243,4 +243,36 @@ test "Gateway asks again for a missing image only when the reply allows it" {
     for invalid in ["{}", r#"{"images":[5]}"#, r#"{"images":["/9gB"],"mediaTypes":"image/png"}"#, r#"{"images":["/9gB"],"warnings":null}"#, r#"{"images":["!!!!"]}"#] {
         assert image_reply(invalid, good, 2)? == "GatewayResponseError after 1"
     }
+}
+
+test "a Gateway error tells its cause, and what an unknown reply was" {
+    let bad = capture_embed_error(Response { status: 200, body: r#"{"embeddings":[["a"]]}"# })?.json()
+    let cause = bad.get("cause") ?? .Null
+    assert json_text(cause, "message") == "Invalid JSON response" && json_text(cause.get("cause") ?? .Null, "name") == "AI_TypeValidationError"
+    assert (bad.get("response") ?? .Null).get_view("embeddings").is_some() && bad.get_view("validationError").is_some()
+    let known = capture_embed_error(Response { status: 404, body: r#"{"error":{"message":"no","type":"not_found"},"generationId":null}"# })?.json()
+    assert (known.get("cause") ?? .Null).get_view("data").is_some() && known.get_view("response").is_none() && known.get_view("generationId").is_none()
+    let request = Request { url: "https://gateway.example.test/v1", headers: ["Authorization: Bearer secret"], body: r#"{"values":["x"]}"# }
+    let .Some(lost) = gateway_unsent(request, .Timeout) else { fail Error.InvalidInput("timeout") }
+    let text = lost.json().encode()
+    assert text.contains("Cannot connect to API: Request timed out") && !text.contains("secret") && gateway_unsent(request, .Cancelled).is_none()
+}
+
+test "a video reply without a usable event tells what was wrong" {
+    let request = Request { url: "https://gateway.example.test/v1", headers: [], body: "{}" }
+    for (body, message) in [("", "SSE stream ended without a data event"), ("data: {bad\n\n", "Failed to parse video SSE event"),
+        ("data: {\"type\":\"other\"}\n\n", "Failed to parse video SSE event"),
+        ("data: {\"type\":\"error\",\"message\":\"busy\",\"errorType\":\"rate_limit_exceeded\",\"statusCode\":429,\"param\":null,\"more\":1}\n\n", "busy")] {
+        let issue = gateway_refused_video(request, Response { status: 200, body: body.clone() }, .None)
+        let cause = issue.json().get("cause") ?? .Null
+        assert json_text(cause, "message") == message
+        assert (issue.name == "GatewayRateLimitError") == (message == "busy") && !json_text(cause, "responseBody").contains("more")
+    }
+}
+
+test "an unknown state of a video job names its discriminator" {
+    let nodes = gateway_reply_nodes("video-status")
+    assert invalid_wire(nodes, std.json.Value.parse(r#"{"status":"cancelled"}"#)?).is_none()
+    let .Some(issue) = invalid_wire(nodes, std.json.Value.parse(r#"{"status":"new"}"#)?) else { fail Error.InvalidInput("status") }
+    assert issue.json().encode().contains("\\\"discriminator\\\": \\\"status\\\"") || issue.json().encode().contains("\"discriminator\":\"status\"")
 }

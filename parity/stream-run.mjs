@@ -8,7 +8,8 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGateway } from '@ai-sdk/gateway';
 import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
-import { agentRun, direct, gatewayLogin, gatewayRequest, names, problem as failure, textRows } from './text-result.mjs';
+import { agentRun, direct, gatewayRequest, names, textRows } from './text-result.mjs';
+import { gatewayLogin, problem as failure } from './provider-jobs.mjs';
 
 const wall = 1234, OriginalDate = Date;
 class FixedDate extends OriginalDate {
