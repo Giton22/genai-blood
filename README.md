@@ -24,7 +24,7 @@ Native Blood also supports structured output, tools, agent loops, MCP tool sessi
 
 ## Try the example
 
-Use Blood 0.0.22 with its native build tools and `curl` on PATH. The default transport runs one curl process per request. Run `blood pkg fetch` from the repository root to install the official Blood packages `jsonrpc` and `schedule` pinned in [package.lock](package.lock).
+Use Blood 0.0.23 with its native build tools and `curl` on PATH. The default transport runs one curl process per request. Run `blood pkg fetch` from the repository root to install the official Blood packages `jsonrpc` and `schedule` pinned in [package.lock](package.lock).
 
 Try [the calculator agent](examples/tools/main.blood) offline. It registers an `add` tool, validates arguments against its JSON Schema, runs a Blood function and sends the result back to a simulated model. It prints `17 + 25 = 42` without using an API key or making network requests.
 
@@ -62,7 +62,27 @@ $env:Path = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\Blo
 
 ## Add to a Blood project
 
-Include this package and your application as members of the same Blood workspace. Add `Dep { name: "genai", caps: [.Process, .Clock] }` to your application's `deps`. See [workspace.blood](workspace.blood), the [example manifest](examples/chat/package.blood), and the [complete CLI](examples/chat/main.blood).
+Add the package as a Git dependency. `rev` is a full commit ID of this repository.
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep {
+            name: "genai"
+            source: .Git { url: "https://github.com/Giton22/genai-blood", rev: "COMMIT_ID" }
+            caps: [.Process, .Clock, .Scheduler, .Random, .Env]
+        }
+    ]
+    grants: [Grant { via: ["genai", "schedule"], caps: [.Clock] }]
+}
+```
+
+Then run `blood pkg lock`. The library starts `curl` with `.Process`, runs tools in parallel with `.Scheduler`, and reads `SystemRoot` on Windows with `.Env`.
+
+You can also make this package and your application members of the same Blood workspace. The application then needs only `Dep { name: "genai", caps: [.Process, .Clock, .Scheduler, .Random, .Env] }`. See [workspace.blood](workspace.blood), the [example manifest](examples/chat/package.blood), and the [complete CLI](examples/chat/main.blood).
 
 ## Chat with history
 
