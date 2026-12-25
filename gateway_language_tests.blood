@@ -1,0 +1,95 @@
+namespace genai
+
+priv layer GatewayTextTape(status: u64, body: str): Transport {
+    fn post(request: Request) -> Response {
+        assert request.url == "https://ai-gateway.vercel.sh/v4/ai/language-model"
+        for line in ["Authorization: Bearer synthetic", "ai-gateway-auth-method: api-key", "ai-language-model-specification-version: 4", "ai-language-model-id: openai/gpt-5", "ai-language-model-streaming: false"] {
+    assert request.headers.contains(line)
+        }
+        Response { status, body: body.clone() }
+    }
+}
+
+priv layer GatewayTextSilence: Transport {
+    fn post(_request: Request) -> Response { assert false; Response { status: 200, body: "{}" } }
+}
+
+priv fn gateway_said(status: u64, body: str, key: str = "synthetic", settings: GatewaySettings = GatewaySettings {}) -> Generation fails { Error, SDKError } {
+    let options = Options.sdk()
+    options.max_retries = 0
+    let model = gateway_model("openai/gpt-5", key, settings)
+    let messages: Vec<Message> = [Message { role: .User, text: "Hi" }]
+    if key.is_empty() { provide { GatewayTextSilence } { return chat_checked(model, messages, options)? } }
+    provide { GatewayTextTape(status, body) } { chat_checked(model, messages, options)? }
+}
+
+priv fn gateway_problem(status: u64, body: str, key: str = "synthetic", settings: GatewaySettings = GatewaySettings {}) -> SDKError fails { Error } {
+    let _step = gateway_said(status, body, key, settings) catch {
+        SDKError { name, kind, message, details } => return SDKError { name, kind, message, details },
+        _ => ?,
+    }
+    fail .InvalidOutput
+}
+
+test "a Gateway model keeps fractional and null counts, reasoning without text and warnings" {
+    let body = r#"{"content":[{"type":"reasoning","text":""},{"type":"text","text":"Hi","providerMetadata":{"openai":{"itemId":"i"}}}],"finishReason":{"unified":"stop","raw":"end"},"usage":{"inputTokens":{"total":1.5,"noCache":null},"outputTokens":{"total":0.25}},"warnings":[{"type":"other","message":"m"}]}"#
+    let step = gateway_said(200, body)?
+    assert step.text == "Hi" && step.finish == .Stop && step.finish_reason == .Some("end")
+    assert step.reasoning.is_none() && step.response_text.len() == 2
+    assert step.model_usage.encode() == r#"{"inputTokens":1.5,"inputTokenDetails":{"noCacheTokens":null},"outputTokens":0.25,"outputTokenDetails":{},"totalTokens":1.75}"#
+    assert json_text(step.sdk_warnings[0], "message") == "m"
+}
+
+test "a Gateway model tells the cause of a failure and what an unknown reply was" {
+    let known = gateway_problem(404, r#"{"error":{"message":"No","type":"not_found"},"generationId":"g"}"#)?
+    assert known.name == "GatewayNotFoundError" && known.message == "No [g]"
+    let cause = known.details.get("cause") ?? .Null
+    assert json_text(cause, "name") == "AI_APICallError" && (cause.get("statusCode") ?? .Null).as_u64() == .Some(404)
+    assert known.details.get_view("response").is_none() && known.details.get_view("validationError").is_none()
+    let unknown = gateway_problem(503, r#"{"generationId":null}"#)?
+    assert unknown.name == "GatewayResponseError"
+    assert (unknown.details.get("response") ?? .Null).encode() == r#"{"generationId":null}"#
+    assert unknown.details.get_view("generationId").is_some() && unknown.details.get_view("validationError").is_some()
+    let empty = gateway_problem(500, "null")?
+    assert (empty.details.get("cause") ?? .Null).get_view("data").is_some()
+}
+
+test "a Gateway model explains a missing or refused login and sends nothing without one" {
+    let refused = gateway_problem(401, r#"{"error":{"message":"No","type":"authentication_error"}}"#)?
+    assert refused.name == "GatewayAuthenticationError" && refused.message.contains("Unauthenticated request to AI Gateway.")
+    let missing = gateway_problem(200, "{}", "")?
+    assert missing.message == refused.message
+    let short = gateway_problem(200, "{}", "", GatewaySettings { production: true })?
+    assert short.name == "GatewayError" && short.message.starts_with("Unauthenticated. Configure AI_GATEWAY_API_KEY")
+}
+
+test "a Gateway model sends the call options of the SDK" {
+    let options = Options.sdk()
+    options.temperature = .Some(0.5)
+    options.provider_settings = std.json.Value.parse(r#"{"gateway":{"order":["openai"]}}"#)?
+    let request = gateway_text_request(gateway_model("openai/gpt-5", "synthetic"), GatewaySettings {}, [Message { role: .User, text: "Hi" }], options, false)?
+    let body = std.json.Value.parse(request.body)?
+    assert (body.get("prompt") ?? .Null).encode() == r#"[{"role":"user","content":[{"type":"text","text":"Hi"}]}]"#
+    assert (body.get("providerOptions") ?? .Null).encode() == r#"{"gateway":{"order":["openai"]}}"#
+    assert (body.get("temperature") ?? .Null).as_f64() == .Some(0.5)
+}
+
+test "an object call of a Gateway model names no tool choice and accepts an empty text" {
+    let config = Options.sdk()
+    object_config(Output.json(), mut config)?
+    let request = gateway_text_request(gateway_model("openai/gpt-5", "synthetic"), GatewaySettings {}, [Message { role: .User, text: "Hi" }], config, false)?
+    let body = std.json.Value.parse(request.body)?
+    assert body.get_view("toolChoice").is_none() && json_text(body.get("responseFormat") ?? .Null, "type") == "json"
+    let provider = gateway_model("openai/gpt-5").provider
+    assert answered_text(provider, std.json.Value.parse(r#"{"content":[{"type":"text","text":""}]}"#)?)
+    assert !answered_text(provider, std.json.Value.parse(r#"{"content":[{"type":"reasoning","text":"Hm"}]}"#)?)
+}
+
+test "system messages that a prompt keeps with its instructions come once" {
+    let rule = std.json.Value.parse(r#"[{"role":"system","content":"Rule"},{"role":"user","content":"Hi"}]"#)?
+    assert own_rules(.Str("Rule"), json_items(rule)) is .Some(rows) && rows.is_empty()
+    assert own_rules(.Str("Other"), json_items(rule)).is_none() && own_rules(.Null, json_items(rule)).is_none()
+    let both = std.json.Value.parse(r#"["Own",{"role":"system","content":"Rule"}]"#)?
+    assert own_rules(both, json_items(rule)) is .Some(rest) && json_rows(rest).encode() == r#"["Own"]"#
+    assert own_rules(both, []).is_none()
+}

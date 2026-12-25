@@ -19,6 +19,8 @@ priv struct TextLog {
     tools: Map<str, std.json.Value> = Map.new(),
     /// The error that ends the run.
     issue: std.json.Value = .Null,
+    /// The failure as the caller of the run sees it.
+    shown: std.json.Value = .Null,
     /// The model refused the last call.
     rejected: bool = false,
     /// The end was told, and so was a failure.
@@ -43,7 +45,12 @@ priv fn observed() -> bool needs { Middleware } { !Middleware.integrations().is_
 priv fn tell(name: str, event: std.json.Value) needs { Middleware } { if observed() { Middleware.telemetry("", name, event) ?? () } }
 
 /// Notes the error of a run before it becomes an Error without details.
-priv fn note_failure(issue: SDKError) needs { Middleware } { if observed() { tell("failure", with_field(.Null, "error", issue.json())) } }
+priv fn note_failure(issue: SDKError) needs { Middleware } { tell_failure(issue, issue) }
+
+/// The failure, and how the caller sees it. Only the error event of a run has the failure itself.
+priv fn tell_failure(issue: SDKError, shown: SDKError) needs { Middleware } {
+    if observed() { tell("failure", with_field(with_field(.Null, "error", issue.json()), "shown", shown.json())) }
+}
 
 /// The error, after a note for the events of the run.
 priv fn noted(move issue: SDKError) -> SDKError needs { Middleware } {
@@ -152,7 +159,10 @@ priv fn text_events(mut log: TextLog, name: str, event: std.json.Value) -> Vec<T
             return [ToldEvent { name: "onEnd", event: ended_run(log.steps, log.initial, whole) }]
         },
         "failure" => {
-            if log.issue.is_null() { log.issue = event.get("error") ?? .Null }
+            if log.issue.is_null() {
+                log.issue = event.get("error") ?? .Null
+                log.shown = event.get("shown") ?? .Null
+            }
             return []
         },
         "failed" => return failed_text(mut log),
@@ -192,7 +202,7 @@ priv fn failed_text(mut log: TextLog) -> Vec<ToldEvent> {
         if log.steps.is_empty() && log.rejected { out.push(ToldEvent { name: "onError", event: with_field(without_fields(known, ["steps", "reason"]), "error", error) }) }
         return out
     }
-    if !log.open.is_null() { out.push(ToldEvent { name: "onStepError", event: with_field(log.open, "error", error) }) }
+    if !log.open.is_null() { out.push(ToldEvent { name: "onStepError", event: with_field(log.open, "error", if log.shown.is_null() { error } else { log.shown }) }) }
     log.open = .Null
     if log.streamed && !log.steps.is_empty() { return out }
     event.push("error", error)
@@ -241,7 +251,24 @@ priv fn start_run(operation: str, model: Model, history: Vec<Message>, config: A
 
 priv fn text_prompt(history: Vec<Message>, options: Options) -> StandardizedPrompt fails { Error } {
     let instructions = prompt_instructions(.Null, options)?
-    StandardizedPrompt { instructions: if instructions.is_null() { .None } else { .Some(instructions) }, messages: json_items(request_messages(history)?) }
+    let messages = json_items(request_messages(history)?)
+    if own_rules(instructions, messages) is .Some(rows) { instructions = if rows.is_empty() { .Null } else { json_rows(rows) } }
+    StandardizedPrompt { instructions: if instructions.is_null() { .None } else { .Some(instructions) }, messages }
+}
+
+// A native prompt keeps the system messages before the first turn with the instructions, so they would come twice.
+// Returns the instructions without these messages, if they are there.
+priv fn own_rules(instructions: std.json.Value, messages: Vec<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    let count: u64 = 0
+    while count < messages.len() && json_text(messages[count], "role") == "system" { count += 1 }
+    let rows: Vec<std.json.Value> = if instructions.is_array() { json_items(instructions) } else if instructions.is_null() { [] } else { [instructions.clone()] }
+    if count == 0 || count > rows.len() { return .None }
+    let kept = rows.len() - count
+    for i in 0..count {
+        let row = rows[kept + i].clone()
+        if (row.as_str() ?? json_text(row, "content")) != json_text(messages[i], "content") { return .None }
+    }
+    .Some(rows[0..kept].to_vec())
 }
 
 /// The settings that the start of a run and the start of a step share.
@@ -261,6 +288,15 @@ priv fn text_settings(options: Options, given: Vec<Tool>, active: Option<Vec<str
         event.push("output", with_field(with_field(.Null, "name", .Str(spec.mode_name())), "responseFormat", spec.response_format()))
     }
     event.finish()
+}
+
+/// The headers of the application. The SDK writes their names in lower case before a buffered run.
+priv fn own_headers(fields: std.json.Value) -> std.json.Value {
+    let named: Map<str,str> = Map.new()
+    if (try normalized_headers(mut named, fields)).is_err() { return fields.clone() }
+    let out = std.json.object()
+    for name in named.keys_view() { out.push(name, .Str(trim_header(named.lookup(name) ?? ""))) }
+    out.finish()
 }
 
 /// The settings of a run, before its first request.
@@ -531,6 +567,7 @@ priv fn run_event(run: AgentRun, model: Model) -> std.json.Value fails { Error, 
     let last = run.steps[run.steps.len() - 1]
     let reasoning = last.sdk_reasoning()
     event.push("reasoning", json_rows(reasoning))
-    if !reasoning.is_empty() { event.push("reasoningText", .Str(std.text.join(reasoning.map { part => json_text(part, "text") }, ""))) }
+    let thoughts = std.text.join(reasoning.map { part => json_text(part, "text") }, "")
+    if !thoughts.is_empty() { event.push("reasoningText", .Str(move thoughts)) }
     event.finish()
 }

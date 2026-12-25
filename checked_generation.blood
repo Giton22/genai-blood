@@ -16,14 +16,17 @@ priv fn finish_chat(move result: Generation, model: Model, messages: Vec<Message
     if options.sdk_defaults { result = sdk_finish(model.provider, move result) }
     if from_tool && result.finish == .ToolCalls && (model.provider is .Anthropic || result.calls.is_empty()) { result.finish = .Stop }
     if model.provider is .Gemini { assign_google_ids(mut result, messages) }
-    if options.sdk_defaults && !result.sources.is_empty() && !(model.provider is .Custom { .. }) {
+    if options.sdk_defaults && !result.sources.is_empty() && !(model.provider is .Custom { .. } | .Gateway { .. }) {
         let ids: Set<str> = Set.new()
         for i in 0..result.sources.len() {
             let id = Transport.new_source_id(i)?
             identify_source(mut result.sources[i],mut ids,id,i)
         }
     }
-    result.sdk_warnings = request.sdk_warnings.clone()
+    let warnings = request.sdk_warnings.clone()
+    // The Gateway tells its warnings in the reply.
+    if model.provider is .Gateway { .. } { for warning in result.sdk_warnings { warnings.push(warning.clone()) } }
+    result.sdk_warnings = warnings
     result.request_metadata = text_request(request,model.provider,messages,options)?
     if options.output.is_none() || (options.output is .Some(spec) && spec.mode == .Text) {
         result.structured_output_text = .None
@@ -75,6 +78,7 @@ pub fn chat_checked(model: Model, messages: Vec<Message>, options: Options = Opt
     let end = call_deadline(config.timeouts)
     provide { Deadline(end,std.sync.Atomic.new<u64>(0)) } { choice_checked(model, messages, config, false, false, options.sdk_defaults)? } catch {
         Error.MissingToolResults => fail SDKError.missing_tool_results(unanswered_calls(messages)),
+        SDKError { name, message, kind, details } => fail explained(model, SDKError { name, message, kind, details }),
         _ => ?,
     }
 }
@@ -109,7 +113,7 @@ priv fn run_checked_request(model: Model, messages: Vec<Message>, config: Option
                 if !keep { done.response_body = .Null }
                 return done
             },
-            .Err(issue) => retry.failed_at(issue, Transport.wall_ms(), Transport.offset_seconds())?,
+            .Err(issue) => operation_retry(mut retry, issue, Transport.wall_ms(), Transport.offset_seconds())?,
         }
         // The reference Node timer clamps overlarge delays to a millisecond.
         Transport.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
@@ -124,6 +128,7 @@ priv fn checked_attempt(provider: Provider, request: Request, allow_empty: bool,
 {
     let result = try {
         if provider is .Gemini { gemini_attempt(request, allow_empty, true)? }
+        else if provider is .Gateway(settings) { gateway_generation(settings, request)? }
         else { checked_generation(provider, request, allow_empty, documents)? }
     } catch {
         SDKError { name, message, kind, details } => return .Err(SDKError { name, message, kind, details }),
