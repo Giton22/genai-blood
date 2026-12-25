@@ -70,9 +70,15 @@ priv fn ready_step(refusal: std.sync.Mutex<Option<SDKError>>, output: StepOutput
 {
     let issue = refusal.with { mut held => std.mem.take(mut held) }
     if issue.is_none() {
-        let outcome = try choice_step(output, model, history, options, mut ids, mut previews, steering)
-        if !(outcome is .Err(.MissingToolResults) && previews.agent_parts) { return outcome? }
-        issue = .Some(SDKError.missing_tool_results(unanswered_calls(history)))
+        let open = missing_results(history, options)
+        if open.is_empty() { return choice_step(output, model, history, options, mut ids, mut previews, steering)? }
+        if !previews.agent_parts { fail .MissingToolResults }
+        issue = .Some(SDKError.missing_tool_results(open))
+        // Nothing of the run was sent yet. A reader that is gone does not hide why the run cannot start.
+        if previews.step == 0 && !previews.started && (try start_agent_parts()) is .Err(err) {
+            if err == .ConsumerFailed { fail .MissingToolResults }
+            fail err
+        }
     }
     let error = issue ?? raw_failure(.InvalidOutput)
     let step = failed_start(error.clone())
@@ -107,8 +113,10 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
         if previews.step == 0 { previews.steered = before ?? 0 }
         previews.started = again || if previews.step == 0 { started } else { previews.agent_parts }
         let span = model_span(model, options, call_event_start(model, options, history))
-        open_span(span)
-        defer close_span(span)
+        // A prompt without its tool results never becomes a model call.
+        let ready = missing_results(history, options).is_empty()
+        if ready { open_span(span) }
+        defer { if ready { close_span(span) } }
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
         provide { StreamAttemptTrace(span, sent) } { ready_step(refusal, sent, model, history, options, mut ids, mut previews, steering)? }
     }
@@ -431,9 +439,10 @@ priv fn stream_approved_ui(id: str, model: Model, move history: Vec<Message>, mo
         start_run("streamText", model, history, config)
         defer trace_run("streamText", .Finish, model, config.options, failed)
         let outcome = try {
-            let batch = prompt_approval_batch(model,mut history,mut review,config)?
+            let batch = prompt_approval_batch(model,mut history,review,config)?
             finish_stream_approvals(mut history,move batch,review,mut config)?
-            if !review.missing.is_empty() { fail_first_step(review.missing)? }
+            let open = unanswered_calls(history)
+            if !open.is_empty() { fail_first_step(open)? }
             resumed_loop(model,history,config)?
         } catch {
             SDKError { name, message, details, kind } => {

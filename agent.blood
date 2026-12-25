@@ -281,6 +281,9 @@ priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentD
         if timed { .Some(Transport.monotonic_ns()) } else { .None }
     }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, _steering: Vec<SteeringMessage>, mut _previews: InputPreviews) -> Generation fails { Error } {
+        // A prompt without its tool results never becomes a model call.
+        let open = missing_results(history,options)
+        if !open.is_empty() { return failed_start(SDKError.missing_tool_results(open)) }
         let span = model_span(model, options)
         tell("onLanguageModelCallStart", call_event_start(model, options, history))
         open_span(span)
@@ -309,6 +312,9 @@ priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentD
         }
     }
 }
+
+/// Calls without a result, which end a step of the SDK's mode before its request.
+priv fn missing_results(history: Vec<Message>, options: Options) -> Vec<str> { if options.sdk_defaults { unanswered_calls(history) } else { [] } }
 
 priv fn buffered_step(model: Model, history: Vec<Message>, options: Options, output: Option<Output>, mut ids: Set<str>)
     -> Generation needs { Transport, Middleware } fails { Error }
@@ -384,7 +390,8 @@ priv fn spanned_loop(model: Model, history: Vec<Message>, config: AgentOptions, 
     match (try schedule_steps(model, history, config, mut steering)) {
         .Err(err) => {
             if err == .Cancelled && AgentDriver.halts() { return halted_run(model, config, mut steering)? }
-            note_failure(call_failure(err))
+            let open = steering.unanswered.clone()
+            note_failure(if err == .MissingToolResults && !open.is_empty() { SDKError.missing_tool_results(open) } else { call_failure(err) })
             let _ = steering_end(mut steering, if err == .Cancelled { "aborted" } else { "error" })
             fail err
         },
@@ -586,7 +593,9 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             history_start = run.history.len()
             step_start = AgentDriver.clock_ns()
             options.trace_call_id = config.call_id.clone()
-            start_step(model, options, run.history, config, active, context, i, told)
+            // A step with calls that have no result fails before its start.
+            steering.unanswered = missing_results(run.history, options)
+            if steering.unanswered.is_empty() { start_step(model, options, run.history, config, active, context, i, told) }
             told = true
             if redo.is_none() || !steering_interrupted(i, mut steering) {
                 called = true
@@ -645,10 +654,13 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             }
         }
         let staged = run_stages(mut step, mut session, mut tools, run.history, context, previews.bindings, mut background, mut steering, options, config, i)?
+        let parsed = if AgentDriver.operation() == "generateText" && config.recover_invalid_tools {
+            parse_together(tools.authorized, step.calls, run.history, tools.declared)
+        } else { [] }
         let batch = agent_batch(mut session, tools.authorized, step.calls, run.history, config.approvals,
             config.recover_invalid_tools, if options.sdk_tool_choice { .Auto } else { options.tool_choice.clone() },
             AgentDriver.operation() == "streamText", held_inputs(step), context, previews.bindings, tools.declared,
-            provider_approvals(step), config.redact_tool_errors, if options.sdk_tool_choice && !step.interrupted { options.tool_choice.clone() } else { .Auto })?
+            provider_approvals(step), config.redact_tool_errors, if options.sdk_tool_choice && !step.interrupted { options.tool_choice.clone() } else { .Auto }, parsed)?
         step.following_previews.clear()
         let answered = told_step.clone()
         if AgentDriver.operation() == "streamText" && told_step.response_id is .Some(id) && text_ids.contains("response/$id") {

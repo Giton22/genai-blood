@@ -116,6 +116,11 @@ export async function textRun(text) {
       assert.deepEqual(plain(result.steps.at(-1)), plain(result.finalStep));
       note('result', { text, reasoningText, finishReason, rawFinishReason, usage, responseMessages, sources, files, toolCalls, toolResults, warnings, request, response, providerMetadata, stoppedBy,
         ...(input.output && { output: (() => { try { return result.output; } catch (error) { if (error.name !== 'AI_NoOutputGeneratedError') throw error; return 'nothing'; } })() }) });
+      if (input.again) {
+        input.replies[sent] = { body: input.again };
+        const before = input.prompt.messages ?? [{ role: 'user', content: input.prompt.prompt }];
+        try { note('again', (await ai.generateText({ model: model(input.provider), messages: [...before, ...responseMessages, { role: 'user', content: 'Again' }], maxRetries: 0 })).text); } catch (error) { note('again', error.name === 'AI_TypeValidationError' ? error.name : problem(error)); }
+      }
       return trace;
     } finally { globalThis.Date = OriginalDate; delete performance.now; }
   });
@@ -200,15 +205,20 @@ export function textRows(count, seed = 41, starts = direct, models = direct) {
       if (chance(0.06)) for (let n = 0; n < pick([1, 2, 3]); n++) replies.push({ status: pick([429, 500, 503, 400]), body: pick(['{"error":{"message":"Busy","type":"server_error"}}', 'broken']), ...(chance(0.3) && { headers: { 'retry-after-ms': '40' } }) });
       replies.push({ body: answer(turn), ...(chance(0.2) && { headers: { 'x-request-id': `q${turn}` } }) });
     }
-    // Left out: an approved call of a tool that is not active any more, which Blood refuses to run, and one of a tool
-    // without execute whose messages prepareStep replaces, because Blood checks the prompt before it prepares a step.
     const approval = order && chance(0.12);
     const row = { provider, order, tools, output, replies, prompt: approval ? { messages: asked(chance(0.6)) } : chance(0.5) ? { prompt: 'Hi' } : { messages: pick(messages) },
       settings: { ...settings(), maxRetries, toolChoice: 'auto', ...(order && toolSettings(order)), ...maybe(0.3, 'instructions', instructions), ...maybe(0.2, 'providerOptions', [{ openai: { store: false } }, { anthropic: { sendReasoning: true } }]), ...maybe(0.15, 'headers', [{ 'x-test': '1' }, { 'x-test': '1', 'user-agent': 'app/1' }]),
         ...(chance(0.3) && { runtimeContext: { user: 'u' } }), ...(chance(0.3) && { toolsContext: contexts() }), ...(chance(0.3) && { include: { requestBody: chance(0.5), requestMessages: chance(0.5), responseBody: chance(0.5) } }) },
       stopWhen: chance(0.2) ? [] : pick([[{ steps: 2 }], [{ steps: 3 }], [{ steps: 5 }], [{ calls: ['other', 'work'] }], [{ steps: 4 }, { calls: ['other'] }], [{ text: 'So:' }, { steps: 4 }], [{}, { steps: 4 }], [{ steps: 1 }]]),
       edits, switches };
-    if (approval) { delete row.settings.activeTools; if (tools.work.noExecute) delete edits?.[0]?.messages; }
+    // Calls without a result. The SDK looks for them after prepareStep, which can replace the messages.
+    if (!approval && chance(0.05)) {
+      const open = [asked()[0], { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'open', toolName: 'work', input: { x: 1 } }, { type: 'tool-call', toolCallId: 'open2', toolName: 'work', input: {} }] }];
+      row.prompt = { messages: pick([open, [...open, { role: 'user', content: 'More' }], [...open, { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'open', toolName: 'work', output: { type: 'text', value: 'done' } }] }], order ? [...open, ...asked(true).slice(1)] : open]) };
+      if (chance(0.6)) row.edits = { ...row.edits, 0: { ...row.edits?.[0], messages: pick([...messages, open]) } };
+    }
+    // The next call takes the messages of the run, for the first model. Blood's history also has the messages that prepareStep sets.
+    if (chance(0.4) && !Object.values(row.edits ?? {}).some(edit => edit.messages)) row.again = JSON.stringify(answers[provider]({ id: 'next', text: 'Fine' }));
     rows.push(JSON.stringify(row));
   }
   return rows;

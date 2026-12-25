@@ -132,11 +132,31 @@ priv fn first_report(calls: Vec<ToolCall>, index: u64) -> bool {
     true
 }
 
+priv fn parse_slot(tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>, declared: bool, slot: u64, done: view std.sync.Mutex<Map<u64,AgentInput>>) needs { Tools } {
+    let parsed = recover_agent_call(tools, calls[slot], history, declared)
+    done.with { mut found => found.insert(slot, parsed.clone()) }
+}
+
+// generateText starts the repair and the refinement of all calls of a reply together. The calls keep their order.
+priv fn parse_together(tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>, declared: bool) -> Vec<AgentInput> needs { Tools, std.tasks.Tasks } {
+    if calls.len() < 2 || calls.any({ call => call.id.is_empty() }) { return [] }
+    let done: std.sync.Mutex<Map<u64,AgentInput>> = std.sync.Mutex.new<Map<u64,AgentInput>>(Map.new())
+    let slots: Vec<u64> = []
+    for i in 0..calls.len() { slots.push(i) }
+    std.tasks.par_for(slots.view_of()) { slot => parse_slot(tools, calls, history, declared, slot, done) }
+    let found = std.sync.Mutex.into_inner(move done)
+    let parsed: Vec<AgentInput> = []
+    for i in 0..calls.len() {
+        if found.remove(i) is .Some(item) { parsed.push(move item) }
+    }
+    parsed
+}
+
 priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, proposed: Vec<ToolCall>, history: Vec<Message>,
     options: Option<AgentApprovals>, recover: bool = false, restriction: ToolChoice = .Auto,
     streaming: bool = false, held: HeldInputs = HeldInputs {}, context: AgentContext = AgentContext {},
     cached: Map<str,PreviewBinding> = Map.new(), declared: bool = false,
-    provider_events: Vec<ApprovalEvent> = [], redact: bool = false, choice: ToolChoice = .Auto) -> AgentBatch needs { Tools, AgentDriver, Middleware } fails { Error }
+    provider_events: Vec<ApprovalEvent> = [], redact: bool = false, choice: ToolChoice = .Auto, parsed_before: Vec<AgentInput> = []) -> AgentBatch needs { Tools, AgentDriver, Middleware } fails { Error }
 {
     let batch = AgentBatch {}
     let calls = proposed.clone()
@@ -146,7 +166,12 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, proposed: Vec<To
     // A stream parses each call when it reports it.
     let later = streaming && recover
     if !later {
-        for call in calls { parsed_calls.push(parse_batch_call(session, mut ids, tools, call, history, recover, declared)?) }
+        for i in 0..calls.len() {
+            if parsed_before.is_empty() { parsed_calls.push(parse_batch_call(session, mut ids, tools, calls[i], history, recover, declared)?); continue }
+            let item = parsed_before[i].clone()
+            item.call.occurrence = calls[i].occurrence
+            parsed_calls.push(move item)
+        }
         let checked = parsed_calls.map { item => item.call.clone() }
         AgentDriver.parsed(checked)?
         // Calls that break a named choice reach no callback. The caller reports the violation.
