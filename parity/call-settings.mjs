@@ -11,7 +11,7 @@ const lookupSchema = { $schema: 'http://json-schema.org/draft-07/schema#', type:
   properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false };
 
 // The provider's own suffix names the JS runtime, so it is cut.
-function sentHeaders(init) {
+export function sentHeaders(init) {
   const headers = Object.fromEntries(new Headers(init.headers));
   headers['user-agent'] = headers['user-agent'].replace(/ ?ai-sdk-(?!agent)[^ ]*\/.*$/, '');
   if (!headers['user-agent']) delete headers['user-agent'];

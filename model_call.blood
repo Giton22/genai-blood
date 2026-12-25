@@ -6,10 +6,14 @@ namespace genai
 pub shareable service ModelCallHost {
     /// The converted prompt with its deprecation warnings, before the request.
     fn on_prompt(_messages: Vec<std.json.Value>, _warnings: Vec<std.json.Value>) {}
+    /// The model, the prompt as written, the declared tools and the settings, after on_prompt.
+    fn on_call_start(_event: std.json.Value) {}
     fn on_part(part: std.json.Value) fails { Error }
     /// The completed call with its content. It arrives before model-call-end.
     fn on_call_end(_event: std.json.Value) {}
     fn cancelled() -> bool { false }
+    /// The callId of the start and end events. They have none by default.
+    fn call_id() -> Option<str> { .None }
     /// Override with a monotonic clock. The default is the transport's clock.
     fn clock_ns() -> Option<u64> { .None }
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
@@ -109,13 +113,62 @@ priv fn finish_model_call(finish: std.json.Value, parts: Vec<std.json.Value>, wi
     let event = finish.get("event") ?? .Null
     // A withheld approval request is only part of the violation's raw content.
     let seen = parts.filter { part => !withheld || json_text(part,"type") != "tool-approval-request" }
-    ModelCallHost.on_call_end(with_field(event,"content",.List(call_content(seen,.Null).items)))
+    ModelCallHost.on_call_end(call_event(with_field(event,"content",.List(call_content(seen,.Null).items))))
     if ModelCallHost.cancelled() { fail .Cancelled }
     ModelCallHost.on_part(finish.get("end") ?? .Null)?
     let .Some(violation) = finish.get_view("violation") else { return }
     let content = call_content(parts,finish.get("calls") ?? .Null)
     let error = with_field(violation,"content",.List(content.items))
     ModelCallHost.on_part(with_field(with_field(.Null,"type",.Str("error")),"error",error))?
+}
+
+priv fn call_event(event: std.json.Value) -> std.json.Value needs { ModelCallHost } {
+    if ModelCallHost.call_id() is .Some(id) { return with_field(event,"callId",.Str(id)) }
+    event.clone()
+}
+
+priv fn language_tool(tool: Tool) -> std.json.Value fails { Error } {
+    let out = std.json.object()
+    if tool.provider_tool is .Some(hosted) {
+        out.push("type",.Str("provider"))
+        out.push("name",.Str(tool.name.clone()))
+        out.push("id",.Str(hosted.id.clone()))
+        out.push("args",hosted.args)
+        return out.finish()
+    }
+    out.push("type",.Str("function"))
+    out.push("name",.Str(tool.name.clone()))
+    out.push("inputSchema",std.json.Value.parse(tool.schema) catch { std.json.Bad { .. } => fail .InvalidInput("tool schema") })
+    if tool.description_present || !tool.description.is_empty() { out.push("description",.Str(tool.description.clone())) }
+    if tool.input_examples is .Some(examples) { out.push("inputExamples",.List(examples.clone().items)) }
+    if !tool.provider_options.is_null() { out.push("providerOptions",tool.provider_options) }
+    if tool.strict is .Some(strict) { out.push("strict",.Bool(strict)) }
+    out.finish()
+}
+
+priv fn call_number(mut event: std.json.ObjectBuilder, name: str, value: Option<f64>) {
+    if value is .Some(number) { event.push(name,.Number(std.json.Number { text: "$number" })) }
+}
+
+priv fn call_start(model: Model, options: Options, prompt: StandardizedPrompt) -> std.json.Value fails { Error } {
+    let event = std.json.object()
+    event.push("provider",.Str(object_provider(model,options)))
+    event.push("modelId",.Str(model.id.clone()))
+    if prompt.instructions is .Some(instructions) { event.push("instructions",instructions) }
+    event.push("messages",.List(prompt.messages.clone().items))
+    let tools: Vec<std.json.Value> = []
+    for tool in declared_tools(options) { tools.push(language_tool(tool)?) }
+    if !tools.is_empty() { event.push("tools",.List(tools.items)) }
+    if options.max_tokens > 0 { event.push("maxOutputTokens",.Number(std.json.Number { text: "${options.max_tokens}" })) }
+    call_number(mut event,"temperature",options.temperature)
+    call_number(mut event,"topP",options.top_p)
+    if options.top_k is .Some(limit) { event.push("topK",.Number(std.json.Number { text: "$limit" })) }
+    call_number(mut event,"presencePenalty",options.presence_penalty)
+    call_number(mut event,"frequencyPenalty",options.frequency_penalty)
+    if !options.stop_sequences.is_empty() { event.push("stopSequences",.List(options.stop_sequences.map { text => std.json.Value.Str(text.clone()) }.items)) }
+    if options.seed is .Some(seed) { event.push("seed",.Number(std.json.Number { text: "$seed" })) }
+    if options.reasoning is .Some(level) { event.push("reasoning",.Str(level.clone())) }
+    event.finish()
 }
 
 // The content is added where the parts are kept.
@@ -197,6 +250,7 @@ pub fn stream_model_call(model: Model, input: std.json.Value, options: Options =
     let converted = checked_prompt_messages(prompt,config.prompt_assets,mut review)?
     let family = object_provider(model,config).split(".")[0]
     ModelCallHost.on_prompt(current_tool_files(converted,family,config.prompt_assets)?,prompt_warnings(prompt.messages))
+    ModelCallHost.on_call_start(call_event(call_start(model,config,prompt)?))
     let messages = native_prompt(model,converted,mut config)?
     note_prompt_warnings(mut messages,prompt.messages)
     let request = prepare_stream(model,messages,config)?

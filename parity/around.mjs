@@ -19,13 +19,17 @@ async function run({op,fail,rules}) {
     const hook = {
       specificationVersion:'v4',
       overrideModelId:()=>rules[i-1]??'visible',
-      transformParams:({type,params,model})=>({...params,
-        path:params.path+'/'+model.modelId+'@'+(language?(type==='generate'?'text':'stream'):op)}),
+      transformParams:({type,params,model})=>{
+        if(rule==='torn') throw failure;
+        return {...params,path:params.path+'/'+model.modelId+'@'+(language?(type==='generate'?'text':'stream'):op)};
+      },
     };
     for(const name of operations) {
       hook[method(name).replace('do','wrap')] = async args=>{
         const invoke = args[method(name)];
         if(rule==='skip') return 'hit';
+        if(rule==='early') throw failure;
+        if(rule==='late') { await invoke(); throw failure; }
         if(rule==='switch') return name==='text'?args.doStream():args.doGenerate();
         if(rule==='twice') return [await invoke(),await invoke()];
         if(rule==='catch') {
@@ -54,6 +58,12 @@ export async function testAround(compare) {
         cases.push({op,fail,rules:['pass',first,second,'pass']});
         cases.push({op,fail,rules:[first,second]});
       }
+    }
+  }
+  // Hooks that fail themselves, before or after the next model runs.
+  for(const op of ['text','stream','embed','image']) for(const broken of ['torn','early','late']) {
+    for(const outer of ['pass','twice','catch',...(op==='text'||op==='stream'?['switch']:[])]) for(const fail of ['',op]) {
+      cases.push({op,fail,rules:[outer,broken]},{op,fail,rules:[broken,outer]},{op,fail,rules:['pass',outer,broken,'pass']},{op,fail,rules:['catch',outer,broken]});
     }
   }
   await compare('around',cases,run);

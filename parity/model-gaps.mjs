@@ -12,6 +12,7 @@ import { claude, events, google, responses } from './replay-agent.mjs';
 import { settings, specs } from './objects.mjs';
 import { outputModel } from './output-wire.mjs';
 import { diagnostic, withRetryClock } from './retry.mjs';
+import { sentHeaders } from './call-settings.mjs';
 import { stream } from './tool-order.mjs';
 
 const citySchema = { $schema: 'http://json-schema.org/draft-07/schema#', type: 'object', properties: { city: { type: 'string' } },
@@ -28,41 +29,64 @@ async function modelCall(input) {
   let index = 0, sample = 0;
   const model = fixtureModel(input.provider, input.id, async (url, init) => {
     init.signal?.throwIfAborted();
-    trace.push(['post', { url: String(url), body: JSON.parse(init.body) }]);
+    trace.push(['headers', sentHeaders(init)], ['post', { url: String(url), body: JSON.parse(init.body) }]);
     const row = input.attempts[index++];
     assert.ok(row, 'extra attempt');
-    return new Response(row.body, row);
+    return new Response(input.cancelAfter == null ? row.body : pulledBody(row.body, init.signal), row);
   });
-  const { maxOutputTokens, temperature, topP, presencePenalty, frequencyPenalty, seed } = input;
+  const { maxOutputTokens, temperature, topP, topK, presencePenalty, frequencyPenalty, stopSequences, seed, reasoning } = input;
   const choice = ['lookup', 'other'].includes(input.choice) ? { type: 'tool', toolName: input.choice } : input.choice;
   try {
     const result = await ai.experimental_streamLanguageModelCall({
       model, ...input.source, allowSystemInMessages: input.trusted, toolChoice: choice, includeRawChunks: input.raw,
       tools: input.tools || input.hosted ? {
         ...(input.tools ? { lookup: ai.tool({ inputSchema: jsonSchema(citySchema, { validate: checkCity }) }) } : {}), ...hostedTools(input),
-      } : undefined,
+      } : input.toolset && Object.fromEntries(input.toolset.map(({ name, dynamic, ...rest }) =>
+        [name, { ...rest, ...(dynamic ? { type: 'dynamic' } : {}), inputSchema: jsonSchema(citySchema, { validate: checkCity }) }])),
+      toolOrder: input.toolOrder, headers: input.callHeaders, providerOptions: input.providerOptions, callId: input.callId,
       output: input.output ? outputFixture(input.output) : undefined,
-      maxOutputTokens, temperature, topP, presencePenalty, frequencyPenalty, seed,
+      ...JSON.parse(JSON.stringify({ maxOutputTokens, temperature, topP, topK, presencePenalty, frequencyPenalty, stopSequences, seed, reasoning })),
       abortSignal: controller.signal,
       _internal: { generateId: () => 'generated', generateCallId: () => 'call', now: () => ++sample * 4 },
       onStart: event => { trace.push(['prompt', JSON.parse(JSON.stringify(event))]); },
-      onLanguageModelCallEnd: ({ callId, ...event }) => {
-        assert.equal(callId, 'call');
-        trace.push(['end', { ...event, content: event.content.map(plainFile) }]);
-      },
+      onLanguageModelCallStart: event => { trace.push(['start', JSON.parse(JSON.stringify(event))]); },
+      onLanguageModelCallEnd: event => { trace.push(['end', { ...event, content: event.content.map(plainFile) }]); },
       repairToolCall: async ({ toolCall }) => {
         trace.push(['repair', toolCall.toolCallId]);
+        if (toolCall.toolCallId === 'tear') throw new Error('repair failed');
         return toolCall.toolCallId === 'mend' ? { ...toolCall, toolName: 'lookup', input: '{"city":"Oslo"}' } : null;
       },
-      refineToolInput: { lookup: value => value.city === 'refine' ? { city: 'Bergen' } : value },
+      refineToolInput: { lookup: value => {
+        if (value.city === 'explode') throw new Error('refine failed');
+        return value.city === 'refine' ? { city: 'Bergen' } : value;
+      } },
     });
-    for await (const part of result.stream) trace.push(['part', plainFile(part)]);
+    let parts = 0;
+    for await (const part of result.stream) {
+      // Parts that were read before the abort can still arrive.
+      if (controller.signal.aborted) continue;
+      trace.push(['part', plainFile(part)]);
+      if (++parts === input.cancelAfter) controller.abort();
+    }
     trace.push(['result', { request: result.request, headers: result.response?.headers }]);
   } catch (error) {
     if (error.name === 'AbortError') trace.push(['cancelled', null]);
     else trace.push(['error', diagnostic(error)]);
   }
   return trace;
+}
+
+// A body that arrives event by event and breaks off when the request is aborted.
+function pulledBody(text, signal) {
+  const frames = text.split('\n\n').filter(Boolean);
+  return new ReadableStream({
+    async pull(controller) {
+      await new Promise(resolve => setImmediate(resolve));
+      if (signal?.aborted) controller.error(signal.reason);
+      else if (frames.length) controller.enqueue(new TextEncoder().encode(frames.shift() + '\n\n'));
+      else controller.close();
+    },
+  }, { highWaterMark: 0 });
 }
 
 // The provider makes random IDs for calls that only have an approval request.
@@ -130,6 +154,26 @@ function modelCallCases() {
     ]) for (const extra of [{}, { providerOptions: { [provider === 'responses' ? 'openai' : provider]: { note: 1 } } }])
       add(stream(provider, ['ok']), { source: history({ type: 'content', value: [{ type: 'text', text: 'see' }, { ...item, ...extra }] }) });
   }
+  for (const [provider, id] of Object.entries(ids)) {
+    const add = (blocks, extra = {}) => cases.push({ provider, id, source: { prompt: 'Hi' }, tools: true, ...extra, attempts: [stream(provider, blocks)] });
+    const own = provider === 'gemini' ? 'google' : provider === 'anthropic' ? provider : 'openai';
+    for (const callHeaders of [{}, { 'x-a': '1' }, { 'X-A': '  padded\t' }, { 'User-Agent': 'mine/1' }, { Authorization: 'Bearer own' }, { 'x-api-key': 'own' }, { 'x-a': null, 'x-b': '' }]) add(['ok'], { callHeaders });
+    for (const extra of [{ topK: 3 }, { stopSequences: ['END', 'x'] }, { reasoning: 'low' }, { reasoning: 'provider-default' }, { callId: 'mine' }, { callId: '' },
+      { temperature: 0, topP: 0, maxOutputTokens: 1, seed: 0 }, { providerOptions: {} }, { providerOptions: { [own]: {} } },
+      { providerOptions: own === 'openai' ? { openai: { user: 'u' } } : own === 'google' ? { google: { responseModalities: ['TEXT'] } } : { anthropic: { effort: 'low' } } }]) add(['ok'], extra);
+    const named = (name, extra = {}) => ({ name, ...extra });
+    const full = named('lookup', { title: 'Look up', metadata: { a: 1 }, description: 'Finds', strict: true, inputExamples: [{ input: { city: 'Rome' } }], providerOptions: { [own]: {} } });
+    for (const toolset of [[full], [named('lookup', { dynamic: true })], [{ ...full, dynamic: true }], [named('lookup', { description: '', metadata: {} })], [named('b'), named('lookup', { title: '' }), named('a')]]) {
+      const lookup = { id: 'a', args: ['{"city":"Rome"}'] };
+      for (const toolOrder of [undefined, [], ['lookup'], ['b', 'a']]) add([lookup], { tools: false, toolset, toolOrder });
+      for (const choice of ['none', 'required', 'other']) add(['ok', lookup], { tools: false, toolset, choice });
+      if (provider !== 'gemini') for (const args of ['{"city":3}', '{"city":', '{"city":"explode"}', '{"city":"refine"}'])
+        add([{ id: 'bad', args: [args] }], { tools: false, toolset });
+    }
+    if (provider !== 'gemini') for (const [id, args] of [['tear', '{"city":3}'], ['tear', '{'], ['tear', '{"city":"Rome"}'], ['tear', '{"city":"explode"}'], ['mend', '{"city":"explode"}'], ['mend', '']])
+      add(['ok', { id, args: [args] }]);
+    for (const cancelAfter of [1, 2, 3, 4, 5, 6]) add(['one', 'two', { id: 'a', args: ['{"city":"Rome"}'] }], { cancelAfter });
+  }
   const failure = { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } };
   const chunk = (delta, finish_reason = null, extra = {}) => ({ id: 'r', created: 1700000000, model: 'served', choices: [{ index: 0, delta, finish_reason }], ...extra });
   const usage = { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 };
@@ -175,6 +219,17 @@ function modelCallCases() {
     add('gemini', google([{ text: 'plan', thought: true }, { text: 'say' }], 'MAX_TOKENS', undefined, true));
     add('gemini', google([{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }, { text: 'see' }]), { choice: 'required' });
     add('gemini', [named[0]]);
+    const url = 'https://example.com/a', start_index = 0, end_index = 2;
+    const cited = google([{ text: 'one' }, { text: 'two' }], 'STOP', undefined, true);
+    for (const frame of cited) frame.candidates[0].groundingMetadata = { groundingChunks: [{ web: { uri: url, title: 'A' } }, { web: { uri: url + 'b' } },
+      { retrievedContext: { uri: 'gs://bucket/a.pdf', title: 'Doc' } }, { retrievedContext: { text: 'x' } }] };
+    add('gemini', cited);
+    for (const choice of [undefined, 'none', 'required']) {
+      add('chat', [chunk({ content: 'see' }), chunk({ annotations: [{ type: 'url_citation', url_citation: { url, title: 'A', start_index, end_index } }] }), chunk({}, 'stop')], { choice });
+      const [added, said, ...close] = responses(['see']);
+      add('responses', [created, added, said, ...[{ type: 'url_citation', url, title: 'A', start_index, end_index }, { type: 'file_citation', file_id: 'f', filename: 'a.pdf', index: 1 }]
+        .map((annotation, annotation_index) => ({ type: 'response.output_text.annotation.added', item_id: 'msg_0', output_index: 0, content_index: 0, annotation_index, annotation })), ...close], { choice });
+    }
     const block = (content_block, ...deltas) => [{ type: 'content_block_start', content_block },
       ...deltas.map(delta => ({ type: 'content_block_delta', delta })), { type: 'content_block_stop' }];
     const say = block({ type: 'text', text: '' }, { type: 'text_delta', text: 'Looking' });
@@ -655,6 +710,9 @@ export async function testModelGaps(compare, compareAsync) {
             ...extra, reply });
         }
       }
+      // Each method keeps its own calls and its own place in a sequence.
+      for (const reply of [undefined, { mode: 'sequence', values: [] }, { mode: 'sequence', values: ['a', 'b', 'c'] }, { mode: 'fixed', value: 'x' }, { mode: 'fail' }])
+        for (const otherValues of [undefined, [], ['o1', 'o2']]) mockCases.push({ kind: 'mock-gap', op: 'mock', version, method, calls: ['one', 2, null], alternate: true, ...(otherValues ? { otherValues } : {}), ...(reply ? { reply } : {}) });
       for (const reply of [undefined, { mode: 'wrap' }, { mode: 'fail' }]) {
         mockCases.push({ kind: 'mock-gap', op: 'mock', version, method, calls: ['one'], ...(reply ? { reply } : {}) });
       }
@@ -674,17 +732,20 @@ export async function testModelGaps(compare, compareAsync) {
     else if (reply?.mode === 'echo') options[method] = value => value;
     else if (reply?.mode === 'wrap') options[method] = value => ({ wrapped: value });
     else if (reply?.mode === 'fail') options[method] = () => { throw new Error('test'); };
+    const other = method === 'doGenerate' ? 'doStream' : 'doGenerate';
+    if (input.otherValues) options[other] = input.otherValues;
     const model = new Model(options);
     const results = [];
     for (const param of input.calls) {
-      try {
-        const value = await model[method](param);
-        results.push(value === undefined ? null : JSON.parse(JSON.stringify(value)));
-      } catch (error) {
-        results.push(reply?.mode === 'fail' ? 'error' : `${error.name}: ${error.message}`);
+      for (const name of input.alternate ? [method, other] : [method]) {
+        try {
+          const value = await model[name](param);
+          results.push(value === undefined ? null : JSON.parse(JSON.stringify(value)));
+        } catch (error) {
+          results.push(reply?.mode === 'fail' && name === method ? 'error' : `${error.name}: ${error.message}`);
+        }
       }
     }
-    const other = method === 'doGenerate' ? 'doStream' : 'doGenerate';
     const metadata = {
       provider: await model.provider, modelId: await model.modelId,
       specificationVersion: await model.specificationVersion, supportedUrls: await model.supportedUrls,

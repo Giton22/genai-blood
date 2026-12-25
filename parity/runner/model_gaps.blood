@@ -11,34 +11,74 @@ priv fn gap_text(input: std.json.Value, key: str) -> str {
 priv layer GapTape(move input: std.json.Value): genai.StreamTransport needs { genai.Observer, std.sys.Stdio } {
     fn wall_ms() -> i64 { 1700000000123 }
     fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        completion_event("headers",sent_headers(request)?)
         let response = fixture_response(input,request)?
         stream.begin(response)?
-        stream.feed(response.body)?
+        if input.get_view("cancelAfter").is_none() { stream.feed(response.body)?; return }
+        for frame in response.body.split("\n\n") {
+            if genai.Observer.cancelled() { fail .Cancelled }
+            if !frame.is_empty() { stream.feed("$frame\n\n")? }
+        }
     }
 }
 
-priv layer GapCall(move clock: std.sync.Atomic<u64>, move cancel: bool): genai.ModelCallHost needs { std.sys.Stdio, std.sys.Random } {
+priv layer GapCall(move input: std.json.Value, move clock: std.sync.Atomic<u64>, move parts: std.sync.Atomic<u64>): genai.ModelCallHost needs { std.sys.Stdio, std.sys.Random } {
     fn new_tool_call_id(_serial: u64) -> str fails { genai.Error } { genai.generate_id()? }
+    fn new_source_id(_serial: u64) -> Option<str> fails { genai.Error } { .Some(genai.generate_id()?) }
     fn on_prompt(messages: Vec<std.json.Value>, warnings: Vec<std.json.Value>) {
         let event = std.json.object()
         event.push("promptMessages",.List(messages.clone().items))
         event.push("promptWarnings",.List(warnings.clone().items))
         completion_event("prompt",event.finish())
     }
-    fn on_part(part: std.json.Value) { completion_event("part",part) }
+    fn on_call_start(event: std.json.Value) { completion_event("start",event) }
+    fn call_id() -> Option<str> { .Some((input.get("callId") ?? .Null).as_str() ?? "call") }
+    // Parts that were read before the cancellation can still arrive.
+    fn on_part(part: std.json.Value) {
+        if (input.get("cancelAfter") ?? .Null).as_u64() is .Some(limit) && parts.load(.Acquire) >= limit { return }
+        let _ = parts.fetch_add(1,.AcqRel)
+        completion_event("part",part)
+    }
     fn on_call_end(event: std.json.Value) { completion_event("end",event) }
-    fn cancelled() -> bool { cancel }
+    fn cancelled() -> bool {
+        if fixture_flag(input,"cancel") { return true }
+        let .Some(limit) = (input.get("cancelAfter") ?? .Null).as_u64() else { return false }
+        parts.load(.Acquire) >= limit
+    }
     fn clock_ns() -> Option<u64> { .Some((clock.fetch_add(1,.AcqRel)+1)*4000000) }
     fn new_part_id(_serial: u64) -> str { "generated" }
     fn repair_call(call: genai.ToolCall, _issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
         completion_event("repair",.Str(call.id.clone()))
         if call.id == "mend" { return .Replace { name: "lookup", arguments: r#"{"city":"Oslo"}"# } }
+        if call.id == "tear" { return .Failed { cause: .Exception { name: "Error", message: "repair failed" } } }
         .Default
     }
-    fn refine_input(_name: str, input: std.json.Value) -> Option<std.json.Value> {
+    fn refine_input(_name: str, input: std.json.Value) -> Option<std.json.Value> fails { genai.SDKError } {
+        if (input.get("city") ?? .Null).as_str() == .Some("explode") { fail genai.SDKError { name: "Error", message: "refine failed" } }
         if (input.get("city") ?? .Null).as_str() == .Some("refine") { return .Some(std.json.Value.parse(r#"{"city":"Bergen"}"#) ?? .Null) }
         .None
     }
+}
+
+priv fn gap_items(input: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    let list = input.get("$name") ?? .Null
+    for i in 0..list.len() { items.push(list.at(i) ?? .Null) }
+    items
+}
+
+priv fn gap_tool(spec: std.json.Value) -> genai.Tool {
+    let tool = genai.Tool { ..replay_tool() }
+    tool.name = gap_text(spec,"name")
+    tool.title = (spec.get("title") ?? .Null).as_str()
+    tool.metadata = spec.get("metadata") ?? .Null
+    tool.dynamic = fixture_flag(spec,"dynamic")
+    tool.description = gap_text(spec,"description")
+    tool.description_present = spec.get_view("description").is_some()
+    tool.strict = (spec.get("strict") ?? .Null).as_bool()
+    tool.provider_options = spec.get("providerOptions") ?? .Null
+    if spec.get_view("inputExamples").is_some() { tool.input_examples = .Some(gap_items(spec,"inputExamples")) }
+    tool
 }
 
 priv fn gap_model_call(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError } {
@@ -52,13 +92,20 @@ priv fn gap_model_call(input: std.json.Value) needs { std.sys.Stdio, std.sys.Ran
     options.frequency_penalty = (input.get("frequencyPenalty") ?? .Null).as_f64()
     options.seed = (input.get("seed") ?? .Null).as_i64()
     if fixture_flag(input,"tools") { options.tools = [replay_tool()] }
+    for spec in gap_items(input,"toolset") { options.tools.push(gap_tool(spec)) }
     hosted_fixture(mut options,input)
+    if input.get_view("toolOrder").is_some() { options.tool_order = .Some(gap_items(input,"toolOrder").map { name => name.as_str() ?? "" }) }
+    options.headers = input.get("callHeaders") ?? .Null
+    options.provider_settings = input.get("providerOptions") ?? .Null
+    options.top_k = (input.get("topK") ?? .Null).as_u64()
+    options.reasoning = (input.get("reasoning") ?? .Null).as_str()
+    options.stop_sequences = gap_items(input,"stopSequences").map { text => text.as_str() ?? "" }
     options.tool_choice = match gap_text(input,"choice") {
         "none" => .None, "required" => .Required, "lookup" => .Named("lookup"), "other" => .Named("other"), _ => .Auto,
     }
     if input.get_view("output") is .Some(spec) { options.output = .Some(output_fixture(spec) catch { _ => fail .InvalidInput("output") }) }
     std.sys.Stdio.write_out("[\"call\"")?
-    provide { GapCall(std.sync.Atomic.new<u64>(0),fixture_flag(input,"cancel")), genai.ModelCallParts, GapTape(input.clone()) } {
+    provide { GapCall(input.clone(),std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), genai.ModelCallParts, GapTape(input.clone()) } {
         let call = genai.stream_model_call(fixture_model(input),input.get("source") ?? .Null,options,fixture_flag(input,"trusted")) catch {
             genai.Error.Cancelled => { completion_event("cancelled",.Null); return print_line("]")? },
             genai.SDKError { name, message, details, kind } => {
