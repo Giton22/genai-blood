@@ -22,6 +22,10 @@ const checkCity = value => value && Object.keys(value).join() === 'city' && type
 const plainFile = part => part.file ? { ...part, file: { base64: part.file.base64, mediaType: part.file.mediaType } } : part;
 
 /** The complete event trace of one call: prompt, request, parts, end event and result. */
+// Provider tools with the metadata of the application.
+const describedHosted = input => Object.fromEntries(Object.entries(hostedTools(input)).filter(([name]) => input.hosted[name].metadata)
+  .map(([name, tool]) => [name, { ...tool, metadata: input.hosted[name].metadata }]));
+
 async function modelCall(input) {
   const trace = ['call'];
   const controller = new AbortController();
@@ -40,7 +44,7 @@ async function modelCall(input) {
     const result = await ai.experimental_streamLanguageModelCall({
       model, ...input.source, allowSystemInMessages: input.trusted, toolChoice: choice, includeRawChunks: input.raw,
       tools: input.tools || input.hosted ? {
-        ...(input.tools ? { lookup: ai.tool({ inputSchema: jsonSchema(citySchema, { validate: checkCity }) }) } : {}), ...hostedTools(input),
+        ...(input.tools ? { lookup: ai.tool({ inputSchema: jsonSchema(citySchema, { validate: checkCity }) }) } : {}), ...hostedTools(input), ...describedHosted(input),
       } : input.toolset && Object.fromEntries(input.toolset.map(({ name, dynamic, describe, ...rest }) =>
         [name, { ...rest, ...(dynamic ? { type: 'dynamic' } : {}), ...(describe ? { description: ({ context }) => 'for ' + (context?.user ?? 'nobody') } : {}), inputSchema: jsonSchema(citySchema, { validate: checkCity }) }])),
       toolOrder: input.toolOrder, toolsContext: input.toolsContext, headers: input.callHeaders, providerOptions: input.providerOptions, callId: input.callId,
@@ -250,6 +254,27 @@ function modelCallCases() {
     const search = [...block({ type: 'server_tool_use', id: 'ws', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":"x"}' }),
       ...block({ type: 'web_search_tool_result', tool_use_id: 'ws', content: { type: 'web_search_tool_result_error', error_code: 'unavailable' } })];
     const [head, ...tail] = claude([]);
+    const numbered = list => { let index = -1; return list.flat().map(event => ({ ...event, index: event.type === 'content_block_start' ? ++index : index })); };
+    const answers = is_error => [block({ type: 'mcp_tool_use', id: 'mc', name: 'echo', server_name: 'tools', input: { a: 1 } }), block({ type: 'mcp_tool_result', tool_use_id: 'mc', is_error, content: [{ type: 'text', text: 'hey' }] })];
+    const metadata = { owner: 'me' }, web = { id: 'anthropic.web_search_20250305', args: {}, metadata };
+    const found = block({ type: 'web_search_tool_result', tool_use_id: 'ws', content: [{ type: 'web_search_result', url, title: 'A', encrypted_content: 'e', page_age: null }] });
+    const code = block({ type: 'server_tool_use', id: 'ce', name: 'code_execution', input: {} }, { type: 'input_json_delta', partial_json: '{"code":"1"}' });
+    for (const choice of [undefined, 'none', 'required', 'other']) {
+      const [start, ...end] = claude([]), put = (list, hosted) => add('anthropic', [start, ...numbered(list), ...end], { choice, hosted });
+      for (const is_error of [false, true]) put([...answers(is_error), say]);
+      put([search, say], { web_search: web });
+      put([block({ type: 'server_tool_use', id: 'ws', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":"x"}' }), found, say], { web_search: web });
+      put([code, say], { web_search: { ...web, id: 'anthropic.web_search_20260209' } });
+      put([block({ type: 'text', text: '' }), say]);
+      put([block({ type: 'redacted_thinking', data: 'hidden' }), think, say]);
+      const thought = { type: 'reasoning', id: 'rs', encrypted_content: null };
+      add('responses', [created, { type: 'response.output_item.added', output_index: 0, item: thought }, { type: 'response.reasoning_summary_part.added', item_id: 'rs', summary_index: 0 },
+        { type: 'response.reasoning_summary_text.delta', item_id: 'rs', summary_index: 0, delta: 'plan' },
+        { type: 'response.output_item.done', output_index: 0, item: { ...thought, encrypted_content: 'secret', summary: [{ type: 'summary_text', text: 'plan' }] } }, ...responses(['see'])], { choice });
+      add('gemini', google([{ inlineData, thought: true }, { inlineData }, { text: 'see' }], 'STOP', undefined, true), { choice });
+      for (const provider of ['anthropic', 'responses', 'gemini', 'chat']) cases.push({ provider, id: ids[provider], tools: true, choice, topK: 3, presencePenalty: 0.5, seed: 3,
+        source: { messages: [{ role: 'user', content: [{ type: 'image', image: 'iVBORw0KGgo=', mediaType: 'image/png' }] }] }, attempts: [stream(provider, ['ok'])] });
+    }
     const wrong = block({ type: 'server_tool_use', id: 'wx', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":3}' });
     for (const list of [[wrong, say], [think, say], [search, say], [search, local], [local, search, say], [think, local, say]]) for (const choice of [undefined, 'none', 'required']) {
       let index = -1;
@@ -606,6 +631,19 @@ function objectCallCases() {
     // The model reads some URLs itself. The others are downloaded before the call.
     for (const [url, mediaType] of [['https://files.test/a.png', 'image/png'], ['http://files.test/a.png', 'image/png'], ['https://youtube.com/watch?v=a', 'video/mp4'], ['https://files.test/a.pdf', 'application/pdf']]) {
       add([ok], { remote: { png: true, mime: 'image/png' }, messages: [{ role: 'user', content: [{ type: 'file', data: url, mediaType }] }] });
+    }
+    // An uploaded file of a tool result has an ID for each provider.
+    for (const fileId of ['f1', { openai: 'f1', anthropic: 'f2', google: 'f3', demo: 'f4' }]) {
+      add([ok], { messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'c', toolName: 'lookup', input: {} }] },
+        { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c', toolName: 'lookup', output: { type: 'content', value: [{ type: 'image-file-id', fileId }] } }] }] });
+    }
+    // Providers that get a result as JSON text see its fields in the caller's order.
+    for (const item of [{ text: 'a', type: 'text' }, { mediaType: 'image', type: 'file', data: { reference: { openai: 'f1', anthropic: 'f2', google: 'f3', demo: 'f4' }, type: 'reference' } },
+      { type: 'file', filename: 'a.png', data: { type: 'data', data: 'aGk=' }, mediaType: 'image/png' }, { type: 'file-data', filename: 'a.pdf', mediaType: 'application/pdf', data: 'aGk=' },
+      { type: 'image-data', mediaType: 'image/png', data: 'aGk=' }, { type: 'custom', providerOptions: { openai: {} } },
+      { type: 'file-data', mediaType: 'text/plain', data: 'aGk=' }, { type: 'file', mediaType: 'text/plain', data: { type: 'text', text: 'hi' } }, { type: 'custom', other: 1, providerOptions: { anthropic: { type: 'tool-reference', toolName: 'lookup' } } }]) {
+      add([ok], { messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'c', toolName: 'lookup', input: {} }] },
+        { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c', toolName: 'lookup', output: { type: 'content', value: [item] } }] }] });
     }
     for (const reference of [{ openai: 'f1', anthropic: 'f2', google: 'https://files.test/f3', mock: 'f4', demo: 'f5' }, { other: 'f6' }]) {
       add([ok], { messages: [{ role: 'user', content: [{ type: 'file', data: { type: 'reference', reference }, mediaType: 'image/png' }] }] });
