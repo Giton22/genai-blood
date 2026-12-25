@@ -92,6 +92,11 @@ function malformedCases() {
     const next = n === 2 && bad?.index === 0 ? {...bad,index:1,...(bad.id === 'c1' ? {id:'c2'} : {})} : bad;
     for (const entry of [entries[at%4],entries[(at+1)%4]]) cases.push({...base,entry,provider,bodies:true,tools:['work'],replies:[{...open,body:head.map(row).join(''),later:[{after:20,body:row(delta({tool_calls:[next]}))},{after:20,body:tail}]},answer]});
   }));
+  // send_checked and stream_agent_ui also end without an error chunk and [DONE]. They have no step callbacks.
+  for (const provider of ['chat','compatible']) for (const bad of deltas.slice(0,4)) heads.forEach((head,n)=>{
+    const next = n === 2 ? {...bad,index:1,...(bad.id ? {id:'c2'} : {})} : bad;
+    for (const replies of [[],[called('c0')]]) cases.push({...base,entry:'checked',provider,bodies:true,tools:['work'],settings:{responseMessageId:'reply'},replies:[...replies,{...open,body:head.map(row).join(''),later:[{after:20,body:row(delta({tool_calls:[next]}))},{after:20,body:tail}]},answer]});
+  });
   // Does a replay follow?
   for (const provider of ['chat','compatible']) for (const agent of [{streamRetries:1,maxRetries:1},{streamRetries:0,maxRetries:1}]) cases.push({...base,entry:'stream',provider,agent,tools:['work'],generation:true,replies:[{...open,body:row(delta({content:'use'})),later:[{after:20,body:row(delta({tool_calls:[deltas[0]]}))},{after:20,body:tail}]},answer]});
   return cases;
@@ -127,6 +132,59 @@ function retoldCases() {
   for (const transform of kinds) runs.forEach((run,at)=>cases.push({...base,...run,entry:functions[at%3],transform,bodies:true,generation:true}));
   // The SDK refuses a delta whose block a transform did not start. Its run goes on unread, so no steering and no callbacks here.
   for (const entry of entries.slice(1)) for (const run of [{replies:[answer]},{...several,provider:'anthropic',replies:[claude(use('c1')),claude(text('all done'))]},{replies:[broken]}]) cases.push({...base,...run,entry,transform:'bare',settings:{responseMessageId:'reply',track:run.replies.length === 1}});
+  return cases;
+}
+
+// Transforms that change any other part of a step. The steps, their callbacks, the returned run and the next request must follow.
+function ruledCases() {
+  const cases = [], open = {'content-type':'text/event-stream'}, row = value => 'data: '+JSON.stringify(value)+'\n\n', args = '{"city":"Rome"}';
+  const claude = (...blocks) => ({headers:open,body:[{type:'message_start',message:{id:'m'+blocks.length,model:'c',role:'assistant',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}},
+    ...blocks.flatMap(([content_block,...deltas],index)=>[{type:'content_block_start',index,content_block},...deltas.map(delta=>({type:'content_block_delta',index,delta})),{type:'content_block_stop',index}]),
+    {type:'message_delta',delta:{stop_reason:blocks.some(([{type}])=>type === 'tool_use') ? 'tool_use' : 'end_turn',stop_sequence:null},usage:{output_tokens:5}},{type:'message_stop'}].map(event=>'event: '+event.type+'\n'+row(event)).join('')});
+  const text = value => [{type:'text',text:''},{type:'text_delta',text:value}], think = [{type:'thinking',thinking:'',signature:''},{type:'thinking_delta',thinking:'let me see'},{type:'signature_delta',signature:'s1'}];
+  const hosted = [[{type:'mcp_tool_use',id:'h1',name:'look',server_name:'srv',input:{}},{type:'input_json_delta',partial_json:'{"q":1}'}],[{type:'mcp_tool_result',tool_use_id:'h1',is_error:false,content:[{type:'text',text:'seen'}]}]];
+  const use = (name,id) => [{type:'tool_use',id,name,input:{}},{type:'input_json_delta',partial_json:args}];
+  const gemini = (...parts) => ({headers:open,body:parts.map((part,at)=>row({responseId:'g'+parts.length,modelVersion:'v',candidates:[{content:{role:'model',parts:[part]},...(at === parts.length-1 ? {finishReason:'STOP'} : {})}],usageMetadata:{promptTokenCount:3,candidatesTokenCount:2,totalTokenCount:5}})).join('')});
+  const code = [{executableCode:{language:'PYTHON',code:'1'}},{codeExecutionResult:{outcome:'OUTCOME_OK',output:'1'}}], picture = {inlineData:{mimeType:'image/png',data:'AAAA'}};
+  const responses = (...items) => ({headers:open,body:[{type:'response.created',response:{id:'r'+items.length,created_at:1,model:'m',service_tier:null}},...items.flatMap((item,output_index)=>[{type:'response.output_item.added',output_index,item:{...item,...(item.type === 'message' ? {content:[]} : item.type === 'function_call' ? {arguments:''} : {})}},
+    ...(item.type === 'message' ? [{type:'response.output_text.delta',item_id:item.id,output_index,content_index:0,delta:item.content[0].text}] : item.type === 'reasoning' ? [{type:'response.reasoning_summary_part.added',item_id:item.id,summary_index:0},{type:'response.reasoning_summary_text.delta',item_id:item.id,summary_index:0,delta:'let me see'},{type:'response.reasoning_summary_part.done',item_id:item.id,summary_index:0}] : item.type === 'function_call' ? [{type:'response.function_call_arguments.delta',item_id:item.id,output_index,delta:item.arguments}] : []),
+    {type:'response.output_item.done',output_index,item}]),{type:'response.completed',response:{id:'r',usage:{input_tokens:3,output_tokens:2}}}].map(row).join('')});
+  const say = (id,text) => ({type:'message',id,role:'assistant',content:[{type:'output_text',text,annotations:[]}]}), wonder = {type:'reasoning',id:'rs_1',summary:[{type:'summary_text',text:'let me see'}],encrypted_content:null};
+  const rest = [{type:'mcp_call',id:'h1',name:'look',server_label:'srv',arguments:'{"q":1}',output:'seen',status:'completed'},{type:'compaction',id:'cmp_1',encrypted_content:'zz'}], act = (name,id) => ({type:'function_call',id:'fc_1',call_id:id,name,arguments:args,status:'completed'});
+  const reason = (id,name) => sse([delta({reasoning_content:'let me see'}),delta({content:'one'}),delta({tool_calls:[{index:0,id,type:'function',function:{name,arguments:args}}]}),delta({},'tool_calls'),usage]);
+  const first = {chat:(name,id='c1')=>called(id,name),compatible:(name,id='c1')=>reason(id,name),anthropic:(name,id='c1')=>claude(think,text('one'),...hosted,use(name,id)),
+    gemini:(name,id='c1')=>gemini({text:'let me see',thought:true},{text:'one'},picture,...code,{functionCall:{id,name,args:{city:'Rome'}},thoughtSignature:'c2ln'}),responses:(name,id='c1')=>responses(wonder,say('ms_1','one'),...rest,act(name,id))};
+  const only = {chat:answer,compatible:thinking,anthropic:claude(think,text('one'),...hosted),gemini:gemini({text:'let me see',thought:true},picture,...code,{text:'one',thoughtSignature:'c2ln'}),responses:responses(wonder,...rest,say('ms_1','one'))};
+  const last = {chat:answer,compatible:thinking,anthropic:claude(text('done')),gemini:gemini({text:'done'}),responses:responses(say('ms_2','done'))};
+  const other = {anthropic:{signature:'other',cacheControl:{type:'ephemeral'}},google:{thoughtSignature:'b3RoZXI='},openai:{itemId:'it_9',reasoningEncryptedContent:'enc'},test:{n:1}};
+  const parts = ['text-start','text-delta','text-end','reasoning-start','reasoning-delta','reasoning-end','tool-call','tool-result','tool-error','custom','file','reasoning-file','source'], ends = ['text-end','reasoning-end','tool-call','custom','file','reasoning-file'];
+  const on = (names,change) => ({on:[names].flat(),...change}), picked = {base64:'b3RoZXI=',mediaType:'image/webp'}, block = (kind,id,text,providerMetadata) => [{type:kind+'-start',id},{type:kind+'-delta',id,text},{type:kind+'-end',id,...(providerMetadata ? {providerMetadata} : {})}];
+  const call = {type:'tool-call',toolCallId:'x1',toolName:'work',input:{city:'Oslo'}}, result = {...call,type:'tool-result',output:{found:1}}, remote = {providerExecuted:true,dynamic:true,toolName:'far'}, before = (...before) => on('finish-step',{in:1,before});
+  const usageOf = n => ({inputTokens:n,inputTokenDetails:{noCacheTokens:n},outputTokens:n+1,outputTokenDetails:{textTokens:n},totalTokens:99,raw:{own:n}});
+  const rules = [
+    [on(ends,{set:{providerMetadata:other}})],[on(parts,{unset:['providerMetadata']})],[on(['tool-call','tool-result','tool-error'],{set:{toolName:'plain'}})],[on('tool-call',{set:{toolName:'plain'}})],[on('tool-result',{set:{toolName:'mapped'}})],
+    [on(['file','reasoning-file'],{set:{file:picked}})],[on('file',{set:{type:'reasoning-file'}})],...['none',{seen:2},['a',null],null].map(output=>[on('tool-result',{set:{output}})]),
+    [on('tool-result',{hold:true})],[on('tool-result',{hold:true,set:{output:{seen:3}}})],
+    [on('tool-result',{set:{type:'tool-error',error:'no'},unset:['output']})],[on('tool-error',{set:{error:'other'}})],[on('tool-error',{set:{type:'tool-result',output:'fine'},unset:['error']})],
+    ...['stop','length','content-filter','tool-calls','error','other','interrupted'].map(finishReason=>[on('finish-step',{set:{finishReason,rawFinishReason:'own'}})]),[on('finish-step',{in:1,unset:['rawFinishReason','providerMetadata']})],
+    [on('finish-step',{set:{usage:usageOf(7),providerMetadata:{test:{n:2}},response:{id:'own',modelId:'own'}}})],[on('finish',{set:{finishReason:'length',rawFinishReason:'own',totalUsage:usageOf(9),stoppedBy:'approval'}})],[on('start-step',{set:{warnings:[{type:'other',message:'own'}]}})],
+    ...[['tool-call'],['tool-result'],['tool-call','tool-result','tool-error'],['custom','file','source'],['tool-approval-request'],['tool-call','tool-approval-request']].map(names=>[on(names,{drop:true})]),
+    [before(call,result)],[before(result)],[before({...call,...remote},{...result,...remote})],[before({...call,...remote},{...remote,type:'tool-error',toolCallId:'x1',input:{},error:{why:'no'}})],[before({type:'source',sourceType:'url',id:'s1',url:'https://example.invalid/'},{type:'custom',kind:'openai.compaction',providerMetadata:{openai:{itemId:'cmp_9'}}},{type:'file',file:picked},{type:'reasoning-file',file:picked})],
+    [on('tool-call',{before:block('text','mid','Now. ',other),after:block('reasoning','why','So.',other)})],[on('finish-step',{after:block('text','late','Late.')})],[on('tool-call',{set:{invalid:true,dynamic:true,input:'x'}})],[on('tool-call',{set:{input:'x',title:'T',toolMetadata:{a:1}}})],
+  ];
+  // A result without its call does not fit in the message, so the SDK breaks the stream off. Its run goes on unread.
+  const breaks = ({on,drop,before}) => (drop && on.includes('tool-call') && !on.includes('tool-result')) || (before?.length === 1 && before[0].type === 'tool-result');
+  // The SDK's steps share their content list with the stream, so text after the end of a step still changes the steps of the finished run. The callback and the next request do not have it.
+  for (const provider of Object.keys(first)) rules.forEach((transform,at)=>{
+    const run = {...base,provider,transform,entry:functions[at%3],bodies:true,generation:true,whole:true};
+    const shared = transform[0].after?.[0].id === 'late' ? {whole:false} : breaks(transform[0]) ? {whole:false,generation:false,bodies:false,settings:{responseMessageId:'reply',track:false}} : {};
+    cases.push({...run,...shared,tools:['work','plain','mapped'],replies:[first[provider]('work'),last[provider],last[provider]]},{...run,...shared,replies:[only[provider],last[provider]],...(breaks(transform[0]) ? {} : {steering:[{id:'a',text:'More',queued:true}]})});
+    // A tool with its own model output, one that fails, one that needs an approval, and a stop condition that sees the changed call.
+    const touches = JSON.stringify(transform);
+    const more = [['mapped','c1',/"tool-result"|"tool-call"/],['work','bad1',/tool-error/],['ask','c1',/tool-approval|"tool-call"|finishReason/]].filter(([,,names])=>names.test(touches) && !breaks(transform[0]));
+    more.forEach(([name,id],index)=>cases.push({...run,...shared,entry:functions[(at+index)%3],tools:['work','plain','mapped','ask'],replies:[first[provider](name,id),last[provider]]}));
+    if (transform[0].set?.toolName) cases.push({...run,tools:['work','plain','mapped'],agent:{stopOn:'plain'},replies:[first[provider]('work'),last[provider]]});
+  });
   return cases;
 }
 
@@ -182,5 +240,5 @@ function fileCases() {
 }
 
 export async function testUIAgentCall(compareAsync) {
-  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases(),malformedCases(),retoldCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
+  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases(),malformedCases(),retoldCases(),ruledCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
 }

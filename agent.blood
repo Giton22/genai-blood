@@ -63,18 +63,31 @@ pub struct AgentRun {
     pub stop: AgentStop = .Complete,
     /// The run ended with a call that still needs a result or a decision.
     pub unanswered: bool = false,
+    /// The finish part, if a stream transform changed it.
+    pub changed_finish: std.json.Value = .Null,
 }
 
 /// Why the run stopped, as the SDK's stoppedBy: model, stop-condition,
 /// tool-without-execute or approval. None when no step finished.
 pub fn AgentRun.stopped_by(run: AgentRun) -> Option<str> {
     if run.steps.is_empty() || run.start_error.is_some() { return .None }
+    if (run.changed_finish.get("stoppedBy") ?? .Null).as_str() is .Some(reason) { return .Some(reason) }
     let last = run.steps[run.steps.len()-1]
+    if !last.source_finish.is_null() { return .Some(changed_stop(run, last)) }
     // A provider's own approval request ends the run unless local calls failed.
     let asked = run.stop == .Complete && !last.interrupted && !last.provider_approval_requests.is_empty() &&
         ((last.finish is .ToolCalls | .Stop) || last.calls.all { call => call.provider_executed })
     .Some(if asked || !run.pending.is_empty() { "approval" } else if run.stop == .Complete { "model" }
         else if run.unanswered { "tool-without-execute" } else { "stop-condition" })
+}
+
+// The SDK reads the last step as a transform left it.
+priv fn changed_stop(run: AgentRun, last: Generation) -> str {
+    if last.interrupted { return "model" }
+    if run.stop != .Complete && !run.unanswered { return "stop-condition" }
+    if run.unanswered && !(last.finish is .ToolCalls | .Stop) { return "model" }
+    let asked = last.approvals.any({ event => event.decision.status == .UserApproval }) || !last.provider_approval_requests.is_empty()
+    if asked { "approval" } else if run.unanswered { "tool-without-execute" } else { "model" }
 }
 
 /// Mirrors awaiting the SDK steps promise. A failed next call leaves all
@@ -226,7 +239,10 @@ priv service AgentDriver {
     fn input_after(_part: std.json.Value, _calls: Vec<ToolCall>) fails { Error } {}
     fn progress(_part: std.json.Value) fails { Error } {}
     fn result(_output: ToolResult, _redact: bool, _calls: Vec<ToolCall>) fails { Error } {}
-    fn finish_tools(_delivery: StepDelivery, _step: Generation, _model: Model) fails { Error } {}
+    /// Calls whose outputs finish_tools converts for the model.
+    fn unsettled_outputs() -> Vec<str> { [] }
+    /// Ends the step, whose messages begin at `_start`. A stream transform can change both.
+    fn finish_tools(_delivery: StepDelivery, mut _step: Generation, mut _history: Vec<Message>, _start: u64, _model: Model, _options: Options, _config: AgentOptions) fails { Error } {}
     fn finish_run(mut _run: AgentRun, _model: Model) fails { Error } {}
     /// Ends a step whose repaired calls break a named choice. False if the run ends without the step.
     fn violated(mut _step: Generation, _issue: SDKError) -> bool fails { Error } { false }
@@ -605,7 +621,8 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             run.history = std.mem.take(mut tools.execution.messages)
         }
         lead_results(staged, mut completed)
-        map_step_outputs(local_calls, mut completed.current, if AgentDriver.operation() == "streamText" { completed.finished } else { [] }, config)?
+        let later = AgentDriver.unsettled_outputs()
+        map_step_outputs(local_calls.filter { call => !later.contains(call.id) }, mut completed.current, if AgentDriver.operation() == "streamText" { completed.finished } else { [] }, config)?
         for answer in mut completed.late {
             let call = answer.call.clone()
             apply_model_output(call, mut answer.result)?
@@ -661,7 +678,9 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             remember_turns(mut run.history,history_start,step.response_messages.clone())?
         }
         finish_step_performance(mut step,completed,step_start)
-        let unsent = (try AgentDriver.finish_tools(completed, step, model)).err()
+        let unsent = (try AgentDriver.finish_tools(completed, mut step, mut run.history, history_start, model, options, config)).err()
+        let changed = !step.source_finish.is_null()
+        if changed { info.finish = step.finish; info.input_tokens = step.input_tokens; info.output_tokens = step.output_tokens; info.calls = step.calls.len() }
         // An abort while the outputs were converted ends the stream, but the step did end.
         if unsent is .Some(err) {
             if err != .Cancelled { fail err.clone() }
@@ -676,6 +695,8 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
         run.steps.push(move step)
         // A message that arrives here has an outcome also when the run ends with this step.
         Middleware.steer(info, mut steering)
+        // Tools ran for the model's own reason, but the loop goes on for the changed one.
+        if changed && interrupted { return run }
         if ended {
             run.unanswered = !answered && !local_calls.is_empty() && !interrupted
             return run

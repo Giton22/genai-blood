@@ -49,10 +49,35 @@ priv fn choice_step(output: StepOutput, model: Model, history: Vec<Message>, opt
     step?
 }
 
+priv fn no_refusal() -> std.sync.Mutex<Option<SDKError>> { std.sync.Mutex.new(Option<SDKError>.None) }
+
+priv fn drop_refusal(move refusal: std.sync.Mutex<Option<SDKError>>) { let _ = std.sync.Mutex.into_inner(move refusal) }
+
+// A transform can leave messages that no request can carry. The SDK then starts no step and reports the error in the stream.
+priv fn ready_step(refusal: std.sync.Mutex<Option<SDKError>>, output: StepOutput, model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>,
+    mut previews: InputPreviews, steering: Vec<SteeringMessage>) -> Generation needs { StreamTransport, Observer } fails { Error }
+{
+    let issue = refusal.with { mut held => std.mem.take(mut held) }
+    if issue.is_none() {
+        let outcome = try choice_step(output, model, history, options, mut ids, mut previews, steering)
+        if !(outcome is .Err(.MissingToolResults) && previews.agent_parts) { return outcome? }
+        issue = .Some(SDKError.missing_tool_results(unanswered_calls(history)))
+    }
+    let error = issue ?? raw_failure(.InvalidOutput)
+    let step = failed_start(error.clone())
+    report_violation(mut step, error)?
+    for i in previews.steered..steering.len() {
+        if previews.agent_parts { emit_agent_part(with_field(steering_part(steering[i]), "stepNumber", .Number(std.json.Number { text: "${previews.step}" })))? }
+    }
+    step
+}
+
 priv fn note_output(output: StepOutput) { output.seen.store(true, .Release) }
 
-priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer, Middleware } {
+priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer, Middleware, Tools } {
     let sent: StepOutput = step_output()
+    let refusal: std.sync.Mutex<Option<SDKError>> = no_refusal()
+    defer drop_refusal(move refusal)
     fn silent() -> bool { is_silent(sent) }
     fn operation() -> str { "streamText" }
     fn clock_ns() -> Option<u64> {
@@ -70,7 +95,7 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
         open_span(span)
         defer close_span(span)
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
-        provide { StreamAttemptTrace(span, sent) } { choice_step(sent, model, history, options, mut ids, mut previews, steering)? }
+        provide { StreamAttemptTrace(span, sent) } { ready_step(refusal, sent, model, history, options, mut ids, mut previews, steering)? }
     }
 
     fn input_call(call: ToolCall, _redact: bool) fails { Error } { if Observer.agent_parts() { agent_input_call(call)? } }
@@ -98,17 +123,31 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
         }
         fail .InvalidInput("tool result")
     }
-    fn finish_tools(delivery: StepDelivery, step: Generation, model: Model) fails { Error } {
-        if Observer.agent_parts() {
-            if step.step_started { Observer.on_model_finish(step,true)? }
-            agent_step_finish(delivery,step,model)?
-        }
+    fn finish_tools(delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, config: AgentOptions) fails { Error } {
+        if Observer.agent_parts() { end_agent_step(refusal, delivery, mut step, mut history, start, model, options, config)? }
     }
+    fn unsettled_outputs() -> Vec<str> { if Observer.agent_parts() { Observer.unsettled_outputs() } else { [] } }
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
-        if Observer.agent_parts() { agent_run_finish(run,model.provider)? }
+        if Observer.agent_parts() {
+            agent_run_finish(run,model.provider)?
+            run.changed_finish = Observer.changed_finish()
+        }
     }
     fn violated(mut step: Generation, issue: SDKError) -> bool fails { Error } { report_named(mut step, issue)? }
     fn cancelled() -> bool { Observer.cancelled() }
+}
+
+// The step, its callback and the next request follow what a transform made of it.
+priv fn end_agent_step(refusal: std.sync.Mutex<Option<SDKError>>, delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, config: AgentOptions)
+    needs { Observer, Tools } fails { Error }
+{
+    if step.step_started { Observer.on_model_finish(step,true)? }
+    agent_step_finish(delivery,step,model)?
+    if Observer.changed_step() is .Some(told) {
+        let issue = retell_step(told, mut step, mut history, start, model, options, config)?
+        refusal.with { mut held => held = issue.clone() }
+        Observer.settle_step(step)?
+    }
 }
 
 /// Use together with stream_agent_ui. The driver owns the message and step
@@ -236,7 +275,7 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
         }
     }
 
-    fn finish_tools(delivery: StepDelivery, _step: Generation, _model: Model) fails { Error } {
+    fn finish_tools(delivery: StepDelivery, mut _step: Generation, mut _history: Vec<Message>, _start: u64, _model: Model, _options: Options, _config: AgentOptions) fails { Error } {
         write_agent_chunk(step_delivery_part(delivery))?
     }
 
