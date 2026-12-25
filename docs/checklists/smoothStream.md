@@ -1,5 +1,6 @@
 # smoothStream
 
+Verdict: VERIFIED. What has no comparison comes from the language or is a test hook; `Intl.Segmenter` is a language object.
 SDK `ai@7.1.20`. 27 items: 23 compared, 4 without a comparison for the reason given, 0 open.
 Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
 
