@@ -217,6 +217,33 @@ export async function testHistoryGaps(compare){
   await compareRequests(compare,[...histories,...odd].flatMap(messages=>['chat','responses','anthropic','gemini','compatible'].map(provider=>({provider,messages,trusted:true}))));
 }
 
+/** Claude text and thinking blocks that are open at the same time. */
+export async function testOverlappingBlocks(compare){
+  const cite={type:'char_location',cited_text:'q',document_index:0,document_title:'D',start_char_index:0,end_char_index:1};
+  const event={s:i=>({type:'content_block_start',index:i,content_block:{type:'text',text:''}}),r:i=>({type:'content_block_start',index:i,content_block:{type:'thinking',thinking:''}}),
+    u:i=>({type:'content_block_start',index:i,content_block:{type:'tool_use',id:'a',name:'lookup',input:{}}}),k:i=>({type:'content_block_start',index:i,content_block:{type:'compaction',content:null}}),
+    t:(i,text)=>({type:'content_block_delta',index:i,delta:{type:'text_delta',text}}),h:(i,thinking)=>({type:'content_block_delta',index:i,delta:{type:'thinking_delta',thinking}}),g:i=>({type:'content_block_delta',index:i,delta:{type:'signature_delta',signature:'S'+i}}),
+    j:i=>({type:'content_block_delta',index:i,delta:{type:'input_json_delta',partial_json:'{"city":"Rome"}'}}),c:i=>({type:'content_block_delta',index:i,delta:{type:'citations_delta',citation:cite}}),
+    m:(i,content)=>({type:'content_block_delta',index:i,delta:{type:'compaction_delta',content}}),e:i=>({type:'content_block_stop',index:i})};
+  const frames=script=>script.split(' ').map(word=>event[word[0]](+word[1],word.slice(2)));
+  const scripts=['s0 t0a s1 t1b t0c e0 e1','s0 t0a s1 t1b e0 t1c e1','s0 s1 t1b t0c e1 e0','s0 t0a s1 t1b e1 t0c e0','s0 t0a s1 t1b s2 t2c t0d t1e e1 e0 e2','s0 t0a s1 t1b t0c','s0 t0a s1 t1b t0c e0','s0 t0a s1 t1b t0c e1','s0 t0a s1 e1 t0b e0',
+    's0 s1 e0 e1','s0 t0a s1 e0 e1','s0 t0a s1 t1b e0 e1 s2 t2c e2','s0 t0a s1 t1b e0 s2 t2c t1d e1 e2','s0 t0a s1 t1b t0c c0 e0 c1 e1','s0 t0a c0 s1 t1b e0 e1','s0 t0a s1 t1b t0','s0 t0a s0 t0b e0','s0 t0a s1 t1b s0 t0c e0 e1',
+    's0 t0a r1 h1x t0b e1 e0','r0 h0x s1 t1a h0y g0 e0 t1b e1','r0 h0x r1 h1y h0z g0 e0 g1 e1','r0 h0x r1 h1y e1 h0z e0 s2 t2a e2','s0 t0a r1 s2 t2b h1x t0c e2 e1 e0','r0 h0x r1 h1y h0z','k0 m0x s1 t1a e0 e1','s0 t0a k1 m1x t0b e1 e0',
+    's0 t0a u1 j1 t0b e1 t0c e0','s0 t0a u1 j1 e1 s2 t2b t0c e2 e0','s0 t0a s1 t1b t0c e0 e1 u2 j2 e2','s0 t0a u2 s1 t1b j2 t0c e2 e0 e1','r0 h0x u1 j1 h0y e1 e0','r0 h0x r2 h2z u1 j1 h0y e1 e0 e2',
+    's0 t0a c0 s1 t1b e1','s0 t0a s1 t1b c1 e0','s0 t0a s1 t1b e0 e1 t0x','s0 t0a s1 t1b e0 t0x e1','r0 h0x s1 t1a e1 g0 e0','r0 h0x s1 g0 e1 e0','s0 t0a r1 h1x g1 t0b e0 e1','s0 t0a s1 t1b s2 t2c e2 e0 e1 r3 h3x g3 e3 s4 t4d e4','s0 s1 s2 t1a e0 e1 e2','s0 t0a r0 h0x s0 t0b e0','u0 j0 s1 t1a s2 t2b e0 t1c e2 e1','r0 r1 e0 e1'];
+  const open={type:'message_start',message:{id:'r',type:'message',role:'assistant',model:'claude',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:1,output_tokens:1}}};
+  const close=tools=>[{type:'message_delta',delta:{stop_reason:tools?'tool_use':'end_turn',stop_sequence:null},usage:{output_tokens:2}},{type:'message_stop'}];
+  const rows=scripts.map(note=>({note,provider:'anthropic',id:'claude-opus-4-6',first:{attempts:[lines([open,...frames(note),...close(note.includes('u'))])]},second:{attempts:[lines([open,...frames('s0 t0ok e0'),...close(false)])]}}));
+  // A second message, and an attempt that ends too early before a complete one.
+  for(const note of ['s0 t0a','r0 h0x','s0 t0a s1 t1b t0c e0 e1','s0 t0a s1 t1b t0c','s0 t0a r1 h1x t0b e1 e0','r0 h0x s1 t1a e0 e1']){
+    const body=frames(note),next=frames('s0 t0d s1 t1e t0f e1 e0'),done=lines([open,...frames('s0 t0ok e0'),...close(false)]);
+    rows.push({...rows[0],note:note+' | s0 t0d s1 t1e t0f e1 e0',first:{attempts:[lines([open,...body,...close(false),open,...next,...close(false)])]}});
+    if(note.length>6)rows.push({...rows[0],note:'cut '+note,first:{attempts:[lines([open,...body]),done]},second:{attempts:[done,done]}});
+  }
+  await compare('replay-agent',rows.flatMap(row=>[{...row,noReplay:true},{...row,inspectReasoning:true}]),run,project);
+  await compare('agent-parts',rows,capture,partsOnly);
+}
+
 /** Saved UI messages in which a tool call ID appears more than once. */
 export async function testRepeatedSavedCalls(compare){
   let harness;
@@ -399,6 +426,7 @@ export async function testWireGaps(compare){
   await testClaudeGaps(compare);
   await testHistoryGaps(compare);
   await testRepeatedSavedCalls(compare);
+  await testOverlappingBlocks(compare);
   await testCompatibleQuery(compare);
   await testNesting(compare);
   await testDoneEvents(compare);

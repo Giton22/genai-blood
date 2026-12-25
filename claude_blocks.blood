@@ -1,0 +1,101 @@
+namespace genai
+
+// Claude can start a text or thinking block while another one is open. The
+// first block uses the usual stream state. Each block that starts before it
+// ends is kept here, so that the reply holds them apart, in start order.
+priv struct SideBlock {
+    index: u64,
+    thought: bool,
+    open: bool = true,
+    id: str,
+    text: str = "",
+    metadata: std.json.Value = .Null,
+    annotations: Vec<std.json.Value> = [],
+    after: u64,
+    results: u64,
+    /// A provider block without text that came while another block was open.
+    item: Option<ResponseText> = .None,
+}
+
+// What the decoder knows of a side block. Its parts can still be queued.
+priv struct SideIndex {
+    index: u64,
+    thought: bool,
+    annotations: Vec<std.json.Value> = [],
+}
+
+priv const NO_BLOCK: u64 = 18446744073709551615
+
+// A transform and structured output follow one text only.
+priv fn keeps_sides(stream: Stream) -> bool {
+    stream.sdk && stream.format == .Anthropic && stream.pipeline.stages.is_empty() && !stream.buffer_transform &&
+        stream.output_progress.spec.is_none() && !stream.output_progress.object_api && !stream.structured
+}
+
+priv fn holds_item(stream: Stream) -> bool {
+    keeps_sides(stream) && (stream.text_open || stream.reasoning.open || !stream.sides.is_empty())
+}
+
+// Returns whether the new block is a side block. A block that reuses an open
+// index takes it over, and the old block never ends.
+priv fn starts_side(mut stream: Stream, index: u64, thought: bool) -> bool {
+    if !keeps_sides(stream) { return false }
+    if stream.anthropic_text.is_none() && stream.anthropic_thinking.is_none() && stream.side_indexes.is_empty() { return false }
+    if stream.anthropic_text == .Some(index) {
+        stream.anthropic_text = .Some(NO_BLOCK)
+        stream.open_texts.retain { open => open != index }
+    }
+    if stream.anthropic_thinking == .Some(index) { stream.anthropic_thinking = .Some(NO_BLOCK) }
+    for side in mut stream.side_indexes { if side.index == index { side.index = NO_BLOCK } }
+    stream.side_indexes.push(SideIndex { index, thought })
+    true
+}
+
+priv fn is_side(stream: Stream, index: u64, thought: bool) -> bool {
+    stream.side_indexes.any({ side => side.index == index && side.thought == thought })
+}
+
+priv fn queue_side(mut stream: Stream, index: u64, kind: str, text: str, metadata: std.json.Value) {
+    queue_part(mut stream, .Side { index, kind: kind.clone(), text: text.clone(), metadata: metadata.clone(), annotations: [] })
+}
+
+priv fn stop_side(mut stream: Stream, index: u64) -> bool {
+    let ended: Option<DeferredPart> = .None
+    for side in stream.side_indexes {
+        if side.index != index { continue }
+        let kind = if side.thought { "reasoning-end" } else { "text-end" }
+        ended = .Some(.Side { index, kind: kind.clone(), text: "", metadata: .Null, annotations: side.annotations.clone() })
+    }
+    let .Some(part) = move ended else { return false }
+    stream.side_indexes.retain { side => side.index != index }
+    queue_part(mut stream, move part)
+    true
+}
+
+// The first block comes before its side blocks, whichever ends first.
+priv fn settle_sides(mut stream: Stream, ended: bool) {
+    if stream.sides.is_empty() { return }
+    if !ended && (stream.text_open || stream.reasoning.open || stream.sides.any({ side => side.open })) { return }
+    let sides = std.mem.take(mut stream.sides)
+    if !stream.retain_text { return }
+    for side in sides {
+        if side.item is .Some(block) {
+            let item = block.clone()
+            item.after_results = .Some(side.results)
+            place_response_text(mut stream.result, move item)
+            continue
+        }
+        if side.thought {
+            add_reasoning(mut stream.result, "anthropic", side.text, side.metadata, side.after, .Some(side.results))
+            continue
+        }
+        if side.text.is_empty() && side.annotations.is_empty() && side.metadata.is_null() { continue }
+        if !side.text.is_empty() {
+            stream.result.text.push(side.text)
+            stream.result.text_block_ends.push(stream.result.text.len())
+        }
+        place_response_text(mut stream.result, ResponseText { after_calls: side.after, after_results: .Some(side.results),
+            provider_metadata: if side.annotations.is_empty() { side.metadata.clone() } else { anthropic_text_metadata(side.annotations) },
+            citations: anthropic_mapped_citations(side.annotations, stream.anthropic_documents), text: side.text.clone() })
+    }
+}

@@ -160,6 +160,11 @@ pub struct Stream {
     priv claude: ClaudeReply = ClaudeReply {},
     /// Claude text blocks that started and did not end.
     priv open_texts: Vec<u64> = [],
+    priv sides: Vec<SideBlock> = [],
+    priv side_indexes: Vec<SideIndex> = [],
+    priv side_shown: bool = false,
+    /// The SDK takes a signature only for a thinking block that started last, with no block ended since.
+    priv signs: bool = false,
     priv continued: bool = false,
     priv holds_calls: bool = false,
     priv reports_pings: bool = false,
@@ -499,6 +504,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if close && (format == .Gemini || compatible) { stream.reason_end(.Null)? }
         // A failed step keeps reasoning that never received its end frame.
         else if previews.agent && (!close || format == .Anthropic) { stream.keep_reasoning() }
+        if !stream.sides.is_empty() && stream.text_open && !previews.agent { stream.remember_text() }
+        settle_sides(mut stream, true)
         if !stream.extracted_reasoning.is_empty() {
             stream.result.reasoning = .Some(move stream.extracted_reasoning)
             stream.extracted_reasoning = ""
@@ -869,6 +876,7 @@ priv enum DeferredPart {
     ReasonStart { id: str, metadata: std.json.Value },
     ReasonDelta { text: str, metadata: std.json.Value },
     ReasonEnd { metadata: std.json.Value },
+    Side { index: u64, kind: str, text: str, metadata: std.json.Value, annotations: Vec<std.json.Value> },
     ChatSegment { text: str, reasoning: bool },
     GoogleText { text: str, signature: Option<str>, thought: bool }, GoogleEnd,
     GoogleHidden { empty: bool }, GoogleAnswer { text: str, metadata: std.json.Value },
@@ -941,11 +949,16 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
                     continue
                 }
                 stream.emit_part(custom_content_part(block.custom_kind ?? "", block.provider_metadata, "providerMetadata"))?
-                if stream.retain_text { stream.append_delivered(move block) }
+                if stream.retain_text {
+                    if holds_item(stream) {
+                        stream.sides.push(SideBlock { index: NO_BLOCK, thought: false, open: false, id: "", after: block.after_calls, results: stream.closed_results, item: .Some(move block) })
+                    } else { stream.append_delivered(move block) }
+                }
             },
             .ReasonStart { id, metadata } => stream.reason_start(id, metadata)?,
             .ReasonDelta { text, metadata } => stream.reason_delta(text, metadata)?,
             .ReasonEnd(metadata) => stream.reason_end(metadata)?,
+            .Side { index, kind, text, metadata, annotations } => stream.side_part(index, kind, text, metadata, annotations)?,
             .ChatSegment { text, reasoning } => {
                 if reasoning {
                     stream.close_text()?
@@ -1020,6 +1033,51 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
     }
 }
 
+// A Claude block that is open next to another one. See claude_blocks.blood.
+priv fn Stream.side_part(mut stream: Stream, index: u64, kind: str, text: str, metadata: std.json.Value, annotations: Vec<std.json.Value>)
+    needs { Observer } fails { Error }
+{
+    let thought = kind.starts_with("reasoning")
+    if kind.ends_with("-start") {
+        let id = if stream.parts { stream.reserve_id(if thought { "reasoning" } else { "text" }, "$index")? } else { "$index" }
+        for side in mut stream.sides { if side.index == index { side.index = NO_BLOCK } }
+        stream.sides.push(SideBlock { index, thought, id, metadata: metadata.clone(), after: stream.closed_inputs, results: stream.closed_results })
+    }
+    let part: std.json.Value = .Null
+    for side in mut stream.sides {
+        if side.index != index { continue }
+        part = v4_boundary(kind, side.id)
+        if kind.ends_with("-delta") {
+            if stream.retain_text { side.text.push(text) }
+            part = with_field(part, if stream.parts { "text" } else { "delta" }, .Str(text.clone()))
+        }
+        if !annotations.is_empty() {
+            side.annotations = annotations.clone()
+            part = with_field(part, "citations", .List(anthropic_mapped_citations(annotations, stream.anthropic_documents).items))
+            part = with_field(part, "providerMetadata", anthropic_text_metadata(annotations))
+        }
+        if !metadata.is_null() {
+            side.metadata = metadata.clone()
+            part = with_field(part, "providerMetadata", metadata)
+        }
+        if kind.ends_with("-end") { side.open = false; side.index = NO_BLOCK }
+        break
+    }
+    if !text.is_empty() {
+        stream.saw_output = true
+        if !thought { stream.saw_text = true }
+    }
+    if stream.parts { stream.emit_part(move part)? }
+    else if thought { Observer.on_reasoning(part)? }
+    else if !text.is_empty() {
+        // Events without IDs show one text after the other.
+        if !stream.text_open && !stream.side_shown { Observer.on_text_start()?; stream.side_shown = true }
+        Observer.on_event(.Delta(text.clone()))?
+    }
+    settle_sides(mut stream, false)
+    if stream.sides.is_empty() && std.mem.take(mut stream.side_shown) { Observer.on_text_end()? }
+}
+
 // An explicit start opens a new provider block even if the previous end
 // never arrived. Keep its text without synthesizing an extra end event.
 priv fn restart_provider_text(mut stream: Stream) {
@@ -1051,6 +1109,7 @@ priv fn Stream.close_text(mut stream: Stream) needs { Observer } fails { Error }
     stream.remember_text()
     if stream.pipeline.stages.is_empty() { stream.end_output()? }
     else { stream.transformed(v4_boundary("text-end", "t0"))? }
+    settle_sides(mut stream, false)
 }
 
 // Text and reasoning keep the position where they started, even if a tool
@@ -1398,6 +1457,7 @@ priv fn Stream.reason_end(mut stream: Stream, metadata: std.json.Value) needs { 
     if !stream.reasoning.open { return }
     stream.reason_event("reasoning-end", "", metadata)?
     stream.keep_reasoning()
+    settle_sides(mut stream, false)
 }
 
 priv fn Stream.keep_reasoning(mut stream: Stream) {
