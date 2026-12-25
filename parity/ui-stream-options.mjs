@@ -56,8 +56,12 @@ const whole = step => ({...generation(step),calls:undefined,reasoning:step.reaso
 const generation = step => ({text:step.text,finishReason:step.finishReason,rawFinishReason:step.rawFinishReason ?? null,usage:step.usage,
   calls:step.toolCalls.map(call=>call.toolCallId+':'+call.toolName),messages:step.response.messages});
 
+// What prepareStep makes of the messages: another list, more messages, or the same ones without the results of a call.
+const stepped = (messages,{set,add = [],strip}) => [...(set ?? messages).map(message=>strip && message.role === 'tool' ? {...message,content:message.content.filter(part=>part.type !== 'tool-result' || part.toolCallId !== strip)} : message),...add];
+const heard = ['onStart','onStepStart','onLanguageModelCallStart','onLanguageModelCallEnd','onToolExecutionStart','onToolExecutionEnd','onStepEnd','onStepFinish','onStepError','onEnd','onError','onAbort'];
+
 export async function sdkRun(input) {
-  const events = [];
+  const events = [], told = [];
   // A step event must come before the client gets the frame that ends the step.
   let ended = 0, steps = 0, ran = null;
   // send_checked reports a bad reply by name only: its entry carries no detail.
@@ -101,6 +105,8 @@ export async function sdkRun(input) {
   if (most) extra.stopWhen = ai.isStepCount(most);
   if (given.schema) extra.callOptionsSchema = z.object({tone:z.string()});
   if (given.prepare) extra.prepareCall = prepares[given.prepare];
+  if (input.edits) extra.prepareStep = ({messages,stepNumber}) => { const edit = input.edits[stepNumber]; return edit && {messages:stepped(messages,edit)}; };
+  if (input.told) extra.telemetry = {integrations:[Object.fromEntries(heard.map(name=>[name,()=>{ told.push(name); }]))]};
   const generated = input.generation ? {[input.legacy ? 'onStepFinish' : 'onStepEnd']:step=>record('generation',(input.whole ? whole : generation)(step))} : {};
   const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},...extra,...(input.entry === 'direct' ? generated : {}),...(input.whole ? {onEnd:event=>{ ran = {finishReason:event.finishReason,rawFinishReason:event.rawFinishReason ?? null,stoppedBy:event.stoppedBy,totalUsage:event.totalUsage,steps:event.steps.map(whole),messages:event.responseMessages}; }} : {}),experimental_refineToolInput:{'shout-ask':shout,shout},
     toolApproval:({toolCall})=>toolCall.toolName.endsWith('ask') ? {type:'user-approval'} : undefined});
@@ -184,7 +190,7 @@ export async function sdkRun(input) {
     await pause(5);
     result.steering = settled;
   }
-  return {...result,...(input.whole ? {run:plain(ran),mapped} : {}),events,requests,...(input.bodies ? {bodies,detail:input.entry === 'checked' ? '' : result.detail ?? ''} : {})};
+  return {...result,...(input.whole ? {run:plain(ran),mapped} : {}),...(input.told ? {told} : {}),events,requests,...(input.bodies ? {bodies,detail:input.entry === 'checked' ? '' : result.detail ?? ''} : {})};
 }
 
 // Generated source, approval, text and hosted call IDs are random in the SDK: number them
