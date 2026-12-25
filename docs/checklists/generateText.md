@@ -1,7 +1,7 @@
 # generateText
 
-Verdict: PARTIAL. Three differences come neither from the language nor from a stricter check: the prompt is checked before `prepareStep` replaces the messages (approved call of a tool without `execute`), the order of the repair callbacks of several calls in one buffered reply, and the history after a final conversion that is impossible.
-SDK `ai@7.1.20`. 101 items: 87 compared, 14 without a comparison for the reason given, 0 open.
+Verdict: VERIFIED. Every item is compared, or the difference comes from the language, the form of the API or a stricter safety check.
+SDK `ai@7.1.20`. 101 items: 91 compared, 10 without a comparison for the reason given, 0 open.
 Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
 
 1,600 seeded runs with all options together, 1,200 runs with time limits, 2,400 runs with repeated call IDs, 1,600 runs with repair and refinement, 2,800 aborted runs, besides the comparisons named below.
@@ -63,9 +63,9 @@ Paths are below `bridge/node_modules/`; comparisons run the SDK function and the
 - `ai/src/generate-text/generate-text.ts:501` the names with `experimental_`, `onStepFinish`, `onFinish` — none. Reason: form of the API: old names of the same callbacks
 - `ai/src/generate-text/generate-text.ts:817` approved and denied calls of the prompt run before the first step; their tool message is the first response message — `parity/text-result.mjs` (testTextResults); `parity/prompt-approval.mjs` (localApprovalCases)
 - `ai/src/generate-text/generate-text.ts:842` the check of saved approvals: changed input, another schema, another policy — `parity/approval.mjs` (testApprovals)
-- `ai/src/generate-text/generate-text.ts:842` an approved call of a tool that is not active — none. Reason: stricter safety check: Blood refuses it, the SDK runs it
+- `ai/src/generate-text/generate-text.ts:842` an approved call of a tool that is not in `activeTools` runs — `parity/core-audit.mjs` (testRepeatedCalls), `parity/text-result.mjs` (testTextResults)
 - `ai/src/generate-text/generate-text.ts:842` an approved call whose ID is ambiguous in the saved messages — none. Reason: stricter safety check: Blood refuses it, the SDK runs the last call with the ID
-- `ai/src/generate-text/generate-text.ts:842` an approved call of a tool without `execute`, when `prepareStep` replaces the messages — none. Reason: difference: Blood checks the prompt before it prepares the step and reports the missing result; the SDK uses the new messages
+- `ai/src/generate-text/generate-text.ts:842` calls without a result, also approved calls of a tool without `execute`: the check follows `prepareStep`, which can replace the messages; a failed check sends no `onStepStart` — `parity/text-result.mjs` (testTextResults)
 - `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `model` — `parity/text-result.mjs` (testTextResults)
 - `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `instructions` and messages stay for later steps — `parity/text-result.mjs` (testTextResults)
 - `ai/src/generate-text/generate-text.ts:1069` `prepareStep`: `messages` — `parity/text-result.mjs` (testTextResults)
@@ -78,7 +78,7 @@ Paths are below `bridge/node_modules/`; comparisons run the SDK function and the
 - `ai/src/generate-text/generate-text.ts:1254` retries: status, `retry-after-ms`, delays, the error after the last try — `parity/text-result.mjs` (testTextResults); `parity/retry.mjs` (testRetries)
 - `ai/src/generate-text/generate-text.ts:1313` calls: unknown tools, broken and wrong inputs — `parity/text-result.mjs` (testTextResults); `parity/core-audit.mjs` (testToolRuns)
 - `ai/src/generate-text/generate-text.ts:1420` a broken tool choice fails the step, after its events — `parity/text-result.mjs` (testTextResults)
-- `ai/src/generate-text/generate-text.ts:1313` the order of the repair callbacks of several calls in one buffered reply — none. Reason: difference: the SDK starts them together, Blood runs them one after the other
+- `ai/src/generate-text/generate-text.ts:1313` the repair and refinement callbacks of all calls in one buffered reply start together, the calls keep their order — `parity/core-audit.mjs` (testMendedCalls: callbacks of a step as a set, because only the microtask order of JavaScript sorts them). `run_order_tests.blood` shows that two callbacks wait for each other
 - `ai/src/generate-text/generate-text.ts:1441` `onInputStart` and `onInputAvailable` of a buffered call — `parity/text-result.mjs` (testTextResults); `parity/core-audit.mjs` (testToolRuns)
 - `ai/src/generate-text/generate-text.ts:1548` finish reasons after which no tool runs — `parity/text-result.mjs` (testTextResults)
 - `ai/src/generate-text/generate-text.ts:1553` background tools and the last step — `parity/background.mjs` (testBackground)
@@ -106,4 +106,4 @@ Paths are below `bridge/node_modules/`; comparisons run the SDK function and the
 - `ai/src/generate-text/generate-text-result.ts:190` `output`, which fails when there is none — `parity/text-result.mjs` (testTextResults)
 - `ai/src/prompt/wrap-gateway-error.ts:4` errors: request, retry, Gateway, output, tool choice, missing results — `parity/text-result.mjs` (testTextResults); `parity/gateway-gaps.mjs` (testGatewayGaps); `parity/retry.mjs` (testRetries)
 - `ai/src/generate-text/generate-text.ts:735` a request without a time limit — none. Reason: stricter: a Blood request ends after 120 s when no limit is set
-- `ai/src/generate-text/generate-text.ts:1158` the final conversion for another provider is impossible — none. Reason: difference: Blood keeps the form of the last model; the SDK has no such conversion
+- `ai/src/generate-text/generate-text.ts:1158` the messages after a run, also when the first provider cannot take them: a second call with them gives the same request or the same error — `parity/text-result.mjs` (testTextResults, `again`). Language: Blood names the refused tool output without the text of the schema library
