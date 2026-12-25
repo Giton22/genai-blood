@@ -105,7 +105,13 @@ const histories = [
     assistant({...call,toolCallId:'b'}),outputs({...result,toolCallId:'b'})],
   [assistant({type:'reasoning',text:'r'},call,{type:'text',text:'hello'},{type:'reasoning',text:'r2'})],
   [assistant(call,approval),outputs(response)], [user,assistant(),{role:'assistant',content:''}],
+  [{summary:false,role:'user',content:'later'},{content:[{output:{type:'text',value:'old'},type:'tool-result',...tool,
+    providerOptions:{test:{a:1}}}],role:'tool',providerOptions:{test:{b:2}}},answer],
+  [{content:[{type:'reasoning',text:'r'},{type:'text',text:'t'}],role:'assistant',providerOptions:{test:{}}},user],
 ];
+// The SDK copies messages with spreads, so replaced fields keep their place.
+const inOrder = value=>({...value,ordered:JSON.stringify([value.summary,value.messages,value.created,value.marked,
+  value.mapped,value.pruned,value.windows.map(w=>[w.system,w.custom,w.older,w.recent])])});
 compare('history',histories,messages=>{
   const mapped = ai.mapToolResults(messages,c=>({type:'text',
     value:[c.toolName,c.toolCallId,c.role,c.messageIndex,c.partIndex,c.exchangesFromEnd].join('/')}));
@@ -124,7 +130,7 @@ compare('history',histories,messages=>{
   return JSON.parse(JSON.stringify({...ai.extractSummary(messages),created:ai.createSummaryMessage('memo'),
     marked:messages.length?ai.markSummaryMessage(messages[0]):undefined,
     exchanges:ai.groupMessageExchanges(messages),windows,mapped,pruned}));
-});
+},inOrder);
 
 const initial = ai.tokenUsage();
 initial.record({inputTokens:2,outputTokens:4,inputTokenDetails:{cacheWriteTokens:1},
