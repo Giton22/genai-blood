@@ -84,6 +84,8 @@ pub fn EmbeddingCall.json(call: EmbeddingCall) -> std.json.Value {
 pub struct EmbeddingBatch {
     pub embeddings: Vec<Vec<f64>>,
     pub tokens: Option<u64> = .None,
+    /// A reported count that is no whole number of at least zero, such as 1.5. It goes before tokens.
+    pub exact_tokens: Option<f64> = .None,
     pub warnings: Vec<std.json.Value> = [],
     pub provider_metadata: std.json.Value = .Null,
     pub response: std.json.Value = .Null,
@@ -112,6 +114,8 @@ pub struct EmbeddingResult {
     pub values: Vec<str>,
     pub embeddings: Vec<Vec<f64>> = [],
     pub tokens: Option<u64> = .Some(0),
+    /// The sum when it is no whole number of at least zero. tokens is .None then.
+    pub exact_tokens: Option<f64> = .None,
     pub warnings: Vec<std.json.Value> = [],
     pub provider_metadata: std.json.Value = .Null,
     pub responses: Vec<std.json.Value> = [],
@@ -120,9 +124,20 @@ pub struct EmbeddingResult {
     priv response_present: bool = false,
 }
 
-priv fn embedding_usage(tokens: Option<u64>) -> std.json.Value {
-    let value: std.json.Value = if tokens is .Some(n) { .Number(std.json.Number { text: "$n" }) } else { .Null }
+priv fn embedding_usage(tokens: Option<u64>, exact: Option<f64>) -> std.json.Value {
+    let value: std.json.Value = if exact is .Some(n) { json_number(n) }
+        else if tokens is .Some(n) { .Number(std.json.Number { text: "$n" }) } else { .Null }
     with_field(.Null, "tokens", value)
+}
+
+/// Sets the token count of a batch from the number that a provider reports.
+priv fn set_token_count(mut batch: EmbeddingBatch, total: f64) {
+    batch.tokens = whole_tokens(total)
+    batch.exact_tokens = if batch.tokens.is_none() { .Some(total) } else { .None }
+}
+
+priv fn whole_tokens(total: f64) -> Option<u64> {
+    if total >= 0.0 && total <= 9007199254740991.0 && total.floor() == total { .Some(total.to_u64()) } else { .None }
 }
 
 pub fn EmbeddingResult.json(result: EmbeddingResult) -> std.json.Value {
@@ -136,7 +151,7 @@ pub fn EmbeddingResult.json(result: EmbeddingResult) -> std.json.Value {
         obj.push("embeddings", std.json.Value.parse(std.json.encode(result.embeddings)) ?? .Null)
         obj.push("responses", .List(result.responses.clone().items))
     }
-    obj.push("usage", embedding_usage(result.tokens))
+    obj.push("usage", embedding_usage(result.tokens, result.exact_tokens))
     obj.push("warnings", .List(result.warnings.clone().items))
     if result.provider_metadata_present || !result.provider_metadata.is_null() {
         obj.push("providerMetadata", result.provider_metadata)
@@ -156,9 +171,18 @@ priv fn append_embedding_batch(mut result: EmbeddingResult, move batch: Embeddin
         }
         result.provider_metadata_present = true
     }
-    if result.tokens.is_some() && batch.tokens.is_some() {
+    let before = result.exact_tokens ?? (result.tokens ?? 0).to_f64()
+    let known = (result.tokens.is_some() || result.exact_tokens.is_some()) && (batch.tokens.is_some() || batch.exact_tokens.is_some())
+    if known && (result.exact_tokens.is_some() || batch.exact_tokens.is_some()) {
+        let total = before + (batch.exact_tokens ?? (batch.tokens ?? 0).to_f64())
+        result.tokens = whole_tokens(total)
+        result.exact_tokens = if result.tokens.is_none() { .Some(total) } else { .None }
+    } else if known {
         result.tokens = .Some(token_sum(result.tokens ?? 0, batch.tokens ?? 0)?)
-    } else { result.tokens = .None }
+    } else {
+        result.tokens = .None
+        result.exact_tokens = .None
+    }
     for warning in move batch.warnings { result.warnings.push(move warning) }
     result.response_present = batch.response_present || !batch.response.is_null()
     result.responses.push(move batch.response)
