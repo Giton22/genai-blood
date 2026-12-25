@@ -1,0 +1,85 @@
+namespace genai
+
+/// Answers from a list, one per request. The caller stops after stop_after requests.
+priv layer ScriptedAnswers(move answers: Vec<str>, move sent: std.sync.Atomic<u64>, move stop_after: u64): AnswerModel {
+    fn supported(_endpoint: Endpoint, _extraction: bool) -> Vec<str> { ["boolean", "text"] }
+    fn observe() -> bool { true }
+    fn telemetry(name: str, event: std.json.Value) {
+        if name == "experimental_onExtractStart" { assert event.get_view("headers").is_none() && (event.get("providerOptions") ?? .Null).len() == 0 }
+    }
+    fn cancelled() -> bool { sent.load(.SeqCst) >= stop_after }
+    fn answer(_endpoint: Endpoint, call: AnswerCall) -> AnswerReply fails { SDKError } {
+        let _ = sent.fetch_add(1, .SeqCst)
+        if answers[call.attempt] == "busy" {
+            fail SDKError.api_call("busy", std.json.Value.parse(r#"{"url":"u","requestBodyValues":{},"statusCode":503}"#) ?? .Null)
+        }
+        AnswerReply { answers: std.json.Value.parse(answers[call.attempt]) ?? .Null }
+    }
+}
+
+priv fn scripted_question() -> std.json.Value { std.json.Value.parse(r#"{"q":{"type":"boolean","instructions":"Is it?"}}"#) ?? .Null }
+
+priv fn answer_endpoint() -> Endpoint { Endpoint { provider: "p", model: "m" } }
+
+test "decide sends a busy call again and completes its answer" {
+    provide { std.sys.Host, ScriptedAnswers(["busy", r#"{"q":{"type":"boolean","probability":0.5}}"#], std.sync.Atomic.new<u64>(0), 9) } {
+        let result = decide(answer_endpoint(), .Str("Ada"), scripted_question())?
+        assert json_text(result.response, "modelId") == "m" && json_text(result.response, "timestamp") == "1970-01-01T00:00:00.000Z"
+        assert result.json().get_view("rounding").is_none()
+    }
+}
+
+test "decide checks its input before it asks the model" {
+    provide { std.sys.Host, ScriptedAnswers([], std.sync.Atomic.new<u64>(0), 9) } {
+        let empty: Option<AnswerResult> = try decide(answer_endpoint(), .Str(""), std.json.object().finish())
+        assert empty.is_none()
+        let limit: Option<AnswerResult> = try decide(answer_endpoint(), .Str(""), scripted_question(), AnswerOptions { max_output_tokens: .Some(0) })
+        assert limit.is_none()
+        let state = std.json.Value.parse(r#"[{"type":"file","data":"https://example.test/a.png","mediaType":"image/png"}]"#)?
+        decide(answer_endpoint(), state, scripted_question()) catch {
+            SDKError { name, message, .. } => {
+                assert name == "AI_DownloadError" && message.starts_with("URL file state requires experimental_download.")
+                return
+            },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "an abort during the request wins over its answer" {
+    provide { std.sys.Host, ScriptedAnswers([r#"{}"#], std.sync.Atomic.new<u64>(0), 1) } {
+        decide(answer_endpoint(), .Str("Ada"), scripted_question()) catch {
+            SDKError { name, message, .. } => { assert name == "AbortError" && message == "This operation was aborted"; return },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "extract turns an empty text into null and names refused fields" {
+    let fields = std.json.Value.parse(r#"{"a":{"type":"text"},"b":{"type":"text"}}"#)?
+    provide { std.sys.Host, ScriptedAnswers([r#"{"a":{"type":"text","value":""},"b":{"type":"text","value":"x"}}"#], std.sync.Atomic.new<u64>(0), 9) } {
+        let result = extract(answer_endpoint(), .Str("x"), fields, AnswerOptions { headers: std.json.Value.parse(r#"{"x":"secret"}"#)? })?
+        assert (result.answers.get("a")?.get("value") ?? .Str("")).is_null()
+    }
+    provide { std.sys.Host, ScriptedAnswers([r#"{"a":{"type":"refusal"},"b":{"type":"refusal"}}"#], std.sync.Atomic.new<u64>(0), 9) } {
+        extract(answer_endpoint(), .Str("x"), fields) catch {
+            SDKError { name, details, .. } => {
+                assert name == "AI_ExtractionRefusalError" && (details.get("fieldIds") ?? .Null).len() == 2
+                return
+            },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "telemetry of a call without recorded content names no input and no answer" {
+    let event = std.json.Value.parse(r#"{"callId":"c","operationId":"ai.decide","state":"Ada","questions":{"q":{}},"answers":{"q":{}},"runtimeContext":{"a":1,"b":2},"providerMetadata":{"x":{}}}"#)?
+    let view = telemetry_view(event, TelemetrySettings { record_inputs: .Some(false), record_outputs: .Some(false), include_runtime_context: ["b"] })
+    let expected = std.json.Value.parse(r#"{"callId":"c","operationId":"ai.decide","state":"","questions":{},"answers":{},"runtimeContext":{"b":2},"recordInputs":false,"recordOutputs":false,"aiVersion":"7.1.20"}"#)?
+    assert is_deep_equal_data(view, expected)
+    let failed = std.json.Value.parse(r#"{"error":{"name":"AI_DownloadError","url":"https://example.test/private","message":"no https://example.test/private"}}"#)?
+    assert !telemetry_view(failed, TelemetrySettings {}).encode().contains("private")
+}

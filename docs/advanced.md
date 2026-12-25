@@ -51,6 +51,13 @@ settings.options.tools = [lookup]
 let run = genai.generate_text_with_tools(model,input,settings)?
 ```
 
+For the behaviour of `ToolLoopAgent`, start from `AgentOptions.for_agent`. It stops after 20 steps and reports a warning to `Middleware.on_run_event` when it reaches that limit. For a limit of your own, set `max_steps` and `default_limit = false`. `agent.generate_call(input,call)` and `agent.stream_call(input,call)` also take an [AgentCall](../ui_call.blood): call options with their schema, `prepare` for the SDK's `prepareCall`, and a `timeout`. The timeout of the call goes before the one that `prepare` sets.
+
+```blood
+let agent = genai.Agent { model, options: genai.AgentOptions.for_agent() }
+let run = agent.generate_call(input,genai.AgentCall { options: .Some(choice), schema: .Some(shape), prepare: .Some(prepare_call) })?
+```
+
 Set `settings.execute_prompt_approvals = true` only for authenticated history. Set `settings.max_steps` above one for follow-up calls. `stream_text_with_tools` takes the same arguments. Both APIs return an `AgentRun` with the history and each completed step. `AgentOptions.for_text` enables parallel execution and invalid-input recovery by default. Set `settings.tool_call_concurrency = .Some(1)` to run tools sequentially.
 
 Blood uses the current tool definitions and active tool list, checks the original schema input, reapplies refinement and checks the current approval policy before dispatch. Set `recover_invalid_tools = true` to return invalid approved inputs as tool errors. Approved tools execute in call order by default. Responses for calls that already have results in the final tool message are skipped. A partial set of approvals can execute authorized calls before raising a missing-results error. Persist execution records even if the request fails.
@@ -725,7 +732,7 @@ Use `Middleware.poll_steering(step, mut inbox)` to check a host inbox while the 
 
 A wait timeout limits how long the agent waits for news. It leaves the worker running. Set `timeout_seconds` to zero to poll. If a tool can block indefinitely, implement `Tools.cancel_background` so early exit can release it. The agent joins its workers before returning. See the [cancellation test](../anthropic_wait_tests.blood). The comparison suite uses an injected transport. Timing under load, changes to the wait declaration mid-run and interleaving several pending calls with approvals remain unverified.
 
-To steer from your own object, create one `Steering` per run and pass it to `run_agent_steered` or `stream_agent_steered`. Its `outcomes()` tell which messages were delivered and why others were not, also after a failed run. A message with `interrupt: true` repeats the current model call with that message, as long as the call has produced no output. Return true from `Middleware.interrupts()`, add the message in `poll_interrupt`, and let your transport fail with `Cancelled` to stop the request in flight.
+To steer from your own object, create one `Steering` per run and pass it to `run_agent_steered` or `stream_agent_steered`. `Middleware.steered` gives the messages that a step added before it was prepared. `Steering.outcomes()` tell which messages were delivered and why others were not, also after a failed run. A message with `interrupt: true` repeats the current model call with that message, as long as the call has produced no output. Return true from `Middleware.interrupts()`, add the message in `poll_interrupt`, and let your transport fail with `Cancelled` to stop the request in flight.
 
 ### Streaming tool results
 
@@ -930,8 +937,9 @@ The [backend](../backend.blood) launches one worker per invocation and exchanges
 - For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. For typed Gateway errors, retries, a base URL or extra headers, use `gateway_request`, `gateway_embed` or `gateway_rerank` with `GatewaySettings`. The `GatewayEmbedding(settings, key)` and `GatewayReranking(settings, key)` layers let the checked embedding and reranking calls use the Gateway, with parallel requests and usage. `GatewaySettings.observability` sends the Vercel deployment that you name; Blood does not read the environment. The base URL receives your API key and must use HTTPS, except on localhost. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.
 - [Embedding and ranking](../families.blood) calls include `embed`, `embed_many` and `rerank(endpoint, query, documents, top)`. Batches preserve input order and check row counts and dimensions. Ranked rows contain the original index and score.
 - `generate_image`, `generate_speech` and `generate_video` return `Media` with a MIME type and bytes. `transcribe` and `translate_speech` return buffered text. Media input is limited to 24,000,000 bytes and crosses the worker boundary as base64. `upload_file` and `upload_skill` return provider result JSON.
-- `generate_speech_checked`, `transcribe_checked` and `upload_skill_checked` add the SDK's retries, media type rules, metadata and errors. Provide a `genai.MediaModel` layer that makes the provider call and returns its V4 result as JSON, with audio as base64. [native_media.blood](../native_media.blood) has ready layers: `NativeGatewayMedia` for Gateway speech and transcription, and `NativeUploads` for OpenAI, Anthropic and xAI uploads.
-- [stream_speech, stream_transcription and stream_speech_translation](../media_run.blood) run a `StreamingMediaModel` that you supply and send each part to a `MediaSink`. No provider is included, and the text for speech must be complete at the start.
+- `generate_speech_checked`, `transcribe_checked` and `upload_skill_checked` add the SDK's retries, media type rules, metadata and errors. Provide a `genai.MediaModel` layer that makes the provider call and returns its V4 result as JSON, with audio as base64. [native_media.blood](../native_media.blood) has ready layers: `NativeGatewayMedia` for Gateway speech and transcription, and `NativeUploads` for OpenAI, Anthropic and xAI uploads. `transcribe_url` transcribes audio at an address. It gives the address to a provider that reads it (`MediaModel.reads_url`), and otherwise downloads the audio once.
+- [decide and extract](../decide.blood) ask a model for typed answers or fields, with the SDK's callbacks, retries and errors. Provide `GatewayAnswers` with your Gateway key, or your own `AnswerModel`.
+- [stream_speech, stream_transcription and stream_speech_translation](../media_run.blood) run a `StreamingMediaModel` that you supply and send each part to a `MediaSink`. The sink also gets warnings (`on_warnings`) and the finished result (`on_finish`), even if the stream fails afterwards. No provider is included, and the text for speech must be complete at the start.
 
 ### Preview operations
 

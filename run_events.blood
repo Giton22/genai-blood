@@ -241,7 +241,7 @@ priv layer QuietTools: Tools needs { Tools } {
 }
 
 /// Sends the SDK callbacks of one run. The other drivers do the work.
-priv layer RunWatcher(config: view AgentOptions, prompt: view StandardizedPrompt, include_messages: bool): AgentDriver needs { AgentDriver, Middleware, Tools, RunRecord, LateErrors } {
+priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view StandardizedPrompt, include_messages: bool): AgentDriver needs { AgentDriver, Middleware, Tools, RunRecord, LateErrors } {
     let watch: std.sync.Mutex<RunWatch> = std.sync.Mutex.new<RunWatch>(RunWatch {})
     defer release_watch(move watch)
     fn settles() -> bool { AgentDriver.settles() }
@@ -258,8 +258,12 @@ priv layer RunWatcher(config: view AgentOptions, prompt: view StandardizedPrompt
     fn progress(part: std.json.Value) fails { Error } { AgentDriver.progress(part)? }
     fn result(output: ToolResult, redact: bool, calls: Vec<ToolCall>) fails { Error } { AgentDriver.result(output,redact,calls)? }
     fn violated(mut step: Generation, issue: SDKError) -> bool fails { Error } { AgentDriver.violated(mut step,issue)? }
-    fn resumed(messages: Vec<std.json.Value>) { watch.with { mut state => state.initial = messages.clone() } }
+    fn resumed(messages: Vec<std.json.Value>) {
+        if !on { return AgentDriver.resumed(messages) }
+        watch.with { mut state => state.initial = messages.clone() }
+    }
     fn prepared(options: Options, context: AgentContext) {
+        if !on { return AgentDriver.prepared(options,context) }
         let settings = std.json.object()
         push_tool_settings(mut settings,options)
         settings.push("runtimeContext",context.runtime_context)
@@ -268,6 +272,7 @@ priv layer RunWatcher(config: view AgentOptions, prompt: view StandardizedPrompt
         watch.with { mut state => state.settings = shown.clone() }
     }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
+        if !on { return AgentDriver.generate(model,history,options,mut ids,steering,mut previews)? }
         let turns = steering_turns(steering)
         let known = watch.with { mut state =>
             state.steering = turns.clone()
@@ -319,7 +324,8 @@ priv layer RunWatcher(config: view AgentOptions, prompt: view StandardizedPrompt
         step
     }
     fn answered(step: Generation, model: Model, history: Vec<Message>) fails { Error } {
-        let ended = answer_event(model,config.options,step,step.request_metadata)?
+        if !on { return AgentDriver.answered(step,model,history)? }
+        let ended = model_end_event(model,config.options,step,step.request_metadata)?
         watch.with { mut state => state.answer = .Some(step.clone()); state.ended = ended.clone() }
         if RunRecord.streamed() {
             let (tools,choice) = watch.with { state => (state.tools.clone(),state.settings.get("toolChoice") ?? .Null) }
@@ -337,11 +343,14 @@ priv layer RunWatcher(config: view AgentOptions, prompt: view StandardizedPrompt
         }
     }
     fn parsed(calls: Vec<ToolCall>) fails { Error } {
+        if !on { return AgentDriver.parsed(calls)? }
         call_ended(watch,config,calls)?
         LateErrors.tell()?
     }
-    fn finish_tools(delivery: StepDelivery, step: Generation, model: Model) fails { Error } {
-        AgentDriver.finish_tools(delivery,step,model)?
+    fn unsettled_outputs() -> Vec<str> { AgentDriver.unsettled_outputs() }
+    fn finish_tools(delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, settings: AgentOptions) fails { Error } {
+        AgentDriver.finish_tools(delivery,mut step,mut history,start,model,options,settings)?
+        if !on { return }
         let (number,steering,noted) = watch.with { state => (state.steps.len(),state.steering.clone(),state.prompt_warnings) }
         let content = if RunRecord.streamed() { recorded_content(RunRecord.sent_parts()) } else { step_content(step)? }
         let event = step_end(step,number,model,config.options,steering,content)?
@@ -354,6 +363,7 @@ priv layer RunWatcher(config: view AgentOptions, prompt: view StandardizedPrompt
         if RunRecord.streamed() { send_warnings(warnings,object_provider(model,config.options),model.id) }
     }
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
+        if !on { return AgentDriver.finish_run(mut run,model)? }
         let streamed = RunRecord.streamed()
         LateErrors.tell()?
         if streamed { AgentDriver.finish_run(mut run,model)? }
@@ -374,6 +384,7 @@ priv layer RunWatcher(config: view AgentOptions, prompt: view StandardizedPrompt
         if !streamed { AgentDriver.finish_run(mut run,model)? }
     }
     fn broken(error: std.json.Value) {
+        if !on { return AgentDriver.broken(error) }
         let open = watch.with { mut state => std.mem.replace(mut state.open,std.json.Value.Null) }
         if RunRecord.streamed() { step_failed(error) }
         else if !open.is_null() { send_callback(.StepError,with_field(open,"error",error),config.call_id) }
@@ -419,7 +430,8 @@ priv fn hidden_content(step: Generation, tools: Vec<Tool>, history: Vec<Message>
 }
 
 priv fn send_answer(step: Generation, calls: Vec<ToolCall>, event: std.json.Value, call_id: Option<str>) needs { Middleware } fails { Error } {
-    let provided = responses_provider_parts(step.provider_results,calls,false)?
-    let content = answer_content(step,calls,provided)?
+    let shown = first_calls(calls)
+    let provided = responses_provider_parts(step.provider_results,shown,false)?
+    let content = answer_content(step,shown,provided)?
     send_callback(.ModelCallEnd,with_field(event,"content",.List(content.items)),call_id)
 }

@@ -31,5 +31,6 @@ export function testURLHosts(compare,{every=false}={}){
       'xn--1ch','xn--1ch.y','xn--zn7c.com','xn--xn--tr13ba','xn--xn---an-oso','xn-é','xn--xn-a-dpa','xn--.y','xn--é','１２７.0.0.1','127。0。0。1','0ｘ7f.1','ⓛocalhost','%E4%BE%8B.jp','%ff','%ef%bb%bf','\ufeffa','a\u00ad','\u00ad','ß.de','faß.de',
       'a..é','é.','.é','é..','xn--bb-eka.at','bücher.example:80','user@bücher.example','a_b.é','a b.é','é#x','é?x','é%2f','א.1','1.א','a.א','א.a','אa','0א','א0٠','a1.א','é'.repeat(80)])row.push('http://'+host,'http://'+host+'/x','ftp://'+host,'file://'+host+'/x');
   add(row);
-  compare('urls',cases,reference);
+  // One output of all rows would pass the size limit of the runner.
+  for(let i=0;i<cases.length;i+=40)compare('urls',cases.slice(i,i+40),reference);
 }

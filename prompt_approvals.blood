@@ -58,10 +58,14 @@ priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool,
     }
     if decisions.is_empty() { return }
     let requests: Map<str,std.json.Value> = Map.new()
-    let duplicate_calls: Set<str> = Set.new()
     let duplicate_requests: Set<str> = Set.new()
     let calls: Map<str,std.json.Value> = Map.new()
-    for message in prompt.messages {
+    // The message of the last call with an ID, and of each request. A request names only a call of its own message.
+    let origins: Map<str,u64> = Map.new()
+    let asked: Map<str,u64> = Map.new()
+    let shared: Set<str> = Set.new()
+    for at in 0..prompt.messages.len() {
+        let message = prompt.messages[at]
         if json_text(message,"role") != "assistant" { continue }
         let .List(parts) = message.get("content") ?? .Null else { continue }
         for i in 0..parts.len() {
@@ -69,12 +73,14 @@ priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool,
             let kind = json_text(part,"type")
             if kind == "tool-call" {
                 let key = json_text(part,"toolCallId")
-                if calls.contains(key) { let _ = duplicate_calls.insert(key.clone()) }
+                if origins.lookup(key) == .Some(at) { let _ = shared.insert(key.clone()) } else { let _ = shared.remove(key) }
+                origins.insert(key.clone(),at)
                 calls.insert(move key,part.clone())
             }
             if kind == "tool-approval-request" {
                 let key = json_text(part,"approvalId")
                 if requests.contains(key) { let _ = duplicate_requests.insert(key.clone()) }
+                asked.insert(key.clone(),at)
                 requests.insert(move key,part.clone())
             }
         }
@@ -95,7 +101,8 @@ priv fn complete_prompt_denials(mut prompt: StandardizedPrompt, streaming: bool,
         if !seen.insert(call_id.clone()) { continue }
         if approved {
             if review.enabled && !json_flag(call,"providerExecuted") {
-                if duplicate_requests.contains(id) || duplicate_calls.contains(call_id) { fail SDKError.invalid_tool_approval(id) }
+                // An answer never runs a call that the user could mistake for another one.
+                if duplicate_requests.contains(id) || shared.contains(call_id) || asked.lookup(id) != origins.lookup(call_id) { fail SDKError.invalid_tool_approval(id) }
                 let approval = ToolApproval { id:id.clone(), call_id:call_id.clone(),
                     signature:(request.get("signature") ?? .Null).as_str(),
                     input_schema_input:(try request.get("inputSchemaInput")).ok() }

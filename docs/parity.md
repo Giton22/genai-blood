@@ -1,6 +1,6 @@
 # Vercel AI SDK compatibility
 
-**Experimental.** All eight stages have executable examples or tests. The baseline is `ai@7.1.20`. The library covers selected scenarios, with substantial gaps in options, model coverage and JavaScript APIs. See the [usage guide](advanced.md) for runtime requirements.
+The baseline is `ai@7.1.20`. Offline suites run the same input through the SDK and through Blood, and compare requests, results, events, errors and callbacks. [Known differences](#known-differences) lists what does not match. See the [usage guide](advanced.md) for runtime requirements.
 
 ## Evidence by stage
 
@@ -24,7 +24,7 @@ Follow the [development commands](../README.md#development) with Blood on PATH. 
 - The initial filtered-output fixture exposed an empty-text mismatch. The reference suite selects `allow_empty: true` to return a normalized finish reason with an empty string. Existing Blood calls default to `NoText`.
 - [Checked buffered calls](advanced.md#buffered-text-with-sdk-retry-defaults) default to two retries, use retry headers and preserve typed error histories. The original `Options {}` keeps zero retries by default and bounded backoff for explicit retries.
 - Streaming uses synchronous Blood services. The tests cover the compatible wire over real loopback HTTP and additional provider formats through incremental decoder fixtures. Native events are separate from AI SDK UI message events.
-- The runtime inventory tracks partial equivalents. Expand coverage for individual options, provider-specific metadata and model defaults before marking an entire export verified.
+- The runtime inventory marks an export as verified only after a line-by-line [checklist](checklists) of its SDK source has no open item.
 
 ## What counts as parity
 
@@ -41,7 +41,44 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 224 verified, 35 partial, 0 delegated and 0 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 247 verified, 12 partial, 0 delegated and 0 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+
+## Known differences
+
+The suites compare what a program can observe: requests, results, events, errors, callbacks and their order. Everything else that differs is listed here.
+
+**Left to the application**
+
+- Sockets, `fetch`, environment variables, abort signals and clocks belong to the host. `Transport`, `StreamTransport`, `DownloadHost`, `Observer` and `Clock` supply them.
+- JavaScript functions inside schemas (`refine`, `transform`, `lazySchema`, custom Standard Schema vendors) have no Blood value. Use `Tools.refine_input` or check the parsed value.
+- `experimental_sandbox` only passes an object through to callbacks. In Blood your own layer holds it.
+- WebRTC, browser devices and hosted services are not covered. No comparison calls a live model.
+
+**Errors**
+
+- Zod's own issue text and stack traces are not reproduced. The error class, message frame and offending value are.
+- Where the SDK crashes with a JavaScript `TypeError` or `RangeError`, for example on very deep JSON, Blood returns one of its own errors. JSON nested deeper than 4,096 levels is refused.
+
+**Stricter checks**
+
+- Upload names with path separators or control characters, skill paths that leave the skill, private download addresses and provider result URLs on another origin are refused.
+- A schema or pattern that Blood cannot check exactly is refused instead of being skipped. `Tool.unchecked` sends it unchecked, as `jsonSchema` does.
+- JSON responses made with status 204, 205 or 304, or outside 200 to 599, are refused.
+- Empty MCP call IDs are refused.
+
+**Values**
+
+- Integers above 2^53 keep their digits, where JavaScript rounds them.
+- Strings cannot hold unpaired surrogates.
+- `uploadFile` takes bytes. Batch results come back as a list instead of an async stream.
+
+**Timing**
+
+- JavaScript microtask order and the start order of parallel tools are not compared.
+- A running synchronous tool cannot be stopped from outside. The run ends when it returns.
+- After a failed stream, Blood ends the trace span of the step. The SDK leaves it open.
+- With stream retries left, the SDK also runs the tool of an attempt that then fails. Blood runs only the tools of the attempt that counts.
+- `Curl` ends a request after 24 hours, and a reply after 2 GiB.
 
 ## Native comparisons
 

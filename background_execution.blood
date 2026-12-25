@@ -77,10 +77,10 @@ priv fn receive_output(timeout: u64, stops: bool = true) -> Option<ToolResult>
 }
 
 priv fn collect_background(mut state: BackgroundState, output: ToolResult) -> bool needs { Middleware, AgentDriver } {
-    let .Some(call) = state.pending.remove(output.id) else { return false }
+    let .Some(call) = state.pending.remove(result_slot(output)) else { return false }
     trace_tool(.Finish, call.id, call.name)
     let result = output.clone()
-    record_tool_time(mut result,state.started.remove(result.id))
+    record_tool_time(mut result,state.started.remove(result_slot(result)))
     state.ready.push(BackgroundAnswer { call: call.clone(), result: move result })
     true
 }
@@ -100,14 +100,14 @@ priv fn finish_foreground(mut state: BackgroundState, calls: Vec<ToolCall>, mut 
         let .Some(output) = receive_output(25000000, stops)? else { continue }
         // Results that arrived after this step began belong to the next step.
         if collect_background(mut state, output) { continue }
-        let before = state.started.remove(output.id)
+        let before = state.started.remove(result_slot(output))
         record_tool_time(mut output,before)
         state.foreground -= 1
-        let _ = state.running.remove(output.id)
+        let _ = state.running.remove(result_slot(output))
         trace_tool(.Finish, output.id, output.name)
         AgentDriver.result(output, redact, calls)?
-        finished.push(output.id.clone())
-        completed.insert(output.id.clone(), output.clone())
+        finished.push(result_slot(output))
+        completed.insert(result_slot(output), output.clone())
         return
     }
 }
@@ -158,7 +158,7 @@ priv fn may_run_async(call: ToolCall, tools: Vec<Tool>) -> bool {
 }
 
 priv fn wait_output(call: ToolCall, text: str) -> ToolResult {
-    ToolResult { id: call.id.clone(), name: call.name.clone(), json: std.json.encode(text), kind: .Text }
+    ToolResult { occurrence: call.occurrence, id: call.id.clone(), name: call.name.clone(), json: std.json.encode(text), kind: .Text }
 }
 
 priv fn step_execution(mut state: BackgroundState, mut steering: Steering, calls: Vec<ToolCall>, step: Generation, tools: AgentTools,
@@ -192,7 +192,7 @@ priv fn step_execution(mut state: BackgroundState, mut steering: Steering, calls
             remember_background(mut state, tools.authorized, call.name)
             let notice = wait_output(call, "${call.name} (${call.id}) is still running.")
             notice.anthropic_status = .Some(.Running)
-            completed.insert(call.id.clone(), move notice)
+            completed.insert(call_slot(call), move notice)
         }
     }
     let message = if !delivery.late.is_empty() { "A result arrived." }
@@ -210,33 +210,33 @@ priv fn step_execution(mut state: BackgroundState, mut steering: Steering, calls
         if wait.is_some() && call.name == "wait" {
             let answer = wait_output(call, message)
             AgentDriver.result(answer, config.redact_tool_errors, calls)?
-            delivery.finished.push(call.id.clone())
-            completed.insert(call.id.clone(), move answer)
+            delivery.finished.push(call_slot(call))
+            completed.insert(call_slot(call), move answer)
             continue
         }
-        let background = completed.contains(call.id)
+        let background = completed.contains(call_slot(call))
         if !BackgroundQueue.enabled() {
             let output = execute_batch([call.clone()], tools, config, descriptions)?
-            delivery.finished.push(call.id.clone())
-            completed.insert(call.id.clone(), output[0].clone())
+            delivery.finished.push(call_slot(call))
+            completed.insert(call_slot(call), output[0].clone())
             continue
         }
         let search: Option<SearchTask> = if is_search(config, call.name) {
             .Some(prepare_search(call, tools.eligible, config, descriptions)?)
         } else { .None }
-        if AgentDriver.clock_ns() is .Some(time) { state.started.insert(call.id.clone(),time) }
+        if AgentDriver.clock_ns() is .Some(time) { state.started.insert(call_slot(call),time) }
         BackgroundQueue.submit(BackgroundJob { execution: tools.execution.clone(), call: call.clone(), bindings: tools.bindings.clone(),
             stream: !background && AgentDriver.operation() == "streamText", search })?
         trace_tool(.Start, call.id, call.name)
-        if background { state.pending.insert(call.id.clone(), call.clone()) }
+        if background { state.pending.insert(call_slot(call), call.clone()) }
         else {
             state.foreground += 1
-            state.running.insert(call.id.clone(), call.name.clone())
+            state.running.insert(call_slot(call), call.name.clone())
         }
     }
     while state.foreground > 0 { finish_foreground(mut state, calls, mut completed, mut delivery.finished, config.redact_tool_errors, !settles || limit < calls.len())? }
     for call in calls {
-        let .Some(result) = completed.remove(call.id) else { fail .InvalidInput("missing tool result") }
+        let .Some(result) = completed.remove(call_slot(call)) else { fail .InvalidInput("missing tool result") }
         delivery.current.push(result.clone())
     }
     delivery
@@ -246,14 +246,24 @@ priv fn step_execution(mut state: BackgroundState, mut steering: Steering, calls
 // input errors first and leave the model's call-ordered history untouched.
 priv fn order_step_outputs(mut parts: Vec<std.json.Value>, finished: Vec<str>) {
     if finished.len() < 2 { return }
-    let indices: Map<str,u64> = Map.new()
-    for i in 0..finished.len() { indices.insert(finished[i].clone(), i) }
+    // Parts of one ID have the order of its calls.
+    let slots = finished.clone()
+    slots.sort()
+    let indices: Map<str,Vec<u64>> = Map.new()
+    for slot in slots {
+        let places = indices.lookup(slot_id(slot)) ?? []
+        for i in 0..finished.len() { if finished[i] == slot { places.push(i) } }
+        indices.insert(slot_id(slot), places)
+    }
     let ordered: Vec<std.json.Value> = []
     for _ in finished { ordered.push(.Null) }
     let early: Vec<std.json.Value> = []
     for part in std.mem.take(mut parts) {
-        if (try indices.get(json_text(part, "toolCallId"))) is .Ok(index) { ordered[index] = part.clone() }
-        else { early.push(part.clone()) }
+        let id = json_text(part, "toolCallId")
+        let places = indices.lookup(id) ?? []
+        if places.is_empty() { early.push(part.clone()); continue }
+        ordered[places[0]] = part.clone()
+        indices.insert(id, places[1..places.len()].to_vec())
     }
     parts = move early
     for part in move ordered { if !part.is_null() { parts.push(move part) } }

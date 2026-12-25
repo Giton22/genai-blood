@@ -28,6 +28,8 @@ function normalize(trace){
     const own=key==='toolCallId'||(key==='id'&&(/^tool-input/.test(parent?.type??'')||parent?.name!==undefined));
     return own||ids.has(value)?name(value):value;
   };
+  // Callbacks and stream events are compared apart, so number the IDs by the stream first.
+  for(const entry of trace)if(entry[0]==='ui')rewrite(entry);
   // The first element of an input or execution event is the call ID.
   return trace.map(entry=>{
     const [kind,data]=entry;

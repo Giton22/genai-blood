@@ -49,10 +49,35 @@ priv fn choice_step(output: StepOutput, model: Model, history: Vec<Message>, opt
     step?
 }
 
+priv fn no_refusal() -> std.sync.Mutex<Option<SDKError>> { std.sync.Mutex.new(Option<SDKError>.None) }
+
+priv fn drop_refusal(move refusal: std.sync.Mutex<Option<SDKError>>) { let _ = std.sync.Mutex.into_inner(move refusal) }
+
+// A transform can leave messages that no request can carry. The SDK then starts no step and reports the error in the stream.
+priv fn ready_step(refusal: std.sync.Mutex<Option<SDKError>>, output: StepOutput, model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>,
+    mut previews: InputPreviews, steering: Vec<SteeringMessage>) -> Generation needs { StreamTransport, Observer } fails { Error }
+{
+    let issue = refusal.with { mut held => std.mem.take(mut held) }
+    if issue.is_none() {
+        let outcome = try choice_step(output, model, history, options, mut ids, mut previews, steering)
+        if !(outcome is .Err(.MissingToolResults) && previews.agent_parts) { return outcome? }
+        issue = .Some(SDKError.missing_tool_results(unanswered_calls(history)))
+    }
+    let error = issue ?? raw_failure(.InvalidOutput)
+    let step = failed_start(error.clone())
+    report_violation(mut step, error)?
+    for i in previews.steered..steering.len() {
+        if previews.agent_parts { emit_agent_part(with_field(steering_part(steering[i]), "stepNumber", .Number(std.json.Number { text: "${previews.step}" })))? }
+    }
+    step
+}
+
 priv fn note_output(output: StepOutput) { output.seen.store(true, .Release) }
 
-priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer, Middleware } {
+priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer, Middleware, Tools } {
     let sent: StepOutput = step_output()
+    let refusal: std.sync.Mutex<Option<SDKError>> = no_refusal()
+    defer drop_refusal(move refusal)
     fn silent() -> bool { is_silent(sent) }
     fn operation() -> str { "streamText" }
     fn clock_ns() -> Option<u64> {
@@ -70,7 +95,7 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
         open_span(span)
         defer close_span(span)
         if Observer.cancelled() || Middleware.cancelled() { fail .Cancelled }
-        provide { StreamAttemptTrace(span, sent) } { choice_step(sent, model, history, options, mut ids, mut previews, steering)? }
+        provide { StreamAttemptTrace(span, sent) } { ready_step(refusal, sent, model, history, options, mut ids, mut previews, steering)? }
     }
 
     fn input_call(call: ToolCall, _redact: bool) fails { Error } { if Observer.agent_parts() { agent_input_call(call)? } }
@@ -92,28 +117,45 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
             return
         }
         for call in calls {
-            if call.id != output.id { continue }
+            if !answers_call(output,call) { continue }
             Observer.on_model_part(approval_output_part(output,call)?)?
             return
         }
         fail .InvalidInput("tool result")
     }
-    fn finish_tools(delivery: StepDelivery, step: Generation, model: Model) fails { Error } {
-        if Observer.agent_parts() {
-            if step.step_started { Observer.on_model_finish(step,true)? }
-            agent_step_finish(delivery,step,model)?
-        }
+    fn finish_tools(delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, config: AgentOptions) fails { Error } {
+        if Observer.agent_parts() { end_agent_step(refusal, delivery, mut step, mut history, start, model, options, config)? }
     }
+    fn unsettled_outputs() -> Vec<str> { if Observer.agent_parts() { Observer.unsettled_outputs() } else { [] } }
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
-        if Observer.agent_parts() { agent_run_finish(run,model.provider)? }
+        if Observer.agent_parts() {
+            agent_run_finish(run,model.provider)?
+            run.changed_finish = Observer.changed_finish()
+        }
     }
     fn violated(mut step: Generation, issue: SDKError) -> bool fails { Error } { report_named(mut step, issue)? }
     fn cancelled() -> bool { Observer.cancelled() }
 }
 
+// The step, its callback and the next request follow what a transform made of it.
+priv fn end_agent_step(refusal: std.sync.Mutex<Option<SDKError>>, delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, config: AgentOptions)
+    needs { Observer, Tools } fails { Error }
+{
+    if step.step_started { Observer.on_model_finish(step,true)? }
+    agent_step_finish(delivery,step,model)?
+    if Observer.changed_step() is .Some(told) {
+        let issue = retell_step(told, mut step, mut history, start, model, options, config)?
+        refusal.with { mut held => held = issue.clone() }
+        Observer.settle_step(step)?
+    }
+}
+
 /// Use together with stream_agent_ui. The driver owns the message and step
 /// boundaries so retries and individual model finishes never end the whole run.
 pub layer AgentUI: Observer needs { UISink } {
+    let broke: std.sync.Atomic<bool> = no_break()
+    fn on_broken_stream(_error: SDKError) fails { Error } { note_break(broke) }
+    fn stream_broke() -> bool { has_break(broke) }
     fn model_parts() -> bool { true }
     fn ordered_inputs() -> bool { true }
     fn ordered_errors() -> bool { true }
@@ -144,6 +186,12 @@ pub layer AgentUI: Observer needs { UISink } {
     }
 }
 
+priv fn no_break() -> std.sync.Atomic<bool> { std.sync.Atomic.new<bool>(false) }
+
+priv fn note_break(broke: std.sync.Atomic<bool>) { broke.store(true, .Release) }
+
+priv fn has_break(broke: std.sync.Atomic<bool>) -> bool { broke.load(.Acquire) }
+
 priv fn send_after_input(following: Vec<AfterInput>, count: u64, mut cursor: u64) needs { UISink } fails { Error } {
     while cursor < following.len() && following[cursor].count == count {
         if UISink.cancelled() { fail .Cancelled }
@@ -156,9 +204,10 @@ priv fn write_agent_chunk(chunk: std.json.Value) needs { UISink } fails { Error 
     UISink.write("data: ${chunk.encode()}\n\n")?
 }
 
-priv fn send_agent_output(result: ToolResult, redact: bool) needs { UISink } fails { Error } {
+priv fn send_agent_output(result: ToolResult, redact: bool, tools: std.json.Value) needs { UISink } fails { Error } {
     let part = std.json.object()
     part.push("toolCallId", .Str(result.id.clone()))
+    part.push("toolName", .Str(result.name.clone()))
     if result.dynamic { part.push("dynamic", .Bool(true)) }
     if !result.provider_metadata.is_null() { part.push("providerMetadata", result.provider_metadata) }
     if !result.tool_metadata.is_null() { part.push("toolMetadata", result.tool_metadata) }
@@ -169,12 +218,27 @@ priv fn send_agent_output(result: ToolResult, redact: bool) needs { UISink } fai
         part.push("type", .Str("tool-result"))
         part.push("output", result.value()?)
     }
-    write_agent_chunk(ui_tool_chunk(part.finish(), UIChunkOptions { redact_tool_errors: .Some(redact) }))?
+    write_agent_chunk(ui_tool_chunk(part.finish(), UIChunkOptions { redact_tool_errors: .Some(redact), tools: tools.clone() }))?
+}
+
+priv fn drop_kinds(move kinds: std.sync.Mutex<std.json.Value>) { let _ = std.sync.Mutex.into_inner(move kinds) }
+
+// UI chunks take the kind of a declared tool from its definition.
+priv fn tool_kinds(tools: Vec<Tool>) -> std.json.Value {
+    let kinds = std.json.object()
+    for tool in tools { kinds.push(tool.name,with_field(.Null,"type",.Str(if tool.dynamic { "dynamic" } else { "function" }))) }
+    kinds.finish()
 }
 
 priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Middleware } {
     let sent: StepOutput = step_output()
+    let kinds: std.sync.Mutex<std.json.Value> = std.sync.Mutex.new<std.json.Value>(.Null)
+    defer drop_kinds(move kinds)
     fn silent() -> bool { is_silent(sent) }
+    fn prepared(options: Options, _context: AgentContext) {
+        let named = tool_kinds(options.tools)
+        kinds.with { mut value => value = named.clone() }
+    }
     fn operation() -> str { "streamText" }
     fn input_previews() -> bool { Observer.input_previews() }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
@@ -198,7 +262,7 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
             part = with_field(part, "error", .Str(issue.text()))
             if !call.dynamic { part = without_fields(part, ["dynamic"]) }
         }
-        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { redact_tool_errors: .Some(redact) }))?
+        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { redact_tool_errors: .Some(redact), tools: kinds.with { value => value.clone() } }))?
     }
     fn input_approval(event: ApprovalEvent, call: ToolCall) fails { Error } {
         write_agent_chunk(event.request_chunk())?
@@ -215,7 +279,7 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
 
     fn progress(part: std.json.Value) fails { Error } {
         Observer.on_preliminary_tool_result(part)?
-        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions {}))?
+        write_agent_chunk(ui_tool_chunk(part, UIChunkOptions { tools: kinds.with { value => value.clone() } }))?
     }
 
     fn result(output: ToolResult, redact: bool, _calls: Vec<ToolCall>) fails { Error } {
@@ -223,11 +287,11 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
             let denied = with_field(.Null, "type", .Str("tool-output-denied"))
             write_agent_chunk(with_field(denied, "toolCallId", .Str(output.id.clone())))?
         } else {
-            send_agent_output(output, redact)?
+            send_agent_output(output, redact, kinds.with { value => value.clone() })?
         }
     }
 
-    fn finish_tools(delivery: StepDelivery, _step: Generation, _model: Model) fails { Error } {
+    fn finish_tools(delivery: StepDelivery, mut _step: Generation, mut _history: Vec<Message>, _start: u64, _model: Model, _options: Options, _config: AgentOptions) fails { Error } {
         write_agent_chunk(step_delivery_part(delivery))?
     }
 
@@ -240,14 +304,7 @@ priv fn step_delivery_part(delivery: StepDelivery) -> std.json.Value fails { Err
     let running: Vec<std.json.Value> = []
     for result in delivery.current {
         if !running_result(result) { continue }
-        let part = std.json.object()
-        part.push("type", .Str("tool-result"))
-        part.push("toolCallId", .Str(result.id.clone()))
-        part.push("toolName", .Str(result.name.clone()))
-        part.push("output", result.output()?)
-        let status = with_field(.Null, "status", .Str("running"))
-        part.push("providerOptions", with_field(.Null, "anthropic", status))
-        running.push(part.finish())
+        running.push(result_message_part(result)?)
     }
     if !running.is_empty() { chunk = with_field(chunk, "runningToolResults", .List(running.items)) }
     if !delivery.late.is_empty() {
@@ -258,6 +315,8 @@ priv fn step_delivery_part(delivery: StepDelivery) -> std.json.Value fails { Err
     chunk
 }
 
+/// A stream that the SDK breaks off ends without an error chunk and [DONE].
+/// The call then fails with InvalidResponse: close the connection.
 pub fn stream_agent_ui(id: str, model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { StreamTransport, Observer, UISink, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
@@ -303,7 +362,7 @@ priv fn begin_agent_ui(id: str) needs { UISink } fails { Error } {
     UISink.write("data: {\"type\":\"start\",\"messageId\":${std.json.encode(id)}}\n\n")?
 }
 
-priv fn end_agent_ui(move outcome: Result<AgentRun, Error>) -> AgentRun needs { UISink } fails { Error } {
+priv fn end_agent_ui(move outcome: Result<AgentRun, Error>) -> AgentRun needs { Observer, UISink } fails { Error } {
     match move outcome {
         .Ok(run) => {
             if run.start_error.is_none() && !run.steps.is_empty() {
@@ -316,7 +375,8 @@ priv fn end_agent_ui(move outcome: Result<AgentRun, Error>) -> AgentRun needs { 
     }
 }
 
-priv fn agent_ui_error(err: Error) needs { UISink } fails { Error } {
+priv fn agent_ui_error(err: Error) needs { Observer, UISink } fails { Error } {
+    if Observer.stream_broke() { return }
     if !UISink.cancelled() && err != .ConsumerFailed {
         if err == .Cancelled { write_agent_chunk(abort_chunk())? }
         else { UISink.write(event_frame(.Error("An error occurred."))?)? }

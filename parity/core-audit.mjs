@@ -140,7 +140,7 @@ const named = part => {
 const models = { anthropic: 'claude-sonnet-4-5', google: 'gemini-3-pro-preview' };
 async function toolRun(text) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, ...row) => trace.push([kind, row.map(value => value === undefined ? null : value)]);
-  let sent = 0, ids = 0;
+  let sent = 0, ids = 0, raised;
   const provider = { chat: createOpenAI, responses: createOpenAI, anthropic: createAnthropic, google: createGoogle }[input.provider ?? 'chat']({ apiKey: 'synthetic', generateId: () => `gemini-${ids++}`, fetch: async (_, init) => {
     trace.push(['post', JSON.parse(init.body)]);
     return new Response(input.replies[sent++], { headers: { 'content-type': input.stream ? 'text/event-stream' : 'application/json' } });
@@ -164,12 +164,29 @@ async function toolRun(text) {
       ...(mapped && { toModelOutput: ({ toolCallId, input, output }) => { note('mapped', name, toolCallId, input, output); stop('mapped'); return mapped; } }) })];
   }));
   try {
-    const settings = { model, tools, messages: input.messages, toolsContext: input.contexts, activeTools: input.activeTools, toolOrder: input.toolOrder, toolCallConcurrency: 1, maxRetries: 0,
-      stopWhen: ai.stepCountIs(input.maxSteps), onError() {}, _internal: { generateId: () => 'generated' } };
+    const { repair, refine = {} } = input.mend ?? {};
+    const mending = { ...(repair && { repairToolCall: async ({ toolCall, error, messages }) => {
+      note('repair', toolCall.toolCallId, toolCall.toolName, toolCall.input, error.name, messages.length);
+      if (repair === 'throw') throw new Error('no repair');
+      return { nothing: null, same: toolCall, input: { ...toolCall, input: '{"x":7}' }, name: { ...toolCall, toolName: input.order[0] }, ghost: { ...toolCall, toolName: 'ghost' }, broken: { ...toolCall, input: '{oops' } }[repair];
+    } }), experimental_refineToolInput: Object.fromEntries(Object.entries(refine).map(([name, change]) => [name, async value => { note('refine', name, value); if (change === 'throw') throw new Error('no refinement'); return change; }])) };
+    const settings = { ...(input.mend && mending), toolChoice: input.toolChoice, model, tools, messages: input.messages, toolsContext: input.contexts, activeTools: input.activeTools, toolOrder: input.toolOrder, toolCallConcurrency: 1, maxRetries: 0,
+      stopWhen: ai.stepCountIs(input.maxSteps), onError({ error }) { raised ??= error; }, _internal: { generateId: () => 'generated' } };
+    if (input.ui) {
+      let made = 0;
+      const output = ai.streamText({ ...settings, _internal: { generateId: () => `aitxt-${String(made++).padStart(24, '0')}` } });
+      for await (const part of output.toUIMessageStream({ generateMessageId: () => 'r' })) trace.push(['ui', part.type === 'tool-approval-request' ? { ...part, approvalId: `approval-${part.toolCallId}` } : part]);
+      trace.push(['ended', trace.at(-1)[1].type !== 'error']);
+      return trace;
+    }
     const steps = input.stream ? await ai.streamText(settings).steps : (await ai.generateText(settings)).steps;
     trace.push(['steps', steps.map(step => ({ text: step.text, finishReason: step.finishReason, calls: step.toolCalls, outputs: step.content.filter(part => part.type === 'tool-result' || part.type === 'tool-error'),
       messages: step.response.messages.map(message => Array.isArray(message.content) ? { ...message, content: message.content.map(named) } : message) }))]);
-  } catch (error) { trace.push(error.message === 'host stop' ? ['host', 'stop'] : ['failed', failure(error)]); }
+  } catch (error) {
+    // A stream reports the reason to onError, and its promises only say that there is no output.
+    const reason = error.name === 'AI_NoOutputGeneratedError' && raised ? raised : error;
+    trace.push(reason.message === 'host stop' ? ['host', 'stop'] : ['failed', failure(reason)]);
+  }
   return trace;
 }
 
@@ -266,13 +283,63 @@ export async function testLoadedTools(compare) {
 
 /** Every option of tool and dynamicTool that a run reads, together, over several steps. */
 export async function testToolRuns(compare) {
+  await pages(compare, 'audit-run', toolRows(17, 2500), toolRun);
+}
+
+/** Calls that repeat an ID of the same reply or of an earlier step, as some local servers send them. The last third compares UI frames. */
+export async function testRepeatedCalls(compare) {
+  // Left out: a callback that fails while frames are sent. The SDK's stream then throws, and Blood ends it with an error frame.
+  const { pick, chance } = randoms(29);
+  // A saved chat that repeats an ID, and whose last calls the user answered.
+  const saved = order => {
+    const call = (id, name) => ({ type: 'tool-call', toolCallId: id, toolName: name, input: { x: 1 } }), used = pick(order), ids = pick([['call_0'], ['call_0'], ['call_0', 'call_1'], ['call_1', 'call_0']]);
+    return [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [call('call_0', used)] }, { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'call_0', toolName: used, output: { type: 'text', value: 'old' } }] },
+      { role: 'assistant', content: ids.flatMap(id => [call(id, pick(order)), { type: 'tool-approval-request', approvalId: `ask-${id}`, toolCallId: id }]) },
+      { role: 'tool', content: ids.map(id => ({ type: 'tool-approval-response', approvalId: `ask-${id}`, approved: chance(0.7), ...(chance(0.3) && { reason: 'no' }) })) }];
+  };
+  const rows = toolRows(31, 2400, () => pick(['call_0', 'call_0', 'call_0', 'call_1'])).map((text, i) => {
+    const row = JSON.parse(text);
+    // Blood refuses an approved call of a tool that the run does not offer, so the saved calls name active tools.
+    if (i % 5 === 0) {
+      if (!row.activeTools?.length) delete row.activeTools;
+      return JSON.stringify({ ...row, messages: saved(row.activeTools ?? row.order) });
+    }
+    if (i % 3 !== 2 || !row.stream) return text;
+    for (const tool of Object.values(row.tools)) delete tool.stops;
+    return JSON.stringify({ ...row, ui: true });
+  });
+  // Callbacks and frames reach the application on two ways. The adapters replace a repeated ID of one reply by a random one, which gets a number here.
+  // Blood adds a number to the approval ID of a repeated call, where the SDK's ID is random.
+  const project = trace => {
+    const made = new Map(), numbered = part => JSON.parse(JSON.stringify(part).replace(/(approval-[\w-]+)#\d+/g, '$1').replace(/\b([A-Za-z0-9]{16}(-\d+)?|aitxt-\d{24})\b(?=")/g, id => { if (!made.has(id)) made.set(id, `made-${made.size}`); return made.get(id); }));
+    return [trace.filter(([kind]) => kind !== 'ui'), trace.filter(([kind]) => kind === 'ui')].map(numbered);
+  };
+  await pages((op, part, run) => compare(op, part, run, project), 'audit-run', rows, toolRun);
+}
+
+/** Repair and refinement of calls with every tool choice. */
+export async function testMendedCalls(compare) {
+  const { pick, chance } = randoms(53);
+  const rows = toolRows(47, 1600).map(text => {
+    const row = JSON.parse(text), changes = [{ x: 9 }, { y: 1 }, {}, 'throw'];
+    // Left out: a hook that throws. The SDK's stream then still handles the parts that it has read ahead, which depends on its timing.
+    for (const tool of Object.values(row.tools)) delete tool.stops;
+    // The SDK starts the callbacks of all calls of a buffered reply together, and Blood runs them in order. So such a reply has one call here.
+    if (!row.stream) row.replies = row.replies.map(reply => { const body = JSON.parse(reply); body.choices[0].message.tool_calls?.splice(1); return JSON.stringify(body); });
+    return JSON.stringify({ ...row, ...(chance(0.7) && { toolChoice: pick(['auto', 'none', 'none', 'required', { type: 'tool', toolName: row.order[0] }]) }),
+      mend: { ...(chance(0.8) && { repair: pick(['nothing', 'same', 'input', 'input', 'name', 'name', 'ghost', 'broken', 'throw']) }), refine: Object.fromEntries(row.order.filter(() => chance(0.5)).map(name => [name, pick(changes)])) } });
+  });
+  await pages(compare, 'audit-run', rows, toolRun);
+}
+
+function toolRows(seed, count, repeated) {
   // Left out: an input that repeats a key. Blood's schema check refuses it, and the SDK takes the last value.
-  const { pick, chance, some } = randoms(17), maybe = (p, key, values) => chance(p) ? { [key]: pick(values) } : {}, rows = [];
+  const { pick, chance, some } = randoms(seed), maybe = (p, key, values) => chance(p) ? { [key]: pick(values) } : {}, rows = [];
   const names = ['work', 'Other', '7', '10', 'constructor', 'toString', 'last_one'];
   const values = ['ok', '', 'è\n"q"', null, true, false, 0, -1.5, 1e21, [], [1, null, 'x'], {}, { a: { b: [1] }, 7: 1, 2: 0 }, { type: 'text', value: 'odd' }, { constructor: 1 }];
   const outputs = [{ type: 'text', value: 'mapped' }, { type: 'text', value: '' }, { type: 'json', value: { m: 1 } }, { type: 'json', value: null }, { type: 'error-text', value: 'refused' }, { type: 'error-json', value: { code: 1 } }, { type: 'execution-denied', reason: 'no' }, { type: 'execution-denied' },
     { type: 'content', value: [{ type: 'text', text: 'part' }] }];
-  for (let i = 0; i < 2500; i++) {
+  for (let i = 0; i < count; i++) {
     const stream = chance(0.5), order = names.filter(() => chance(0.5)).sort(() => chance(0.5) ? 1 : -1);
     if (!order.length) order.push('work');
     const tools = Object.fromEntries(order.map(name => {
@@ -283,12 +350,12 @@ export async function testToolRuns(compare) {
         ...(!calm && maybe(0.2, 'noExecute', [true])), ...maybe(0.2, 'yields', [[], [1], [null, { a: 1 }], ['a', 'b', 'c']]), ...maybe(0.2, 'broken', ['broken', '', null, 42, false, { code: 1 }, ['x']]), ...maybe(0.4, 'mapped', outputs), ...maybe(0.04, 'stops', ['start', 'delta', 'available', 'mapped']),
         ...(chance(0.3) && !(name in {}) ? { callback: true } : maybe(0.7, 'description', ['Does it', '', 'è'])) }];
     }));
-    const turns = Array.from({ length: 4 }, (_, turn) => chance(0.15) ? { text: 'Done' } : { ...(chance(0.2) && { text: 'So:' }), ...(chance(0.5) && { split: true }), calls: Array.from({ length: pick([1, 1, 2, 3]) }, (_, n) => ({ id: `c${turn}${n}`, name: chance(0.96) ? pick(order) : 'unknown',
+    const turns = Array.from({ length: 4 }, (_, turn) => chance(0.15) ? { text: 'Done' } : { ...(chance(0.2) && { text: 'So:' }), ...(chance(0.5) && { split: true }), calls: Array.from({ length: pick([1, 1, 2, 3]) }, (_, n) => ({ id: repeated?.() ?? `c${turn}${n}`, name: chance(0.96) ? pick(order) : 'unknown',
       args: pick(['{"x":1}', '{"x":1}', '{"x":2,"b":{"c":[1,null]}}', '{"x":0,"ask":true}', '{ "x" : 5 }', '{}', '', ' ', '{"y":1}', 'null', '[1]', '{oops']) })) });
     rows.push(JSON.stringify({ stream, order, tools, messages: [{ role: 'user', content: 'Hi' }], maxSteps: pick([1, 2, 3, 4]), replies: turns.map(turn => reply(stream, turn)),
       ...(chance(0.2) && { activeTools: order.filter(() => chance(0.7)) }), ...(chance(0.6) && { contexts: Object.fromEntries(order.filter(() => chance(0.6)).map(name => [name, pick([{ token: 't' }, 'text', null, 0, []])])) }) }));
   }
-  await pages(compare, 'audit-run', rows, toolRun);
+  return rows;
 }
 
 // One run whose caller aborts it inside a callback of a tool. Each call of a step works in the order of the calls,
@@ -314,6 +381,8 @@ async function abortRun(text) {
   const model = createOpenAI({ apiKey: 'synthetic', fetch: async (_, init) => {
     init.signal?.throwIfAborted();
     note('post', JSON.parse(init.body));
+    await place('post', String(sent));
+    init.signal?.throwIfAborted();
     return new Response(input.replies[sent++], { headers: { 'content-type': input.stream ? 'text/event-stream' : 'application/json' } });
   } }).chat('gpt-4.1-mini');
   const hook = name => async ({ toolCallId, abortSignal }) => { note(name, toolCallId, abortSignal.aborted); await place(name, toolCallId); };
@@ -356,10 +425,10 @@ async function abortRun(text) {
 export async function testToolAborts(compare) {
   const { pick, chance } = randoms(23), rows = [], kinds = ['plain', 'yields', 'fails', 'search'];
   for (const stream of [false, true]) for (const size of [1, 2, 3]) for (const limit of [undefined, 1, 2, 3]) for (let index = 0; index < size; index++) for (const kind of kinds) {
-    const places = kind === 'search' ? ['enter', 'end'] : ['start', 'delta', 'available', 'approval', 'enter', ...(kind === 'yields' ? ['yield0', 'yield1', 'yield2'] : []), 'end', ...(kind === 'fails' ? [] : ['mapped']), 'step'];
+    const places = kind === 'search' ? ['enter', 'end'] : ['start', 'delta', 'available', 'approval', 'enter', ...(kind === 'yields' ? ['yield0', 'yield1', 'yield2'] : []), 'end', ...(kind === 'fails' ? [] : ['mapped']), 'step', 'post'];
     for (const place of places) for (const last of [false, true]) {
       if (!stream && place === 'delta') continue;
-      const lead = chance(0.3) ? 1 : 0, id = place === 'step' ? String(lead) : `c${lead}${index}`, tools = {}, names = [];
+      const lead = chance(0.3) ? 1 : 0, id = place === 'step' ? String(lead) : place === 'post' ? String(index) : `c${lead}${index}`, tools = {}, names = [];
       for (let i = 0; i < size; i++) {
         const other = i === index ? kind : pick(kinds), name = other + i;
         tools[name] = other === 'search' ? { kind: other } : { kind: other, hooks: true, ...(chance(0.5) || (i === index && place === 'approval') ? { approval: true } : {}), ...(chance(0.5) || (i === index && place === 'mapped') ? { mapped: true } : {}) };

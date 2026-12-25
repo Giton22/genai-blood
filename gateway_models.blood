@@ -79,21 +79,25 @@ priv fn gateway_model_call(settings: GatewaySettings, key: str, endpoint: Endpoi
         },
     }
     if reply.status >= 200 && reply.status < 300 {
-        if (try gateway_model_reply(reply, valid)) is .Ok(answer) { return answer.clone() }
+        if (try gateway_model_reply(reply, valid, family == "extraction")) is .Ok(answer) { return answer.clone() }
     }
+    if family == "extraction" && gateway_refused_field(endpoint, reply.body) is .Some(issue) { fail issue.clone() }
     let issue = gateway_parse_http_error(reply.status, reply.body, post.auth_method)
     // Only the delay of another attempt needs the headers.
     let kept: std.json.Value = if issue.is_retryable { reply.headers.clone() } else { .Null }
     fail gateway_failure(issue, kept)
 }
 
-priv fn gateway_model_reply(reply: Response, valid: fn(std.json.Value) -> bool) -> GatewayAnswer fails { Error } {
+priv fn gateway_model_reply(reply: Response, valid: fn(std.json.Value) -> bool, extraction: bool) -> GatewayAnswer fails { Error } {
     let body = parse_json(reply.body) catch { _ => fail .InvalidResponse }
     if !body.is_object() || !valid(body) { fail .InvalidResponse }
-    gateway_provider_metadata(body, false)?
+    gateway_provider_metadata(body, extraction)?
     let warnings: Vec<std.json.Value> = []
-    let reported = gateway_response_warnings(body, false)?
-    for i in 0..reported.len() { warnings.push(reported.at(i) ?? .Null) }
+    let reported = if extraction { body.get("warnings") ?? .Null } else { gateway_response_warnings(body, false)? }
+    for i in 0..reported.len() {
+        let warning = reported.at(i) ?? .Null
+        warnings.push(if extraction { gateway_answer_warning(warning, true)? } else { warning })
+    }
     let response = std.json.object()
     response.push("headers", if reply.headers.is_null() { std.json.object().finish() } else { reply.headers.clone() })
     response.push("body", body)
@@ -102,7 +106,7 @@ priv fn gateway_model_reply(reply: Response, valid: fn(std.json.Value) -> bool) 
 
 priv fn valid_gateway_embeddings(body: std.json.Value) -> bool {
     let usage = body.get("usage") ?? .Null
-    if !usage.is_null() && (usage.get("tokens") ?? .Null).as_u64().is_none() { return false }
+    if !usage.is_null() && (usage.get("tokens") ?? .Null).as_f64().is_none() { return false }
     let .List(rows) = body.get("embeddings") ?? .Null else { return false }
     for i in 0..rows.len() {
         let .List(row) = rows[i] else { return false }
@@ -139,8 +143,10 @@ pub layer GatewayEmbedding(move settings: GatewaySettings, move key: str): Embed
             _ => fail SDKError.invalid_response_data(answer.body),
         }
         let metadata = answer.body.get("providerMetadata") ?? .Null
-        EmbeddingBatch { embeddings: rows, tokens: ((answer.body.get("usage") ?? .Null).get("tokens") ?? .Null).as_u64(),
+        let batch = EmbeddingBatch { embeddings: rows,
             warnings: answer.warnings.clone(), provider_metadata: metadata, response: answer.response.clone() }
+        batch.count_tokens((answer.body.get("usage") ?? .Null).get("tokens") ?? .Null)
+        batch
     }
 }
 

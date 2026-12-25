@@ -35,20 +35,43 @@ const transforms = {
   note:changed(part=>part.type === 'start-step' ? [part,...block('text','first','Note. ')] : part.type === 'finish-step' ? [...block('text','last',' End.'),part] : [part]),
   think:changed(part=>part.type === 'finish-step' ? [...block('reasoning','why','Because.'),part] : [part]),
 };
+// The same change, written as data. Each rule names its parts, and optionally the step and the call. It can set or remove fields, drop the part, hold it until the step ends, and add parts around it.
+const ruled = rules => () => {
+  let step = 0;
+  const held = [];
+  return new TransformStream({transform(part,c){
+    if (part.type === 'start-step') step++;
+    if (part.type === 'finish-step') for (const next of held.splice(0)) c.enqueue(next);
+    const rule = rules.find(({on,in:only,id})=>on.includes(part.type) && (only === undefined || only === step) && (id === undefined || id === part.toolCallId));
+    for (const next of rule?.before ?? []) c.enqueue(next);
+    const next = rule ? Object.fromEntries(Object.entries({...part,...rule.set}).filter(([key])=>!rule.unset?.includes(key))) : part;
+    if (rule?.hold) held.push(next); else if (!rule?.drop) c.enqueue(next);
+    for (const next of rule?.after ?? []) c.enqueue(next);
+  }});
+};
+// Every field of a step that a transform can change.
+const whole = step => ({...generation(step),calls:undefined,reasoning:step.reasoning,files:step.files.map(({base64,mediaType})=>({base64,mediaType})),sources:step.sources,
+  toolCalls:step.toolCalls.map(({error,...call})=>call),results:step.content.filter(({type})=>type === 'tool-result' || type === 'tool-error'),
+  providerMetadata:step.providerMetadata ?? null,response:{id:step.response.id,modelId:step.response.modelId},warnings:step.warnings ?? []});
 const generation = step => ({text:step.text,finishReason:step.finishReason,rawFinishReason:step.rawFinishReason ?? null,usage:step.usage,
   calls:step.toolCalls.map(call=>call.toolCallId+':'+call.toolName),messages:step.response.messages});
 
 export async function sdkRun(input) {
   const events = [];
   // A step event must come before the client gets the frame that ends the step.
-  let ended = 0, steps = 0;
+  let ended = 0, steps = 0, ran = null;
+  // send_checked reports a bad reply by name only: its entry carries no detail.
+  const mapped = [];
   const record = (kind,event) => { events.push([kind,plain(event),kind === 'step' && ended > steps++]); };
   const bodies = [], abort = new AbortController();
+  // A background tool ends when the model gets the request that opens its gate.
+  const gates = Object.fromEntries(['first','second'].map(name=>{ let open; const done = new Promise(resolve=>{ open = resolve; }); return [name,{open,done}]; }));
   let requests = 0;
   const model = fixtureModel(input.provider,input.model ?? ids[input.provider],async (_,init) => {
     bodies.push(JSON.parse(init.body));
     const reply = input.replies[requests++];
     if (!reply) throw Error('unexpected request');
+    gates[reply.opens]?.open();
     // The caller aborts after the client has read everything that arrived.
     if (reply.abort) return new Response(new ReadableStream({start(c){
       init.signal.addEventListener('abort',()=>c.error(init.signal.reason));
@@ -69,14 +92,17 @@ export async function sdkRun(input) {
   const execute = async (_,{toolCallId}) => { if (toolCallId.startsWith('bad')) throw 'work failed'; return {found:true}; };
   const outputSchema = z.object({found:z.boolean()});
   const tools = input.noTools ? undefined : Object.fromEntries((input.tools ?? []).map(name=>[name,name === 'wait' ? createAnthropic({apiKey:'synthetic'}).tools.wait_20261101({}) : (name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
-    ...(name === 'plain' ? {outputSchema} : {})})]));
+    ...(name.endsWith('later') ? {providerOptions:{anthropic:{async:true}},execute:async (args,call)=>{ await gates[call.toolCallId.endsWith('z') ? 'second' : 'first'].done; return execute(args,call); }} : {}),
+    ...(name === 'plain' ? {outputSchema} : {}),...(name.startsWith('mapped') ? {toModelOutput:({toolCallId,input,output})=>{ const value = JSON.stringify([toolCallId,input,output]); mapped.push(value); return {type:'text',value}; }} : {})})]));
   const shout = ({city}) => city === 'Oslo' ? {city} : {city:city+'!'};
-  const {callers,...extra} = input.agent ?? {}, given = input.call ?? {};
+  const {callers,stopOn,steps:most,...extra} = input.agent ?? {}, given = input.call ?? {};
   if (callers) extra.experimental_toolCallers = Object.fromEntries(callers.map(name=>[name,[ai.DIRECT_TOOL_CALL ?? 'AI_SDK_DIRECT_TOOL_CALL']]));
+  if (stopOn) extra.stopWhen = ai.hasToolCall(stopOn);
+  if (most) extra.stopWhen = ai.isStepCount(most);
   if (given.schema) extra.callOptionsSchema = z.object({tone:z.string()});
   if (given.prepare) extra.prepareCall = prepares[given.prepare];
-  const generated = input.generation ? {[input.legacy ? 'onStepFinish' : 'onStepEnd']:step=>record('generation',generation(step))} : {};
-  const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},...extra,...(input.entry === 'direct' ? generated : {}),experimental_refineToolInput:{'shout-ask':shout,shout},
+  const generated = input.generation ? {[input.legacy ? 'onStepFinish' : 'onStepEnd']:step=>record('generation',(input.whole ? whole : generation)(step))} : {};
+  const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},...extra,...(input.entry === 'direct' ? generated : {}),...(input.whole ? {onEnd:event=>{ ran = {finishReason:event.finishReason,rawFinishReason:event.rawFinishReason ?? null,stoppedBy:event.stoppedBy,totalUsage:event.totalUsage,steps:event.steps.map(whole),messages:event.responseMessages}; }} : {}),experimental_refineToolInput:{'shout-ask':shout,shout},
     toolApproval:({toolCall})=>toolCall.toolName.endsWith('ask') ? {type:'user-approval'} : undefined});
   const {metadata,custom,describe,responseMessageId,track,originalMessages,...settings} = input.settings;
   const options = {...settings};
@@ -90,7 +116,8 @@ export async function sdkRun(input) {
     return part.type === 'finish' ? {part:part.type,total:part.totalUsage.totalTokens ?? null} : {part:part.type};
   };
   // The agent functions give onStepEnd the generation step, not the UI message.
-  const step = input.entry === 'direct' ? (input.legacy ? 'onStepFinish' : 'onStepEnd') : 'onUIMessageStepEnd';
+  const direct = input.entry === 'direct' || input.entry === 'checked';
+  const step = direct ? (input.legacy ? 'onStepFinish' : 'onStepEnd') : 'onUIMessageStepEnd';
   if (track) {
     options[step] = event => record('step',event);
     options[input.legacy ? 'onFinish' : 'onEnd'] = event => record('end',event);
@@ -122,9 +149,9 @@ export async function sdkRun(input) {
   try {
     const call = {agent,uiMessages:input.messages,abortSignal:abort.signal,...options,...generated,...('options' in given ? {options:given.options} : {}),
       ...(input.timeout === undefined ? {} : {timeout:input.timeout}),...(steering ? {experimental_steering:steering} : {}),
-      ...(input.transform ? {experimental_transform:transforms[input.transform] ?? ai.smoothStream({chunking:input.transform,delayInMs:null})} : {}),
+      ...(input.transform ? {experimental_transform:Array.isArray(input.transform) ? ruled(input.transform) : transforms[input.transform] ?? ai.smoothStream({chunking:input.transform,delayInMs:null})} : {}),
       ...(input.convertData ? {convertDataPart:part=>part.type === 'data-skip' ? undefined : {type:'text',text:'data '+(part.data?.name ?? '')}} : {})};
-    if (input.entry === 'direct') {
+    if (direct) {
       const client = new ai.DirectChatTransport({agent,...options,...('options' in given ? {options:given.options} : {})});
       result.frames = await collect(await client.sendMessages({messages:input.messages,abortSignal:abort.signal}));
     } else if (input.entry === 'stream') result.frames = await collect(await ai.createAgentUIStream(call));
@@ -157,12 +184,12 @@ export async function sdkRun(input) {
     await pause(5);
     result.steering = settled;
   }
-  return {...result,events,requests,...(input.bodies ? {bodies,detail:result.detail ?? ''} : {})};
+  return {...result,...(input.whole ? {run:plain(ran),mapped} : {}),events,requests,...(input.bodies ? {bodies,detail:input.entry === 'checked' ? '' : result.detail ?? ''} : {})};
 }
 
-// Generated source, approval and text IDs are random in the SDK: number them
+// Generated source, approval, text and hosted call IDs are random in the SDK: number them
 // in order of appearance, so that a wrong reference still differs.
-const generated = /^aitxt-/;
+const generated = /^aitxt-/, hosted = /^(gemini-\d+|[A-Za-z0-9]{16})$/;
 export function project(value) {
   const names = new Map();
   const rename = (item,path) => {
@@ -171,24 +198,27 @@ export function project(value) {
     return Object.fromEntries(Object.entries(item).map(([key,field])=>{
       const source = item.type === 'source-url' || item.type === 'source-document' || item.type === 'source';
       const approval = key === 'approvalId' || (key === 'id' && 'approved' in item) || (path === 'approval' && key === 'id');
-      const kind = key === 'sourceId' || (source && key === 'id') ? 's' : approval ? 'a' : key === 'id' && generated.test(field) ? 't' : '';
+      const kind = key === 'sourceId' || (source && key === 'id') ? 's' : approval ? 'a' : key === 'id' && generated.test(field) ? 't' : key === 'toolCallId' && hosted.test(field) ? 'h' : '';
       if (!kind || typeof field !== 'string') return [key,rename(field,key)];
       if (!names.has(field)) names.set(field,kind+names.size);
       return [key,names.get(field)];
     }));
   };
   const list = value.frames.flatMap(frame=>typeof frame === 'string' && frame !== '[DONE]' ? frames(frame) : [frame]);
-  // An SDK Error is compared by name and message; Blood also lists its fields.
+  // An SDK Error is compared by name and message; Blood also lists its fields. The text of a ZodError belongs to Zod.
   const events = value.events.map(([kind,event,late])=>{
     const error = event.outcome?.error;
-    return [kind,error?.name && error.message !== undefined ? {...event,outcome:{...event.outcome,error:{name:error.name,message:error.message}}} : event,late];
+    return [kind,error?.name && error.message !== undefined ? {...event,outcome:{...event.outcome,error:{name:error.name,...(error.name === 'ZodError' ? {} : {message:error.message})}}} : event,late];
   });
   // A schema library words its own reason. The place and the value must match.
   const extra = value.detail === undefined ? {} : {detail:value.detail.split('\nError message:')[0]};
   // Blood returns the final headers as an object, a Response as pairs.
   const head = value.head && {head:value.head.map(item=>item.headers ? {...item,headers:(Array.isArray(item.headers) ? item.headers : Object.entries(item.headers)).sort(([a],[b])=>a < b ? -1 : 1)} : item)};
   const copy = value.copy && {copy:value.copy.flatMap(item=>item.startsWith('data: ') ? frames(item) : [item])};
-  return rename({...value,...extra,...head,...copy,events,frames:list});
+  const named = rename({...value,...extra,...head,...copy,events,frames:list});
+  // Request bodies, call lists and converted outputs name the hosted calls inside other values.
+  const calls = [...names].filter(([,name])=>name[0] === 'h');
+  return calls.length ? JSON.parse(calls.reduce((text,[id,name])=>text.replaceAll(id,name),JSON.stringify(named))) : named;
 }
 
 export const sse = rows => ({headers:{'content-type':'text/event-stream'},body:rows.map(row=>'data: '+JSON.stringify(row)+'\n\n').join('')+'data: [DONE]\n\n'});
