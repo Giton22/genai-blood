@@ -40,10 +40,11 @@ test('preview decisions, evaluation and extraction produce typed answers',async 
   assert.equal(result.answers.name.value,'Ada');
 });
 
-test('video worker preserves opaque binary fixtures and disables generated audio',async () => {
+test('video worker preserves opaque binary fixtures and passes the audio choice on',async () => {
+  const audio = [];
   const api = {videoModel:() => new mocks.MockVideoModelV4({
     doGenerate:async args => {
-      assert.equal(args.generateAudio,false);
+      audio.push(args.generateAudio);
       return {videos:[{type:'binary',data:Uint8Array.of(0,255),mediaType:'video/mp4'}],
         warnings:[],response:{timestamp:new Date(),modelId:'fixture'}};
     },
@@ -51,6 +52,9 @@ test('video worker preserves opaque binary fixtures and disables generated audio
     doStatus:async ({operation}) => ({status:'pending',operation}),
   })};
   assert.equal((await run(api,'video',{prompt:'fixture'})).data,'AP8=');
+  for (const generateAudio of [false,true]) await run(api,'video',{prompt:'fixture',generateAudio});
+  // Without a choice the provider decides, as in the SDK.
+  assert.deepEqual(audio,[undefined,false,true]);
   const started = await run(api,'video-start',{prompt:'fixture'});
   const status = await run(api,'video-status',{operation:started.operation});
   assert.equal(status.status,'pending');

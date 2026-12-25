@@ -8,7 +8,7 @@ import { createGateway, GatewayError } from '@ai-sdk/gateway';
 import { Experimental_DecisionMockModelV4, Experimental_ExtractionMockModelV4, MockEmbeddingModelV4, MockRerankingModelV4, MockSpeechModelV4, MockTranscriptionModelV4 } from 'ai/test';
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
-import { accountCases, accountReference, projectWebhook, webhookCases, webhookReference } from './account-jobs.mjs';
+import { accountCases, accountReference, projectWebhook, webhookCases, webhookClockCases, webhookClockReference, webhookReference } from './account-jobs.mjs';
 import { gatewayLogin, oidcToken, withOidc, batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
 
 const opt = value => value ?? null;
@@ -1610,6 +1610,7 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', batchJobCases(), batchJobReference, projectJob);
     await compareAsync('webhook-full', webhookCases(), webhookReference, projectWebhook);
+    await compareAsync('service-gap', webhookClockCases(), webhookClockReference);
     await compareAsync('service-gap', accountCases(), accountReference, projectJob);
     await compareAsync('service-gap', videoJobCases(), videoJobReference, projectJob);
     await compareAsync('service-gap', steeringCases(), steeringReference);

@@ -70,6 +70,34 @@ export function webhookCases() {
   return plain(cases);
 }
 
+// The older cases all run at time 0, where no signature is from the past and no time lies between two seconds.
+export async function webhookClockReference({ now: time, text, signature, secret, age }) {
+  const request = new Request('https://example.invalid/', { method: 'POST', headers: { 'x-ai-gateway-signature': signature }, body: text });
+  const now = Date.now;
+  Date.now = () => time;
+  try {
+    return await ai.verifyGatewayWebhook({ request, secret, maxAgeSeconds: age });
+  } catch (error) {
+    if (!ai.GatewayWebhookVerificationError.isInstance(error)) throw error;
+    return [error.statusCode, error.message];
+  } finally { Date.now = now; }
+}
+
+export function webhookClockCases() {
+  const cases = [], secret = 'fixture', text = '{"type":"batch.completed"}', signed = 1767225600;
+  for (const age of [undefined, 0, 1, 300, 9007199254740991]) {
+    const limit = (age ?? 300) * 1000;
+    for (const side of [-1, 1]) for (const shift of [-1000, -1, 0, 1, 500, 999, 1000]) {
+      const now = signed * 1000 + side * (limit + shift);
+      if (now < 0 || now > 4102444800000) continue;
+      const signature = `t=${signed},v1=${createHmac('sha256', secret).update(`${signed}.${text}`).digest('hex')}`;
+      cases.push({ kind: 'webhook', now, text, secret, signature, ...(age !== undefined && { age }) });
+    }
+    for (const now of [0, 1, signed * 1000 - 1, signed * 1000, signed * 1000 + 1]) cases.push({ ...cases[0], now, age });
+  }
+  return plain(cases);
+}
+
 // Every field of a wire object with a wrong type, null and nothing at all.
 const damaged = value => Object.keys(value).flatMap(name => [null, undefined, typeof value[name] === 'string' ? 5 : 'x', [], {}].map(wrong => ({ ...value, [name]: wrong })));
 
