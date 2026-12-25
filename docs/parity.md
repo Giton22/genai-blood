@@ -41,7 +41,7 @@ The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from 
 - **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
 - **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
 
-The 259 entries currently include 244 verified, 15 partial, 0 delegated and 0 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+The 259 entries currently include 247 verified, 12 partial, 0 delegated and 0 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
 
 ## Known differences
 
