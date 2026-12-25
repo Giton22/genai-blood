@@ -239,3 +239,46 @@ test "the finish event of an object stream describes its response" {
         assert reply.object()?.len() == 2
     }
 }
+
+priv layer BrokenObjectFrames: StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"elements\\\":[\"},\"finish_reason\":null}]}\n\n")?
+        for name in ["first", "second"] { stream.feed("data: {\"error\":{\"message\":\"$name\",\"code\":400}}\n\n")? }
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\"a\\\"]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv layer BrokenObjectObserver: Observer needs { OutputAudit } {
+    fn on_event(event: Event) {
+        let .Finish(answer) = event else { return }
+        assert answer.finish == .Error
+        OutputAudit.delivered()
+    }
+    fn on_stream_error(issue: SDKError) {
+        assert issue.message == (if OutputAudit.count() == 0 { "first" } else { "second" })
+        OutputAudit.delivered()
+    }
+}
+
+priv layer BrokenObjectHooks: ObjectHooks needs { OutputAudit } {
+    fn event(name: str, data: std.json.Value) {
+        let error = data.get("error") ?? .Null
+        if name == "onError" {
+            assert json_text(error,"message") == (if OutputAudit.count() == 2 { "first" } else { "second" })
+            OutputAudit.delivered()
+        }
+        if name == "onFinish" {
+            assert OutputAudit.count() == 5 && json_text(data,"finishReason") == "error" && json_text(error,"message") == "first"
+            OutputAudit.delivered()
+        }
+    }
+}
+
+test "stream_object reads on after errors and reports each, and the first decides the result" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    provide { std.sys.Host, OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),
+        BrokenObjectObserver, BrokenObjectHooks, BrokenObjectFrames } {
+        let reply = stream_object(model,"hello",Output.array(Shape.scalar("string")))?
+        assert OutputAudit.count() == 6 && reply.generation.output_error is .Some(issue) && issue.message == "first"
+    }
+}

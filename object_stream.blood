@@ -123,9 +123,13 @@ priv enum ObjectMark {
     Refused,
     /// Claude's response stopped before any output.
     Silent,
-    /// An error was reported in the stream.
+    /// Claude's message did not stop after an error.
     Failed,
+    /// Claude's message stopped before its first error.
+    Late,
 }
+
+priv fn release_object_error(move first: std.sync.Mutex<Option<SDKError>>) { let _ = std.sync.Mutex.into_inner(move first) }
 
 priv service ObjectCall {
     fn started_ms() -> Option<u64>
@@ -134,9 +138,16 @@ priv service ObjectCall {
     /// When the last request was sent, for a response without its own time.
     fn sent_ms() -> i64
     fn sent(at: i64)
+    /// The first error decides the result.
+    fn note(issue: SDKError)
+    fn first_error() -> Option<SDKError>
 }
 
 priv layer ObjectCallState(started: Option<u64>, move marks: std.sync.Atomic<u64>, move clock: std.sync.Atomic<i64>): ObjectCall {
+    let first: std.sync.Mutex<Option<SDKError>> = std.sync.Mutex.new<Option<SDKError>>(.None)
+    defer release_object_error(move first)
+    fn note(issue: SDKError) { first.with { mut state => if state.is_none() { state = .Some(issue.clone()) } } }
+    fn first_error() -> Option<SDKError> { first.with { state => state.clone() } }
     fn sent_ms() -> i64 { clock.load(.Acquire) }
     fn sent(at: i64) { clock.store(at,.Release) }
     fn started_ms() -> Option<u64> { started }
@@ -150,17 +161,30 @@ priv layer ObjectCallState(started: Option<u64>, move marks: std.sync.Atomic<u64
 }
 
 priv fn object_bit(mark: ObjectMark) -> u64 {
-    match mark { .Opened => 1, .Refused => 2, .Silent => 4, .Failed => 8 }
+    match mark { .Opened => 1, .Refused => 2, .Silent => 4, .Failed => 8, .Late => 16 }
 }
 
 // Claude reports usage and metadata only when its message stops.
-priv fn partial_claude(claude: bool, generation: Generation) -> bool {
-    claude && (generation.interrupted || generation.stream_error.is_some())
+priv fn partial_claude(claude: bool, generation: Generation) -> bool needs { ObjectCall } {
+    claude && (generation.interrupted || ObjectCall.marked(.Failed))
+}
+
+// The SDK passes the error of a compatible provider on as it was sent.
+priv fn sent_object_error(model: Model, issue: SDKError) -> SDKError {
+    let raw = issue.details.get("data") ?? .Null
+    if !(model.provider is .Compatible { .. }) || issue.kind != .Some(.StreamProvider) || !raw.is_object() { return issue.clone() }
+    SDKError { kind: issue.kind, name: issue.name.clone(), message: issue.message.clone(), details: raw }
+}
+
+priv fn tell_object_error(model: Model, error: SDKError) needs { ObjectHooks, ObjectCall } {
+    let issue = sent_object_error(model,error)
+    ObjectCall.note(issue)
+    object_notice("onError",with_field(.Null,"error",issue.object_stream_fields()))
 }
 
 // The first chunk is timed from the first attempt, so waits between attempts count.
 // Claude sends no finish after an error or an empty response, and drops held text.
-priv layer ObjectView(claude: bool, move model: Model, move config: Options, move fallback: str): Observer needs { Observer, ObjectCall } {
+priv layer ObjectView(claude: bool, move model: Model, move config: Options, move fallback: str): Observer needs { Observer, ObjectHooks, ObjectCall } {
     fn object_clock_ms() -> Option<u64> { ObjectCall.started_ms() }
     fn on_event(event: Event) fails { Error } {
         let ended = claude && (ObjectCall.marked(.Failed) || ObjectCall.marked(.Silent))
@@ -172,6 +196,8 @@ priv layer ObjectView(claude: bool, move model: Model, move config: Options, mov
         if whole.response_id.is_none() { whole.response_id = .Some(fallback.clone()) }
         if whole.model_id.is_none() { whole.model_id = .Some(model.id.clone()) }
         if whole.response_timestamp.is_none() { whole.response_timestamp = .Some(image_response_date(ObjectCall.sent_ms())) }
+        if ObjectCall.marked(.Late) { whole = finish_endpoint("anthropic",move whole) }
+        else if ObjectCall.first_error().is_some() { fail_object(mut whole) }
         Observer.on_event(.Finish(move whole))?
     }
     fn on_element(element: std.json.Value) fails { Error } { Observer.on_element(element)? }
@@ -189,20 +215,26 @@ priv layer ObjectView(claude: bool, move model: Model, move config: Options, mov
     fn on_source(source: std.json.Value) fails { Error } { Observer.on_source(source)? }
     fn retry_stream(error: SDKError) -> bool { Observer.retry_stream(error) }
     fn on_stream_error(error: SDKError) fails { Error } {
-        ObjectCall.mark(.Failed,true)
+        if claude { ObjectCall.mark(.Failed,true) }
+        tell_object_error(model,error)
         Observer.on_stream_error(error)?
     }
     fn cancelled() -> bool { Observer.cancelled() }
 }
 
-priv layer ObjectSender(claude: bool): StreamTransport needs { StreamTransport, Observer, ObjectCall } {
+priv fn fail_object(mut generation: Generation) {
+    generation.finish = .Error
+    generation.interrupted = false
+}
+
+priv layer ObjectSender(claude: bool, move model: Model): StreamTransport needs { StreamTransport, Observer, ObjectHooks, ObjectCall } {
     fn send(request: Request, mut stream: Stream) fails { Error } {
         ObjectCall.sent(StreamTransport.wall_ms())
         let outcome = try StreamTransport.send(request,mut stream)
         if stream.received > 0 || (stream.rejected.is_none() && !stream.result.response_headers.is_null()) { ObjectCall.mark(.Opened,true) }
         if claude {
             let failed = stream.invalid_frame || stream.result.stream_error.is_some()
-            ObjectCall.mark(.Failed,failed)
+            ObjectCall.mark(.Failed,failed && !stream.done && stream.stopped.is_none())
             ObjectCall.mark(.Refused,failed && !stream.message_started)
             ObjectCall.mark(.Silent,outcome.is_ok() && !failed && !stream.done && stream.stopped.is_none() &&
                 ((!stream.message_started && !stream.emitted) || !stream.saw_output))
@@ -211,6 +243,12 @@ priv layer ObjectSender(claude: bool): StreamTransport needs { StreamTransport, 
         let chunk = stream.invalid_frame || outcome.clone().err() == .Some(Error.StreamFailed) || (outcome.is_ok() && !claude)
         if chunk && stream.result.ms_to_first_chunk.is_none() && ObjectCall.started_ms() is .Some(before) {
             if Observer.object_clock_ms() is .Some(after) && after >= before { stream.result.ms_to_first_chunk = .Some(after - before) }
+        }
+        ObjectCall.mark(.Late,stream.stopped is .Some(stop) && stop.failed && !stop.broken)
+        // The transport reports these errors to its own observer as it reads them.
+        if stream.invalid_frame && !stream.replayable {
+            for issue in stream.output_progress.errors { tell_object_error(model,issue) }
+            if stream.result.stream_error is .Some(issue) { tell_object_error(model,issue) }
         }
         if outcome is .Err(issue) { fail issue.clone() }
     }
@@ -253,14 +291,14 @@ pub fn stream_object_prompt(model: Model, input: std.json.Value, spec: Output,
     let previews = InputPreviews {}
     let claude = model.provider is .Anthropic
     let fallback = object_id()?
-    provide { ObjectCallState(Observer.object_clock_ms(),std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<i64>(StreamTransport.wall_ms())), ObjectSender(claude),
+    provide { ObjectCallState(Observer.object_clock_ms(),std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<i64>(StreamTransport.wall_ms())), ObjectSender(claude,model.clone()),
         ObjectView(claude,model.clone(),config.clone(),fallback.clone()) } {
         let generation = prepared_stream(model,messages,config,true,mut ids,mut previews,[],move req,true) catch {
             Error.Cancelled => {
                 let issue = SDKError.abort()
-                object_notice("onError",with_field(.Null,"error",issue.fields()))
                 // An interrupted response ends the stream without an error part.
-                if !ObjectCall.marked(.Opened) { Observer.on_stream_error(issue)? }
+                if ObjectCall.marked(.Opened) { object_notice("onError",with_field(.Null,"error",issue.fields())) }
+                else { Observer.on_stream_error(issue)? }
                 fail Error.Cancelled
             },
             _ => ?,
@@ -272,10 +310,13 @@ pub fn stream_object_prompt(model: Model, input: std.json.Value, spec: Output,
             result.generation.interrupted = false
             result.generation.finish = .Other
         }
-        if result.generation.stream_error is .Some(issue) {
-            result.generation.output_error = .Some(issue.clone())
-            object_notice("onError",with_field(.Null,"error",issue.object_stream_fields()))
+        let late = ObjectCall.marked(.Late)
+        if late { result.generation = finish_endpoint("anthropic",move result.generation) }
+        if !late && result.generation.stream_error is .Some(last) {
+            if ObjectCall.first_error().is_none() { tell_object_error(model,last) }
+            result.generation.output_error = ObjectCall.first_error()
             if object_open_failed(result.generation) || ObjectCall.marked(.Refused) { return result }
+            fail_object(mut result.generation)
         } else if !silent {
             let context = object_context(result,true)
             match move (try spec.parse_object(result.generation.text,context)) {
@@ -283,8 +324,14 @@ pub fn stream_object_prompt(model: Model, input: std.json.Value, spec: Output,
                 .Err(issue) => { result.generation.output_error = .Some(move issue) },
             }
         }
-        object_step_end(step,result)
-        object_finish(step,result)
+        let told = result.clone()
+        if late {
+            // The object is complete. Only the callbacks after it hear of the error.
+            fail_object(mut told.generation)
+            told.generation.output_error = ObjectCall.first_error()
+        }
+        object_step_end(step,told)
+        object_finish(step,told)
         if silent {
             let message = "No output generated. The model stream ended without a finish chunk."
             result.generation.output_error = .Some(SDKError.no_output_generated(.Some(message)))

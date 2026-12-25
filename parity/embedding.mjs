@@ -72,7 +72,7 @@ export async function testEmbeddings(compare) {
     providerOptions:{mock:{a:42}},rich:true};
   for (const value of ['','hé','🧊']) for (const settings of [{},options,{unknown:true},{missing:true},{extra:true},{failures:2},{failures:3}])
     cases.push({value,...settings});
-  for (const values of [[],[''],['a','b','中','🙂','longer than a batch','','z']]) {
+  for (const values of [[],[''],['a','b','中','🙂','longer than a batch','','z'],['中','a','🙂'],['longer than a batch']]) {
     for (const count of [undefined,1,3,200]) for (const bytes of [undefined,1,4,8]) {
       for (const settings of [{},{...options,transform:true},{unknown:true,rich:true,transform:true}])
         cases.push({values,count,bytes,...settings});
