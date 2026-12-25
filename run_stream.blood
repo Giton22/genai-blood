@@ -16,6 +16,8 @@ priv shareable service RunRecord {
     fn name_call(_id: str) {}
     fn call_name() -> str { "" }
     fn received_parts() -> Vec<std.json.Value> { [] }
+    /// Whether the step started, also in an attempt that another one replaced.
+    fn begun() -> bool { false }
     /// The content of the step, and the content that steps got after their end.
     fn content() -> Vec<std.json.Value> { [] }
     fn retold(_content: Vec<std.json.Value>, _from: u64) {}
@@ -60,6 +62,7 @@ priv struct PartLog {
     priv told_from: Option<u64> = .None,
     priv late: Vec<LateContent> = [],
     priv received: Vec<std.json.Value> = [],
+    priv begun: bool = false,
     priv waiting: bool = false,
     priv held: Vec<HeldReport> = [],
 }
@@ -82,13 +85,14 @@ priv layer StreamRecord(on: bool): RunRecord {
             state.call.clone()
         }
     }
-    fn step_opened(event: std.json.Value) { log.with { mut state => state.open = event.clone() } }
+    fn step_opened(event: std.json.Value) { log.with { mut state => state.open = event.clone(); state.begun = false } }
     fn step_closed() -> std.json.Value { log.with { mut state => std.mem.replace(mut state.open,std.json.Value.Null) } }
     fn first_step() -> bool { log.with { state => (state.open.get("stepNumber") ?? .Null).as_u64() == .Some(0) } }
     fn name_call(id: str) { log.with { mut state => state.name = id.clone() } }
     fn call_name() -> str { log.with { state => state.name.clone() } }
     fn sent(part: std.json.Value) { if on { log.with { mut state => state.sent.push(part.clone()) } } }
-    fn received(part: std.json.Value) { if on { log.with { mut state => state.received.push(part.clone()) } } }
+    fn received(part: std.json.Value) { if on { log.with { mut state => state.received.push(part.clone()); if json_text(part,"type") == "start-step" { state.begun = true } } } }
+    fn begun() -> bool { log.with { state => state.begun } }
     /// The content of a streamed step comes from the parts that the application got, in their order.
     fn content() -> Vec<std.json.Value> { log.with { state => if state.told is .Some(told) { told.clone() } else { block_content(state.sent,.Null,true) } } }
     fn received_parts() -> Vec<std.json.Value> { log.with { state => state.received.clone() } }
@@ -143,7 +147,7 @@ priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord, RunT
     fn retry_stream(error: SDKError) -> bool { Observer.retry_stream(error) }
     // The SDK reports a step that never started to onStepError before the error itself.
     fn on_stream_error(error: SDKError) fails { Error } {
-        if RunRecord.received_parts().is_empty() && RunRecord.first_step() { step_failed(error.json()) }
+        if !RunRecord.begun() && RunRecord.first_step() { step_failed(error.json()) }
         if RunRecord.awaits_end() && error.kind == .Some(.ToolChoiceViolation) { return RunRecord.hold(.Issue(error.clone())) }
         Observer.on_stream_error(error)?
     }
@@ -198,7 +202,8 @@ priv fn send_routed(request: Request, mut stream: Stream) needs { StreamTranspor
     stream.route.on = true
     stream.route.state = RunTransforms.lend()
     let sent = try StreamTransport.send(request,mut stream)
-    stream.route.state.accepted = took_reply(stream,stream.check_early_error)
+    // A complete reply counts even if it had no output.
+    stream.route.state.accepted = took_reply(stream,stream.check_early_error && sent.is_err())
     RunTransforms.restore(stream.route.state)
     stream.route.on = false
     stream.route.state = RouteState {}

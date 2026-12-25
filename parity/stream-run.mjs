@@ -38,6 +38,9 @@ const shown = part => part;
 const promised = ['text', 'reasoningText', 'reasoning', 'content', 'finishReason', 'rawFinishReason', 'usage', 'totalUsage', 'responseMessages', 'sources', 'files', 'toolCalls', 'staticToolCalls',
   'dynamicToolCalls', 'toolResults', 'staticToolResults', 'dynamicToolResults', 'warnings', 'request', 'response', 'providerMetadata', 'stoppedBy', 'steps', 'finalStep'];
 
+/** One event at a time, as from a network, so that the SDK cannot read past an error before it handles it. */
+const paced = body => { const events = body.split(/(?<=\n\n)/); return new ReadableStream({ async pull(out) { for (let i = 0; i < 4; i++) await new Promise(next => setImmediate(next)); if (events.length) out.enqueue(new TextEncoder().encode(events.shift())); else out.close(); } }, { highWaterMark: 0 }); };
+
 /** `transforms` makes the experimental_transform of a run from the data in its input, and `wrap` gives the model its middleware. */
 export async function streamRun(text, transforms, wrap = model => model) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, value) => trace.push([kind, plain(value)]);
@@ -54,7 +57,7 @@ export async function streamRun(text, transforms, wrap = model => model) {
         waits();
         note('post', JSON.parse(init.body));
         const { status = 200, body, headers } = input.replies[sent++];
-        return new Response(body, { status, headers: { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...headers } });
+        return new Response(input.paced && status === 200 ? paced(body) : body, { status, headers: { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...headers } });
       } });
       const model = name => { const provider = connect(name); return wrap(name === 'chat' ? provider.chat(models[name]) : name === 'responses' ? provider.responses(models[name]) : provider(models[name]), input.middleware); };
       const tools = input.order && Object.fromEntries(input.order.map(name => {

@@ -22,11 +22,11 @@ function frames(index, { kind, pieces, cited, closed = true, name = 'work' }) {
   return [{ type: 'content_block_start', index, content_block: start }, ...deltas, ...(kind === 'thinking' ? [change(index, 'signature_delta', { signature: `S${index}` })] : []), ...(cited ? [change(index, 'citations_delta', { citation: cite })] : []), ...(closed ? [{ type: 'content_block_stop', index }] : [])];
 }
 
-const texts = ['{"a":1,"b":[1,2]}', '{"elements":["a","b","c"]}', '{"result":"yes"}', '```json\n{"a":1}\n```', '```\n{"elements":["x","y"]}\n```', '<think>why not</think>{"a":2}', '<think>first</think>Hello<think>second</think> there', 'Plain words here', '', '<thi', 'open <think>never closed', '```json\n<think>in</think>{"a":3}\n```', ' 🌍 ', '[1,2'];
-const kinds = [{ kind: 'json' }, { kind: 'object', schema: { type: 'object', properties: { a: { type: 'number' } } } }, { kind: 'array' }, { kind: 'choice', options: ['yes', 'no'] }, { kind: 'text' }];
+export const texts = ['{"a":1,"b":[1,2]}', '{"elements":["a","b","c"]}', '{"result":"yes"}', '```json\n{"a":1}\n```', '```\n{"elements":["x","y"]}\n```', '<think>why not</think>{"a":2}', '<think>first</think>Hello<think>second</think> there', 'Plain words here', '', '<thi', 'open <think>never closed', '```json\n<think>in</think>{"a":3}\n```', ' 🌍 ', '[1,2'];
+export const kinds = [{ kind: 'json' }, { kind: 'object', schema: { type: 'object', properties: { a: { type: 'number' } } } }, { kind: 'array' }, { kind: 'choice', options: ['yes', 'no'] }, { kind: 'text' }];
 // Claude answers a schema with many optional properties through a tool named json.
 const wide = { kind: 'object', schema: { type: 'object', properties: Object.fromEntries('abcdefghijkl'.split('').map(key => [key, { type: 'number' }])) } };
-const layers = [['reason'], ['json'], ['reason', 'json'], ['json', 'reason'], ['custom'], ['reason', 'custom']];
+export const layers = [['reason'], ['json'], ['reason', 'json'], ['json', 'reason'], ['custom'], ['reason', 'custom']];
 
 function reply({ pick, chance, next }, at, tools, custom, answers, breaks) {
   const split = text => { const chars = [...text], size = pick([1, 2, 5, 100]), out = []; for (let i = 0; i < chars.length; i += size) out.push(chars.slice(i, i + size).join('')); return out; };
@@ -48,8 +48,8 @@ function reply({ pick, chance, next }, at, tools, custom, answers, breaks) {
   return { body: sse([begin(`r${at}`), ...rows, ...finish(tools ? 'tool_use' : 'end_turn', !(cut && chance(0.05)))]) };
 }
 
-const tool = { description: 'Works', schema: { type: 'object', properties: {} }, output: { found: 1 } };
-const word = [{ smooth: 'word', ms: 1 }], upper = [{ rules: [{ on: ['text-delta'], upper: true }] }];
+export const tool = { description: 'Works', schema: { type: 'object', properties: {} }, output: { found: 1 } };
+export const word = [{ smooth: 'word', ms: 1 }], upper = [{ rules: [{ on: ['text-delta'], upper: true }] }];
 
 export function blockRows(count, seed) {
   const tools = randoms(seed), { pick, chance } = tools;
@@ -57,16 +57,16 @@ export function blockRows(count, seed) {
     const middleware = chance(0.6) ? pick(layers) : [], output = !middleware.length || chance(0.5) ? pick([...kinds, wide]) : undefined, steps = chance(0.4) ? 2 : 1;
     const custom = middleware.includes('custom'), retries = chance(0.15), again = retries ? [reply(tools, 9, false, custom, output === wide, true)] : [];
     return { provider: 'anthropic', middleware, ...(output && { output, partials: output.kind === 'array' ? 'elements' : true }), ...(chance(0.2) && { transforms: pick([word, upper]) }),
-      order: ['work'], tools: { work: tool }, prompt: { prompt: 'Hi' }, settings: { maxRetries: 0, ...(retries && { streamRetries: 1 }), toolChoice: 'auto' }, stopWhen: [{ steps: 3 }],
+      order: ['work'], tools: { work: tool }, prompt: { prompt: 'Hi' }, settings: { maxRetries: 0, ...(retries && chance(0.7) && { streamRetries: 1 }), toolChoice: 'auto' }, stopWhen: [{ steps: 3 }],
       replies: [...again, ...Array.from({ length: steps }, (_, at) => reply(tools, at, at + 1 < steps, custom, output === wide))] };
   });
 }
 
 /** One model call. Blood's events have no text IDs, so its text parts are compared as one stream. Its Generation keeps no empty text; the runs compare that. */
-async function blockCall(text) {
+export async function blockCall(text, connect = fetch => createAnthropic({ apiKey: 'synthetic', fetch })('claude-opus-4-6')) {
   globalThis.AI_SDK_LOG_WARNINGS = false;
   const { middleware, output, replies: [{ body }] } = JSON.parse(text), log = ['call'];
-  const model = wrapped(createAnthropic({ apiKey: 'synthetic', fetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }) })('claude-opus-4-6'), middleware);
+  const model = wrapped(connect(async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } })), middleware);
   const run = ai.streamText({ model, prompt: 'Hi', maxRetries: 0, ...(output && { output: outputFixture(output) }), onError() {} });
   for await (const part of run.fullStream) {
     if (part.type === 'text-delta' && part.text) log.push(['text', part.text]);
@@ -81,11 +81,12 @@ async function blockCall(text) {
   } catch (error) { log.push(['failed', error.name]); }
   return JSON.parse(JSON.stringify(log));
 }
-/** The SDK reads its partial outputs and elements after the text. The runs above compare the request. */
-function callView(log) {
+/** The SDK reads its partial outputs and elements after the text. The runs above compare the request. A second block with the same ID gets a random one. */
+export function callView(log) {
   const view = { stream: [], partial: [], element: [], result: [] };
   for (const entry of log.slice(1)) if (entry[0] !== 'post') view[['text', 'reasoning'].includes(entry[0]) ? 'stream' : entry[0] === 'partial' || entry[0] === 'element' ? entry[0] : 'result'].push(entry);
-  return view;
+  const made = [];
+  return JSON.parse(JSON.stringify(view, (_, value) => /^aitxt-[A-Za-z0-9]{24}$/.test(value) ? `made-${(made.includes(value) ? made : (made.push(value), made)).indexOf(value)}` : value));
 }
 
 export async function testClaudeBlocks(compare, count = 1200, seed = 47) {

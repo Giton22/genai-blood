@@ -1,0 +1,108 @@
+namespace genai
+
+// Text middleware and structured output with the other providers. claude_blocks_tests.blood has the readers.
+priv fn frame_reply(frames: Vec<str>) -> str {
+    let out = ""
+    for frame in frames { out.push("data: $frame\n\n") }
+    out
+}
+
+priv fn chat_frames(deltas: Vec<str>, reason: str) -> str {
+    let rows = deltas.map { delta => "{\"id\":\"r\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":$delta}]}" }
+    if !reason.is_empty() { rows.push("{\"id\":\"r\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$reason\"}]}") }
+    rows.push("[DONE]")
+    frame_reply(rows)
+}
+
+priv fn think_stages() -> Vec<OutputTransform> { [.ExtractReasoning(ReasoningTags.from_tag("think")), .ExtractJson] }
+
+priv fn block_step(move provider: Provider, id: str, log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, reply: str, move output: Option<Output>) -> Generation fails { Error } {
+    provide { BlockLog(log, false), MockStream([reply.clone()]) } {
+        stream_text(Model { provider, id: id.clone(), api_key: "test" }, history(), block_options(think_stages(), move output))?
+    }
+}
+
+priv fn item_texts(step: Generation) -> Vec<str> { step.response_text.map { item => "${if item.reasoning_provider.is_some() { "thought" } else { "text" }} ${item.text}" } }
+
+test "thinking that middleware finds in chat text is a part of the reply" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    let step = block_step(.OpenAI, "gpt-4.1-mini", log, chat_frames([r#"{"content":""}"#, r#"{"content":"<think>wh"}"#, r#"{"content":"y</think>{\"a\""}"#, r#"{"content":":1}"}"#], "stop"), .Some(Output.json()))?
+    assert item_texts(step) == ["thought why", "text {\"a\":1}"] && step.reasoning == .Some("why") && step.text == "{\"a\":1}"
+    assert step.checked_output()?.encode() == "{\"a\":1}"
+    assert block_rows(log) == ["reasoning-start reasoning-0 ", "reasoning-delta reasoning-0 wh", "reasoning-delta reasoning-0 y", "reasoning-end reasoning-0 ",
+        "text {\"a\"", "partial {}", "text :1}", "partial {\"a\":1}"]
+}
+
+test "Responses text keeps its item and phase after middleware" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    let reply = frame_reply([r#"{"type":"response.created","response":{"id":"r","created_at":1,"model":"m"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"i0","role":"assistant","phase":"commentary","content":[]}}"#,
+        r#"{"type":"response.output_text.delta","item_id":"i0","output_index":0,"content_index":0,"delta":"<think>why</think>Hi"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"i0","role":"assistant","phase":"commentary","content":[]}}"#,
+        r#"{"type":"response.completed","response":{"id":"r","created_at":1,"model":"m","usage":{"input_tokens":1,"output_tokens":1}}}"#])
+    let step = block_step(.Responses, "gpt-4.1-mini", log, reply, .None)?
+    assert item_texts(step) == ["thought why", "text Hi"]
+    assert step.response_text[1].item_id == "i0" && step.response_text[1].phase == .Some("commentary") && step.response_text[0].item_id == ""
+}
+
+test "Google thinking and its signature stay next to thinking from middleware" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    let reply = frame_reply([r#"{"candidates":[{"content":{"parts":[{"text":"own","thought":true,"thoughtSignature":"s"}]}}]}"#,
+        r#"{"candidates":[{"content":{"parts":[{"text":"<think>why</think>Hi"}]}}]}"#, r#"{"candidates":[{"finishReason":"STOP"}]}"#])
+    let step = block_step(.Gemini, "gemini-3-pro-preview", log, reply, .None)?
+    assert item_texts(step) == ["thought own", "thought why", "text Hi"] && step.reasoning == .Some("ownwhy")
+    assert step.response_text[0].thought_signature == .Some("s") && step.response_text[1].thought_signature.is_none()
+}
+
+test "a compatible run sends extracted thinking back and times what middleware lets through" {
+    let first = chat_frames([r#"{"content":"<think>why</think>"}"#, r#"{"content":"Look"}"#, r#"{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]}"#], "tool_calls")
+    let last = chat_frames([r#"{"content":"a"}"#, r#"{"content":"b"}"#, r#"{"content":"c"}"#], "stop")
+    let config = script_config()
+    config.options.sdk_defaults = true
+    config.options.transforms = [.ExtractReasoning(ReasoningTags.from_tag("think")), .TransformJson({ text => "[$text]" })]
+    provide { Scripted([(first, 0), (last, 0)], script_state()), ScriptReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(Model { provider: .Compatible { base_url: "https://api.test/v1" }, id: "m", api_key: "test" }, abort_prompt(), config)?
+        assert run.steps.len() == 2 && item_texts(run.steps[0]) == ["thought why", "text [Look]"]
+        let messages = json_items(run.report.get("responseMessages")?)
+        assert part_types(messages[0].get("content")?) == ["reasoning", "text", "tool-call"]
+        // The custom middleware sends one text, so there is no time between two chunks.
+        assert run.steps[1].text == "[abc]" && run.steps[1].performance.get_view("timeBetweenOutputChunksMs").is_none()
+    }
+}
+
+test "the output of a chat reply with an error is still read" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    let step = block_step(.Compatible { base_url: "https://api.test/v1" }, "m", log, chat_frames([r#"{"content":"{\"a\":1}"}"#], ""), .Some(Output.json()))?
+    assert step.stream_error.is_some() && step.checked_output()?.encode() == "{\"a\":1}"
+}
+
+test "held structured text of an open message follows the tool results" {
+    let log = std.sync.Shared.new(std.sync.Mutex.new<Vec<str>>([]))
+    defer std.sync.Shared.release_mutex(move log)
+    let reply = frame_reply([r#"{"type":"response.created","response":{"id":"r","created_at":1,"model":"m"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"i0","role":"assistant","content":[]}}"#,
+        r#"{"type":"response.output_text.delta","item_id":"i0","output_index":0,"content_index":0,"delta":"plain"}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"i1","call_id":"a","name":"lookup","arguments":""}}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"i1","call_id":"a","name":"lookup","arguments":"{\"city\":\"Rome\"}","status":"completed"}}"#,
+        r#"{"type":"response.completed","response":{"id":"r","created_at":1,"model":"m","usage":{"input_tokens":1,"output_tokens":1}}}"#])
+    let config = script_config()
+    config.options.sdk_defaults = true
+    config.options.output = .Some(Output.json())
+    config.stop_when = [.StepCount(1)]
+    provide { Scripted([(reply, 0)], script_state()), HeldReader(log), ScriptStream, ScriptPolicy(false, ""), ScriptTools, std.tasks.PoolTasks } {
+        let run = stream_text_with_tools(Model { provider: .Responses, id: "gpt-4.1-mini", api_key: "test" }, abort_prompt(), config)?
+        assert run.steps[0].text == "plain"
+    }
+    let wanted: Vec<str> = ["tool-result", "text-delta", "finish-step"]
+    assert block_rows(log).filter({ row => wanted.contains(row) }) == wanted
+}
+
+priv layer HeldReader(log: view std.sync.Shared<std.sync.Mutex<Vec<str>>>): Observer {
+    fn on_event(_event: Event) {}
+    fn agent_parts() -> bool { true }
+    fn on_model_part(part: std.json.Value) { std.sync.Shared.with_mutex(log) { mut rows => rows.push(json_text(part, "type")) } }
+}
