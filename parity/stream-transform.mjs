@@ -72,7 +72,7 @@ const reply = (provider, answer, pieces = 3) => ({ body: streamed(JSON.stringify
 const use = (provider, name = 'work', more) => reply(provider, { id: 'r0', text: 'I will look', thought: 'Let me see', calls: [{ id: 'c1', name, args: '{"x":1}' }], ...more });
 const last = provider => reply(provider, { id: 'r1', text: 'All is done now', thought: 'Fine', links: ['https://a.test'], file: true });
 
-function changeCases() {
+export function changeCases() {
   const cases = [];
   for (const provider of providers) for (const transforms of [...changes, lately, ...several]) {
     const touches = JSON.stringify(transforms), run = { ...base, provider, transforms };
@@ -119,7 +119,7 @@ function outputCases() {
 }
 
 /** The random runs of streamText's comparison, each with one or two transforms. */
-function mixedCases(count, seed) {
+export function mixedCases(count, seed) {
   const { pick, chance } = randoms(seed);
   return streamRows(count, seed).map(text => ({ ...JSON.parse(text), transforms: [...pick([...changes, ...several]), ...(chance(0.4) ? pick(changes) : [])] }));
 }

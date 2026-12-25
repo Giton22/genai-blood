@@ -1,8 +1,18 @@
 namespace genai
 
 /// The parts of the open step, for the callbacks of a streamed run.
+/// What a streamed run collects for its reader.
+@derive(Copy)
+priv struct Retention {
+    /// False if nobody reads the text of the steps after the run.
+    priv text: bool = true,
+    /// The parts pass as the transforms made them. Otherwise a delta without text joins the text after it.
+    priv direct: bool = false,
+}
+
 priv shareable service RunRecord {
     fn streamed() -> bool { false }
+    fn retention() -> Retention { Retention {} }
     /// The start event of the next model call. A retry repeats it.
     fn opened(_call: std.json.Value) {}
     fn opening() -> std.json.Value { .Null }
@@ -12,6 +22,9 @@ priv shareable service RunRecord {
     fn step_opened(_event: std.json.Value) {}
     fn step_closed() -> std.json.Value { .Null }
     fn first_step() -> bool { false }
+    /// The calls without a result in the prompt of a step that could not start.
+    fn left_open(_calls: Vec<str>) {}
+    fn open_calls() -> Vec<str> { [] }
     /// The model gave no ID. The SDK then makes one for the call and another one for the step.
     fn name_call(_id: str) {}
     fn call_name() -> str { "" }
@@ -62,15 +75,17 @@ priv struct PartLog {
     priv received: Vec<std.json.Value> = [],
     priv waiting: bool = false,
     priv held: Vec<HeldReport> = [],
+    priv unanswered: Vec<str> = [],
 }
 
 priv fn release_parts(move log: std.sync.Mutex<PartLog>) { let _ = std.sync.Mutex.into_inner(move log) }
 
 /// Records nothing while `on` is false. One set of layers for both cases keeps programs small.
-priv layer StreamRecord(on: bool): RunRecord {
+priv layer StreamRecord(on: bool, keep: Retention): RunRecord {
     let log: std.sync.Mutex<PartLog> = std.sync.Mutex.new<PartLog>(PartLog {})
     defer release_parts(move log)
     fn streamed() -> bool { on }
+    fn retention() -> Retention { keep }
     fn opened(call: std.json.Value) { log.with { mut state => state.call = call.clone() } }
     // A repeated model call replaces the content of the call before it.
     fn opening() -> std.json.Value {
@@ -84,6 +99,8 @@ priv layer StreamRecord(on: bool): RunRecord {
     }
     fn step_opened(event: std.json.Value) { log.with { mut state => state.open = event.clone() } }
     fn step_closed() -> std.json.Value { log.with { mut state => std.mem.replace(mut state.open,std.json.Value.Null) } }
+    fn left_open(calls: Vec<str>) { log.with { mut state => state.unanswered = calls.clone() } }
+    fn open_calls() -> Vec<str> { log.with { state => state.unanswered.clone() } }
     fn first_step() -> bool { log.with { state => (state.open.get("stepNumber") ?? .Null).as_u64() == .Some(0) } }
     fn name_call(id: str) { log.with { mut state => state.name = id.clone() } }
     fn call_name() -> str { log.with { state => state.name.clone() } }

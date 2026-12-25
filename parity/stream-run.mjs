@@ -8,6 +8,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
 import { agentRun, names, textRows } from './text-result.mjs';
+import { lowMemoryNames, readAll, readOnce } from './stream-views.mjs';
 
 const wall = 1234, OriginalDate = Date;
 class FixedDate extends OriginalDate {
@@ -69,17 +70,28 @@ export async function streamRun(text, transforms, wrap = model => model) {
       const callbacks = Object.fromEntries(['onStart', 'onStepStart', 'onLanguageModelCallStart', 'onLanguageModelCallEnd', 'onStepEnd', 'onStepError', 'onWarning', 'onEnd', 'onAbort'].map(name =>
         [name, value => { waits(); trace.push([name, event(name, value)]); }]));
       const stops = input.stopWhen.map(({ steps, calls, text }) => steps ? ai.isStepCount(steps) : calls ? ai.hasToolCall(...calls) : text !== undefined ? ({ steps }) => steps.at(-1).text === text : ai.isLoopFinished());
-      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: input.prompt }, 'stream') : settings => ai.streamText({ ...settings, ...input.prompt });
+      const start = input.agent ? settings => agentRun(settings, { ...input.agent, fields: input.prompt }, 'stream') : settings => (input.low ? ai.experimental_streamTextLowMemory : ai.streamText)({ ...settings, ...input.prompt });
       let run;
       try {
         run = await start({ ...input.settings, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
-          ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks,
-          onChunk: ({ chunk }) => note('chunk', shown(chunk)), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
+          ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...(!input.silent && callbacks),
+          ...(!input.silent && { onChunk: ({ chunk }) => note('chunk', shown(chunk)) }), onError: ({ error }) => { if (!input.silent) trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
           ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
           ...(transforms && { experimental_transform: transforms(input.transforms, note) }),
           _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
         // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
       } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
+      if (input.low) {
+        const refusal = await readOnce(run, input, note);
+        // The SDK starts the run before it refuses the view. Blood refuses first.
+        if (refusal) return ['run', [input.low, refusal], ['kept', null]];
+        waits();
+        const kept = {};
+        for (const name of ['finishReason', 'rawFinishReason', 'usage', 'totalUsage']) try { kept[name] = plain(await run[name]); } catch (error) { kept[name] = { rejected: plain(problem(error)) }; }
+        assert.deepEqual(Object.keys(run).sort(), lowMemoryNames);
+        note('kept', kept);
+        return trace;
+      }
       for await (const part of run.fullStream) note('part', shown(part));
       waits();
       if (input.partials) {
@@ -92,6 +104,7 @@ export async function streamRun(text, transforms, wrap = model => model) {
       }
       if (input.output) try { result.output = plain(await run.output); } catch (error) { result.output = { rejected: error.name }; }
       note('result', result);
+      if (input.views) await readAll(run, input, note);
       return trace;
     } finally { globalThis.Date = OriginalDate; delete performance.now; }
   });
@@ -113,7 +126,8 @@ export function streamView(trace) {
   // onChunk gets each part of the stream, and also an error that a retry then hides.
   const seen = groups.other.filter(([kind]) => kind === 'chunk').map(([, value]) => ['part', value]);
   groups.other = groups.other.filter(([kind]) => kind !== 'chunk');
-  if (seen.length) assert.deepEqual(seen.filter(([, part]) => part.type !== 'error'), groups.stream.filter(([, part]) => part.type !== 'error'));
+  const low = groups.other.some(([kind]) => kind === 'kept');
+  if (seen.length && !low) assert.deepEqual(seen.filter(([, part]) => part.type !== 'error'), groups.stream.filter(([, part]) => part.type !== 'error'));
   const made = new Map();
   const numbered = value => Array.isArray(value) ? value.map(numbered) : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, numbered(value[key])]))
@@ -170,9 +184,11 @@ export function streamed(body, provider, pieces = 2) {
 const wire = body => { try { const row = JSON.parse(body); return row.candidates ? 'google' : row.output ? 'responses' : row.type === 'message' ? 'anthropic' : row.choices ? 'chat' : undefined; } catch { return undefined; } };
 
 /** The runs of generateText's comparison, with streamed answers. */
-export function streamRows(count, seed) {
+export function streamRows(count, seed, change) {
   return textRows(count, seed).map((text, at) => {
-    const row = JSON.parse(text), pieces = 1 + at % 3;
+    const row = JSON.parse(text);
+    change?.(row);
+    const { pieces = 1 + at % 3 } = row;
     for (const reply of row.replies) { const provider = wire(reply.body); if (provider) reply.body = streamed(reply.body, provider, pieces); }
     if (row.settings.include) { const { responseBody, ...include } = row.settings.include; row.settings.include = { ...include, rawChunks: at % 4 === 0 }; }
     // The compatible adapter reads the frames of Chat Completions.
