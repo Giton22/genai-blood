@@ -6,6 +6,7 @@ import { openai } from '@ai-sdk/openai';
 import { anthropic } from '@ai-sdk/anthropic';
 import { google as google_ } from '@ai-sdk/google';
 import { withRetryClock } from './retry.mjs';
+import { streamed as eventStream } from './stream-run.mjs';
 import { claude, google, responses } from './replay-agent.mjs';
 import { outputModel } from './output-wire.mjs';
 import { specs } from './objects.mjs';
@@ -315,14 +316,16 @@ function mediaCases() {
 
 const sse = rows => rows.map(row => `data: ${JSON.stringify(row)}\n\n`).join('');
 const models = { chat: 'gpt-4.1-mini', responses: 'gpt-4.1-mini', anthropic: 'claude-sonnet-4-5', google: 'gemini-2.5-flash', compatible: 'demo', gateway: 'openai/gpt-5' };
-// Streams of a Gateway model are compared in gateway-stream.mjs.
-const used = streamed => Object.keys(models).filter(key => !(streamed && key === 'gateway'));
 // The reply of the Gateway is the result of a V4 model.
-const v4 = (content, unified = 'stop') => ({ json: { content, finishReason: { unified, raw: unified }, usage: { inputTokens: { total: 2 }, outputTokens: { total: 3 } }, warnings: [] } });
+const v4 = (content, streamed, unified = 'stop') => {
+  const json = { content, finishReason: { unified, raw: unified }, usage: { inputTokens: { total: 2 }, outputTokens: { total: 3 } }, warnings: [] };
+  return streamed ? { frames: eventStream(JSON.stringify(json), 'gateway') } : { json };
+};
 
 /** One answer of a provider with the given text, as a JSON reply or as a stream. */
 function answered(key, text, streamed, finish = 'stop') {
   const id = models[key], usage = { prompt_tokens: 2, completion_tokens: 3 };
+  if (key === 'gateway') return v4([{ type: 'text', text }], streamed);
   if (streamed) {
     const chunks = [text.slice(0, 2), text.slice(2)].filter(Boolean);
     if (key === 'anthropic') return { frames: sse(claude(chunks)) };
@@ -333,7 +336,6 @@ function answered(key, text, streamed, finish = 'stop') {
   if (key === 'anthropic') return { json: { id: 'm', model: id, type: 'message', role: 'assistant', content: [{ type: 'thinking', thinking: 'A', signature: 'a' }, { type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 2, output_tokens: 3 } } };
   if (key === 'google') return { json: { candidates: [{ index: 0, finishReason: 'STOP', content: { role: 'model', parts: [{ text }] } }], usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 3, totalTokenCount: 5 } } };
   if (key === 'responses') return { json: { id: 'resp', model: id, status: 'completed', created_at: 123, usage: { input_tokens: 2, output_tokens: 3, total_tokens: 5 }, output: [{ id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] }] } };
-  if (key === 'gateway') return v4([{ type: 'text', text }]);
   return { json: { id: 'c', created: 123, model: 'real', choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: finish }], usage } };
 }
 
@@ -346,7 +348,7 @@ function objectCases() {
   for (const kind of ['generateObject', 'streamObject']) {
     const streamed = kind === 'streamObject';
     const add = (key, fields) => list.push({ kind, model: { key, id: models[key] }, spec: json, prompt: { prompt: 'hello' }, registered: ['a'], replies: [answered(key, '{"x":1}', streamed)], ...fields });
-    for (const key of used(streamed)) {
+    for (const key of Object.keys(models)) {
       const reply = (text, finish) => answered(key, text, streamed, finish);
       add(key, {});
       for (const [spec, texts] of [[json, ['null', '{', '']], [choice, ['{"result":"cat"}', '{"result":"z"}']], [named, ['{"x":1}', '{"x":"no"}']], [array, ['{"elements":[1,2]}', '{"elements":3}']]]) for (const text of texts) add(key, { spec, replies: [reply(text)] });
@@ -386,7 +388,7 @@ function said(key, blocks, streamed, { refused: finish } = {}) {
       output: blocks.map((block, i) => block.id ? { type: 'function_call', id: `fc_${block.id}`, call_id: block.id, name: block.name, arguments: raw(block) }
         : { id: `m${i}`, type: 'message', role: 'assistant', content: [{ type: 'output_text', text: block, annotations: [] }] }) } };
   }
-  if (key === 'gateway') return v4(blocks.map(block => block.id ? { type: 'tool-call', toolCallId: block.id, toolName: block.name, input: raw(block) } : { type: 'text', text: block }), tools ? 'tool-calls' : 'stop');
+  if (key === 'gateway') return v4(blocks.map(block => block.id ? { type: 'tool-call', toolCallId: block.id, toolName: block.name, input: raw(block) } : { type: 'text', text: block }), streamed, tools ? 'tool-calls' : 'stop');
   const reason = finish ?? (tools ? 'tool_calls' : 'stop'), tool_calls = made.map((call, index) => ({ ...(streamed && { index }), id: call.id, type: 'function', function: { name: call.name, arguments: raw(call) } }));
   if (!streamed) return { json: { id: 'c', created: 123, model: 'real', choices: [{ index: 0, message: { role: 'assistant', content: text || null, ...(tools && { tool_calls }) }, finish_reason: reason }], usage } };
   const deltas = [...(text ? [{ content: text }] : []), ...(tools ? [{ tool_calls }] : [])];
@@ -417,7 +419,7 @@ function rich(key, streamed) {
       { type: 'response.reasoning_summary_part.done', item_id: 'rs', summary_index: 0 }, { type: 'response.output_item.done', output_index: 0, item: thought }, { type: 'response.output_item.added', output_index: 1, item: { ...answer, content: [] } }, { type: 'response.output_text.delta', item_id: 'm0', delta: 'Hello' },
       { type: 'response.output_text.annotation.added', item_id: 'm0', annotation: cited }, { type: 'response.output_item.done', output_index: 1, item: answer }, { type: 'response.completed', response: { ...base, usage } }]) };
   }
-  if (key === 'gateway') return v4([{ type: 'reasoning', text: 'Hm', providerMetadata: { anthropic: { signature: 'sig' } } }, { type: 'source', sourceType: 'url', id: 's', url: 'https://a.example', title: 'A' }, { type: 'text', text: 'Hello' }, { type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AAEC' } }]);
+  if (key === 'gateway') return v4([{ type: 'reasoning', text: 'Hm', providerMetadata: { anthropic: { signature: 'sig' } } }, { type: 'source', sourceType: 'url', id: 's', url: 'https://a.example', title: 'A' }, { type: 'text', text: 'Hello' }, { type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AAEC' } }], streamed);
   const extra = key === 'compatible' ? { reasoning_content: 'Hm' } : { annotations: [{ type: 'url_citation', url_citation: { url: 'https://a.example', title: 'A', start_index: 0, end_index: 1 } }] }, base = { id: 'c', created: 123, model: 'real' };
   if (!streamed) return { json: { ...base, choices: [{ index: 0, message: { role: 'assistant', content: 'Hello', ...extra }, finish_reason: 'stop' }], usage } };
   return { frames: `${sse([{ ...extra }, { content: 'Hel' }, { content: 'lo' }].map(delta => ({ ...base, choices: [{ index: 0, delta, finish_reason: null }] })).concat({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage }))}data: [DONE]\n\n` };
@@ -434,7 +436,7 @@ function textCases() {
     const streamed = kind === 'streamText';
     const add = (key, fields) => list.push({ kind, model: { key, id: models[key] }, registered: ['a'], replies: [said(key, ['Hello'], streamed)], ...fields });
     const reply = (key, ...blocks) => said(key, blocks, streamed);
-    for (const key of used(streamed)) {
+    for (const key of Object.keys(models)) {
       const say = (...blocks) => reply(key, ...blocks);
       const run = { tools: { w, z }, steps: 5, replies: [say('Let me see.', call('c1')), say(call('c2'), call('c3', 'z')), say('Done')] };
       for (const fields of [{}, { steps: 5 }, run, { ...run, steps: 1 }, { ...run, steps: 2 }, { ...run, tools: { w: { ...w, thrown: 'broken' }, z } },
@@ -491,8 +493,8 @@ function textCases() {
     for (const [key, providerOptions] of [['anthropic', { anthropic: { mcpServers: [{ type: 'url', name: 'a', url: 'https://a.example', authorizationToken: 'secret' }, { type: 'url', name: 'b', url: 'https://b.example' }] } }],
       ['chat', { gateway: { byok: { openai: [{ apiKey: 'secret', nested: { list: ['secret', 1, null] } }] }, only: ['openai'] } }],
       // The body of a Gateway request repeats both kinds.
-      ...(streamed ? [] : [{ gateway: { byok: { openai: [{ apiKey: 'secret', nested: { list: ['secret', 1, null] } }] }, only: ['openai'] } }, { anthropic: { mcpServers: [{ type: 'url', name: 'a', url: 'https://a.example', authorizationToken: 'secret' }] } },
-        { gateway: { byok: { anthropic: [{ apiKey: 'secret' }] } }, anthropic: { mcpServers: [{ type: 'url', name: 'a', url: 'https://a.example', authorizationToken: 'secret' }, { type: 'url', name: 'b', url: 'https://b.example' }] } }].map(given => ['gateway', given]))]) {
+      ...[{ gateway: { byok: { openai: [{ apiKey: 'secret', nested: { list: ['secret', 1, null] } }] }, only: ['openai'] } }, { anthropic: { mcpServers: [{ type: 'url', name: 'a', url: 'https://a.example', authorizationToken: 'secret' }] } },
+        { gateway: { byok: { anthropic: [{ apiKey: 'secret' }] } }, anthropic: { mcpServers: [{ type: 'url', name: 'a', url: 'https://a.example', authorizationToken: 'secret' }, { type: 'url', name: 'b', url: 'https://b.example' }] } }].map(given => ['gateway', given])]) {
       for (const replies of [[reply(key, call('c1')), reply(key, 'Done')], [refused]]) for (const include of [undefined, { requestBody: true }]) add(key, { ...run, replies, options: { providerOptions, ...(include && { include }) } });
     }
     // Structured output.

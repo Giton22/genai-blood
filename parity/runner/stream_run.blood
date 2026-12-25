@@ -6,6 +6,7 @@ priv layer RunTape(input: view std.json.Value, move sent: std.sync.Atomic<u64>):
     fn wall_ms() -> i64 { 1234 }
     fn pause(ms: u64) { completion_event("wait",.Number(std.json.Number { text: "$ms" })) }
     fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        if request.url.ends_with("/language-model") { completion_event("gateway",gateway_request(request)) }
         completion_event("post",std.json.Value.parse(request.body) catch { _ => fail .InvalidOutput })
         let reply = (input.get("replies") ?? .Null).at(sent.fetch_add(1,.AcqRel)) catch { _ => fail .InvalidInput("replies") }
         let status = (reply.get("status") ?? .Null).as_u64() ?? 200
@@ -18,14 +19,25 @@ priv layer RunTape(input: view std.json.Value, move sent: std.sync.Atomic<u64>):
     }
 }
 
-priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>): genai.Observer needs { std.sys.Stdio } {
+priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>, move told: std.sync.Mutex<str>): genai.Observer needs { std.sys.Stdio } {
     fn agent_parts() -> bool { true }
     fn agent_clock_ns() -> Option<u64> { .Some(0) }
     fn new_part_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
     fn new_tool_call_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
     fn new_source_id(_serial: u64) -> Option<str> { .Some("made-${made.fetch_add(1,.AcqRel)}") }
-    fn retry_stream(_error: genai.SDKError) -> bool { fixture_flag(input,"recover") }
-    fn on_stream_error(error: genai.SDKError) { completion_event("onError",error.json()) }
+    // The SDK asks its onError callback. Blood asks here, and tells an error that no attempt replaces once more.
+    fn retry_stream(error: genai.SDKError) -> bool {
+        let issue = error.json()
+        completion_event("onError",issue)
+        told.with { mut last => last = issue.encode() }
+        fixture_flag(input,"recover")
+    }
+    fn on_broken_stream(error: genai.SDKError) { completion_event("broken",error.json()) }
+    fn on_stream_error(error: genai.SDKError) {
+        let issue = error.json()
+        let known = told.with { mut last => std.mem.replace(mut last,"") == issue.encode() }
+        if !known { completion_event("onError",issue) }
+    }
     fn on_model_part(part: std.json.Value) { completion_event("part",part) }
     fn on_event(_event: genai.Event) {}
 }
@@ -49,7 +61,7 @@ priv fn rejected_result(issue: genai.SDKError) -> std.json.Value {
 }
 
 priv fn stream_run(input: std.json.Value) -> std.json.Value needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, genai.SDKError } {
-    let model = text_model(gap_text(input,"provider"))
+    let model = first_model(input)
     let prompt = std.json.object()
     let given = input.get("prompt") ?? .Null
     for key in text_keys(given) { prompt.push(key,given.get(key) ?? .Null) }
@@ -59,7 +71,7 @@ priv fn stream_run(input: std.json.Value) -> std.json.Value needs { std.sys.Stdi
     config.options.include.raw_chunks = fixture_flag(settings.get("include") ?? .Null,"rawChunks")
     if gap_text(input,"provider") == "compatible" { config.options.compatible_name = "test" }
     config.options.stream_retries = (settings.get("streamRetries") ?? .Null).as_u64()
-    provide { AuditHost(input.get("tools") ?? .Null,.Null,""), RunReader(input,std.sync.Atomic.new<u64>(0)), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
+    provide { AuditHost(input.get("tools") ?? .Null,.Null,""), RunReader(input,std.sync.Atomic.new<u64>(0),std.sync.Mutex.new<str>("")), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
         TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
         let run = if input.get_view("agent") is .Some(fixture) {
             agent_loop_agent(model,config.clone(),input).stream_call(prompt.finish(),agent_loop_call(fixture.to_owned())?)?
@@ -82,6 +94,10 @@ priv fn test_stream_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.T
     let result = stream_run(input) catch {
         genai.SDKError { name, kind, message, details } => {
             completion_event("failed",genai.SDKError { name, kind, message, details }.json())
+            return print_line("]")?
+        },
+        genai.Error.InvalidResponse => {
+            completion_event("ended",.Null)
             return print_line("]")?
         },
         err => {

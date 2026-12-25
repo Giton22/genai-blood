@@ -1,7 +1,7 @@
 // ToolLoopAgent beyond generateText and streamText: call options, prepareCall, limits of the settings, the call and the preparation, and the default step limit.
 import { randoms } from './core-audit.mjs';
 import { answers, textRows, textRun, timeoutRun } from './text-result.mjs';
-import { streamRows, streamRun, streamView, streamed } from './stream-run.mjs';
+import { gatewayStarts, streamRows, streamRun, streamView, streamed } from './stream-run.mjs';
 
 /** Adds random call options and a random prepareCall to runs. */
 function agentRows(runs, seed) {
@@ -33,6 +33,12 @@ export async function testAgentCalls(compare, count = 700, seed = 97) {
 export async function testGatewayAgents(compare, count = 500, seed = 107) {
   const rows = agentRows(textRows(count, seed, ['gateway'], ['gateway', 'chat', 'anthropic']), seed);
   for (let i = 0; i < rows.length; i += 100) await compare('text-run', rows.slice(i, i + 100), textRun);
+}
+
+/** Streamed agents that start with a Gateway model. */
+export async function testGatewayAgentStreams(compare, count = 500, seed = 109) {
+  const rows = agentRows(streamRows(count, seed, ...gatewayStarts), seed);
+  for (let i = 0; i < rows.length; i += 100) await compare('stream-run', rows.slice(i, i + 100), streamRun, streamView);
 }
 
 /** The same for `stream`. */

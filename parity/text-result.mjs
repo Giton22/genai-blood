@@ -67,7 +67,7 @@ export const direct = ['chat', 'responses', 'anthropic', 'google'];
 /** The address and the headers of a Gateway request. Both clients add their own names to the user agent of the call. */
 export function gatewayRequest(url, headers) {
   const { 'user-agent': client, ...sent } = Object.fromEntries(new Headers(headers));
-  return [String(url), sent, client.split(' ai-sdk')[0]];
+  return [String(url), sent, client.replace(/(^| )ai-sdk.*$/, '')];
 }
 
 export async function textRun(text) {

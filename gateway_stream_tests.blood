@@ -1,0 +1,78 @@
+namespace genai
+
+// Gateway streams through the script of run_events_tests and run_stream_tests.
+priv fn gateway_frames(parts: str, ends: bool = false) -> str {
+    let out = ""
+    for part in json_items(std.json.Value.parse("[$parts]") ?? .Null) { out.push("data: ${part.encode()}\n\n") }
+    if ends { out.push("data: ${gateway_end()}\n\n") }
+    out
+}
+
+priv fn gateway_end() -> str { r#"{"type":"finish","finishReason":{"unified":"stop","raw":"end"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":0.5}}}"# }
+
+priv fn gateway_run(replies: Vec<str>) -> (AgentRun, Vec<str>, u64) needs { std.tasks.Tasks } fails { Error, SDKError } {
+    let script: Vec<(str,u64)> = replies.map { reply => (reply.clone(), 0) }
+    provide { Scripted(script, script_state()), ScriptReader, ScriptStream, ScriptPolicy(false, ""), ScriptTools } {
+        let run = stream_text_with_tools(gateway_model("openai/gpt-5", "synthetic"), abort_prompt(), script_config())?
+        (run, Script.events(), Script.bodies().len())
+    }
+}
+
+test "a Gateway stream keeps overlapping blocks in the order in which they started" {
+    provide { std.tasks.PoolTasks } {
+        let (run, _, _) = gateway_run([gateway_frames(r#"{"type":"stream-start","warnings":[{"type":"other","message":"m"}]},{"type":"response-metadata","id":"r","modelId":"real"},
+            {"type":"text-start","id":"a"},{"type":"reasoning-start","id":"b"},{"type":"text-delta","id":"a","delta":"One"},{"type":"reasoning-delta","id":"b","delta":"Hm"},{"type":"reasoning-end","id":"b","providerMetadata":{"x":{"s":1}}},{"type":"text-end","id":"a"}"#, true)])?
+        assert (run.report.get("content")?).encode() == r#"[{"type":"text","text":"One"},{"type":"reasoning","text":"Hm","providerMetadata":{"x":{"s":1}}}]"#
+        assert json_text((run.report.get("warnings")?).at(0)?, "message") == "m"
+        assert json_text(run.report.get("response")?, "id") == "r" && json_text(run.report.get("response")?, "modelId") == "real"
+        assert (run.report.get("usage")?.get("totalTokens")?).as_f64() == .Some(1.5)
+        assert json_text(run.report, "rawFinishReason") == "end"
+    }
+}
+
+test "a Gateway stream reads on after an error and runs a local tool" {
+    provide { std.tasks.PoolTasks } {
+        let (run, events, sent) = gateway_run([
+            gateway_frames(r#"{"type":"tool-input-start","id":"a","toolName":"lookup"},{"type":"tool-input-delta","id":"a","delta":"{\"city\":\"Rome\"}"},{"type":"tool-input-end","id":"a"},{"type":"tool-call","toolCallId":"a","toolName":"lookup","input":"{\"city\":\"Rome\"}"},{"type":"finish","finishReason":{"unified":"tool-calls"},"usage":{"inputTokens":{},"outputTokens":{}}}"#),
+            gateway_frames(r#"{"type":"text-start","id":"0"},{"type":"text-delta","id":"0","delta":"Done"},{"type":"error","error":{"message":"Overloaded"}},{"type":"text-end","id":"0"}"#, true)])?
+        assert sent == 2 && part_types(run.report.get("content")?) == ["tool-call", "tool-result", "text"]
+        assert events.contains("onError") && json_text(run.report, "text") == "Done" && json_text(run.report, "finishReason") == "stop"
+    }
+}
+
+test "an error of a Gateway stream gets the type and the status of the SDK" {
+    let issue = gateway_part_error(std.json.Value.parse(r#"{"error":{"message":"m","type":"rate_limit_error","status":"429"},"statusCode":500}"#)?)
+    assert issue.kind == .Some(.StreamProvider) && issue.message == "m"
+    assert (issue.details.get("statusCode")?).as_u64() == .Some(500) && json_text(issue.details, "type") == "rate_limit_error"
+    assert json_flag(gateway_part_error(std.json.Value.parse(r#"{"message":"Overloaded"}"#)?).details, "isRetryable")
+    assert gateway_part_error(.Str("busy")).kind.is_none()
+}
+
+test "a Gateway stream that fails after its finish tells the end of the call first" {
+    provide { std.tasks.PoolTasks } {
+        let (run, events, _) = gateway_run([gateway_frames(r#"{"type":"finish","finishReason":{"unified":"stop","raw":"end"},"usage":{"inputTokens":{},"outputTokens":{}}},{"type":"error","error":"busy"}"#)])?
+        let ended = events.find_index { name => name == "onLanguageModelCallEnd" } ?? events.len()
+        let failed = events.find_index { name => name == "onError" } ?? 0
+        assert ended < failed
+        assert json_text(run.report, "finishReason") == "error" && json_text(run.report, "rawFinishReason") == "end"
+    }
+}
+
+test "a Gateway stream without a finish has no reason of its own, and pieces of no block stay out of the step" {
+    provide { std.tasks.PoolTasks } {
+        let (run, events, _) = gateway_run([gateway_frames(r#"{"type":"text-delta","id":"x","delta":"lost"},{"type":"text-start","id":"0"},{"type":"text-delta","id":"0","delta":"One"}"#)])?
+        assert json_text(run.report, "finishReason") == "other" && json_text(run.report, "text") == "One"
+        assert !events.contains("onLanguageModelCallEnd")
+    }
+}
+
+test "the start of a Gateway stream alone opens no step, and a piece without text does" {
+    for (events, expected) in [("{\"type\":\"stream-start\",\"warnings\":[]}", false), ("{\"type\":\"text-delta\",\"id\":\"x\",\"delta\":\"\"}", true)] {
+        let stream = new_stream(.Gateway)
+        let _ = gateway_event(mut stream, events)?
+        assert stream.gateway.started == expected
+    }
+    let refused = gateway_issue(gateway_error("GatewayRateLimitError", "rate_limit_exceeded", 429, "busy"))
+    assert object_open_failed(Generation { text: "", stream_error: .Some(refused) })
+    assert !object_open_failed(Generation { text: "", stream_error: .Some(gateway_part_error(.Str("busy"))) })
+}

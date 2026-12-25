@@ -1,0 +1,253 @@
+namespace genai
+
+// A streamed answer of a Gateway model. Each event holds one stream part of the SDK's V4 model.
+
+/// A text or a thought that has started and not ended. The number replaces its ID, which the provider can use again.
+priv struct GatewayBlock { id: str, thought: bool, index: u64 }
+
+priv struct GatewayStream {
+    blocks: Vec<GatewayBlock> = [],
+    /// The IDs of all blocks, by number.
+    names: Vec<str> = [],
+    /// Provider data that came with the current piece of text.
+    delta_metadata: std.json.Value = .Null,
+    end_metadata: std.json.Value = .Null,
+    /// The SDK repeats the last provider data of the step's first text in its next pieces.
+    first_text: Option<str> = .None,
+    kept_metadata: std.json.Value = .Null,
+    finish: Option<Finish> = .None,
+    warnings: Vec<std.json.Value> = [],
+    /// An event besides the start of the stream arrived. It opens the step.
+    started: bool = false,
+    /// The error of the current event.
+    told: Option<SDKError> = .None,
+    /// An event that is no JSON ends the stream without a result.
+    unread: Option<SDKError> = .None,
+    /// Whether the application gets the events of the Gateway's own provider.
+    raw: bool = false,
+}
+
+priv fn reads_parts(format: Wire) -> bool { format == .Anthropic || format == .Gateway }
+
+priv fn gateway_event(mut stream: Stream, data: str) -> str fails { std.json.Bad, Error } {
+    let part = std.json.Value.parse(data)?
+    let metadata = part.get("providerMetadata") ?? .Null
+    let id = json_text(part, "id")
+    let kind = json_text(part, "type")
+    if kind == "text-start" || kind == "text-delta" || kind == "text-end" {
+        if stream.gateway.first_text.is_none() { stream.gateway.first_text = .Some(id.clone()) }
+        if kind == "text-delta" && stream.gateway.first_text == .Some(id.clone()) {
+            if !metadata.is_null() { stream.gateway.kept_metadata = metadata.clone() }
+            else if !json_text(part, "delta").is_empty() { metadata = stream.gateway.kept_metadata.clone() }
+        }
+    }
+    // The start of the stream alone opens no step.
+    if kind != "stream-start" && kind != "raw" { stream.gateway.started = true }
+    match kind {
+        "stream-start" => {
+            stream.gateway.warnings = json_items(part.get("warnings") ?? .Null)
+            if stream.agent_start.clone() is .Some(start) {
+                let rows = json_items(start.get("warnings") ?? .Null)
+                for row in stream.gateway.warnings { rows.push(row.clone()) }
+                stream.agent_start = .Some(with_field(start, "warnings", json_rows(rows)))
+            }
+        },
+        "response-metadata" => {
+            if (part.get("id") ?? .Null).as_str() is .Some(value) { stream.result.response_id = .Some(value.clone()) }
+            if (part.get("timestamp") ?? .Null).as_str() is .Some(value) { stream.result.response_timestamp = .Some(value.clone()) }
+            if (part.get("modelId") ?? .Null).as_str() is .Some(value) { stream.result.model_id = .Some(value.clone()) }
+        },
+        "text-start" | "reasoning-start" => start_gateway_block(mut stream, id, kind == "reasoning-start", metadata),
+        "text-delta" | "reasoning-delta" => {
+            let thought = kind == "reasoning-delta"
+            let text = json_text(part, "delta")
+            let found = gateway_block(stream, id, thought)
+            if !thought && text.is_empty() && metadata.is_null() {
+                // The SDK leaves out a text piece without text and without provider data. The event of the call still counts its block.
+                if found.is_none() && stream.keeps_parts { stream.kept_parts.push(with_field(with_field(part, "text", .Str("")), "unsent", .Bool(true))) }
+                return ""
+            }
+            let .Some(index) = found else { return lost_gateway_part(mut stream, part) }
+            if is_side(stream, index, thought) { queue_side(mut stream, index, kind, text, metadata) }
+            else if thought { queue_part(mut stream, .ReasonDelta { text, metadata }) }
+            else { queue_part(mut stream, .GatewayText { text, metadata }) }
+        },
+        "text-end" | "reasoning-end" => {
+            let thought = kind == "reasoning-end"
+            let .Some(index) = gateway_block(stream, id, thought) else { return lost_gateway_part(mut stream, part) }
+            stream.gateway.blocks.retain { block => block.index != index }
+            if is_side(stream, index, thought) {
+                queue_side(mut stream, index, kind, "", metadata)
+                stream.side_indexes.retain { side => side.index != index }
+            } else if thought {
+                stream.anthropic_thinking = .None
+                queue_part(mut stream, .ReasonEnd(metadata))
+            } else {
+                stream.anthropic_text = .None
+                queue_part(mut stream, .GatewayEnd(metadata))
+            }
+        },
+        "tool-input-start" => {
+            let name = json_text(part, "toolName")
+            let shown = without_fields(part, ["title", "toolMetadata"])
+            start_input_part(mut shown, stream, name)
+            if part.get_view("dynamic") is .Some(value) && !value.is_null() { shown = with_field(shown, "dynamic", value.to_owned()) }
+            emit_provider_part(mut stream, move shown)
+        },
+        "tool-input-delta" | "tool-input-end" => emit_provider_part(mut stream, part.clone()),
+        "tool-call" => {
+            stream.saw_output = true
+            let call = ToolCall { id: json_text(part, "toolCallId"), name: json_text(part, "toolName"), arguments: json_text(part, "input"),
+                provider_executed: json_flag(part, "providerExecuted"), dynamic: json_flag(part, "dynamic"), input_streamed: false, provider_metadata: metadata }
+            stream.pending.push(PendingCall { index: stream.pending.len(), call, closed: true })
+            queue_part(mut stream, .InputEnd)
+        },
+        "tool-result" => gateway_result_part(mut stream, part, metadata),
+        "tool-approval-request" => stream.result.provider_approval_requests.push(ProviderApprovalRequest { after_calls: gateway_calls(stream),
+            approval_id: json_text(part, "approvalId"), call_id: json_text(part, "toolCallId") }),
+        "source" => {
+            stream.result.sources.push(part.clone())
+            stream.sources_queued = true
+            queue_part(mut stream, .Source(stream.result.sources.len() - 1))
+        },
+        "custom" => queue_part(mut stream, .Custom(ResponseText { after_calls: gateway_calls(stream), text: "", custom_kind: .Some(json_text(part, "kind")), provider_metadata: metadata })),
+        "file" | "reasoning-file" => {
+            let item = ResponseText { after_calls: gateway_calls(stream), text: "", provider_metadata: metadata }
+            if kind == "reasoning-file" { item.reasoning_provider = .Some("gateway") }
+            item.file = .Some(gateway_file(part) catch {
+                SDKError { name, kind, message, details } => { stream.result.stream_error = .Some(SDKError { name, kind, message, details }); fail .StreamFailed },
+            })
+            stream.saw_output = true
+            queue_part(mut stream, .Custom(move item))
+        },
+        "finish" => {
+            let finish = part.get("finishReason") ?? .Null
+            stream.gateway.finish = .Some(gateway_finish(json_text(finish, "unified")))
+            stream.result.finish_reason = (finish.get("raw") ?? .Null).as_str()
+            let counts = part.get("usage") ?? .Null
+            if counts.is_object() {
+                gateway_counts(mut stream.result, counts)
+                stream.result.model_usage = gateway_usage(counts)
+            }
+            stream.result.provider_metadata = metadata
+            end_reply(mut stream)
+            stream.ended_calls = true
+            stream.stopped = .Some(stopped_message(stream.result))
+        },
+        "error" => stream.gateway.told = .Some(gateway_part_error(part.get("error") ?? .Null)),
+        _ => {},
+    }
+    ""
+}
+
+/// The end of a model call whose stream then failed. Another attempt or no step at all follows, so the run cannot tell it.
+priv fn gateway_ended_call(stream: Stream, opening: std.json.Value, parts: Vec<std.json.Value>, name: str) -> Option<std.json.Value> fails { Error } {
+    let .Some(stop) = stream.stopped else { return .None }
+    let .Some(reason) = stream.gateway.finish else { return .None }
+    let .Some(provider) = stream.event_provider.clone() else { return .None }
+    let step = stream.result.clone()
+    step.finish_before_error = .Some(reason)
+    if step.response_id.is_none() { step.response_id = .Some(name.clone()) }
+    let timing = stop.timing.clone()
+    step.performance = response_performance(mut timing, step, provider, stop.ended)?
+    let event = model_end_event(Model { provider: provider.clone(), id: json_text(opening, "modelId") }, Options {}, step, .Null)?
+    .Some(with_field(event, "content", json_rows(call_content(parts, .Null))))
+}
+
+priv fn gateway_calls(stream: Stream) -> u64 { stream.result.calls.len() + stream.pending.len() }
+
+priv fn gateway_block(stream: Stream, id: str, thought: bool) -> Option<u64> {
+    for block in stream.gateway.blocks { if block.id == id && block.thought == thought { return .Some(block.index) } }
+    .None
+}
+
+// The first open block carries the text of the step, and one that starts next to it is a side block. See claude_blocks.blood.
+priv fn start_gateway_block(mut stream: Stream, id: str, thought: bool, metadata: std.json.Value) {
+    stream.gateway.blocks.retain { block => block.id != id || block.thought != thought }
+    let index = stream.gateway.names.len()
+    stream.gateway.names.push(id.clone())
+    stream.gateway.blocks.push(GatewayBlock { id: id.clone(), thought, index })
+    if starts_side(mut stream, index, thought) { return queue_side(mut stream, index, if thought { "reasoning-start" } else { "text-start" }, "", metadata) }
+    if thought {
+        stream.anthropic_thinking = .Some(index)
+        queue_part(mut stream, .ReasonStart { id: id.clone(), metadata: metadata.clone() })
+    } else {
+        stream.anthropic_text = .Some(index)
+        queue_part(mut stream, .Boundary { boundary: .Start, id: id.clone(), phase: .None, annotations: [], metadata: metadata.clone() })
+    }
+}
+
+priv fn gateway_result_part(mut stream: Stream, part: std.json.Value, metadata: std.json.Value) {
+    let id = json_text(part, "toolCallId")
+    let failed = json_flag(part, "isError")
+    let shown = std.json.object()
+    shown.push("type", .Str(if failed { "tool-error" } else { "tool-result" }))
+    shown.push("toolCallId", .Str(id.clone()))
+    shown.push("toolName", .Str(json_text(part, "toolName")))
+    if pending_call_by_id(stream, id) is .Some(call) {
+        let input: Option<std.json.Value> = try tool_input(call)
+        shown.push("input", input ?? .Str(call.arguments.clone()))
+    }
+    shown.push(if failed { "error" } else { "output" }, part.get("result") ?? .Null)
+    shown.push("providerExecuted", .Bool(true))
+    if part.get_view("dynamic") is .Some(value) { shown.push("dynamic", value.to_owned()) }
+    if !failed && part.get_view("preliminary") is .Some(value) && !value.is_null() { shown.push("preliminary", value.to_owned()) }
+    if !metadata.is_null() { shown.push("providerMetadata", metadata) }
+    if failed || !json_flag(part, "preliminary") {
+        stream.result.provider_results.push(ProviderResult { after_calls: gateway_calls(stream), id: id.clone(), name: json_text(part, "toolName"), is_error: failed,
+            dynamic: json_flag(part, "dynamic"), value: part.get("result") ?? .Null, provider_metadata: metadata.clone() })
+    }
+    emit_provider_part(mut stream, shown.finish())
+}
+
+// The SDK tells an error for a piece of a block that did not start, and reads on.
+priv fn lost_gateway_part(mut stream: Stream, part: std.json.Value) -> str {
+    let kind = json_text(part, "type")
+    let shown = part.clone()
+    if kind.ends_with("-delta") {
+        shown = with_field(without_fields(part, ["delta"]), "text", .Str(json_text(part, "delta")))
+        if !json_text(part, "delta").is_empty() { stream.saw_output = true }
+    }
+    emit_provider_part(mut stream, move shown)
+    let name = if kind.starts_with("text") { "text" } else { "reasoning" }
+    emit_provider_part(mut stream, compatible_block("error", "error", .Str("$name part ${json_text(part, "id")} not found")))
+    ""
+}
+
+/// The SDK gives an error that a provider reports in its stream a type of its own. Any other value stays as it came.
+priv fn gateway_part_error(value: std.json.Value) -> SDKError {
+    let response = value.get("response") ?? .Null
+    let inner = response.get("error") ?? .Null
+    if !inner.is_object() { inner = value.get("error") ?? .Null }
+    if !inner.is_object() { inner = value.clone() }
+    if !value.is_object() || !string_fields(inner, ["message"]) {
+        return SDKError { name: "", message: value.as_str() ?? value.encode(), details: value.clone() }
+    }
+    let message = json_text(inner, "message")
+    let known = known_message_status(message)
+    let status = known
+    for key in ["code", "status", "status_code", "statusCode"] {
+        for source in [value.clone(), inner.clone()] { if error_status(source.get(key) ?? .Null) is .Some(found) { status = found } }
+    }
+    let fields = std.json.object()
+    let retry = known != 0 || retryable(.Http(status))
+    for key in ["is_retryable", "isRetryable"] {
+        for source in [value.clone(), inner.clone()] { if (source.get(key) ?? .Null).as_bool() is .Some(found) { retry = found } }
+    }
+    fields.push("isRetryable", .Bool(retry))
+    if status != 0 { fields.push("statusCode", .Number(std.json.Number { text: "$status" })) }
+    let kind = if (inner.get("type") ?? .Null).is_str() { inner.get("type") ?? .Null } else { value.get("type") ?? .Null }
+    if kind.is_str() { fields.push("type", kind) }
+    for source in [inner.clone(), value.clone()] {
+        let code = source.get("code") ?? .Null
+        if code.as_str().is_some() || code.as_f64().is_some() { fields.push("code", code); break }
+    }
+    fields.push("data", value)
+    SDKError.stream_provider(message, fields.finish())
+}
+
+priv fn error_status(value: std.json.Value) -> Option<u64> {
+    let text = value.as_str() ?? ""
+    let status = if text.len() == 3 { std.num.parse_u64(text) ?? 0 } else { value.as_u64() ?? 0 }
+    if status >= 400 && status <= 599 { .Some(status) } else { .None }
+}

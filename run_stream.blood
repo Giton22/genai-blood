@@ -122,11 +122,16 @@ priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord } {
     fn retry_stream(error: SDKError) -> bool { Observer.retry_stream(error) }
     // The SDK reports a step that never started to onStepError before the error itself.
     fn on_stream_error(error: SDKError) fails { Error } {
-        if RunRecord.received_parts().is_empty() && RunRecord.first_step() { step_failed(error.json()) }
+        // An answer that ended without output did start its step.
+        if RunRecord.received_parts().is_empty() && RunRecord.first_step() && error.name != "AI_NoOutputGeneratedError" { step_failed(error.json()) }
         if RunRecord.awaits_end() && error.kind == .Some(.ToolChoiceViolation) { return RunRecord.hold(.Issue(error.clone())) }
         Observer.on_stream_error(error)?
     }
-    fn on_broken_stream(error: SDKError) fails { Error } { Observer.on_broken_stream(error)? }
+    // The error itself is only known here. The run then fails without it.
+    fn on_broken_stream(error: SDKError) fails { Error } {
+        step_failed(error.json())
+        Observer.on_broken_stream(error)?
+    }
     fn stream_broke() -> bool { Observer.stream_broke() }
     fn changed_step() -> Option<ToldStep> { Observer.changed_step() }
     fn settle_step(step: Generation) fails { Error } { Observer.settle_step(step)? }
@@ -147,13 +152,27 @@ priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord } {
 priv layer AnnouncedCalls(on: bool, call_id: view Option<str>): StreamTransport needs { StreamTransport, Observer, Middleware, RunRecord } {
     fn send(request: Request, mut stream: Stream) fails { Error } {
         if !on { return StreamTransport.send(request,mut stream)? }
-        send_callback(.ModelCallStart,RunRecord.opening(),call_id)
+        let opening = RunRecord.opening()
+        send_callback(.ModelCallStart,opening,call_id)
         stream.keeps_parts = true
         let sent = try StreamTransport.send(request,mut stream)
         stream.keeps_parts = false
-        for part in std.mem.take(mut stream.kept_parts) { RunRecord.received(part); RunRecord.sent(part) }
+        let parts = std.mem.take(mut stream.kept_parts)
+        for i in 0..parts.len() {
+            // What follows the end of the model call belongs to the step alone.
+            if i < (stream.kept_end ?? parts.len()) { RunRecord.received(parts[i]) }
+            if !json_flag(parts[i],"unsent") { RunRecord.sent(parts[i]) }
+        }
+        for issue in std.mem.take(mut stream.late_errors) { RunRecord.hold(.Issue(issue.clone())) }
         if stream.result.response_id.is_none() { RunRecord.name_call(Observer.new_part_id(0)?) }
+        if sent.is_err() && stream.format == .Gateway {
+            if gateway_ended_call(stream,opening,RunRecord.received_parts(),RunRecord.call_name())? is .Some(event) { send_callback(.ModelCallEnd,event,call_id) }
+        }
         sent?
+    }
+    fn unsent() {
+        if on { send_callback(.ModelCallStart,RunRecord.opening(),call_id) }
+        StreamTransport.unsent()
     }
     fn pause(ms: u64) { StreamTransport.pause(ms) }
     fn wall_ms() -> i64 { StreamTransport.wall_ms() }
@@ -162,7 +181,21 @@ priv layer AnnouncedCalls(on: bool, call_id: view Option<str>): StreamTransport 
 }
 
 /// The content of a streamed step comes from the parts that the application got, in their order.
-priv fn recorded_content(parts: Vec<std.json.Value>) -> Vec<std.json.Value> { block_content(parts,.Null,true) }
+/// A piece of a block that is not open is in the stream only.
+priv fn recorded_content(parts: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let open: Set<str> = Set.new()
+    let known: Vec<std.json.Value> = []
+    for part in parts {
+        let kind = json_text(part,"type")
+        if !kind.starts_with("text-") && !(kind.starts_with("reasoning-") && kind != "reasoning-file") { known.push(part.clone()); continue }
+        let key = "${kind.starts_with("text-")} ${json_text(part,"id")}"
+        if kind.ends_with("-start") { let _ = open.insert(key.clone()) }
+        if !open.contains(key) { continue }
+        if kind.ends_with("-end") { let _ = open.remove(key) }
+        known.push(part.clone())
+    }
+    block_content(known,.Null,true)
+}
 
 /// Reports the open step as failed. A step that ended or failed before is not reported again.
 priv fn step_failed(error: std.json.Value) needs { Middleware, RunRecord } {

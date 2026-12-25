@@ -5,9 +5,10 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogle } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { createGateway } from '@ai-sdk/gateway';
 import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
-import { agentRun, names, textRows } from './text-result.mjs';
+import { agentRun, direct, gatewayLogin, gatewayRequest, names, problem as failure, textRows } from './text-result.mjs';
 
 const wall = 1234, OriginalDate = Date;
 class FixedDate extends OriginalDate {
@@ -15,14 +16,14 @@ class FixedDate extends OriginalDate {
   static now() { return wall; }
 }
 const models = { ...names, compatible: 'demo' };
-const factories = { chat: createOpenAI, responses: createOpenAI, anthropic: createAnthropic, google: createGoogle,
+const factories = { chat: createOpenAI, responses: createOpenAI, anthropic: createAnthropic, google: createGoogle, gateway: createGateway,
   compatible: options => createOpenAICompatible({ name: 'test', baseURL: 'https://api.test/v1', ...options }) };
 
 export const plain = value => value === undefined ? null : JSON.parse(JSON.stringify(value, (_, item) =>
   item?.constructor?.name?.startsWith('DefaultGeneratedFile') ? { base64: item.base64, mediaType: item.mediaType } : item));
-export const problem = error => !(error instanceof Error) ? error : ai.RetryError.isInstance(error)
+export const problem = error => error?.name?.startsWith?.('Gateway') || error?.errors?.some(item => item?.name?.startsWith?.('Gateway')) ? failure(error) : !(error instanceof Error) ? error : ai.RetryError.isInstance(error)
   ? { ...error, name: error.name, message: error.message, errors: error.errors.map(problem), lastError: problem(error.lastError) }
-  : { name: error.name, message: error.message, ...error, ...(error.cause instanceof Error && { cause: problem(error.cause) }) };
+  : { name: error.name, message: error.message, ...error, ...(error.cause instanceof Error && !(error.cause instanceof SyntaxError) && { cause: problem(error.cause) }) };
 
 /** The tool set, the output specification and the timeouts are the application's own objects, so Blood's events leave them out. */
 function event(name, { tools, output, timeout, headers, ...fields }) {
@@ -33,7 +34,10 @@ function event(name, { tools, output, timeout, headers, ...fields }) {
   return plain(fields);
 }
 // Blood's parts hold an error as JSON shows it, without its message. onError compares the message.
-const shown = part => part;
+// The message of a syntax error is in the message of the error around it. Only the errors inside an error of the Gateway keep their messages there.
+const inner = error => Object.fromEntries(Object.entries({ ...error }).map(([key, value]) => [key, value instanceof Error ? failure(value) : value]));
+const shown = part => part.type !== 'error' ? part : part.error?.name?.startsWith?.('Gateway') ? { ...part, error: inner(part.error) }
+  : part.error?.errors?.some(item => item?.name?.startsWith?.('Gateway')) ? { ...part, error: { ...part.error, errors: part.error.errors.map(inner), lastError: inner(part.error.lastError) } } : part;
 
 const promised = ['text', 'reasoningText', 'reasoning', 'content', 'finishReason', 'rawFinishReason', 'usage', 'totalUsage', 'responseMessages', 'sources', 'files', 'toolCalls', 'staticToolCalls',
   'dynamicToolCalls', 'toolResults', 'staticToolResults', 'dynamicToolResults', 'warnings', 'request', 'response', 'providerMetadata', 'stoppedBy', 'steps', 'finalStep'];
@@ -49,8 +53,9 @@ export async function streamRun(text) {
     // Tools read this clock for their own time.
     Object.defineProperty(performance, 'now', { configurable: true, value: () => 0 });
     try {
-      const connect = name => factories[name]({ apiKey: 'synthetic', generateId: () => `made-${ids++}`, fetch: async (_, init) => {
+      const connect = name => factories[name]({ apiKey: 'synthetic', ...(name === 'gateway' && { ...input.gateway, ...(input.gateway?.key === '' && gatewayLogin(input.gateway)) }), generateId: () => `made-${ids++}`, fetch: async (url, init) => {
         waits();
+        if (name === 'gateway') note('gateway', gatewayRequest(url, init.headers));
         note('post', JSON.parse(init.body));
         const { status = 200, body, headers } = input.replies[sent++];
         return new Response(body, { status, headers: { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...headers } });
@@ -78,7 +83,8 @@ export async function streamRun(text) {
           _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
         // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
       } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }
-      for await (const part of run.fullStream) note('part', shown(part));
+      // An event that cannot be read breaks the stream, and no result ever comes.
+      try { for await (const part of run.fullStream) note('part', shown(part)); } catch (error) { note('broken', { ...error, name: error.name, message: error.message }); note('ended'); return trace; }
       waits();
       const result = {};
       for (const name of promised) {
@@ -154,17 +160,28 @@ export function streamed(body, provider, pieces = 2) {
     });
     return sse([...rows, { type: head.incomplete_details ? 'response.incomplete' : 'response.completed', response: { ...head, ...(usage && { usage }) } }]);
   }
+  if (provider === 'gateway') {
+    const { content, warnings, response, ...end } = answer, rows = warnings ? [{ type: 'stream-start', warnings }] : [];
+    if (response) rows.push({ type: 'response-metadata', ...response });
+    content.forEach((part, at) => {
+      const id = part.toolCallId ?? String(at), { type, text, providerMetadata } = part, own = providerMetadata && { providerMetadata };
+      if (type === 'text' || type === 'reasoning') rows.push({ type: `${type}-start`, id, ...(pieces === 1 && own) }, ...cut(text, pieces).map(delta => ({ type: `${type}-delta`, id, delta })), { type: `${type}-end`, id, ...(pieces !== 1 && own) });
+      else if (type === 'tool-call' && !part.providerExecuted) rows.push({ type: 'tool-input-start', id, toolName: part.toolName, ...own }, ...cut(part.input, pieces).map(delta => ({ type: 'tool-input-delta', id, delta })), { type: 'tool-input-end', id }, part);
+      else rows.push(part);
+    });
+    return sse([...rows, { type: 'finish', ...end }]);
+  }
   const { choices: [{ message, finish_reason }], usage, ...head } = answer, row = (delta, end = null) => ({ ...head, choices: [{ index: 0, delta, finish_reason: end }] });
   return sse([row({ role: 'assistant', content: '' }), ...(message.reasoning_content ? cut(message.reasoning_content, pieces).map(text => row({ reasoning_content: text })) : []), ...(message.content ? cut(message.content, pieces).map(content => row({ content })) : []),
     ...(message.refusal ? [row({ refusal: message.refusal })] : []), ...(message.tool_calls ?? []).flatMap((call, index) => cut(call.function.arguments, pieces).map((text, n) => row({ tool_calls: [{ index, ...(n === 0 && { id: call.id, type: call.type }), function: { ...(n === 0 && { name: call.function.name }), arguments: text } }] }))),
     ...(message.annotations ? [row({ annotations: message.annotations })] : []), row({}, finish_reason), ...(usage ? [{ ...head, choices: [], usage }] : [])]) + 'data: [DONE]\n\n';
 }
 
-const wire = body => { try { const row = JSON.parse(body); return row.candidates ? 'google' : row.output ? 'responses' : row.type === 'message' ? 'anthropic' : row.choices ? 'chat' : undefined; } catch { return undefined; } };
+const wire = body => { try { const row = JSON.parse(body); return Array.isArray(row.content) && row.finishReason ? 'gateway' : row.candidates ? 'google' : row.output ? 'responses' : row.type === 'message' ? 'anthropic' : row.choices ? 'chat' : undefined; } catch { return undefined; } };
 
 /** The runs of generateText's comparison, with streamed answers. */
-export function streamRows(count, seed) {
-  return textRows(count, seed).map((text, at) => {
+export function streamRows(count, seed, starts, models) {
+  return textRows(count, seed, starts, models).map((text, at) => {
     const row = JSON.parse(text), pieces = 1 + at % 3;
     for (const reply of row.replies) { const provider = wire(reply.body); if (provider) reply.body = streamed(reply.body, provider, pieces); }
     if (row.settings.include) { const { responseBody, ...include } = row.settings.include; row.settings.include = { ...include, rawChunks: at % 4 === 0 }; }
@@ -177,5 +194,13 @@ export function streamRows(count, seed) {
 
 export async function testStreamRuns(compare, count = 1200, seed = 73) {
   const rows = streamRows(count, seed);
+  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
+}
+
+export const gatewayStarts = [['gateway'], ['gateway', ...direct]];
+
+/** Runs that start with a Gateway model. A prepared step can choose the model of another provider. */
+export async function testGatewayStreams(compare, count = 1200, seed = 89) {
+  const rows = streamRows(count, seed, ...gatewayStarts);
   for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
 }

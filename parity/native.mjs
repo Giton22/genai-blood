@@ -666,5 +666,8 @@ await (await import('./agent-loop.mjs')).testGatewayAgents(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentLimits(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentTimeouts(compareAsync);
 await (await import('./stream-run.mjs')).testStreamRuns(compareAsync);
+await (await import('./stream-run.mjs')).testGatewayStreams(compareAsync);
+await (await import('./gateway-stream.mjs')).testGatewayParts(compareAsync);
+await (await import('./agent-loop.mjs')).testGatewayAgentStreams(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreams(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreamLimits(compareAsync);
