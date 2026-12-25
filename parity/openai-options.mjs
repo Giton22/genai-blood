@@ -18,7 +18,7 @@ function modelRows(provider){
   for(const id of models){
     const add=(options,settings={},extra={})=>rows.push({provider,id,settings,...(options&&{providerOptions:{openai:options}}),...extra});
     for(const settings of [{},{temperature:.5},{topP:.5},{topK:3},{temperature:0,topP:1,seed:1,frequencyPenalty:.1,presencePenalty:.1,
-      stopSequences:['x']},{maxOutputTokens:100}])for(const options of [null,{reasoningEffort:'none'},{forceReasoning:true},{forceReasoning:false}])
+      stopSequences:['x']},{stopSequences:[]},{maxOutputTokens:100}])for(const options of [null,{reasoningEffort:'none'},{forceReasoning:true},{forceReasoning:false}])
       add(options,settings,{instructions:'Be brief'});
     for(const reasoning of levels)for(const tools of [false,true]){
       add(null,{reasoning},{tools});

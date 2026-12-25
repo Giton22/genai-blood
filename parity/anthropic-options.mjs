@@ -18,7 +18,7 @@ export async function testAnthropicModels(compare){
     const add=(options,settings={},extra={})=>rows.push({provider:'anthropic',id,settings,
       ...(options&&{providerOptions:{anthropic:options}}),...extra});
     for(const settings of [{},{temperature:.5},{topP:.5},{topK:3},{temperature:.5,topP:.5,topK:3},{maxOutputTokens:100},
-      {maxOutputTokens:1000000},{temperature:1.5},{temperature:-1},{seed:1,frequencyPenalty:.1,presencePenalty:.1}])add(null,settings);
+      {maxOutputTokens:1000000},{temperature:1.5},{temperature:-1},{stopSequences:['x']},{stopSequences:[]},{seed:1,frequencyPenalty:.1,presencePenalty:.1}])add(null,settings);
     for(const reasoning of levels){
       add(null,{reasoning});
       add(null,{reasoning,temperature:.5,topP:.5,topK:3,maxOutputTokens:5000});

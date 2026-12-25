@@ -21,7 +21,7 @@ export async function testGoogleModels(compare){
   const rows=[];
   for(const id of models){
     const add=(settings,extra={},google)=>rows.push({provider:'gemini',id,settings,...extra,...(google&&{providerOptions:{google}})});
-    for(const settings of [{},{temperature:.5,topP:.5,topK:3,seed:1,stopSequences:['x'],maxOutputTokens:100},{frequencyPenalty:.1},{presencePenalty:.1},
+    for(const settings of [{},{temperature:.5,topP:.5,topK:3,seed:1,stopSequences:['x'],maxOutputTokens:100},{stopSequences:[]},{frequencyPenalty:.1},{presencePenalty:.1},
       {frequencyPenalty:0,presencePenalty:0}])add(settings,{instructions:'Be brief'});
     for(const reasoning of levels){
       add({reasoning});
