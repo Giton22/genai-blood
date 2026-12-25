@@ -201,9 +201,12 @@ function contentCases() {
   // Claude reports calls that are still running. Their results arrive in a later step.
   const busy = id => ({type:'tool-result',toolCallId:id,toolName:'work',output:{type:'text',value:'work ('+id+') is still running.'},providerOptions:{anthropic:{status:'running'}}});
   const step = (...ids) => ({type:'step-start',runningToolResults:ids.map(busy)});
-  // Left out: a later step or turn that replays the result (`lateToolCallIds`). Blood refuses that
-  // history, because prompt_turns.blood does not read the saved "running" status.
-  const claude = [[user,turn('a',step('c1'),done)],[user,turn('a',step('c1','c2'),done,{...done,toolCallId:'c2'})]];
+  const late = (...ids) => ({type:'step-start',lateToolCallIds:ids});
+  const claude = [[user,turn('a',step('c1'),done)],[user,turn('a',step('c1','c2'),done,{...done,toolCallId:'c2'})],
+    [user,turn('a',step('c1'),done,{type:'step-start'},say('ok'))],[user,turn('a',step('c1'),done,late('c1'),say('ok'))],
+    [user,turn('a',step('c1'),done),{...user,id:'v'}],[user,turn('a',step('c1'),done,{type:'step-start'},say('ok')),{...user,id:'v'}],
+    [user,turn('a',step('c1','c2'),done,{...done,toolCallId:'c2'},late('c2'),say('one'),late('c1'),say('two')),{...user,id:'v'}],
+    [user,turn('a',step('c1'),done,{type:'step-start'},{...done,toolCallId:'c2'},late('c1'),say('ok')),{...user,id:'v'}]];
   for (const messages of [...lists,...claude]) for (const convertData of [false,true]) for (const [entry,provider] of [['stream','chat'],['response','compatible'],['pipe','anthropic'],...(convertData ? [] : [['direct','anthropic']])]) {
     // Another provider has no running status. A compatible model downloads images, which needs a network.
     if (claude.includes(messages) && provider !== 'anthropic') continue;
