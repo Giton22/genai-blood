@@ -3,6 +3,8 @@ namespace parity
 priv layer RunSink(move input: std.json.Value, move seen: std.sync.Atomic<u64>): genai.MediaSink needs { std.sys.Stdio } {
     fn on_part(part: std.json.Value) { completion_event("part",part); let _ = seen.fetch_add(1,.AcqRel) }
     fn on_error(error: std.json.Value) { completion_event("onError",error) }
+    fn on_warnings(warnings: std.json.Value) { completion_event("warnings",warnings) }
+    fn on_finish(result: std.json.Value) { completion_event("finish",genai_fields(result)) }
     fn cancelled() -> bool {
         let .Some(limit) = (input.get("cancelAfter") ?? .Null).as_u64() else { return false }
         seen.load(.Acquire) >= limit
@@ -22,6 +24,15 @@ priv layer RunModel(move input: std.json.Value): genai.StreamingMediaModel needs
     }
 }
 
+// Warnings have their own event.
+priv fn genai_fields(value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != "warnings" { out.push(keys.get(i),values.get(i).clone()) } }
+    }
+    out.finish()
+}
+
 priv fn run_refusal() -> genai.SDKError {
     genai.SDKError.api_call("busy",std.json.Value.parse(r#"{"url":"mock","requestBodyValues":{},"statusCode":429}"#) ?? .Null)
 }
@@ -29,7 +40,7 @@ priv fn run_refusal() -> genai.SDKError {
 priv fn run_media(input: std.json.Value) -> std.json.Value needs { genai.StreamingMediaModel, genai.MediaSink }
     fails { genai.Error, genai.SDKError, genai.MediaStreamError }
 {
-    let model = genai.Endpoint { provider: "mock", model: "m" }
+    let model = genai.Endpoint { provider: "mock", model: "m", specification_version: (input.get("version") ?? .Null).as_str() ?? "v4" }
     let options = input.get("options") ?? .Null
     let headers = options.get("headers") ?? .Null
     let provider_options = options.get("providerOptions") ?? .Null
@@ -67,7 +78,8 @@ priv fn gap_media_run(input: std.json.Value) needs { std.sys.Stdio } fails { gen
                 .Null
             },
             genai.MediaStreamError { name, message, cause, response } => {
-                failed = .Some(genai.MediaStreamError { name, message, cause, response }.failure_value())
+                let issue = genai.MediaStreamError { name: name.clone(), message, cause, response }
+                failed = .Some(if name.starts_with("AI_") { issue.failure_value() } else { issue.sdk_error().json() })
                 .Null
             },
             _ => ?,

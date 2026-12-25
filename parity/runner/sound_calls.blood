@@ -1,30 +1,77 @@
 namespace parity
 
-/// Scripted replies for speech, transcription and skill uploads.
-priv layer SoundReplies(move input: std.json.Value, move halted: std.sync.Atomic<bool>): genai.MediaModel needs { std.sys.Stdio } {
-    fn do_speech(_endpoint: genai.Endpoint, call: genai.MediaCall) -> std.json.Value fails { genai.SDKError } { sound_reply(input,halted,call)? }
-    fn do_transcribe(_endpoint: genai.Endpoint, call: genai.MediaCall) -> std.json.Value fails { genai.SDKError } { sound_reply(input,halted,call)? }
-    fn upload_skill(_endpoint: genai.Endpoint, params: std.json.Value) -> std.json.Value fails { genai.SDKError } {
-        sound_reply(input,halted,genai.MediaCall { params: params.clone() })?
-    }
-    fn cancelled() -> bool { halted.load(.Acquire) }
-    fn pause(ms: u64) {
-        completion_event("wait",.Number(std.json.Number { text: "$ms" }))
-        if gap_text(input,"abort") == "waiting" { halted.store(true,.Release) }
+/// The abort of a call, and how many replies of each kind were given.
+priv shareable service SoundState {
+    fn stop()
+    fn stopped() -> bool
+    fn next(kind: str) -> u64
+}
+
+priv layer SoundCounts(move halted: std.sync.Atomic<bool>, move sent: std.sync.Atomic<u64>, move asked: std.sync.Atomic<u64>, move fetched: std.sync.Atomic<u64>): SoundState {
+    fn stop() { halted.store(true,.Release) }
+    fn stopped() -> bool { halted.load(.Acquire) }
+    fn next(kind: str) -> u64 {
+        match kind { "replies" => sent.fetch_add(1,.AcqRel), "native" => asked.fetch_add(1,.AcqRel), _ => fetched.fetch_add(1,.AcqRel) }
     }
 }
 
-priv fn sound_reply(input: std.json.Value, halted: std.sync.Atomic<bool>, call: genai.MediaCall) -> std.json.Value
-    needs { std.sys.Stdio } fails { genai.SDKError }
-{
-    completion_event("call",call.params)
+/// Scripted replies for speech, transcription and skill uploads.
+priv layer SoundReplies(move input: std.json.Value): genai.MediaModel needs { SoundState, std.sys.Stdio } {
+    fn do_speech(_endpoint: genai.Endpoint, call: genai.MediaCall) -> std.json.Value fails { genai.SDKError } { sound_reply(input,call.params)? }
+    fn do_transcribe(_endpoint: genai.Endpoint, call: genai.MediaCall) -> std.json.Value fails { genai.SDKError } { sound_reply(input,call.params)? }
+    fn reads_url(_endpoint: genai.Endpoint) -> bool { input.get_view("native").is_some() }
+    fn do_transcribe_url(_endpoint: genai.Endpoint, call: genai.MediaCall) -> Option<std.json.Value> fails { genai.SDKError } {
+        completion_event("url",call.params)
+        let reply = (input.get("native") ?? .Null).at(SoundState.next("native")) ?? .Null
+        if reply.get_view("error") is .Some(raw) { fail media_refusal(raw.to_owned()) }
+        if reply.is_null() { .None } else { .Some(reply) }
+    }
+    fn upload_skill(_endpoint: genai.Endpoint, params: std.json.Value) -> std.json.Value fails { genai.SDKError } { sound_reply(input,params)? }
+    fn cancelled() -> bool { SoundState.stopped() }
+    fn pause(ms: u64) {
+        completion_event("wait",.Number(std.json.Number { text: "$ms" }))
+        if gap_text(input,"abort") == "waiting" { SoundState.stop() }
+    }
+}
+
+priv layer SoundFiles(move input: std.json.Value): genai.DownloadHost needs { SoundState, std.sys.Stdio } {
+    fn fetch(url: str, mut buffer: genai.DownloadBuffer) fails { genai.SDKError } {
+        completion_event("fetch",.Str(url.clone()))
+        let file = (input.get("files") ?? .Null).at(SoundState.next("files")) ?? .Null
+        if gap_text(input,"abort") == "fetching" { SoundState.stop() }
+        if SoundState.stopped() { fail genai.SDKError.abort() }
+        buffer.start((file.get("status") ?? .Null).as_u64() ?? 200,gap_text(file,"statusText"),(file.get("type") ?? .Null).as_str(),.None)?
+        let bytes = gap_base64(gap_text(file,"audio")) catch { _ => fail genai.SDKError { name: "blood", message: "fixture" } }
+        buffer.write(bytes.view_of())?
+    }
+}
+
+priv fn sound_reply(input: std.json.Value, params: std.json.Value) -> std.json.Value needs { SoundState, std.sys.Stdio } fails { genai.SDKError } {
+    completion_event("call",params)
     let abort = gap_text(input,"abort")
-    let number = call.attempt + 1
-    if abort == "during-$number" || abort == "after-$number" { halted.store(true,.Release) }
+    let index = SoundState.next("replies")
+    let number = index + 1
+    if abort == "during-$number" || abort == "after-$number" { SoundState.stop() }
     if abort == "during-$number" { fail genai.SDKError.abort() }
-    let reply = (input.get("replies") ?? .Null).at(call.attempt) ?? .Null
+    let reply = (input.get("replies") ?? .Null).at(index) ?? .Null
     if reply.get_view("error") is .Some(raw) { fail media_refusal(raw.to_owned()) }
     reply
+}
+
+/// Audio at an address, which the provider or the default download reads.
+priv fn sound_at_url(model: genai.Endpoint, input: std.json.Value, url: str) -> std.json.Value
+    needs { genai.MediaModel, genai.DownloadHost } fails { genai.Error, genai.SDKError }
+{
+    genai.transcribe_url(model,url,transcription_settings(input.get("options") ?? .Null))?.json()
+}
+
+priv fn transcription_settings(options: std.json.Value) -> genai.TranscriptionOptions {
+    let settings = genai.TranscriptionOptions { max_retries: (options.get("maxRetries") ?? .Null).as_u64() ?? 2,
+        headers: options.get("headers") ?? .Null, provider_options: options.get("providerOptions") ?? .Null }
+    if options.get_view("timestampGranularities") is .Some(wanted) {
+        settings.timestamp_granularities = .Some(std.json.decode<Vec<str>>(wanted.encode()) ?? [])
+    }
+    settings
 }
 
 priv fn sound_result(model: genai.Endpoint, input: std.json.Value, options: std.json.Value) -> std.json.Value
@@ -43,12 +90,8 @@ priv fn sound_result(model: genai.Endpoint, input: std.json.Value, options: std.
         return genai.generate_speech_checked(model,gap_text(options,"text"),settings)?.json()
     }
     if family == "transcription" {
-        let settings = genai.TranscriptionOptions { max_retries: retries, headers, provider_options }
-        if options.get_view("timestampGranularities") is .Some(wanted) {
-            settings.timestamp_granularities = .Some(std.json.decode<Vec<str>>(wanted.encode()) ?? [])
-        }
         let audio = genai.Media { media_type: gap_text(input,"contentType"), bytes: if input.get_view("bytes").is_some() { gap_bytes(input)? } else { gap_base64(gap_text(input,"audio"))? } }
-        return genai.transcribe_checked(model,audio,settings)?.json()
+        return genai.transcribe_checked(model,audio,transcription_settings(options))?.json()
     }
     let files: Vec<genai.SkillFile> = []
     let source = options.get("files") ?? .Null
@@ -61,9 +104,12 @@ priv fn sound_result(model: genai.Endpoint, input: std.json.Value, options: std.
 
 priv fn gap_sound_call(input: std.json.Value) needs { std.sys.Stdio } fails { genai.Error, std.sys.IoError } {
     std.sys.Stdio.write_out("[\"sound\"")?
-    provide { SoundReplies(input.clone(),std.sync.Atomic.new<bool>(gap_text(input,"abort") == "before")) } {
+    provide { SoundCounts(std.sync.Atomic.new<bool>(gap_text(input,"abort") == "before"),std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),
+        SoundReplies(input.clone()), SoundFiles(input.clone()) } {
         let failed: Option<genai.SDKError> = .None
-        let value = sound_result(genai.Endpoint { provider: "mock", model: "m" },input,input.get("options") ?? .Null) catch {
+        let model = genai.Endpoint { provider: "mock", model: "m", specification_version: (input.get("version") ?? .Null).as_str() ?? "v4" }
+        let url = gap_text(input,"url")
+        let value = try { if url.is_empty() { sound_result(model,input,input.get("options") ?? .Null)? } else { sound_at_url(model,input,url)? } } catch {
             genai.SDKError { name, kind, message, details } => {
                 failed = .Some(genai.SDKError { name, kind, message, details })
                 .Null
