@@ -4,7 +4,7 @@ Start with the [native text example](../README.md). Code fragments below use its
 
 ## Buffered text with SDK retry defaults
 
-Use [generate_text_checked or chat_checked](../checked_generation.blood) with the same model and transport as the native example. Both can raise `genai.Error` for local problems and `genai.SDKError` for provider failures. Omitting options selects `Options.sdk()`. It allows empty text, uses the SDK tool choice rules and defaults to two retries. The request omits the output token limit unless required by the provider. To override one setting, start with the SDK defaults.
+Use [generate_text_checked or chat_checked](../generation/checked_generation.blood) with the same model and transport as the native example. Both can raise `genai.Error` for local problems and `genai.SDKError` for provider failures. Omitting options selects `Options.sdk()`. It allows empty text, uses the SDK tool choice rules and defaults to two retries. The request omits the output token limit unless required by the provider. To override one setting, start with the SDK defaults.
 
 ```blood
 let options = genai.Options.sdk()
@@ -51,7 +51,7 @@ settings.options.tools = [lookup]
 let run = genai.generate_text_with_tools(model,input,settings)?
 ```
 
-For the behaviour of `ToolLoopAgent`, start from `AgentOptions.for_agent`. It stops after 20 steps and reports a warning to `Middleware.on_run_event` when it reaches that limit. For a limit of your own, set `max_steps` and `default_limit = false`. `agent.generate_call(input,call)` and `agent.stream_call(input,call)` also take an [AgentCall](../ui_call.blood): call options with their schema, `prepare` for the SDK's `prepareCall`, and a `timeout`. The timeout of the call goes before the one that `prepare` sets.
+For the behaviour of `ToolLoopAgent`, start from `AgentOptions.for_agent`. It stops after 20 steps and reports a warning to `Middleware.on_run_event` when it reaches that limit. For a limit of your own, set `max_steps` and `default_limit = false`. `agent.generate_call(input,call)` and `agent.stream_call(input,call)` also take an [AgentCall](../ui/ui_call.blood): call options with their schema, `prepare` for the SDK's `prepareCall`, and a `timeout`. The timeout of the call goes before the one that `prepare` sets.
 
 ```blood
 let agent = genai.Agent { model, options: genai.AgentOptions.for_agent() }
@@ -167,7 +167,7 @@ Across providers, SDK mode executes tools only when the model finishes with `sto
 
 SDK streaming preserves text and function calls in their original order, including multiple parts in one frame. Signed calls carry Google thought signatures through UI events, results and the next request. If the provider omits a call ID, Blood assigns a local ID and checks it against earlier calls.
 
-The [incremental argument decoder](../gemini_arguments.blood) handles incoming `partialArgs`, including nested fields, contiguous array indices, continued strings and empty containers. Only completed calls enter validation. The standard Google endpoint does not request Vertex-only streaming features.
+The [incremental argument decoder](../providers/google/gemini_arguments.blood) handles incoming `partialArgs`, including nested fields, contiguous array indices, continued strings and empty containers. Only completed calls enter validation. The standard Google endpoint does not request Vertex-only streaming features.
 
 ### Agent results on startup failure
 
@@ -177,7 +177,7 @@ Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_t
 
 ## Reranking results
 
-Use `rerank_checked(endpoint, query, documents, options)?` with a [RerankingModel](../rerank.blood), `std.sys.Random` and `std.sys.Clock`. Pass a vector of JSON strings or objects. The model receives the document type, original values, optional `top_n`, headers and provider options. Empty input skips the model. The checked API preserves model order and repeated indices and rejects invalid indices before looking up documents. The existing `rerank` convenience function keeps its stricter text and count checks.
+Use `rerank_checked(endpoint, query, documents, options)?` with a [RerankingModel](../embedding/rerank.blood), `std.sys.Random` and `std.sys.Clock`. Pass a vector of JSON strings or objects. The model receives the document type, original values, optional `top_n`, headers and provider options. Empty input skips the model. The checked API preserves model order and repeated indices and rejects invalid indices before looking up documents. The existing `rerank` convenience function keeps its stricter text and count checks.
 
 `RerankResult.json()` includes the original documents, scores with original indices and documents, the response and any provider metadata. Call `reranked_documents()` to retrieve just the ordered documents. Implement `observe()` and `event(name, event)` to receive lifecycle events, including warnings. Only send events to trusted handlers since they can contain raw headers and documents. Custom models implement `pause(ms)` for retry delays and `cancelled()` for cancellation checks between calls.
 
@@ -214,15 +214,15 @@ Custom HTTP transports can opt into native callbacks through `observe_embeddings
 
 Use `embed_checked(endpoint, value, options)?` or `embed_many_checked(endpoint, values, options)?` to keep the input, embeddings, token count, warnings, provider metadata and response for each batch. `EmbeddingResult.json()` produces the corresponding SDK shape. An unavailable token count is `.None` and serializes as JSON null. An empty batch uses zero tokens and makes no requests. The existing `embed` and `embed_many` functions continue to return vectors.
 
-Provide an [EmbeddingModel](../embedding.blood), `std.sys.Random` and `std.tasks.Tasks`. Custom providers implement `do_embed` and can declare count and UTF-8 byte limits through `limits`. A single oversized value stays intact. If the provider allows parallel requests, `max_parallel_calls` bounds each group. Calls can finish out of order. The returned rows and warnings follow input order. The provider can transform options for each range once before retries and implement cancellation, pauses and clock access.
+Provide an [EmbeddingModel](../embedding/embedding.blood), `std.sys.Random` and `std.tasks.Tasks`. Custom providers implement `do_embed` and can declare count and UTF-8 byte limits through `limits`. A single oversized value stays intact. If the provider allows parallel requests, `max_parallel_calls` bounds each group. Calls can finish out of order. The returned rows and warnings follow input order. The provider can transform options for each range once before retries and implement cancellation, pauses and clock access.
 
-To receive lifecycle events, return true from `observe()` and implement `event(name, event)`. The observer may receive input values, headers, raw responses and application context. Only pass trusted handlers. The [test provider](../embedding_tests.blood) shows how to implement a model with independent retries per range.
+To receive lifecycle events, return true from `observe()` and implement `event(name, event)`. The observer may receive input values, headers, raw responses and application context. Only pass trusted handlers. The [test provider](../embedding/embedding_tests.blood) shows how to implement a model with independent retries per range.
 
 ## UI streams
 
 For a chat POST, decode the body with `genai.ui_messages(body)?`. It accepts a nonempty array under `messages`, requires IDs and joins text parts in each user or assistant message. It skips reasoning, step markers and custom data, rejects unsupported parts including tool history, and rejects system messages. Supply system instructions on the server. Keep authoritative tool history in the application.
 
-For a saved conversation, pass the messages array to [UIMessageSchema](../ui_schema.blood). Use the normalized result with [convert_to_model_messages](../ui_conversion.blood) to build SDK model-message JSON. These functions raise `SDKError`. For example, when no tools are registered, use an explicit empty list to avoid replaying stale tool outputs.
+For a saved conversation, pass the messages array to [UIMessageSchema](../ui/ui_schema.blood). Use the normalized result with [convert_to_model_messages](../ui/ui_conversion.blood) to build SDK model-message JSON. These functions raise `SDKError`. For example, when no tools are registered, use an explicit empty list to avoid replaying stale tool outputs.
 
 ```blood
 let schema = genai.UIMessageSchema { tools: .Some([]) }
@@ -234,9 +234,9 @@ let converted = genai.convert_to_model_messages(checked, genai.UIConversion {
 
 The converter retains role and step boundaries, approval records, tool results and file references. It assumes validated inputs and already normalized file URLs. The host still controls which system instructions, files, tools and approvals are trusted. Use `UIReader.resume` to restore an assistant snapshot. `push_checked` reports protocol errors with chunk IDs.
 
-Use [StreamResponse](../stream_response.blood) for custom status and headers. Its incremental body exposes `prelude`, `push`, `tick` and `finish`. Schedule `tick` on a monotonic timer for idle comments. Override the default connection header if the server closes the socket.
+Use [StreamResponse](../stream/stream_response.blood) for custom status and headers. Its incremental body exposes `prelude`, `push`, `tick` and `finish`. Schedule `tick` on a monotonic timer for idle comments. Override the default connection header if the server closes the socket.
 
-Use [UIStream](../ui.blood) to build [UI message events](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) and replay them from an event offset.
+Use [UIStream](../ui/ui.blood) to build [UI message events](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) and replay them from an event offset.
 
 ```blood
 let stream = genai.UIStream.new("reply-1", false)
@@ -252,7 +252,7 @@ let remaining_body = stream.resume(cursor)?
 
 Send the headers once, then write the two body segments in order. Use `true` for plain text. For SSE, the opening frames are automatic. A terminal `.Finish`, `.Error` or `.Abort` closes the stream. Emit `.ToolInput`, `.Approval` and `.ToolOutput` explicitly when managing tool state. Keep error messages safe to display.
 
-For a decoded SDK text stream part, call [to_ui_message_chunk](../ui_chunk.blood). For an entire stream, use [UIChunkStream](../ui_chunk_stream.blood). It suppresses duplicate invalid tool errors and emits metadata before step boundaries. Pass normalized URLs in steering attachments. When a tool transforms its arguments, set `input_schema_input` to the original input on the approval request and clear it afterward.
+For a decoded SDK text stream part, call [to_ui_message_chunk](../ui/ui_chunk.blood). For an entire stream, use [UIChunkStream](../ui/ui_chunk_stream.blood). It suppresses duplicate invalid tool errors and emits metadata before step boundaries. Pass normalized URLs in steering attachments. When a tool transforms its arguments, set `input_schema_input` to the original input on the approval request and clear it afterward.
 
 ```blood
 let options = genai.UIChunkOptions {
@@ -302,7 +302,7 @@ provide { SocketSink(), ChatHooks(), genai.UIMessages(options), genai.UIMessageO
 }
 ```
 
-`SocketSink`, `ChatHooks`, `ProviderTransport` and `AppTools` are your own layers. Invalid history fails before the first write. Later errors reach the client as an error chunk, followed by the end event. Set `direct.call` to an [AgentCall](../ui_call.blood) for the SDK's call options, `prepareCall` and `timeout`. The time limits follow the SDK's rule if your hooks implement `UIMessageHooks.clock_ns`. Without a clock they are stricter and count every byte from the request. If the provider call refuses the history, `run.start_error` holds that error.
+`SocketSink`, `ChatHooks`, `ProviderTransport` and `AppTools` are your own layers. Invalid history fails before the first write. Later errors reach the client as an error chunk, followed by the end event. Set `direct.call` to an [AgentCall](../ui/ui_call.blood) for the SDK's call options, `prepareCall` and `timeout`. The time limits follow the SDK's rule if your hooks implement `UIMessageHooks.clock_ns`. Without a clock they are stricter and count every byte from the request. If the provider call refuses the history, `run.start_error` holds that error.
 
 `convert_ui_messages_for_tools(messages, tools, conversion)?` converts history for a request that has these tools. A saved result keeps its output if its tool is registered again.
 
@@ -405,7 +405,7 @@ let output = reply.output
 
 Provide the same transport as for ordinary chat. On a final text turn, `Generation.output` contains the validated JSON value. A tool-only turn can defer the final output. Use `genai.validate_json(schema, text)?` for standalone validation. Use `.Partial(json)` and `partial_json(prefix)` only for display. A preview may contain just the complete top-level members of an unfinished object or array. UI streams send previews as `data-partial` chunks, which the SDK does not have. Return `false` from `UISink.send_partial_output()` to leave them out.
 
-The [validator](../schema.blood) checks the JSON Schema keywords of draft-07 and 2020-12: types and lists of types, `const`, `enum`, limits for numbers, strings, arrays and objects, `pattern`, `multipleOf`, `properties`, `patternProperties`, `additionalProperties`, `propertyNames`, `required`, `dependentRequired`, `dependentSchemas`, `items`, `prefixItems`, `contains`, `uniqueItems`, `anyOf`, `oneOf`, `allOf`, `not`, `if` with `then` and `else`, and `$ref` to a place in the same schema. String length counts characters. `format` is a note and is not checked. A schema with any other keyword, a reference to another document or more than 32 nested levels fails with `InvalidInput("schema")` before a request. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
+The [validator](../schema/schema.blood) checks the JSON Schema keywords of draft-07 and 2020-12: types and lists of types, `const`, `enum`, limits for numbers, strings, arrays and objects, `pattern`, `multipleOf`, `properties`, `patternProperties`, `additionalProperties`, `propertyNames`, `required`, `dependentRequired`, `dependentSchemas`, `items`, `prefixItems`, `contains`, `uniqueItems`, `anyOf`, `oneOf`, `allOf`, `not`, `if` with `then` and `else`, and `$ref` to a place in the same schema. String length counts characters. `format` is a note and is not checked. A schema with any other keyword, a reference to another document or more than 32 nested levels fails with `InvalidInput("schema")` before a request. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
 
 ## The end of a model call
 
@@ -425,9 +425,9 @@ Run `blood run tool_demo.main` from the repository root for a complete [calculat
 
 Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. To accept input as the SDK does with a Zod schema, register `Tool.shaped(name,description,shape)`: the tool receives the parsed value, without unknown fields and with defaults, and an approval keeps the original input. To send a schema that the validator does not know, such as one from an MCP server, register `Tool.unchecked(name,description,schema)`. Its calls are not checked, as with the SDK's `jsonSchema`, so check them in `Tools.refine_input` or in the tool. As in the pinned SDK, `.None` sends the declarations with a choice that forbids calls. To keep declarations private, omit them from `tools` or set `active_tools: .Some([])`. Set `Tool.strict` to `.Some(true)` to request provider schema enforcement. Local validation still applies.
 
-By default `.Named("lookup")` rejects a batch containing another tool. With `Options.sdk_tool_choice: true`, a named choice requires at least one matching call, and the same batch can run additional active tools. Use `active_tools: .Some(["lookup"])` to allow only that tool. An answer that breaks the choice fails with `AI_ToolChoiceViolationError` in prompt calls and buffered text runs. A streamed step reports the error, runs none of its tools and finishes with `error`. For raw V4 model content, [ToolChoice.check](../tool_errors.blood) reports a typed SDK error with the provider, model ID, finish reason and original content. Interrupted responses may omit required calls.
+By default `.Named("lookup")` rejects a batch containing another tool. With `Options.sdk_tool_choice: true`, a named choice requires at least one matching call, and the same batch can run additional active tools. Use `active_tools: .Some(["lookup"])` to allow only that tool. An answer that breaks the choice fails with `AI_ToolChoiceViolationError` in prompt calls and buffered text runs. A streamed step reports the error, runs none of its tools and finishes with `error`. For raw V4 model content, [ToolChoice.check](../tools/tool_errors.blood) reports a typed SDK error with the provider, model ID, finish reason and original content. Interrupted responses may omit required calls.
 
-Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text`, `execution-denied` or `content`. The [provider encoder](../tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. An executed tool that returns a JSON string is sent to the model as text. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
+Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text`, `execution-denied` or `content`. The [provider encoder](../tools/tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. An executed tool that returns a JSON string is sent to the model as text. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
 
 ```blood
 let lookup = genai.Tool {
@@ -440,7 +440,7 @@ let session = genai.ToolSession.new()
 let results = session.run(options.tools, reply.calls)?
 ```
 
-Supply a [Tools layer](../tools_tests.blood) alongside the transport. Implement `execute(call)` to return valid JSON. Approval defaults to false for tools marked `approval: true`. Implement `approve(call)` using your local policy. Optional `repair(call)` can return replacement argument JSON. The session validates repairs before approval, checks the entire batch before dispatch and reserves IDs before invoking user code. Keep one session across turns. Use durable idempotency checks for external side effects that may outlive the session.
+Supply a [Tools layer](../tools/tools_tests.blood) alongside the transport. Implement `execute(call)` to return valid JSON. Approval defaults to false for tools marked `approval: true`. Implement `approve(call)` using your local policy. Optional `repair(call)` can return replacement argument JSON. The session validates repairs before approval, checks the entire batch before dispatch and reserves IDs before invoking user code. Keep one session across turns. Use durable idempotency checks for external side effects that may outlive the session.
 
 For a manual follow-up, append an assistant `Message` containing the calls and a user `Message` containing the results. For automatic execution, provide your tool layer (here named `Lookup`) and a task runner.
 
@@ -453,7 +453,7 @@ provide { std.sys.Host, genai.Curl, Lookup, genai.DefaultMiddleware, std.tasks.P
 }
 ```
 
-The [agent](../agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
+The [agent](../agent/agent.blood) uses buffered chat in `run_agent` and sends incremental events in `stream_agent`. It defaults to 20 steps and serial execution. Use parallel execution only for independent operations. Results retain call order. The returned history includes validated calls and results, with token totals summed from reported counts. Stops are `.Complete`, `.StepLimit` and `.Tool`. Set `stop_on_tool: .Some("lookup")` to stop after that tool executes. By default, denial fails with `.Denied(id)`.
 
 ### Tool execution callbacks
 
@@ -465,7 +465,7 @@ Implement these optional methods on your `Tools` layer to inspect or handle auth
 
 Each callback runs synchronously on the worker handling the call. Parallel and background calls may overlap. Treat messages, context and results as private. These callbacks apply to agent runs, including resumed runs. A standalone `ToolSession.run` keeps its existing behavior.
 
-To correlate the callbacks, set `AgentOptions.call_id` or call `config.assign_call_id()?` once per generation with `std.sys.Random` available. For durations, implement `Tools.execution_clock_ms()` with a monotonic clock. The ID and duration default to `.None`. See the [execution tests](../tool_execution_tests.blood) for a complete layer with a deterministic clock.
+To correlate the callbacks, set `AgentOptions.call_id` or call `config.assign_call_id()?` once per generation with `std.sys.Random` available. For durations, implement `Tools.execution_clock_ms()` with a monotonic clock. The ID and duration default to `.None`. See the [execution tests](../tools/tool_execution_tests.blood) for a complete layer with a deterministic clock.
 
 ### Agent and tool context
 
@@ -473,7 +473,7 @@ Set `AgentOptions.runtime_context` for generation-wide JSON data and `AgentOptio
 
 Use `Tool.context_schema` for the supported JSON Schema checks and `Tools.validate_context(name, raw)` for custom validation or normalization. The latter receives `.None` for a missing tool entry and `.Some(.Null)` for explicit null. `Tool.validate_context(contexts)` exposes a checked result. An agent reports failures to `Tools.on_context_error` and stops with `.InvalidInput("tool context")`. That diagnostic may contain the raw value.
 
-The local `call.context` is available to input, approval and execution handlers. It is absent from saved calls, provider history and UI events. With approvals enabled, `Tools.global_decision(call, history, context)` can return a decision using the full raw context. Returning `.None` selects the per-tool path. `Tools.context_decision(call, history, runtime)` sees the validated tool context and can fall back to `Tools.decision`. Supply current context when resuming. [Native tests](../agent_context_tests.blood) exercise a context change between signed approval and parallel execution.
+The local `call.context` is available to input, approval and execution handlers. It is absent from saved calls, provider history and UI events. With approvals enabled, `Tools.global_decision(call, history, context)` can return a decision using the full raw context. Returning `.None` selects the per-tool path. `Tools.context_decision(call, history, runtime)` sees the validated tool context and can fall back to `Tools.decision`. Supply current context when resuming. [Native tests](../agent/agent_context_tests.blood) exercise a context change between signed approval and parallel execution.
 
 ### Observing tool inputs
 
@@ -486,7 +486,7 @@ Implement these optional methods on your `Tools` layer. Each receives the messag
 
 In SDK mode, OpenAI Chat and compatible streams correlate tool arguments by ID, index and name. Compatible streams can buffer arguments before a name arrives. Inputs close in index order when every call has an index, otherwise they close in arrival order. Ambiguous fragments are ignored. Missing or reused IDs get a local ID. Buffered SDK calls also generate IDs for absent, null and empty IDs. Override `Transport.new_tool_call_id` for buffered calls or `Observer.new_tool_call_id` or `UISink.new_tool_call_id` for streams with `genai.generate_id()` to use random IDs. The default uses deterministic local IDs and avoids generated collisions within the supplied history.
 
-For streaming starts and deltas, include `genai.ToolInputObserver` after your observer in the same `provide` block as your tool layer and stream transport. For example, use `genai.AgentUI, genai.ToolInputObserver` with a UI sink and `stream_agent_ui`. Existing observers keep their normal events. The wrapper retains the step messages while decoding and discards buffered fragments from retried attempts. When one tool input closes before the next starts, later previews wait until the preceding input is validated. The [callback tests](../tool_input_observer_tests.blood) show how to stop a stream from a callback.
+For streaming starts and deltas, include `genai.ToolInputObserver` after your observer in the same `provide` block as your tool layer and stream transport. For example, use `genai.AgentUI, genai.ToolInputObserver` with a UI sink and `stream_agent_ui`. Existing observers keep their normal events. The wrapper retains the step messages while decoding and discards buffered fragments from retried attempts. When one tool input closes before the next starts, later previews wait until the preceding input is validated. The [callback tests](../tools/tool_input_observer_tests.blood) show how to stop a stream from a callback.
 
 ### Native agent stream parts
 
@@ -537,7 +537,7 @@ SDK streams validate each complete JSON event against the selected provider’s 
 
 Checked text calls validate successful HTTP replies before returning text or tool calls. An invalid provider shape produces `AI_APICallError` with a nested `AI_TypeValidationError`. An empty Chat Completions choices array produces `AI_InvalidResponseDataError`. A Responses reply with no output field produces a non-retryable `AI_APICallError` even though its status is 500. `include.response_body` preserves the original JSON separately from the fields selected by the provider schema.
 
-The [stream](../stream_schema_data.blood) and [buffered](../response_schema_data.blood) validation tables ship with Blood and need no JavaScript at runtime. When updating a pinned provider, run `node parity/stream-schema.mjs --write` after installing the parity dependencies. Review the generated diff and run the differential suite.
+The [stream](../stream/stream_schema_data.blood) and [buffered](../providers/response_schema_data.blood) validation tables ship with Blood and need no JavaScript at runtime. When updating a pinned provider, run `node parity/stream-schema.mjs --write` after installing the parity dependencies. Review the generated diff and run the differential suite.
 
 For OpenAI Responses, `response.in_progress` starts a 50 ms wait for the next SSE event. Each complete metadata event restarts the wait. A provider error during that wait can reject the request. Once the wait expires, queued parts become visible and subsequent errors arrive in the stream. `StreamCurl` handles this automatically. A custom transport can call `stream.advance_time(now_ns)` during idle reads to release pending events. `feed_at` also checks the deadline before consuming new bytes. Plain `feed` has no elapsed time information.
 
@@ -549,7 +549,7 @@ Streaming can start the global approval policy or validate per-tool policy conte
 
 Implement `Tools.refine_input(name, input)` in the agent's tool layer to normalize a validated input before policy checks, execution and reporting. Return `.None` to leave it alone or `.Some(value)` to use a new JSON value. The host is responsible for preserving the tool's input contract. A failed refinement stops the agent by default. With `recover_invalid_tools: true`, the agent reports the failure as a tool error. Only `InvalidToolInput` and `NoSuchTool` errors can trigger repair.
 
-An approval binds the refined value. When it differs from the original, the pending request and UI chunk also contain the original schema input. Keep the entire pending request when saving an agent run. On resume the agent validates and refines the saved input again and checks that it matches the approved value before execution. Use a deterministic refiner. [Signed resume tests](../tool_refinement_tests.blood) show this with a non-idempotent refiner. The standalone `ToolSession` API retains its existing validation and approval behavior.
+An approval binds the refined value. When it differs from the original, the pending request and UI chunk also contain the original schema input. Keep the entire pending request when saving an agent run. On resume the agent validates and refines the saved input again and checks that it matches the approved value before execution. Use a deterministic refiner. [Signed resume tests](../tools/tool_refinement_tests.blood) show this with a non-idempotent refiner. The standalone `ToolSession` API retains its existing validation and approval behavior.
 
 ### Reading a live stream
 
@@ -693,7 +693,7 @@ fn to_model_output(_call: genai.ToolCall, _output: std.json.Value) -> Option<std
 
 ### Serial jobs
 
-Use [`with_serial_jobs`](../serial_jobs.blood) to run a single worker while callers submit jobs. Provide `std.tasks.PoolTasks` at the application boundary. The first callback handles each typed job. The second submits jobs and can return a value. The scope drains the queue and joins its worker on exit.
+Use [`with_serial_jobs`](../agent/serial_jobs.blood) to run a single worker while callers submit jobs. Provide `std.tasks.PoolTasks` at the application boundary. The first callback handles each typed job. The second submits jobs and can return a value. The scope drains the queue and joins its worker on exit.
 
 ```blood
 let finished = genai.with_serial_jobs<str,str,bool>({ queue, job =>
@@ -713,7 +713,7 @@ Pass `true` for the SDK's eager start. On an idle queue the caller waits until `
 
 `receipt.wait()` returns the job's own result, even if later jobs are still running. A failure leaves the worker available. Call `queue.wait_for_idle()` to wait for the queue to drain, including nested work. To register an idle observer now and wait later, use `queue.on_idle()` and release the handle with `genai.SerialIdle.release`. A running job can enqueue work but must return before its children execute. Waiting on its own children or on idle from the worker would deadlock.
 
-The existing `SerialJobExecutor.new()` API remains available for batching work to run at `wait_for_idle`. See [native tests](../serial_jobs_tests.blood) for independent observers, concurrent submissions and teardown.
+The existing `SerialJobExecutor.new()` API remains available for batching work to run at `wait_for_idle`. See [native tests](../agent/serial_jobs_tests.blood) for independent observers, concurrent submissions and teardown.
 
 ### Tool concurrency
 
@@ -746,13 +746,13 @@ When `Middleware.prepare` changes `active_tools`, the provider still receives th
 
 Use `Middleware.poll_steering(step, mut inbox)` to check a host inbox while the agent waits for background results. Return promptly from this callback. Call `inbox.steer(id, text)` for a message that should wake the wait. The running job continues and the message goes to the next model step. Set `SteeringMessage.message` to an SDK user message for images and files. The UI emits `steering-message` before that step starts. An ordinary held wait polls at intervals of up to 25 ms. A final step or an approval pause still drains outstanding work.
 
-A wait timeout limits how long the agent waits for news. It leaves the worker running. Set `timeout_seconds` to zero to poll. If a tool can block indefinitely, implement `Tools.cancel_background` so early exit can release it. The agent joins its workers before returning. See the [cancellation test](../anthropic_wait_tests.blood). The comparison suite uses an injected transport. Timing under load, changes to the wait declaration mid-run and interleaving several pending calls with approvals remain unverified.
+A wait timeout limits how long the agent waits for news. It leaves the worker running. Set `timeout_seconds` to zero to poll. If a tool can block indefinitely, implement `Tools.cancel_background` so early exit can release it. The agent joins its workers before returning. See the [cancellation test](../providers/anthropic/anthropic_wait_tests.blood). The comparison suite uses an injected transport. Timing under load, changes to the wait declaration mid-run and interleaving several pending calls with approvals remain unverified.
 
 To steer from your own object, create one `Steering` per run and pass it to `run_agent_steered` or `stream_agent_steered`. `Middleware.steered` gives the messages that a step added before it was prepared. `Steering.outcomes()` tell which messages were delivered and why others were not, also after a failed run. A message with `interrupt: true` repeats the current model call with that message, as long as the call has produced no output. Return true from `Middleware.interrupts()`, add the message in `poll_interrupt`, and let your transport fail with `Cancelled` to stop the request in flight.
 
 ### Streaming tool results
 
-Implement `open_output`, `read_output` and `close_output` on your `Tools` layer for iterable results. See the [native example](../tool_progress_tests.blood). Return `.None` from `open_output` for one-shot execution. A bound caller gets its permitted targets in the second parameter. Use a distinct handle for each open execution.
+Implement `open_output`, `read_output` and `close_output` on your `Tools` layer for iterable results. See the [native example](../tools/tool_progress_tests.blood). Return `.None` from `open_output` for one-shot execution. A bound caller gets its permitted targets in the second parameter. Use a distinct handle for each open execution.
 
 Each `.Some(value)` returned by `read_output` produces a preliminary update through `Observer.on_preliminary_tool_result` and the agent UI. Return `.None` to finish. The last value becomes the final result and is the only one passed to `to_model_output`. An empty stream sets `ToolResult.output_absent` and omits the output in the step record. It uses JSON null for the UI, the mapping hook and the default provider message. A read failure discards the provisional result. The SDK calls `close_output` once per open handle, including on cancellation or sink failure.
 
@@ -774,7 +774,7 @@ A tool can send multiple text and file parts back to the model. For example, ret
 
 For file references use `"data": {"type":"reference","reference":{"openai":"file-id"}}` with the correct provider key. For remote files use `"data": {"type":"url","url":"https://example.org/report.pdf"}`. Pass normalized URLs. The native encoder does not fetch files. Use the existing download layer when the provider needs inline bytes. Supply a full MIME type on references, especially for Gemini 3.
 
-OpenAI Chat and compatible endpoints serialize the content array as text by default. Responses, Anthropic and Gemini encode supported file parts directly. Use `Options.compatible_name` when converting legacy string file IDs for a named compatible provider. Check [provider conversions](../tool_content_codec.blood) before relying on a specific media type.
+OpenAI Chat and compatible endpoints serialize the content array as text by default. Responses, Anthropic and Gemini encode supported file parts directly. Use `Options.compatible_name` when converting legacy string file IDs for a named compatible provider. Check [provider conversions](../tools/tool_content_codec.blood) before relying on a specific media type.
 
 For compatible servers that accept arrays of typed tool result blocks, set `Options.multipart_tool_content: true` and `compatible_name` to the provider key in file references. This supports text, images, video, inline WAV or MP3, inline PDFs and uploaded files. Use `result.compatible_content(provider_id)?` to inspect the blocks before dispatch. It exposes `SDKErrorKind.UnsupportedFunctionality` and `SDKErrorKind.NoSuchProviderReference` alongside ordinary input errors. `prepare` keeps its existing `genai.Error` interface and rejects unsupported formats before sending a request.
 
@@ -824,7 +824,7 @@ let answers: Vec<genai.ApprovalAnswer> = [
 let next = genai.resume_agent(model, mut run, answers, config)?
 ```
 
-[Resumption](../agent_resume.blood) accepts one batch covering all pending requests. The first answer for each call wins. Approved inputs are checked against the current tools, signature when configured, and policy. A policy denial overrides an approval. By default, an invalid input stops the batch before execution. With `recover_invalid_tools: true`, a schema or refinement failure becomes a tool error. Other valid approvals proceed. An approved input is never repaired. Missing tools and failed signature checks still stop the batch. Earlier completed results stay in the model history. The returned run counts only the new steps and usage.
+[Resumption](../agent/agent_resume.blood) accepts one batch covering all pending requests. The first answer for each call wins. Approved inputs are checked against the current tools, signature when configured, and policy. A policy denial overrides an approval. By default, an invalid input stops the batch before execution. With `recover_invalid_tools: true`, a schema or refinement failure becomes a tool error. Other valid approvals proceed. An approved input is never repaired. Missing tools and failed signature checks still stop the batch. Earlier completed results stay in the model history. The returned run counts only the new steps and usage.
 
 Use `resume_stream_agent(model, mut previous, answers, config)` for a native observer. With `Options.sdk()` and `Observer.model_parts()` enabled, the observer receives a single start for the first step, followed by any approval denials, tool errors, preliminary outputs and final tool results before the model request. A disconnect at start leaves pending approvals intact. Once dispatch begins the batch is consumed, including when a later output fails to reach the observer. For UI streams, pass the original message ID as the first argument to `resume_agent_ui`.
 
@@ -852,7 +852,7 @@ Set `Tool.defer_loading` and supply `AgentOptions.search = .Some(genai.ToolSearc
 
 Use `AgentOptions.searches` to register several search tools. If you also set `search`, it is registered first. All tool names must be distinct. Each search has its own caller restrictions, ranking callback and result limit. For example, `searches: [genai.ToolSearch { name: "quick", max_results: 1 }, genai.ToolSearch { name: "all_matches", max_results: 20 }]` offers two limits. Use `ToolRoutes.check_searches(tools, ["quick","all_matches"])` to check both routes. The model sees newly discovered tools on the next step. Search results from earlier messages restore visibility only within the active tool catalog.
 
-For ranking that may block on I/O, set `host_rank: true` on a search and implement `Tools.rank_tools(name, query, candidates)` on your shareable layer. Return a vector of names. The agent ignores unknown names and duplicates before applying the limit. The [worker test](../tool_progress_tests.blood) shows overlapping searches. Each receives only eligible names and descriptions. Use `Tools.execution_error` to return a recoverable failure to the model. The `rank` function field remains available for local callbacks. Use one ranking method per search. Standalone `find` takes local callbacks only.
+For ranking that may block on I/O, set `host_rank: true` on a search and implement `Tools.rank_tools(name, query, candidates)` on your shareable layer. Return a vector of names. The agent ignores unknown names and duplicates before applying the limit. The [worker test](../tools/tool_progress_tests.blood) shows overlapping searches. Each receives only eligible names and descriptions. Use `Tools.execution_error` to return a recoverable failure to the model. The `rank` function field remains available for local callbacks. Use one ranking method per search. Standalone `find` takes local callbacks only.
 
 When using `Options.sdk()`, built-in searches keep the declared provider schema and follow the SDK's runtime handling of parsed arguments. They accept empty query strings and extra fields. A missing or non-string query returns a tool error. `Options {}` retains strict schema validation. This compatibility behavior applies only to registered searches. Host tools retain their own schemas.
 
@@ -884,7 +884,7 @@ To consume those frames in Blood, keep one `genai.UIReader.new()` and `genai.Eve
 
 ### MCP tool sessions
 
-Implement [MCPTransport](../mcp.blood) with `exchange(payload)` for a single JSON-RPC response and `notify(payload)` for one-way delivery. The host supplies the connection, authentication and framing. The client uses Blood's official `jsonrpc` package and negotiates protocol version `2025-11-25`.
+Implement [MCPTransport](../tools/mcp.blood) with `exchange(payload)` for a single JSON-RPC response and `notify(payload)` for one-way delivery. The host supplies the connection, authentication and framing. The client uses Blood's official `jsonrpc` package and negotiates protocol version `2025-11-25`.
 
 ```blood
 let client = genai.MCPClient.connect()?
@@ -893,7 +893,7 @@ let session = genai.ToolSession.new()
 let result = client.dispatch(mut session, page.tools, call)?
 ```
 
-Pass `page.next` to subsequent discovery calls while a cursor is present. Discovered tools require local approval. Dispatch a completed model call through the same session and approval layer. Low-level `list` and `call` return raw result JSON and bypass local policy. See the [MCP tests](../mcp_tests.blood).
+Pass `page.next` to subsequent discovery calls while a cursor is present. Discovered tools require local approval. Dispatch a completed model call through the same session and approval layer. Low-level `list` and `call` return raw result JSON and bypass local policy. See the [MCP tests](../tools/mcp_tests.blood).
 
 ## Generated files
 
@@ -906,7 +906,7 @@ assert file.uint8_array()?.len() == 4
 assert file.base64() == "8J+Mjg=="
 ```
 
-The original base64 string is retained. An invalid string fails on the first byte or text read with an `InvalidCharacterError`. Text uses UTF-8 with initial BOM removal and replacement of malformed sequences. Each representation is cached separately. Use `set_byte` to edit the owned bytes. Previously cached text and base64 keep their values. The [native tests](../data_tests.blood) demonstrate these rules. `json()` serializes the cache as it stands, including an indexed object for bytes when available.
+The original base64 string is retained. An invalid string fails on the first byte or text read with an `InvalidCharacterError`. Text uses UTF-8 with initial BOM removal and replacement of malformed sequences. Each representation is cached separately. Use `set_byte` to edit the owned bytes. Previously cached text and base64 keep their values. The [native tests](../media/data_tests.blood) demonstrate these rules. `json()` serializes the cache as it stands, including an indexed object for bytes when available.
 
 ## Data URLs
 
@@ -920,7 +920,7 @@ The tables are compiled into the Blood library. To regenerate them from the repo
 
 See the [native guide](native.md) for the provider matrix, uploads, agent controls and host interfaces.
 
-Use the [native backend](../native_backend.blood) with `Curl` or another `Transport`. Each instance accepts one provider and its key. A mismatched endpoint fails before dispatch.
+Use the [native backend](../native/native_backend.blood) with `Curl` or another `Transport`. Each instance accepts one provider and its key. A mismatched endpoint fails before dispatch.
 
 ```blood
 provide { std.sys.Host, genai.Curl, genai.Native("openai", key) } {
@@ -947,19 +947,19 @@ provide { std.sys.Host, genai.SDK("bridge/worker.mjs") } {
 }
 ```
 
-The [backend](../backend.blood) launches one worker per invocation and exchanges JSON over stdin and stdout. Each embedding batch is a separate invocation. The payload limit of the worker is 32 MiB and the process deadline is 180 seconds. For operations outside the native provider matrix, you can implement your own `genai.Backend.invoke(endpoint, operation, payload)` returning JSON. See [offline examples](../families_tests.blood).
+The [backend](../http/backend.blood) launches one worker per invocation and exchanges JSON over stdin and stdout. Each embedding batch is a separate invocation. The payload limit of the worker is 32 MiB and the process deadline is 180 seconds. For operations outside the native provider matrix, you can implement your own `genai.Backend.invoke(endpoint, operation, payload)` returning JSON. See [offline examples](../providers/families_tests.blood).
 
 - Use `endpoint.capabilities()?` to probe local factories. Check the [factory matrix](../bridge/catalog.json) and select a suitable model for each operation. Set `Endpoint.provider_options` to serialized SDK provider options.
 - For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. For typed Gateway errors, retries, a base URL or extra headers, use `gateway_request`, `gateway_embed` or `gateway_rerank` with `GatewaySettings`. The `GatewayEmbedding(settings, key)` and `GatewayReranking(settings, key)` layers let the checked embedding and reranking calls use the Gateway, with parallel requests and usage. `GatewaySettings.observability` sends the Vercel deployment that you name; Blood does not read the environment. The base URL receives your API key and must use HTTPS, except on localhost. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.
-- [Embedding and ranking](../families.blood) calls include `embed`, `embed_many` and `rerank(endpoint, query, documents, top)`. Batches preserve input order and check row counts and dimensions. Ranked rows contain the original index and score.
+- [Embedding and ranking](../providers/families.blood) calls include `embed`, `embed_many` and `rerank(endpoint, query, documents, top)`. Batches preserve input order and check row counts and dimensions. Ranked rows contain the original index and score.
 - `generate_image`, `generate_speech` and `generate_video` return `Media` with a MIME type and bytes. `transcribe` and `translate_speech` return buffered text. Media input is limited to 24,000,000 bytes and crosses the worker boundary as base64. `upload_file` and `upload_skill` return provider result JSON.
-- `generate_speech_checked`, `transcribe_checked` and `upload_skill_checked` add the SDK's retries, media type rules, metadata and errors. Provide a `genai.MediaModel` layer that makes the provider call and returns its V4 result as JSON, with audio as base64. [native_media.blood](../native_media.blood) has ready layers: `NativeGatewayMedia` for Gateway speech and transcription, and `NativeUploads` for OpenAI, Anthropic and xAI uploads. `transcribe_url` transcribes audio at an address. It gives the address to a provider that reads it (`MediaModel.reads_url`), and otherwise downloads the audio once.
-- [decide and extract](../decide.blood) ask a model for typed answers or fields, with the SDK's callbacks, retries and errors. Provide `GatewayAnswers` with your Gateway key, or your own `AnswerModel`.
-- [stream_speech, stream_transcription and stream_speech_translation](../media_run.blood) run a `StreamingMediaModel` that you supply and send each part to a `MediaSink`. The sink also gets warnings (`on_warnings`) and the finished result (`on_finish`), even if the stream fails afterwards. No provider is included, and the text for speech must be complete at the start.
+- `generate_speech_checked`, `transcribe_checked` and `upload_skill_checked` add the SDK's retries, media type rules, metadata and errors. Provide a `genai.MediaModel` layer that makes the provider call and returns its V4 result as JSON, with audio as base64. [native_media.blood](../native/native_media.blood) has ready layers: `NativeGatewayMedia` for Gateway speech and transcription, and `NativeUploads` for OpenAI, Anthropic and xAI uploads. `transcribe_url` transcribes audio at an address. It gives the address to a provider that reads it (`MediaModel.reads_url`), and otherwise downloads the audio once.
+- [decide and extract](../generation/decide.blood) ask a model for typed answers or fields, with the SDK's callbacks, retries and errors. Provide `GatewayAnswers` with your Gateway key, or your own `AnswerModel`.
+- [stream_speech, stream_transcription and stream_speech_translation](../media/media_run.blood) run a `StreamingMediaModel` that you supply and send each part to a `MediaSink`. The sink also gets warnings (`on_warnings`) and the finished result (`on_finish`), even if the stream fails afterwards. No provider is included, and the text for speech must be complete at the start.
 
 ### Preview operations
 
-Pass an endpoint, a [Preview variant](../preview.blood) and a JSON object string to `genai.preview`. The result is a parsed JSON value. Preserve returned job references for the next request. The [worker](../bridge/sdk.mjs) and [fixture tests](../bridge/tests/preview.test.mjs) define the pinned shapes.
+Pass an endpoint, a [Preview variant](../generation/preview.blood) and a JSON object string to `genai.preview`. The result is a parsed JSON value. Preserve returned job references for the next request. The [worker](../bridge/sdk.mjs) and [fixture tests](../bridge/tests/preview.test.mjs) define the pinned shapes.
 
 | Operation | Input fields |
 | --- | --- |
@@ -970,7 +970,7 @@ Pass an endpoint, a [Preview variant](../preview.blood) and a JSON object string
 | `.VideoStart`, `.VideoStatus` | `prompt` and optional `duration` for start, `operation` for status |
 | `.Realtime` | `events` to send and terminal event type `until`, optional `sessionConfig` and `intent`. The exchange closes after the terminal event or fails after 1,024 events. |
 
-`gateway_start_batch` accepts `messages` and output formats besides prompts. [gateway_account.blood](../gateway_account.blood) lists models, credits, spend and generation details, and creates client secrets. For OpenAI, Anthropic, Google and xAI, `start_batch`, `list_batches`, `batch_status`, `read_batch_results` and `cancel_batch` call the provider directly. `google_start_video` and `google_video_status` do the same for Google video. For Gateway videos, use `gateway_generate_video` to poll, `gateway_generate_video_once` for one open request, or `gateway_generate_video_with_webhook` with a `VideoWebhook` layer. `generated_video(result)?` returns the first video.
+`gateway_start_batch` accepts `messages` and output formats besides prompts. [gateway_account.blood](../providers/gateway/gateway_account.blood) lists models, credits, spend and generation details, and creates client secrets. For OpenAI, Anthropic, Google and xAI, `start_batch`, `list_batches`, `batch_status`, `read_batch_results` and `cancel_batch` call the provider directly. `google_start_video` and `google_video_status` do the same for Google video. For Gateway videos, use `gateway_generate_video` to poll, `gateway_generate_video_once` for one open request, or `gateway_generate_video_with_webhook` with a `VideoWebhook` layer. `generated_video(result)?` returns the first video.
 
 For Gateway batches, `gateway_batch_results(settings, endpoint, key, batch, options)?` returns `rows` and an optional `failure`, so the rows before a damaged line stay usable. Set `BatchResultOptions.tools` to check calls against their schemas. Files with a provider URL end the results. To fetch them, call `gateway_batch_results_with_files` with a `DownloadHost` that authorizes each destination.
 

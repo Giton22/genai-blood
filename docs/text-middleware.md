@@ -34,7 +34,7 @@ For decoded V4 results use `tags.generate(result)?`. For V4 streams call `tags.s
 
 ## Plain text across step retries
 
-For decoded SDK `TextStreamPart` events, use [TextStream](../text_stream.blood). This layer receives a `text` field on a text delta. The earlier V4 model transforms receive a `delta` field.
+For decoded SDK `TextStreamPart` events, use [TextStream](../generation/text_stream.blood). This layer receives a `text` field on a text delta. The earlier V4 model transforms receive a `delta` field.
 
 ```blood
 let stream = genai.TextStream.new()
@@ -48,7 +48,7 @@ A `reset-step` event makes the next text for each ID a possible replay of the pr
 
 ## JSON event streams
 
-Use [JsonEventStream](../json_events.blood) to decode a server-sent event response one network chunk at a time. Choose `.Any` for JSON values, `.Project(shape)` for a Blood shape, or `.Validate(callback)` to transform values and supply validation errors. The callback returns `Result<std.json.Value, genai.ErrorCause>`. It runs synchronously. An application can also validate asynchronously after decoding with `.Any`.
+Use [JsonEventStream](../stream/json_events.blood) to decode a server-sent event response one network chunk at a time. Choose `.Any` for JSON values, `.Project(shape)` for a Blood shape, or `.Validate(callback)` to transform values and supply validation errors. The callback returns `Result<std.json.Value, genai.ErrorCause>`. It runs synchronously. An application can also validate asynchronously after decoding with `.Any`.
 
 ```blood
 let stream = genai.JsonEventStream.new(.Any)

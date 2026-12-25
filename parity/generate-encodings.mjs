@@ -25,4 +25,4 @@ for(const [name,names] of Object.entries(labels)){
 }
 lines.push('        _ => "",','    }','}','','// Four hexadecimal digits per byte above ASCII.',
   'priv fn single_byte_mapping(name: str) -> str {','    match name {',...singles,'        _ => "",','    }','}','');
-writeFileSync(new URL('../encoding_data.blood',import.meta.url),lines.join('\n'));
+writeFileSync(new URL('../unicode/encoding_data.blood',import.meta.url),lines.join('\n'));

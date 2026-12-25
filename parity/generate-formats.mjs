@@ -17,6 +17,6 @@ priv const FORMAT_PATTERNS: [str; ${sources.length}] = [
 ${sources.map(([,source])=>`    ${quoted(source)},`).join('\n')}
 ]
 `;
-const path = fileURLToPath(new URL('../shape_format_data.blood',import.meta.url));
+const path = fileURLToPath(new URL('../schema/shape_format_data.blood',import.meta.url));
 if (process.argv.includes('--write')) writeFileSync(path,text);
 else assert.equal(readFileSync(path,'utf8').replaceAll('\r\n','\n'),text);

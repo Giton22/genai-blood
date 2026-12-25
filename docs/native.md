@@ -1,6 +1,6 @@
 # Choosing a Blood API
 
-Use `Model` with `chat`, `stream_text` or `run_agent` when you need message history, streaming or tool execution. Use `Endpoint` with the [Native backend](../native_backend.blood) for additional provider and model families. The two paths have different option sets. A single Native instance holds a key for one provider. Requests for another provider fail before dispatch.
+Use `Model` with `chat`, `stream_text` or `run_agent` when you need message history, streaming or tool execution. Use `Endpoint` with the [Native backend](../native/native_backend.blood) for additional provider and model families. The two paths have different option sets. A single Native instance holds a key for one provider. Requests for another provider fail before dispatch.
 
 ## Direct provider operations
 
@@ -27,13 +27,13 @@ Set `Endpoint.provider_options` to a JSON string keyed by provider, for example 
 
 | Provider | Settings covered by the native text adapter |
 | --- | --- |
-| [OpenAI](../response_settings.blood) | Storage, include fields, previous response, conversation, instructions, user, metadata, service tier, prompt cache key and retention, safety identifier, parallel tool calls, max tool calls, truncation, verbosity, reasoning effort, summary, context and mode, log probabilities |
-| [xAI](../response_settings.blood) | Storage, include fields, previous response, user, service tier, prompt cache key, safety identifier, parallel tool calls, max turns, reasoning effort, log probabilities and minimum probability |
-| [Anthropic](../anthropic_settings.blood) | Thinking type, budget and display, effort, task budget, speed, service tier, inference geography, cache control and user metadata |
-| [Google](../google_settings.blood) | Thinking, response modalities, media resolution, audio timestamps, safety categories or a shared threshold, cached content, cache control, labels, service tier and continuation token |
-| [Groq](../text_settings.blood) | Reasoning format and effort, service tier, user and parallel tool calls |
-| [Mistral](../text_settings.blood) | Safety prompt, document limits and reasoning effort |
-| [Cohere](../text_settings.blood) | Safety mode, thinking and citation mode |
+| [OpenAI](../providers/response_settings.blood) | Storage, include fields, previous response, conversation, instructions, user, metadata, service tier, prompt cache key and retention, safety identifier, parallel tool calls, max tool calls, truncation, verbosity, reasoning effort, summary, context and mode, log probabilities |
+| [xAI](../providers/response_settings.blood) | Storage, include fields, previous response, user, service tier, prompt cache key, safety identifier, parallel tool calls, max turns, reasoning effort, log probabilities and minimum probability |
+| [Anthropic](../providers/anthropic/anthropic_settings.blood) | Thinking type, budget and display, effort, task budget, speed, service tier, inference geography, cache control and user metadata |
+| [Google](../providers/google/google_settings.blood) | Thinking, response modalities, media resolution, audio timestamps, safety categories or a shared threshold, cached content, cache control, labels, service tier and continuation token |
+| [Groq](../generation/text_settings.blood) | Reasoning format and effort, service tier, user and parallel tool calls |
+| [Mistral](../generation/text_settings.blood) | Safety prompt, document limits and reasoning effort |
+| [Cohere](../generation/text_settings.blood) | Safety mode, thinking and citation mode |
 | Gateway | Forwards the provider options object |
 
 User and assistant turns accept a string or an array of text parts. User turns can also include inline PNG, JPEG, GIF and WebP images. Supply a base64 `image` with `mediaType`, a base64 image data URL, or an image `file` part with base64 `data` and `mediaType`. Native does not download remote image URLs. Direct adapters reject unrecognized option keys. Model-specific behavior is tested against the [pinned fixtures](../bridge/tests/native.mjs). Untested model variants, adapter warnings and all SDK option combinations remain outside the verified coverage.
@@ -67,7 +67,7 @@ provide { std.sys.Host, genai.Curl, genai.Native("openai", key) } {
 }
 ```
 
-The enclosing function handles `genai.SDKError` for registry resolution and `genai.Error` for requests. Configure explicit [aliases](../provider_registry.blood) to limit permitted models. [Model middleware](../model_middleware.blood) can apply defaults, intercept calls or transform results.
+The enclosing function handles `genai.SDKError` for registry resolution and `genai.Error` for requests. Configure explicit [aliases](../providers/provider_registry.blood) to limit permitted models. [Model middleware](../generation/model_middleware.blood) can apply defaults, intercept calls or transform results.
 
 To reproduce `customProvider`, use `registry.register_custom`. An explicit alias keeps the original endpoint and provider options. A string alias resolves through the custom provider's `default_provider`, which defaults to Gateway. The optional `fallback` handles unrecognized names. Both choices are local to the custom provider.
 
@@ -172,7 +172,7 @@ See [the comparison callbacks](../parity/runner/model_stream.blood) for examples
 
 ### Batched image generation
 
-`generate_image_checked` accepts typed `ImageOptions` or the result of `ImageOptions.parse` on SDK-shaped JSON. Provide `std.tasks.PoolTasks` and a shareable `ImageModel`. The [test provider](../image_generation_tests.blood) shows the required methods. The existing `generate_image` convenience call still returns a single `Media` through `Backend`.
+`generate_image_checked` accepts typed `ImageOptions` or the result of `ImageOptions.parse` on SDK-shaped JSON. Provide `std.tasks.PoolTasks` and a shareable `ImageModel`. The [test provider](../media/image_generation_tests.blood) shows the required methods. The existing `generate_image` convenience call still returns a single `Media` through `Backend`.
 
 ```blood
 let options = genai.ImageOptions {
@@ -187,9 +187,9 @@ provide { std.sys.Host, std.tasks.PoolTasks, genai.ParallelCurl, genai.NativeOpe
 }
 ```
 
-The [OpenAI adapter](../openai_image.blood) sends text prompts to the generations endpoint. It handles size, quality, output formats, SVG options and per-image token details. The transport uses the same provider-scoped key for each batch.
+The [OpenAI adapter](../providers/openai/openai_image.blood) sends text prompts to the generations endpoint. It handles size, quality, output formats, SVG options and per-image token details. The transport uses the same provider-scoped key for each batch.
 
-For [OpenAI edits](../openai_edit.blood), use a transport with binary POST support. The following example takes an existing base64 PNG string in `input_png`. Read the optional Windows path once before starting workers. The curl transport requires curl 8.3 or newer.
+For [OpenAI edits](../providers/openai/openai_edit.blood), use a transport with binary POST support. The following example takes an existing base64 PNG string in `input_png`. Read the optional Windows path once before starting workers. The curl transport requires curl 8.3 or newer.
 
 ```blood
 let root = std.sys.Env.var("SystemRoot")
@@ -224,19 +224,19 @@ This example sends data to a remote provider. The model field is unused for thes
 
 File results are JSON with the provider reference, media type, name and size, plus `createdAt`, `expiresAt` and `providerMetadata` when the provider reports them, and a `warnings` list.
 
-[Uploads](../upload.blood) buffer data in memory. A custom transport implements `post_bytes` and, for Anthropic version lookup, `get`. The built-in binary transport uses curl 8.3+ variable expansion. It passes headers and the URL in the child environment and the data through stdin. That child receives a minimal environment, so inherited proxy and CA settings may differ from regular JSON requests. Use a host transport for custom network policy.
+[Uploads](../media/upload.blood) buffer data in memory. A custom transport implements `post_bytes` and, for Anthropic version lookup, `get`. The built-in binary transport uses curl 8.3+ variable expansion. It passes headers and the URL in the child environment and the data through stdin. That child receives a minimal environment, so inherited proxy and CA settings may differ from regular JSON requests. Use a host transport for custom network policy.
 
 ## Tools and agent steps
 
-- Set `Tool.defer_loading` and `AgentOptions.search = .Some(genai.ToolSearch {})` to discover tools for later steps. The [search tests](../tool_search_tests.blood) cover eligibility and resumption.
-- [Caller routes](../tool_caller.blood) associate a target with direct access, a local caller, or provider-specific options. An explicit empty list hides a target. Local execution uses `Tools.execute_bound`. Validate and authorize nested calls using only the supplied targets. See the [agent example](../tool_caller_tests.blood).
-- For signed approval requests, [verify the call and input](../approval.blood) before applying the host's approval policy. Keep a single tool session to reject replayed IDs. The signing helper cannot decide whether a user approved an action.
+- Set `Tool.defer_loading` and `AgentOptions.search = .Some(genai.ToolSearch {})` to discover tools for later steps. The [search tests](../tools/tool_search_tests.blood) cover eligibility and resumption.
+- [Caller routes](../tools/tool_caller.blood) associate a target with direct access, a local caller, or provider-specific options. An explicit empty list hides a target. Local execution uses `Tools.execute_bound`. Validate and authorize nested calls using only the supplied targets. See the [agent example](../tools/tool_caller_tests.blood).
+- For signed approval requests, [verify the call and input](../agent/approval.blood) before applying the host's approval policy. Keep a single tool session to reject replayed IDs. The signing helper cannot decide whether a user approved an action.
 - Implement `Middleware.integrations` and `Middleware.telemetry` to receive the events of `registerTelemetry`. `ObjectHooks`, `EmbeddingModel`, `RerankingModel`, `MediaModel`, `MediaSink` and `AnswerModel` have the same two functions. `TelemetrySettings` chooses the integrations of a call and which inputs, outputs and context its events carry. Without integrations no event is built.
 - Implement `Middleware.trace` to receive lifecycle events on `AI_SDK_TELEMETRY_TRACING_CHANNEL`. The [agent trace](../parity/agent.mjs) compares the event order with Node diagnostics. No prompts, keys or arguments are included.
-- For a custom request loop, [RetryState.failed](../retry.blood) returns a delay or raises a diagnostic with the attempt history. The caller handles waiting and cancellation. Treat attached error data as sensitive. The default `chat` and `stream_text` retry policies remain unchanged.
+- For a custom request loop, [RetryState.failed](../http/retry.blood) returns a delay or raises a diagnostic with the attempt history. The caller handles waiting and cancellation. Treat attached error data as sensitive. The default `chat` and `stream_text` retry policies remain unchanged.
 
 ## Client and streaming boundaries
 
-[ChatState](../chat_state.blood) manages edits, regeneration, stop and error state. Pass explicit message IDs, or create them with `create_id_generator`. Set `ChatState.schema` to check message metadata and data parts as they arrive; a refused value fails the response. After a stop during a resume request, the status changes when the transport's answer arrives. `ui_message_warnings(messages)` returns the SDK's warning for the old `rawInput` field, and your application logs it. `WebSocketChatClient.abort` takes a `SocketAbort` reason, and `protocols` names the subprotocols for your socket. [HttpChatTransport](../chat_transport.blood) buffers HTTP responses. For incremental delivery, feed byte chunks into `ChatDecoder` and finish it at EOF. Direct chat streams through an agent and a UI sink. Browser rendering and framework hooks stay in the host.
+[ChatState](../ui/chat/chat_state.blood) manages edits, regeneration, stop and error state. Pass explicit message IDs, or create them with `create_id_generator`. Set `ChatState.schema` to check message metadata and data parts as they arrive; a refused value fails the response. After a stop during a resume request, the status changes when the transport's answer arrives. `ui_message_warnings(messages)` returns the SDK's warning for the old `rawInput` field, and your application logs it. `WebSocketChatClient.abort` takes a `SocketAbort` reason, and `protocols` names the subprotocols for your socket. [HttpChatTransport](../ui/chat/chat_transport.blood) buffers HTTP responses. For incremental delivery, feed byte chunks into `ChatDecoder` and finish it at EOF. Direct chat streams through an agent and a UI sink. Browser rendering and framework hooks stay in the host.
 
-[RealtimeSession](../realtime.blood) maps OpenAI realtime events and manages connection state. Supply a `RealtimeSocket` implementation for network I/O. The session keeps the conversation in `messages`. Answer the calls from `take_calls()` with `add_tool_output`, and read reported errors with `take_problems()`. `status` is `Connected` as soon as the socket opens, while `phase()` returns `connected` only after the server created or updated the session. For a connection without conversation state, use `connect_realtime(session, key)?`. It returns a `RealtimeConnection` with `next`, `send`, `close` and `stop`, and reports abnormal close codes if your socket implements `closed_with`. Use [the worker](advanced.md#optional-sdk-worker) for additional operations outside the table. The library never automatically switches a failing native call to the worker.
+[RealtimeSession](../realtime/realtime.blood) maps OpenAI realtime events and manages connection state. Supply a `RealtimeSocket` implementation for network I/O. The session keeps the conversation in `messages`. Answer the calls from `take_calls()` with `add_tool_output`, and read reported errors with `take_problems()`. `status` is `Connected` as soon as the socket opens, while `phase()` returns `connected` only after the server created or updated the session. For a connection without conversation state, use `connect_realtime(session, key)?`. It returns a `RealtimeConnection` with `next`, `send`, `close` and `stop`, and reports abnormal close codes if your socket implements `closed_with`. Use [the worker](advanced.md#optional-sdk-worker) for additional operations outside the table. The library never automatically switches a failing native call to the worker.

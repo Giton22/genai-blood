@@ -80,7 +80,7 @@ let answer = genai.chat(model, history, genai.Options {
 })?
 ```
 
-The default output limit is 1,024 tokens. Temperature is omitted unless you set it, for example `temperature: .Some(0.5)`. You can also set `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`, `seed` and `stop_sequences`. The [provider settings](sampling.blood) omit unsupported fields for known model families. Reasoning models may use a developer message in place of a system message.
+The default output limit is 1,024 tokens. Temperature is omitted unless you set it, for example `temperature: .Some(0.5)`. You can also set `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`, `seed` and `stop_sequences`. The [provider settings](generation/sampling.blood) omit unsupported fields for known model families. Reasoning models may use a developer message in place of a system message.
 
 `Generation.text` contains the first candidate's visible text. `finish_reason` preserves the provider's label. `input_tokens` and `output_tokens` are optional provider counts. Missing counts remain `.None`. The normalized `finish` is one of `.Stop`, `.Length`, `.ContentFilter`, `.ToolCalls`, `.Error` or `.Other`. When available, results also carry `response_id`, `model_id`, `cached_tokens`, `reasoning_tokens`, `raw_usage` and `warnings`. A tool-only response can have empty text and a populated `Generation.calls`. Use a [tool session](docs/advanced.md#tools-and-agents) to validate and execute calls.
 
@@ -138,7 +138,7 @@ models.register("summary", move model)?
 let answer = genai.generate_text(models.resolve("summary")?, "Summarize this paragraph.")?
 ```
 
-Aliases are local to the registry. Resolution borrows the stored model. For a new protocol, supply named `encode` and `decode` functions in a `genai.Adapter` and select `.Custom(adapter)`. For streaming, set the adapter's `wire` to one of the supported SSE formats. See the [independent codec example](registry_tests.blood).
+Aliases are local to the registry. Resolution borrows the stored model. For a new protocol, supply named `encode` and `decode` functions in a `genai.Adapter` and select `.Custom(adapter)`. For streaming, set the adapter's `wire` to one of the supported SSE formats. See the [independent codec example](tools/registry_tests.blood).
 
 ## Transport and errors
 
@@ -169,6 +169,23 @@ Avoid logging models, request headers, or prompt bodies. The example CLI takes t
 | `Unsupported(feature)` | Backend operation is unavailable. |
 
 ## Development
+
+All sources share the namespace `genai`, so a file can move between folders without changing the API. Tests sit beside their source.
+
+| Folder | Contents |
+| --- | --- |
+| `lib.blood`, `testing.blood` | Main types and entry points, and the test doubles |
+| `agent` | The agent loop, approvals, steering and run limits |
+| `generation` | Text and object generation, output formats, telemetry |
+| `stream` | Streams, events and smoothing |
+| `prompt`, `tools`, `schema` | Messages and files, tool calls, validation |
+| `ui`, `ui/chat` | UI message streams and the chat client |
+| `providers` | One folder each for OpenAI, compatible APIs, Anthropic, Google and the Gateway |
+| `media`, `embedding`, `realtime`, `batch` | Images, speech, video and files, embeddings and reranking, live sessions, batch jobs |
+| `http` | Requests, retries, WebSockets and webhooks |
+| `native` | Direct operations that need no Node |
+| `unicode` | Generated character tables |
+| `bridge`, `parity`, `examples`, `docs` | The Node worker, the SDK comparisons, examples and guides |
 
 See the [AI SDK parity plan](docs/parity.md) and [runtime API inventory](docs/ai-sdk-7.1.20.csv) for the tested scenarios and current gaps.
 

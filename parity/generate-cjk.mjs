@@ -106,4 +106,4 @@ for(let i=0;i<Math.ceil(rows.length/perPage);i++){
   lines.push('        '+i+' => cjk_value(CJK_'+i+', offset),');
 }
 lines.push('        _ => 65533,','    }','}','');
-writeFileSync(new URL('../cjk_data.blood',import.meta.url),lines.join('\n'));
+writeFileSync(new URL('../unicode/cjk_data.blood',import.meta.url),lines.join('\n'));

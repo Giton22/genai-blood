@@ -114,6 +114,6 @@ priv const NFD_MAP: str = "${decompositions.join('')}"
 priv const NFC_PAIRS: str = "${pairs.sort().join('')}"
 priv const IDNA_TEXT: str = ${quoted(blob)}
 `;
-const path=fileURLToPath(new URL('../idna_data.blood',import.meta.url));
+const path=fileURLToPath(new URL('../unicode/idna_data.blood',import.meta.url));
 if(process.argv.includes('--write')){writeFileSync(path,result);console.log(rows.length,traits.length,decompositions.length,pairs.length,bytes(blob),result.length);}
 else if(process.argv[1]===fileURLToPath(import.meta.url))assert.equal(readFileSync(path,'utf8').replaceAll('\r\n','\n'),result);
