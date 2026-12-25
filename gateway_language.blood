@@ -1,0 +1,200 @@
+namespace genai
+
+// The Gateway as the language model of a run. A request holds the call options of the SDK's V4 model, and a reply holds its result.
+
+/// A language model of the Vercel AI Gateway, such as "openai/gpt-5". It works wherever a Model does.
+pub fn gateway_model(id: str, key: str = "", settings: GatewaySettings = GatewaySettings {}) -> Model {
+    Model { provider: .Gateway { settings: settings.clone() }, id: id.clone(), api_key: key.clone() }
+}
+
+/// A failure as the text functions of the SDK throw it: a refused login comes with setup help instead.
+priv fn explained(model: Model, issue: SDKError) -> SDKError {
+    if issue.name == "GatewayAuthenticationError" && model.provider is .Gateway(settings) { return login_help(settings.production) }
+    issue.clone()
+}
+
+priv fn gateway_text_request(model: Model, settings: GatewaySettings, messages: Vec<Message>, options: Options, streaming: bool) -> Request fails { Error } {
+    let review = PromptReview {}
+    let prompt = model_messages(model, options, text_prompt(messages, options)?, mut review) catch { SDKError { .. } => fail .InvalidInput("prompt"), _ => ? }
+    let call = std.json.object()
+    push_settings(mut call, options)
+    let tools: Vec<std.json.Value> = []
+    for tool in options.tools { tools.push(language_tool(tool)?) }
+    if !tools.is_empty() { call.push("tools", json_rows(tools)) }
+    // An object call of the SDK has no tools and names no choice.
+    if options.sdk_tool_choice || !tools.is_empty() { call.push("toolChoice", options.tool_choice.json()) }
+    if options.output is .Some(spec) { call.push("responseFormat", spec.response_format()) }
+    call.push("prompt", json_rows(prompt))
+    if !options.provider_settings.is_null() { call.push("providerOptions", options.provider_settings) }
+    let named = request_headers(options, streaming)?
+    if !named.is_null() { call.push("headers", named) }
+    if streaming { call.push("includeRawChunks", .Bool(false)) }
+    let headers: Vec<str> = []
+    // Without a login the attempt fails before it sends anything.
+    if missing_login(settings, model.api_key).is_none() {
+        headers = gateway_login(settings, model.api_key) catch { GatewayError { .. } => fail .InvalidInput("api_key"), _ => ? }
+        let agent = "${json_text(named, "user-agent")} ai-sdk-provider-utils/5.0.99 genai-blood/0.1.0"
+        let own = header_lines(with_field(named, "user-agent", .Str(agent.trim()))) catch { _ => fail .InvalidInput("headers") }
+        headers = gateway_merge_headers(headers, own)?
+        headers = gateway_merge_headers(headers, ["ai-language-model-specification-version: 4", "ai-language-model-id: ${model.id}", "ai-language-model-streaming: $streaming"])?
+        headers = gateway_observed(headers, settings.observability)?
+    }
+    Request { url: "${gateway_base_url(settings)?}/language-model", headers, body: call.finish().encode(), timeouts: options.timeouts }
+}
+
+/// One attempt of a buffered Gateway call.
+priv fn gateway_generation(settings: GatewaySettings, request: Request) -> Generation needs { Transport } fails { Error, SDKError } {
+    if Transport.cancelled() { fail SDKError.abort() }
+    if request.headers.is_empty() && missing_login(settings, "") is .Some(issue) { fail gateway_issue(issue) }
+    let reply = Transport.post(request) catch {
+        Error.Cancelled => fail SDKError.abort(),
+        Error.Timeout => fail SDKError { name: "TimeoutError", message: "The operation timed out." },
+        err => {
+            let .Some(issue) = gateway_transport_error(err) else { fail err }
+            let fields = with_field(request_fields(request), "isRetryable", .Bool(true))
+            issue.is_retryable = true
+            fail gateway_call_error(issue, SDKError.api_call("Cannot connect to API: transport failed", fields), std.json.object().finish())
+        },
+    }
+    let method = gateway_auth_method(request.headers)
+    if reply.status < 200 || reply.status >= 300 { fail gateway_refused_call(request, reply, gateway_refusal(request, reply), method) }
+    let body = parse_json(reply.body) catch { _ => fail gateway_refused_call(request, reply, invalid_http_json(request, reply), method) }
+    let result = gateway_step(body)?
+    result.response_headers = reply.headers.clone()
+    if request.capture_body { result.response_body = body }
+    result
+}
+
+/// The error of a reply that the Gateway refused or that is no JSON.
+priv fn gateway_refused_call(request: Request, reply: Response, cause: SDKError, method: Option<str>) -> SDKError {
+    let issue = gateway_parse_http_error(reply.status, reply.body, method)
+    let data = cause.details.get("data") ?? .Null
+    if data.is_null() { data = parse_json(reply.body) ?? .Str(reply.body.clone()) }
+    gateway_call_error(issue, cause, data)
+}
+
+/// The error with what caused it. An answer that is no Gateway error also tells what it was.
+priv fn gateway_call_error(issue: GatewayError, cause: SDKError, response: std.json.Value) -> SDKError {
+    let error = gateway_issue(issue)
+    error.details = with_field(error.details, "cause", cause.json())
+    if issue.name != "GatewayResponseError" { return error }
+    error.details = with_field(error.details, "response", response)
+    if response.get_view("generationId") is .Some(id) && id.is_null() { error.details = with_field(error.details, "generationId", .Null) }
+    if invalid_wire(gateway_error_nodes(), response) is .Some(reason) { error.details = with_field(error.details, "validationError", reason.json()) }
+    error
+}
+
+priv fn gateway_error_nodes() -> std.json.Value {
+    std.json.Value.parse(r#"[["string"],["number"],["any"],["nullable",0],["optional",3],["nullable",2],["optional",5],["union",[0,1]],["nullable",7],["optional",8],["loose",{"message":0,"type":4,"param":6,"code":9}],["loose",{"error":10,"generationId":4}]]"#) ?? .Null
+}
+
+/// The result of a V4 model as the answer of a step.
+priv fn gateway_step(body: std.json.Value) -> Generation fails { SDKError } {
+    let .List(parts) = body.get("content") ?? .Null else { fail gateway_damage(body) }
+    let result = Generation { text: "" }
+    for i in 0..parts.len() { add_gateway_part(mut result, parts[i])? }
+    let finish = body.get("finishReason") ?? .Null
+    result.finish = gateway_finish(json_text(finish, "unified"))
+    result.finish_reason = (finish.get("raw") ?? .Null).as_str()
+    let counts = body.get("usage") ?? .Null
+    if counts.is_object() {
+        gateway_counts(mut result, counts)
+        result.model_usage = gateway_usage(counts)
+    }
+    result.provider_metadata = body.get("providerMetadata") ?? .Null
+    result.sdk_warnings = json_items(body.get("warnings") ?? .Null)
+    result.structured_output_text = (body.get("structuredOutputText") ?? .Null).as_str()
+    result
+}
+
+priv fn gateway_finish(reason: str) -> Finish {
+    match reason {
+        "stop" => .Stop, "length" => .Length, "content-filter" => .ContentFilter, "tool-calls" => .ToolCalls, "error" => .Error, _ => .Other,
+    }
+}
+
+/// The ledger of the host counts whole tokens. The usage of the SDK keeps the numbers as they came.
+priv fn gateway_counts(mut result: Generation, counts: std.json.Value) {
+    let input = counts.get("inputTokens") ?? .Null
+    let output = counts.get("outputTokens") ?? .Null
+    result.input_tokens = (input.get("total") ?? .Null).as_u64()
+    result.cached_tokens = (input.get("cacheRead") ?? .Null).as_u64()
+    result.cache_write_tokens = (input.get("cacheWrite") ?? .Null).as_u64()
+    result.output_tokens = (output.get("total") ?? .Null).as_u64()
+    result.reasoning_tokens = (output.get("reasoning") ?? .Null).as_u64()
+}
+
+priv fn gateway_usage(counts: std.json.Value) -> std.json.Value {
+    let input = counts.get("inputTokens") ?? .Null
+    let output = counts.get("outputTokens") ?? .Null
+    let usage = std.json.object().finish()
+    copy_value_present(mut usage, input, "total", "inputTokens")
+    let details = std.json.object().finish()
+    for (from, to) in [("noCache", "noCacheTokens"), ("cacheRead", "cacheReadTokens"), ("cacheWrite", "cacheWriteTokens")] { copy_value_present(mut details, input, from, to) }
+    usage = with_field(usage, "inputTokenDetails", details)
+    copy_value_present(mut usage, output, "total", "outputTokens")
+    let split = std.json.object().finish()
+    for (from, to) in [("text", "textTokens"), ("reasoning", "reasoningTokens")] { copy_value_present(mut split, output, from, to) }
+    usage = with_field(usage, "outputTokenDetails", split)
+    let (sent, received) = (input.get("total") ?? .Null, output.get("total") ?? .Null)
+    if !sent.is_null() || !received.is_null() { usage = with_field(usage, "totalTokens", json_number((sent.as_f64() ?? 0.0) + (received.as_f64() ?? 0.0))) }
+    copy_value_present(mut usage, counts, "raw", "raw")
+    usage
+}
+
+priv fn gateway_damage(body: std.json.Value) -> SDKError { SDKError.invalid_response_data(body, .Some("Invalid Gateway model result.")) }
+
+priv fn add_gateway_part(mut step: Generation, part: std.json.Value) fails { SDKError } {
+    let metadata = part.get("providerMetadata") ?? .Null
+    let item = ResponseText { after_calls: step.calls.len(), text: "", provider_metadata: metadata.clone() }
+    match json_text(part, "type") {
+        "text" => {
+            item.text = json_text(part, "text")
+            step.text.push(item.text)
+            append_item(mut step, item)
+        },
+        "reasoning" => {
+            item.text = json_text(part, "text")
+            item.reasoning_provider = .Some("gateway")
+            if !item.text.is_empty() { step.reasoning = .Some("${step.reasoning ?? ""}${item.text}") }
+            append_item(mut step, item)
+        },
+        "custom" => {
+            item.custom_kind = .Some(json_text(part, "kind"))
+            append_item(mut step, item)
+        },
+        "file" | "reasoning-file" => {
+            if json_text(part, "type") == "reasoning-file" { item.reasoning_provider = .Some("gateway") }
+            item.file = .Some(gateway_file(part)?)
+            append_item(mut step, item)
+        },
+        "source" => {
+            step.sources.push(part.clone())
+            place_sources(mut step)
+        },
+        "tool-call" => step.calls.push(ToolCall { id: json_text(part, "toolCallId"), name: json_text(part, "toolName"), arguments: json_text(part, "input"),
+            provider_executed: json_flag(part, "providerExecuted"), dynamic: json_flag(part, "dynamic"), provider_metadata: metadata }),
+        "tool-result" => step.provider_results.push(ProviderResult { after_calls: step.calls.len(), id: json_text(part, "toolCallId"), name: json_text(part, "toolName"),
+            is_error: json_flag(part, "isError"), dynamic: json_flag(part, "dynamic"), value: part.get("result") ?? .Null, provider_metadata: metadata }),
+        "tool-approval-request" => step.provider_approval_requests.push(ProviderApprovalRequest { after_calls: step.calls.len(),
+            approval_id: json_text(part, "approvalId"), call_id: json_text(part, "toolCallId") }),
+        _ => {},
+    }
+}
+
+/// A file of a reply comes with its data. A host downloads one that comes with an address.
+priv fn gateway_file(part: std.json.Value) -> GeneratedFile fails { SDKError } {
+    let source = part.get("data") ?? .Null
+    if json_text(source, "type") == "url" { fail SDKError.unsupported_functionality("a file with an address in the reply of a Gateway model") }
+    let media = json_text(part, "mediaType")
+    let metadata = part.get("providerMetadata") ?? .Null
+    GeneratedFile { data: .Base64(json_text(source, "data")), media_type: media, provider_metadata: if metadata.is_null() { .None } else { .Some(metadata) } }
+}
+
+/// The call without the errors of the SDK.
+priv fn gateway_reply_or_code(settings: GatewaySettings, request: Request) -> Generation needs { Transport } fails { Error } {
+    gateway_generation(settings, request) catch {
+        SDKError { name, details, .. } => fail generation_error_code(name, details),
+        _ => ?,
+    }
+}
