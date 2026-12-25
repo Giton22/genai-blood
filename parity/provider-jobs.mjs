@@ -11,6 +11,42 @@ import { withRetryClock } from './retry.mjs';
 const vendors = { openai: createOpenAI, anthropic: createAnthropic, google: createGoogle, xai: createXai, gateway: createGateway };
 const pairs = lines => lines && Object.fromEntries(lines.map(line => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()]));
 
+// The numbers of a JSON text as they were sent, which a parsed value does not show.
+export const numberTexts = text => (text.match(/"(?:\\.|[^"\\])*"|-?\d[\d.eE+-]*/g) ?? []).filter(part => part[0] !== '"').sort();
+
+const jsonLines = text => {
+  assert(text.endsWith('\n'), 'each line ends with a line feed');
+  return { lines: text.slice(0, -1).split('\n').map(line => JSON.parse(line)), numbers: numberTexts(text) };
+};
+
+// A long prompt is a run of one letter. The records keep the size headers but not the run.
+export const fillText = count => 'x'.repeat(count);
+const shortened = text => text.replaceAll(fillText(1000), '');
+
+// What a request sends: JSON, a form with its fields in order, or the lines of a file.
+async function sentBody(body) {
+  if (body === undefined) return {};
+  if (typeof body === 'string') {
+    const text = shortened(body);
+    return { body: JSON.parse(text), numbers: numberTexts(text) };
+  }
+  if (!(body instanceof FormData)) return { body: jsonLines(shortened(await body.text())) };
+  return { body: await Promise.all([...body].map(async ([name, value]) => typeof value === 'string' ? { name, value }
+    : { name, filename: value.name, type: value.type, ...jsonLines(await value.text()) })) };
+}
+
+function formBody(text, boundary) {
+  const parts = text.split(`--${boundary}`);
+  assert.equal(parts[0], '');
+  assert.equal(parts.at(-1), '--\r\n');
+  return parts.slice(1, -1).map(part => {
+    const [, head, content] = /^\r\n([^]*?)\r\n\r\n([^]*)\r\n$/.exec(part);
+    const [, name, filename] = /^content-disposition: form-data; name="([^"]*)"(?:; filename="([^"]*)")?/i.exec(head);
+    if (filename === undefined) return { name, value: content };
+    return { name, filename, type: /\r\ncontent-type: (.*)$/i.exec(head)[1], ...jsonLines(content) };
+  });
+}
+
 export const plain = value => JSON.parse(JSON.stringify(value));
 
 // Every own field of an error, and its cause as the SDK serializes it.
@@ -53,6 +89,7 @@ export async function provided(input, run, options = {}) {
   const abort = new AbortController();
   let index = 0;
   const fetch = async (url, init) => {
+    if (init.signal?.aborted) throw init.signal.reason;
     const headers = Object.fromEntries(new Headers(init.headers));
     // The user agent names the runtime, so it differs by design.
     delete headers['user-agent'];
@@ -60,7 +97,7 @@ export async function provided(input, run, options = {}) {
       assert.match(headers['idempotency-key'], /^aisdk_vid_\w+$/);
       headers['idempotency-key'] = 'aisdk_vid_token';
     }
-    trace.push({ method: init.method, url: String(url), headers, body: init.body && JSON.parse(init.body) });
+    trace.push({ method: init.method, url: String(url), headers, ...await sentBody(init.body) });
     const reply = input.replies[index++];
     if (input.abort === 'request') abort.abort();
     if (reply.status === 0) throw new TypeError('fetch failed', { cause: new Error('transport failed') });
@@ -89,8 +126,18 @@ export function projectJob(value) {
     if (!Array.isArray(entry.headers)) return entry;
     const lines = Object.fromEntries(new Headers(entry.headers.map(line => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()])));
     delete lines['user-agent'];
-    return { method: entry.method, url: entry.url, headers: lines, ...(entry.body !== '' && { body: JSON.parse(entry.body) }) };
+    const boundary = /^multipart\/form-data; boundary=(.+)$/.exec(lines['content-type'])?.[1];
+    // The runtime of the SDK adds the type of a form later.
+    if (boundary) delete lines['content-type'];
+    const body = boundary ? { body: formBody(entry.body, boundary) } : lines['content-type'] === 'application/jsonl' ? { body: jsonLines(entry.body) }
+      : entry.body === '' ? {} : { body: JSON.parse(entry.body), numbers: numberTexts(entry.body) };
+    return { method: entry.method, url: entry.url, headers: lines, ...body };
   });
+  // Blood does not describe a value that fits no member of a union, so it has no cause for it.
+  if (value.error?.cause?.cause?.message?.includes('"code": "invalid_union"')) {
+    const { cause: _cause, ...error } = value.error;
+    return { ...value, trace, error };
+  }
   return { ...value, trace };
 }
 

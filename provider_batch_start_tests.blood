@@ -1,0 +1,59 @@
+namespace genai
+
+priv layer StartTape(upload: str, seen: view std.sync.Shared<std.sync.Mutex<Vec<str>>>): Transport {
+    fn post(request: Request) -> Response {
+        std.sync.Shared.with_mutex(seen) { mut rows => rows.push("${request.url} ${request.body}") }
+        if request.url.ends_with("/upload/v1beta/files") {
+            return Response { status: 200, body: "", headers: with_field(.Null, "x-goog-upload-url", .Str(upload.clone())) }
+        }
+        Response { status: 200, body: r#"{"id":"batch_1","status":"validating","name":"batches/a","batch_id":"b"}"# }
+    }
+    fn post_bytes(request: Request, bytes: [u8]) -> Response {
+        std.sync.Shared.with_mutex(seen) { mut rows => rows.push("${request.url} ${bytes.len()}") }
+        Response { status: 200, body: r#"{"id":"file-1","file":{"name":"files/in"}}"# }
+    }
+}
+
+priv fn start_rows(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "a batch sends its requests as a file and gives the job to the caller" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    let service = BatchService { host: .OpenAI, api_key: "key" }
+    let started: Option<std.json.Value> = provide { StartTape("", seen) } { try start_batch(service, start_rows(r#"[{"id":"r","type":"text","model":"gpt-5","prompt":"Hi"}]"#)) }
+    let rows: Vec<str> = []
+    std.sync.Shared.with_mutex(seen) { mut items => rows = std.mem.take(mut items) }
+    assert rows.len() == 2
+    assert rows[0].starts_with("https://api.openai.com/v1/files ")
+    assert rows[1].contains(r#""input_file_id":"file-1""#)
+    std.sync.Shared.release_mutex(move seen)
+    let .Some(batch) = started else { assert false; return }
+    assert json_text(batch, "id") == "batch_1"
+    assert json_text(batch, "provider") == "openai.batch"
+    assert (batch.get("providerMetadata") ?? .Null).encode() == r#"{"openai":{"inputFileId":"file-1"}}"#
+}
+
+test "the lines of a large Google batch go only to the origin of the service" {
+    let row = with_field(start_rows(r#"{"id":"r","type":"text","model":"gemini-2.5-flash"}"#), "prompt", .Str("x".repeat(20000000)))
+    let requests: Vec<std.json.Value> = [row]
+    let input = std.json.Value.List(requests.items)
+    let service = BatchService { host: .Google, api_key: "key" }
+    let addresses: Vec<(str, u64)> = [("https://generativelanguage.googleapis.com/upload/1", 3), ("https://other.example.test/upload/1", 1), ("http://generativelanguage.googleapis.com/upload/1", 1)]
+    for (upload, calls) in addresses {
+        let seen = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+        let started: Option<std.json.Value> = provide { StartTape(upload, seen) } { try start_batch(service, input) }
+        assert started.is_none() == (calls == 1)
+        let count: u64 = 0
+        std.sync.Shared.with_mutex(seen) { mut items => count = items.len() }
+        assert count == calls
+        std.sync.Shared.release_mutex(move seen)
+    }
+}
+
+test "a refused option names its place and its limit" {
+    let shape = r#"{"obj":{"a?":{"whole":[1,5]},"b":"str","c?":{"list":{"in":["x","10","2"]}}}}"#
+    let .Some(issue) = shape_refusal(start_rows(r#"{"a":9,"c":["x","y"]}"#), shape) else { assert false; return }
+    assert issue.message.contains("Too big: expected number to be <=5")
+    assert issue.message.contains("Invalid input: expected string, received undefined")
+    assert issue.message.contains("\"2\",")
+    assert shape_refusal(start_rows(r#"{"b":"x"}"#), shape).is_none()
+}
