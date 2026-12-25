@@ -39,13 +39,15 @@ function canonicalRequest(request) {
 }
 
 const sdkError = error => {
+  // A crash of the SDK is not an expected failure.
+  if (error instanceof TypeError || error instanceof RangeError) throw error;
   if (error?.name === 'AI_InvalidArgumentError' || error?.name === 'AI_InvalidPromptError') return { kind: 'InvalidInput' };
   if (error?.name === 'AI_UnsupportedFunctionalityError') return { kind: 'Unsupported' };
   if (typeof error?.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 600) {
     return { kind: 'Http', status: error.statusCode };
   }
   if (error?.name === 'AI_APICallError' || error?.name === 'GatewayResponseError' || error?.name === 'AI_TypeValidationError' ||
-      error?.name === 'AI_RetryError' || error?.name === 'AI_JSONParseError' || error?.name === 'TypeError' || error?.name === 'RangeError') {
+      error?.name === 'AI_RetryError' || error?.name === 'AI_JSONParseError') {
     return { kind: 'InvalidResponse' };
   }
   return { kind: error?.name ?? 'Error' };
@@ -228,7 +230,7 @@ async function testBatchGaps(compareAsync) {
   add('gateway', 'batch-results', { batch: gatewayBatch }, { body: resultLine({ type: 'text', id: 'r', status: 'failed', error: null, providerMetadata: null }) });
   add('gateway', 'batch-results', { batch: gatewayBatch }, { body: resultLine({ type: 'text', id: 'r', status: 'unknown' }) });
   add('gateway', 'batch-results', { batch: gatewayBatch }, { body: resultLine({ type: 'image', id: 'r', status: 'cancelled' }) });
-  add('gateway', 'batch-results', { batch: gatewayBatch }, { body: resultLine({ type: 'text', id: 'r', status: 'succeeded' }) });
+  // Left out: a succeeded row without `result`, which crashes the SDK.
   add('gateway', 'batch-results', { batch: gatewayBatch }, { body: '{bad\n' });
   const usageLine = succeeded('r', { content: [], finishReason: { unified: 'stop', raw: null },
     usage: { inputTokens: { total: 2, noCache: null, cacheRead: null, cacheWrite: null }, outputTokens: { total: null, text: null, reasoning: null }, raw: null },
@@ -242,6 +244,13 @@ async function testBatchGaps(compareAsync) {
     usage: { inputTokens: { total: 2 }, outputTokens: { total: 3 } }, response: { timestamp: null, modelId: 'm' } })) });
   add('gateway', 'batch-results', { batch: gatewayBatch }, { body: resultLine(succeeded('r', { content: [{ type: 'text', text: 5 }, { type: 'text', text: 'a' }],
     finishReason: { unified: 'stop' }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } })) });
+
+  // Numbers in text fields print as JavaScript prints them.
+  // Left out: -0.0 and 1e400, which JSON.stringify writes as 0 and null in the content.
+  for (const text of ['1e21', '1E+2', '2.50', '1e-7', '123456789012345678901234', '[2.0,null,[1e2]]']) {
+    add('gateway', 'batch-results', { batch: gatewayBatch }, { body: `{"type":"text","id":"r","status":"succeeded","result":{"content":[{"type":"text","text":"n "},` +
+      `{"type":"text","text":${text}}],"finishReason":{"unified":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}}` });
+  }
 
   // OpenAI list pagination, statuses, timestamps, error data and response validation.
   const job = (extra = {}) => ({ id: 'batch_a', status: 'in_progress', created_at: 1700000000, expires_at: 1700003000,
@@ -694,8 +703,10 @@ async function testRealtimeGaps(compare, compareAsync) {
       const { url } = await model.getServerWebSocketConfig(options);
       try {
         return [url, model.serializeClientEvent(event, options) ?? null];
-      } catch {
-        return 'error';
+      } catch (error) {
+        const refused = /^OpenAI realtime transcription sessions do not support '(\w+)'\.$/.exec(error.message);
+        if (refused === null) throw error;
+        return { unsupported: refused[1] };
       }
     });
 }

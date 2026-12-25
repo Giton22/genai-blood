@@ -303,7 +303,8 @@ priv fn failure_text(issue: genai.SDKError) -> std.json.Value {
 priv fn optional_text(input: std.json.Value, key: str) -> Option<str> { (input.get(key) ?? .Null).as_str() }
 
 priv fn gateway_settings(input: std.json.Value) -> genai.GatewaySettings {
-    let settings = genai.GatewaySettings { headers: service_texts(input.get("headers") ?? .Null) }
+    let settings = genai.GatewaySettings { headers: service_texts(input.get("headers") ?? .Null),
+        call_headers: service_texts(input.get("callHeaders") ?? .Null) }
     if (input.get("baseURL") ?? .Null).as_str() is .Some(url) { settings.base_url = url }
     if (input.get("maxRetries") ?? .Null).as_u64() is .Some(limit) { settings.max_retries = limit }
     let about = input.get("observability") ?? .Null
@@ -337,13 +338,26 @@ priv fn gateway_model(input: std.json.Value) -> std.json.Value
     }
 }
 
-priv fn gateway_attempt(input: std.json.Value) -> std.json.Value needs { genai.Transport } fails { genai.Error, genai.GatewayError } {
+priv fn gateway_attempt(input: std.json.Value) -> std.json.Value
+    needs { genai.Transport } fails { genai.Error, genai.GatewayError, genai.SDKError }
+{
     let settings = gateway_settings(input)
     let endpoint = genai.Endpoint { provider: "gateway", model: "openai/demo" }
     if input.get_view("providerOptions") is .Some(options) { endpoint.provider_options = options.encode() }
     let payload = input.get("payload") ?? .Null
+    let format: Option<genai.Output> = if payload.get_view("output") is .Some(spec) { .Some(output_fixture(spec)?) } else { .None }
+    match service_text(input, "operation") {
+        "batch-start" => {
+            let options = genai.BatchStartOptions { webhook_url: optional_text(payload, "webhookUrl"), output: format,
+                allow_system_in_messages: (payload.get("trusted") ?? .Null).as_bool() ?? false }
+            return genai.gateway_start_batch(settings, endpoint, "synthetic", payload.get("requests") ?? .Null, options)?
+        },
+        "batch-status" => return genai.gateway_batch_status(settings, "synthetic", payload.get("batch") ?? .Null)?,
+        "batch-cancel" => return genai.gateway_cancel_batch(settings, "synthetic", payload.get("batch") ?? .Null)?,
+        _ => {},
+    }
     if service_text(input, "operation") == "batch-results" {
-        let options = genai.BatchResultOptions { tools: payload.get("tools") ?? .Null }
+        let options = genai.BatchResultOptions { tools: payload.get("tools") ?? .Null, output: format }
         let results = genai.gateway_batch_results(settings, endpoint, "synthetic", payload.get("batch") ?? .Null, options)?
         let out = std.json.object()
         out.push("rows", .List(results.rows.items))
@@ -357,8 +371,7 @@ priv fn gateway_attempt(input: std.json.Value) -> std.json.Value needs { genai.T
         std.json.encode(genai.gateway_embed(settings, endpoint, "synthetic", ["one", "two"])?)
     } else if service_text(input, "operation") == "rerank" && !payload.is_null() {
         genai.gateway_request(settings, endpoint, "synthetic", "rerank", payload.encode())?
-    } else if service_text(input, "operation").starts_with("video") || service_text(input, "operation") == "image" ||
-        service_text(input, "operation").starts_with("batch-") {
+    } else if service_text(input, "operation") != "rerank" {
         genai.gateway_request(settings, endpoint, "synthetic", service_text(input, "operation"), std.json.encode(input.get("payload") ?? .Null))?
     } else {
         std.json.encode(genai.gateway_rerank(settings, endpoint, "synthetic", "q", ["one", "two"], 1)?)
@@ -385,7 +398,15 @@ priv fn service_gateway(input: std.json.Value) needs { std.sys.Stdio, std.sys.Ra
             genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
                 let issue = genai.GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry }
                 let known = if issue.retry is .Some(wrapped) { wrapped.json() } else { issue.json() }
+                if service_text(input, "operation").starts_with("batch-") {
+                    let live = (input.get("production") ?? .Null).as_bool() ?? false
+                    if issue.setup_help(live) is .Some(help) { known = help.json() }
+                }
                 "\"error\":${known.encode()}"
+            },
+            genai.SDKError { kind, name, message, details } => {
+                let issue = genai.SDKError { kind, name, message, details }
+                "\"error\":${issue.json().encode()}"
             },
             err => "\"error\":${experimental_error(err)}",
         }
