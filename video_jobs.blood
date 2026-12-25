@@ -31,7 +31,7 @@ priv layer GoogleJobs(service: view GoogleVideo): VideoJobs needs { Transport } 
     }
     fn status(operation: std.json.Value, deadline: i64) -> std.json.Value fails { Error, SDKError } {
         let settled = std.sync.Atomic.new<bool>(false)
-        provide { VideoRequests(deadline, settled) } { google_video_status(service, operation)? }
+        provide { JobRequests(deadline, settled) } { google_video_status(service, operation)? }
     }
 }
 
@@ -47,7 +47,7 @@ priv layer GatewayJobs(settings: view GatewaySettings, endpoint: view Endpoint, 
 
 /// Retries never wait past the deadline, and no request starts after it.
 /// A cancellation after a settled request came during the wait for the next one.
-priv layer VideoRequests(deadline: i64, settled: view std.sync.Atomic<bool>): Transport needs { Transport } {
+priv layer JobRequests(deadline: i64, settled: view std.sync.Atomic<bool>): Transport needs { Transport } {
     fn new_response_id(serial: u64) -> str fails { Error } { Transport.new_response_id(serial)? }
     fn new_tool_call_id(serial: u64) -> str fails { Error } { Transport.new_tool_call_id(serial)? }
     fn new_source_id(serial: u64) -> Option<str> fails { Error } { Transport.new_source_id(serial)? }
@@ -75,14 +75,19 @@ priv fn settled_post(settled: std.sync.Atomic<bool>, request: Request) -> Respon
     reply
 }
 
+/// The SDK has one text for an abort during a request and one for an abort during the wait for the next request.
+priv fn job_abort(settled: std.sync.Atomic<bool>) -> SDKError {
+    if settled.load(.Acquire) { SDKError.abort("Delay was aborted") } else { realtime_abort() }
+}
+
 /// The result has the timestamp, the model ID and the headers of the reply.
 priv fn gateway_job(settings: GatewaySettings, endpoint: Endpoint, key: str, op: str, input: std.json.Value,
     deadline: i64 = 8640000000000000) -> std.json.Value needs { Transport } fails { Error, SDKError }
 {
     if !is_visible(endpoint.model) { fail .InvalidInput("model") }
     let settled = std.sync.Atomic.new<bool>(false)
-    let reply = provide { VideoRequests(deadline, settled) } { gateway_exchange(endpoint, key, op, input, settings)? } catch {
-        Error.Cancelled => fail (if settled.load(.Acquire) { SDKError.abort("Delay was aborted") } else { realtime_abort() }),
+    let reply = provide { JobRequests(deadline, settled) } { gateway_exchange(endpoint, key, op, input, settings)? } catch {
+        Error.Cancelled => fail job_abort(settled),
         GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
             let issue = GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry }
             fail gateway_final_error(issue)

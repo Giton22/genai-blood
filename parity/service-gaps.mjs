@@ -718,8 +718,8 @@ async function gatewayCall(input) {
       }
       return { trace, result: ranking.map(entry => ({ index: entry.originalIndex, score: entry.score })) };
     } catch (error) {
-      // The functions for started videos also report the text of an abort.
-      if (error.name === 'AbortError' && input.operation.startsWith('video-')) return { trace, error: { name: error.name, message: error.message } };
+      // The functions for batches, started videos and texts also report the text of an abort.
+      if (error.name === 'AbortError' && /^(?:batch-|video-|text$)/.test(input.operation)) return { trace, error: { name: error.name, message: error.message } };
       return { trace, error: gatewayFailure(error) };
     }
   });
