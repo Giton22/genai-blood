@@ -188,6 +188,31 @@ function ruledCases() {
   return cases;
 }
 
+// Results that arrive in a later step, and steps with two results: how often, in which order and with which values does a tool convert its output for the model?
+// The UI step events are left out: in the SDK they overtake the generation event as soon as a step converts several outputs.
+function lateCases() {
+  const cases = [], args = JSON.stringify({city:'Rome'});
+  const reply = (opens,...calls) => ({...(opens ? {opens} : {}),headers:{'content-type':'text/event-stream'},body:[{type:'message_start',message:{id:'m'+calls.length,model:'c',role:'assistant',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}},
+    ...(calls.length ? calls : [null]).flatMap((call,index)=>[{type:'content_block_start',index,content_block:call ? {type:'tool_use',id:call[1],name:call[0],input:{}} : {type:'text',text:''}},
+      {type:'content_block_delta',index,delta:call ? {type:'input_json_delta',partial_json:call[0] === 'wait' ? '{}' : args} : {type:'text_delta',text:'done'}},{type:'content_block_stop',index}]),
+    {type:'message_delta',delta:{stop_reason:calls.length ? 'tool_use' : 'end_turn',stop_sequence:null},usage:{output_tokens:5}},{type:'message_stop'}].map(event=>'event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n').join('')});
+  const on = (names,change) => ({on:[names].flat(),...change}), seen = {set:{output:{seen:2}}};
+  const block = [{type:'text-start',id:'n'},{type:'text-delta',id:'n',text:'Note.'},{type:'text-end',id:'n'}];
+  const rules = [undefined,[on('finish-step',{before:block})],[on('tool-result',seen)],[on('tool-result',{...seen,id:'a'})],[on('tool-result',{...seen,id:'c1'})],[on('tool-result',{...seen,id:'c2'})],[on('tool-result',{hold:true})],[on('tool-result',{hold:true,id:'a'})],[on('tool-result',{hold:true,id:'c1'})],
+    [on('tool-result',{hold:true,...seen})],[on('tool-result',{set:{toolName:'plain'}})],[on('tool-result',{set:{toolName:'mapped'}})],[on('tool-result',{set:{type:'tool-error',error:'no'},unset:['output']})],[on('tool-error',{set:{error:'other'}})],
+    [on('tool-error',{set:{type:'tool-result',output:'fine'},unset:['error']})],[on('tool-result',{set:{input:{city:'Oslo'}}})],[on('tool-result',{set:{providerMetadata:{anthropic:{cacheControl:{type:'ephemeral'}}}}})],[on('tool-result',{drop:true})],[on('tool-result',{drop:true,id:'a'})]];
+  const a = ['mapped-later','a'], z = ['mapped-later','z'], c1 = ['mapped','c1'], c2 = ['mapped','c2'], wait = ['wait','w1'], again = ['wait','w2'], end = reply();
+  const runs = [
+    {replies:[reply('',a),reply('first',wait),end]},{replies:[reply('',['later','a']),reply('first',wait),end]},{replies:[reply('',['mapped-later','bad-a']),reply('first',wait),end]},
+    {replies:[reply('',a),reply('',c1),reply('first',wait),end]},{replies:[reply('',a,z),reply('first',wait),reply('second',again),end]},{replies:[reply('',a,c1),reply('first',wait),end]},
+    // The last step waits for every result and has results of its own.
+    {agent:{steps:2},replies:[reply('',a),reply('first',c1)]},{agent:{steps:2},replies:[reply('',a),reply('first',c1,c2)]},{agent:{steps:2},replies:[reply('',a),reply('first',wait)]},
+    {agent:{steps:2,toolCallConcurrency:1},replies:[reply('',c1,c2),end]},{agent:{steps:2,toolCallConcurrency:1},replies:[reply('',c1,['mapped','bad1'],c2),end]},
+  ];
+  rules.forEach((transform,at)=>runs.forEach((run,n)=>cases.push({...base,...run,...(transform ? {transform} : {}),provider:'anthropic',model:'claude-new',settings:{responseMessageId:'reply',track:false},entry:functions[(at+n)%3],bodies:true,generation:true,whole:true,tools:['mapped','plain','later','mapped-later','wait']})));
+  return cases;
+}
+
 function steeringCases() {
   const cases = [], say = (id,queued=false) => ({id,text:'Say '+id,queued});
   const lists = [[],[say('a')],[say('a',true)],[say('a'),say('b')],[say('a',true),say('b',true)],[say('a',true),say('b')],[say('a'),say('a')],[{id:'e',text:''}]];
@@ -240,5 +265,5 @@ function fileCases() {
 }
 
 export async function testUIAgentCall(compareAsync) {
-  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases(),malformedCases(),retoldCases(),ruledCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
+  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases(),malformedCases(),retoldCases(),ruledCases(),lateCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
 }
