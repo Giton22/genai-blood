@@ -89,7 +89,16 @@ pub fn ChatQueue.remove_queued_message(mut queue: ChatQueue, id: str) {
     queue.waiting = move rest
 }
 
+// An interrupted message is never continued automatically, also when its
+// response is stopped or fails afterwards.
+priv fn ChatQueue.note_interrupted(mut queue: ChatQueue) -> bool {
+    if queue.state.reader.finish_reason != .Some("interrupted") { return false }
+    let _ = queue.interrupted.insert(queue.state.reader.id.clone())
+    true
+}
+
 pub fn ChatQueue.stop(mut queue: ChatQueue) {
+    if queue.active() { let _ = queue.note_interrupted() }
     queue.paused = true
     queue.deferred = .None
     queue.state.stop()
@@ -191,6 +200,7 @@ pub fn ChatQueue.push(mut queue: ChatQueue, generation: u64, chunk: std.json.Val
     if !queue.is_current(generation) { return false }
     queue.state.push(chunk) catch {
         error => {
+            let _ = queue.note_interrupted()
             queue.paused = true
             fail error
         },
@@ -199,14 +209,9 @@ pub fn ChatQueue.push(mut queue: ChatQueue, generation: u64, chunk: std.json.Val
 
 pub fn ChatQueue.failed(mut queue: ChatQueue, generation: u64, error: Error, disconnected: bool = false) fails { Error } {
     if !queue.is_current(generation) { return }
+    let _ = queue.note_interrupted()
     queue.paused = true
-    if disconnected { queue.state.disconnect(error)? }
-    else {
-        restore_chat_approval(mut queue.state)
-        queue.state.status = .Error
-        queue.state.error = .Some(error.clone())
-        queue.state.rejected = .None
-    }
+    if disconnected { queue.state.disconnect(error)? } else { queue.state.failed(error)? }
 }
 
 priv fn ChatQueue.automatic(queue: ChatQueue, target: Option<str>) -> bool {
@@ -231,18 +236,20 @@ pub fn ChatQueue.after_tool(mut queue: ChatQueue, matched: Option<str>, response
 pub fn ChatQueue.finish(mut queue: ChatQueue, generation: u64, response_id: str) -> Option<ChatDispatch> fails { Error } {
     if !queue.is_current(generation) { return .None }
     let id = queue.state.reader.id.clone()
-    let interrupted = queue.state.reader.finish_reason == .Some("interrupted")
+    let interrupted = queue.note_interrupted()
+    let sent = queue.state.sent_approval
     queue.state.stop()
     if interrupted {
-        let _ = queue.interrupted.insert(id)
         queue.paused = true
         return .None
     }
     let _ = queue.interrupted.remove(id)
     let target = queue.last_id()
-    if queue.automatic(target) {
+    let next = if queue.automatic(target) {
         let settings = queue.active_options.clone()
-        return .Some(queue.continue_chat(response_id, settings, target)?)
-    }
-    queue.settle(response_id, false)?
+        .Some(queue.continue_chat(response_id, settings, target)?)
+    } else { queue.settle(response_id, false)? }
+    // A failure of the follow-up also restores the approval sent before it.
+    if next.is_some() && queue.state.sent_approval.is_none() { queue.state.sent_approval = sent }
+    next
 }

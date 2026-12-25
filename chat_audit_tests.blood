@@ -1,0 +1,110 @@
+namespace genai
+
+priv fn chat_user(id: str) -> std.json.Value { audit_json(r#"{"id":"@id","role":"user","parts":[{"type":"text","text":"Hi"}]}"#.replace("@id", id)) }
+
+priv fn chat_reply(id: str, state: str, extra: str = "") -> std.json.Value {
+    audit_json(r#"{"id":"@id","role":"assistant","parts":[{"type":"tool-run","toolCallId":"c","input":{},"state":"@state"@extra}]}"#.replace("@id", id).replace("@state", state).replace("@extra", extra))
+}
+
+priv fn chat_push(mut chat: ChatState, chunks: Vec<str>) fails { Error } {
+    for chunk in chunks { let _ = chat.push(audit_json(chunk))? }
+}
+
+priv fn chat_part_state(chat: ChatState, index: u64) -> str {
+    json_text((chat.messages[index].get("parts") ?? .Null).at(0) ?? .Null, "state")
+}
+
+test "a tool answer reaches the live reply when an earlier message has the same call" {
+    for rename in [false, true] {
+        let chat = ChatState.new("chat")
+        chat.messages.push(chat_reply("r1", "input-available"))
+        let _ = chat.submit(chat_user("u1"), false, "r2")?
+        chat_push(mut chat, [r#"{"type":"tool-input-available","toolCallId":"c","toolName":"run","input":{}}"#])?
+        if rename { chat_push(mut chat, [r#"{"type":"start","messageId":"r1"}"#])? }
+        assert chat.add_tool_output("c", .Bool(true)) == .Some("r1")
+        assert chat_part_state(chat, 0) == "output-available"
+        assert chat_part_state(chat, 2) == "output-available"
+    }
+}
+
+test "a new message ID after a tool answer keeps the answered entry" {
+    let chat = ChatState.new("chat")
+    let _ = chat.submit(chat_user("u1"), false, "r1")?
+    chat_push(mut chat, [r#"{"type":"tool-input-available","toolCallId":"c","toolName":"run","input":{}}"#])?
+    let _ = chat.add_tool_output("c", .Bool(true))
+    chat_push(mut chat, [r#"{"type":"start","messageId":"r2"}"#])?
+    assert chat.messages.len() == 3
+    assert json_text(chat.messages[1], "id") == "r1"
+    assert json_text(chat.messages[2], "id") == "r2"
+}
+
+test "stopping an idle chat keeps the parts of a lost connection" {
+    let chat = ChatState.new("chat")
+    let _ = chat.submit(chat_user("u1"), false, "r1")?
+    chat_push(mut chat, [r#"{"type":"text-start","id":"t"}"#, r#"{"type":"text-delta","id":"t","delta":"Hel"}"#])?
+    chat.disconnect()?
+    chat.stop()
+    assert chat.status == .Error
+    chat.begin_resume("r9", false)?
+    chat_push(mut chat, [r#"{"type":"text-delta","id":"t","delta":"lo"}"#])?
+    assert json_text((chat.messages[1].get("parts")?).at(0)?, "text") == "Hello"
+
+    chat.failed(.StreamFailed)?
+    assert chat.status == .Error
+    chat.begin_resume("r9", false)?
+    assert (try chat.push(audit_json(r#"{"type":"text-delta","id":"t","delta":"!"}"#))).is_err()
+}
+
+test "chat schemas refuse metadata and data but keep the ID and finish reason" {
+    let metadata = Shape.object()
+    metadata.field("n", Shape.optional_field(Shape.scalar("number")))?
+    let schema = UIMessageSchema { metadata: .Some(metadata), data: .Some([UIDataSchema { name: "x", shape: Shape.scalar("number") }]) }
+    let chat = ChatState.new("chat")
+    chat.schema = schema
+    let _ = chat.submit(chat_user("u1"), false, "r1")?
+    chat_push(mut chat, [r#"{"type":"start","messageMetadata":{"n":1,"more":true}}"#, r#"{"type":"data-x","id":"d","data":1}"#, r#"{"type":"data-y","data":"any"}"#])?
+    let saved = chat.clone()
+    assert (try chat.push(audit_json(r#"{"type":"finish","finishReason":"length","messageMetadata":{"n":"bad"}}"#))).err() == .Some(Error.ProtocolError)
+    let .Some(issue) = chat.failure() else { fail Error.InvalidOutput }
+    assert issue.name == "AI_TypeValidationError"
+    assert issue.message.starts_with(r#"Type validation failed for message.metadata (id: "r1"): Value: {"n":"bad","more":true}."#)
+    assert json_text(chat.finish_event(.Failed), "finishReason") == "length"
+    assert (chat.messages[1].get("metadata")?).encode() == r#"{"n":1,"more":true}"#
+
+    chat = saved.clone()
+    assert (try chat.push(audit_json(r#"{"type":"start","messageId":"r2","messageMetadata":{"n":"bad"}}"#))).is_err()
+    assert chat.messages.len() == 2
+    assert json_text(chat.messages[1], "id") == "r2"
+
+    chat = saved.clone()
+    assert (try chat.push(audit_json(r#"{"type":"data-x","id":"d","data":"bad","transient":true}"#))).is_err()
+    assert (chat.failure() ?? SDKError { name: "", message: "" }).message.starts_with(r#"Type validation failed for message.parts[0].data (data-x, id: "d"): Value: "bad"."#)
+}
+
+test "an interrupted reply that fails later is not continued automatically" {
+    let chat = ChatState.new("chat")
+    chat.messages.push(chat_reply("r1", "approval-requested", r#","approval":{"id":"p"}"#))
+    let queue = ChatQueue.new(move chat)
+    queue.send_automatically_when = .Some(complete_with_approval_responses)
+    let sent = queue.continue_chat("r2")?
+    let _ = queue.push(sent.generation, audit_json(r#"{"type":"finish","finishReason":"interrupted"}"#))?
+    queue.failed(sent.generation, .StreamFailed)?
+    let found = queue.state.add_tool_approval_response("p", true)
+    assert found == .Some("r1")
+    assert queue.after_tool(found, "r3")?.is_none()
+}
+
+test "a failed follow-up restores the approval sent before it" {
+    let chat = ChatState.new("chat")
+    chat.messages.push(chat_reply("r1", "approval-requested", r#","approval":{"id":"p"}"#))
+    let queue = ChatQueue.new(move chat)
+    queue.send_automatically_when = .Some(complete_with_approval_responses)
+    let found = queue.state.add_tool_approval_response("p", false)
+    let .Some(first) = queue.after_tool(found, "x")? else { fail Error.InvalidOutput }
+    let _ = queue.push(first.generation, audit_json(r#"{"type":"start","messageId":"r2"}"#))?
+    let .Some(second) = queue.finish(first.generation, "x")? else { fail Error.InvalidOutput }
+    assert second.request.message_id == .Some("r2")
+    queue.failed(second.generation, .StreamFailed)?
+    let retry = queue.continue_chat("x")?
+    assert retry.request.message_id == .Some("r1")
+}

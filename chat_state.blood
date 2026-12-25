@@ -26,6 +26,9 @@ pub struct ChatState {
     /// The history entry is the live response itself, so chunks that change it
     /// without a write still show. A tool answer replaces the entry.
     priv shared: bool = false,
+    /// Checks a response's metadata after each merge, and its data parts. A
+    /// refused value fails the response. Tool schemas are not used here.
+    pub schema: UIMessageSchema = UIMessageSchema {},
 }
 
 pub fn ChatState.new(id: str) -> ChatState {
@@ -87,6 +90,65 @@ pub fn ChatState.regenerate(mut state: ChatState, id: Option<str>, response_id: 
     state.begin("regenerate-message", id, response_id)
 }
 
+// The history entry of a live response shows every change to it.
+priv fn show_live_message(mut state: ChatState, id: str) {
+    if !state.shared { return }
+    let snapshot = state.reader.snapshot()
+    let index = state.messages.len()
+    while index > 0 {
+        index -= 1
+        if json_text(state.messages[index], "id") == id {
+            state.messages[index] = move snapshot
+            return
+        }
+    }
+}
+
+// Check the metadata and data of a chunk against the chat's schemas. A refused
+// chunk still sets the message ID and the finish reason, as in the SDK.
+priv fn chat_chunk_issue(mut state: ChatState, chunk: std.json.Value) -> Option<SDKError> {
+    let kind = json_text(chunk, "type")
+    if is_data_ui_part(chunk) { return chat_data_issue(state, chunk) }
+    let .Some(shape) = state.schema.metadata else { return .None }
+    if kind != "start" && kind != "finish" && kind != "message-metadata" { return .None }
+    let changes = chunk.get("messageMetadata") ?? .Null
+    if changes.is_null() { return .None }
+    let next = state.reader.clone()
+    if (try apply_ui_chunk(mut next, without_fields(chunk, ["messageMetadata"]))).is_err() { return .None }
+    let merged = merge_metadata(next.metadata ?? .Null, changes)
+    if ui_checked(shape, .Some(merged.clone())) is .Some(_) { return .None }
+    let path = UIPath { field: .Some("message.metadata"), id: .Some(next.id.clone()) }
+    state.reader = move next
+    .Some(ui_validation_error(.Some(merged), path, .Value(.Str("Invalid metadata."))))
+}
+
+priv fn chat_data_issue(state: ChatState, chunk: std.json.Value) -> Option<SDKError> {
+    let .Some(definitions) = state.schema.data else { return .None }
+    let kind = json_text(chunk, "type")
+    let name = kind[5..kind.len()]
+    let value = (try chunk.get("data")).ok()
+    for definition in definitions {
+        if definition.name != name { continue }
+        if ui_checked(definition.shape, value) is .Some(_) { return .None }
+        let id = data_part_id(chunk)
+        let index = state.reader.parts.len()
+        for i in 0..state.reader.parts.len() {
+            let part = state.reader.parts[i]
+            if id.is_some() && json_text(part, "type") == kind && data_part_id(part) == id { index = i; break }
+        }
+        let path = UIPath { field: .Some("message.parts[$index].data"), name: .Some(kind.clone()), id }
+        return .Some(ui_validation_error(value, path, .Value(.Str("Invalid data."))))
+    }
+    .None
+}
+
+priv fn reject_chunk(mut state: ChatState, error: Error, issue: SDKError) {
+    restore_chat_approval(mut state)
+    state.status = .Error
+    state.error = .Some(error.clone())
+    state.rejected = .Some(issue.clone())
+}
+
 pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails { Error } {
     if state.status != .Submitted && state.status != .Streaming { fail .InvalidInput("no active request") }
     let start = json_text(chunk, "type") == "start"
@@ -101,36 +163,30 @@ pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails
     if start && !state.resuming {
         if (chunk.get("messageId") ?? .Null).as_str() is .Some(id) { state.reader.id = id.clone() }
     }
+    if chat_chunk_issue(mut state, chunk) is .Some(issue) {
+        // A replay fills a new message, so the entry in the history stays.
+        let replaced = resetting || (state.resuming && state.reader.id != prior_id)
+        if !replaced { show_live_message(mut state, prior_id) }
+        reject_chunk(mut state, .ProtocolError, issue)
+        fail .ProtocolError
+    }
     let publish = apply_ui_chunk(mut state.reader, chunk) catch {
         err => {
-            restore_chat_approval(mut state)
-            state.status = .Error
-            state.error = .Some(err.clone())
-            state.rejected = .Some(chunk_issue(chunk))
+            reject_chunk(mut state, err.clone(), chunk_issue(chunk))
             fail err
         },
     }
     if !publish && !resetting {
-        if state.shared {
-            let snapshot = state.reader.snapshot()
-            let id = json_text(snapshot, "id")
-            let index = state.messages.len()
-            while index > 0 {
-                index -= 1
-                if json_text(state.messages[index], "id") == id {
-                    state.messages[index] = move snapshot
-                    break
-                }
-            }
-        }
+        show_live_message(mut state, state.reader.id.clone())
         return false
     }
     if !start { state.status = .Streaming }
     let snapshot = state.reader.snapshot()
     let id = json_text(snapshot, "id")
     // A merged response can publish more than one start. The SDK keeps
-    // using the live message after publication until a resume resets it.
-    let renamed = state.published && !state.resuming && start && prior_id != id
+    // using the live message after publication until a resume resets it. A
+    // tool answer left a copy under the old ID, which stays.
+    let renamed = state.published && state.shared && !state.resuming && start && prior_id != id
     state.published = true
     state.shared = true
     let index = state.messages.len()
@@ -156,12 +212,14 @@ pub fn ChatState.push(mut state: ChatState, chunk: std.json.Value) -> bool fails
     true
 }
 
+/// End the current response. Without one, a lost connection can still resume.
 pub fn ChatState.stop(mut state: ChatState) {
+    if state.status != .Submitted && state.status != .Streaming { return }
     state.resumable = false
     state.replay_start = false
     state.shared = false
     state.sent_approval = .None
-    if state.status != .Error { state.status = .Ready }
+    state.status = .Ready
 }
 
 /// The error text from the server, or the reason a chunk could not be used.
