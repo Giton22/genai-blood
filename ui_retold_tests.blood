@@ -23,7 +23,10 @@ priv layer RetoldTransform: UIMessageStream needs { UIMessageStream } {
     fn begin(tools: std.json.Value, messages: std.json.Value, redact: bool) fails { Error } { UIMessageStream.begin(tools, messages, redact)? }
     fn part(part: std.json.Value) fails { Error } { UIMessageStream.part(retold_test_part(part))? }
     fn source_error(error: std.json.Value) { UIMessageStream.source_error(error) }
-    fn told_steps() -> Vec<ToldStep> { UIMessageStream.told_steps() }
+    fn changed_step() -> Option<ToldStep> { UIMessageStream.changed_step() }
+    fn settle_step(step: Generation) fails { Error } { UIMessageStream.settle_step(step)? }
+    fn unsettled_outputs() -> Vec<str> { UIMessageStream.unsettled_outputs() }
+    fn changed_finish() -> std.json.Value { UIMessageStream.changed_finish() }
     fn started() -> bool { UIMessageStream.started() }
     fn generated(step: Generation) { UIMessageStream.generated(step) }
     fn watch(part: std.json.Value) { UIMessageStream.watch(part) }
@@ -81,4 +84,86 @@ priv layer RetoldEmpty(log: view std.sync.Channel<str>): StreamTransport needs {
         stream.begin(Response { status: 200, body: "" })?
         stream.feed(call_end())?
     }
+}
+
+// Changes fields that the step reports about itself.
+priv layer RetoldEnds(move only_last: bool): UIMessageStream needs { UIMessageStream } {
+    fn begin(tools: std.json.Value, messages: std.json.Value, redact: bool) fails { Error } { UIMessageStream.begin(tools, messages, redact)? }
+    fn part(part: std.json.Value) fails { Error } { retold_ends(only_last, part)? }
+    fn source_error(error: std.json.Value) { UIMessageStream.source_error(error) }
+    fn changed_step() -> Option<ToldStep> { UIMessageStream.changed_step() }
+    fn settle_step(step: Generation) fails { Error } { UIMessageStream.settle_step(step)? }
+    fn unsettled_outputs() -> Vec<str> { UIMessageStream.unsettled_outputs() }
+    fn changed_finish() -> std.json.Value { UIMessageStream.changed_finish() }
+    fn started() -> bool { UIMessageStream.started() }
+    fn generated(step: Generation) { UIMessageStream.generated(step) }
+    fn watch(part: std.json.Value) { UIMessageStream.watch(part) }
+    fn finish(gone: bool) -> bool { UIMessageStream.finish(gone) }
+}
+
+priv fn retold_ends(only_last: bool, part: std.json.Value) needs { UIMessageStream } fails { Error } {
+    let kind = json_text(part, "type")
+    if kind == "finish" { return UIMessageStream.part(with_field(part, "stoppedBy", .Str("approval")))? }
+    if only_last { return UIMessageStream.part(part)? }
+    if kind == "tool-result" { return UIMessageStream.part(with_field(part, "output", .Str("changed")))? }
+    if kind != "finish-step" { return UIMessageStream.part(part)? }
+    let own = with_field(with_field(.Null, "totalTokens", .Number(std.json.Number { text: "9" })), "inputTokens", .Number(std.json.Number { text: "7" }))
+    let changed = with_field(with_field(part, "usage", own), "finishReason", .Str("interrupted"))
+    UIMessageStream.part(with_field(changed, "providerMetadata", .Str("own")))?
+    UIMessageStream.part(with_field(.Null, "type", .Str("ping")))?
+}
+
+priv layer RetoldMapped: Tools {
+    fn execute(_call: ToolCall) -> str { "\"raw\"" }
+    fn to_model_output(call: ToolCall, output: std.json.Value) -> Option<std.json.Value> {
+        .Some(with_field(with_field(.Null, "type", .Str("text")), "value", .Str("${call.arguments} ${output.as_str() ?? "?"}")))
+    }
+}
+
+priv fn retold_run(only_last: bool, log: std.sync.Channel<str>) -> AgentRun needs { std.tasks.Tasks } fails { Error, SDKError } {
+    let client = call_client(AgentCall {})
+    client.agent.options.options.tools = [Tool { name: "find", schema: "{\"type\":\"object\"}" }]
+    provide { RetoldQuiet, RetoldHooks(log), UIMessages(UIMessageStreamOptions {}), RetoldEnds(only_last), UIMessageObserver,
+        RetoldReply(log), RetoldMapped, DefaultMiddleware } { client.stream(call_request())? }
+}
+
+test "a changed finish reason ends the run, and the step keeps the changed usage" {
+    let log = std.sync.Channel.new<str>(16)
+    defer std.sync.Channel.release(move log)
+    let run = provide { std.tasks.PoolTasks } { retold_run(false, log)? }
+    let step = run.steps[0]
+    // One request: an interrupted step does not continue, although its tool ran.
+    assert run.steps.len() == 1 && step.interrupted && step.finish_reason_label() == "interrupted"
+    assert step.sdk_usage(.OpenAI)?.get("totalTokens")?.as_u64() == .Some(9) && step.input_tokens == .Some(7)
+    assert run.sdk_total_usage(.OpenAI)?.get_view("totalTokens").is_none()
+    assert step.provider_metadata.as_str() == .Some("own")
+    // The tool's own model output sees the changed output.
+    assert run.history[run.history.len() - 1].results[0].output()?.get("value")?.as_str() == .Some("{\"at\":1} changed")
+    assert run.stopped_by() == .Some("approval")
+}
+
+test "a changed finish part changes only the run" {
+    let log = std.sync.Channel.new<str>(16)
+    defer std.sync.Channel.release(move log)
+    let run = provide { std.tasks.PoolTasks } { retold_run(true, log)? }
+    assert run.steps.len() == 2 && run.stopped_by() == .Some("approval") && run.steps[1].source_finish.is_null()
+    assert run.history[run.history.len() - 2].results[0].output()?.get("value")?.as_str() == .Some("{\"at\":1} raw")
+}
+
+test "a retold history has nothing for the start of a Claude message, and refuses a wrong Gemini code run" {
+    let start = with_field(custom_content_part("anthropic.message_start", .Null, "providerOptions"), "providerOptions", std.json.Value.parse("{\"anthropic\":{\"id\":\"m\"}}")?)
+    let claude = Model { provider: .Anthropic, id: "claude", api_key: "test-key" }
+    let options = Options { sdk_defaults: true }
+    let history = told_history([model_message("assistant", [start.clone()])], claude, options)?
+    assert history.len() == 1 && empty_turn(history[0])
+    let run = std.json.Value.parse(r#"{"type":"tool-call","toolCallId":"h","toolName":"code_execution","input":{"a":1},"providerExecuted":true}"#)?
+    let gemini = Model { provider: .Gemini, id: "gemini-2.5-flash", api_key: "test-key" }
+    let reason = ""
+    let none: Vec<Message> = []
+    let _ = told_history([model_message("assistant", [run])], gemini, options) catch {
+        Error.InvalidInput(why) => { reason = why.clone(); none.clone() },
+        SDKError { message, .. } => { reason = message.clone(); none.clone() },
+        err => fail err,
+    }
+    assert reason == "code_execution input"
 }

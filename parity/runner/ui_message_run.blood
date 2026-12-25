@@ -88,7 +88,7 @@ priv fn uim_reply(replies: std.json.Value, serial: std.sync.Atomic<u64>) -> gena
     genai.Response { status: (reply.get("status") ?? .Null).as_u64() ?? 200, headers: reply.get("headers") ?? .Null, body: uig_text(reply, "body") }
 }
 
-priv layer UimTools: genai.Tools {
+priv layer UimTools(move mapped: std.sync.Shared<std.sync.Mutex<Vec<str>>>): genai.Tools {
     fn refine_input(name: str, input: std.json.Value) -> Option<std.json.Value> {
         if !name.starts_with("shout") { return .None }
         let city = uig_text(input, "city")
@@ -102,12 +102,22 @@ priv layer UimTools: genai.Tools {
         if call.id.starts_with("bad") { fail .InvalidOutput }
         "{\"found\":true}"
     }
+    fn to_model_output(call: genai.ToolCall, output: std.json.Value) -> Option<std.json.Value> {
+        if !call.name.starts_with("mapped") { return .None }
+        let text: Vec<std.json.Value> = [.Str(call.id.clone()), std.json.Value.parse(call.arguments) ?? .Null, output.clone()]
+        let line = std.json.Value.List(text.items).encode()
+        mapped.with_mutex { mut lines => lines.push(line.clone()) }
+        let out = std.json.object()
+        out.push("type", .Str("text"))
+        out.push("value", .Str(line))
+        .Some(out.finish())
+    }
     fn execution_error(_call: genai.ToolCall, _issue: genai.Error) -> Option<std.json.Value> { .Some(.Str("work failed")) }
 }
 
-priv layer UimHooks(events: view std.sync.Channel<str>, ended: view std.sync.Atomic<u64>, steps: view std.sync.Atomic<u64>, move mode: str, exact: bool, track: bool, move provider: str): genai.UIMessageHooks needs { UimClock } {
+priv layer UimHooks(events: view std.sync.Channel<str>, ended: view std.sync.Atomic<u64>, steps: view std.sync.Atomic<u64>, move mode: str, exact: bool, track: bool, whole: bool, move provider: str): genai.UIMessageHooks needs { UimClock } {
     fn clock_ns() -> Option<u64> { uim_clock(exact) }
-    fn on_generation_step(step: genai.Generation) { uim_generation(events, step, track, provider) }
+    fn on_generation_step(step: genai.Generation) { uim_generation(events, step, track, whole, provider) }
     fn metadata(part: std.json.Value) -> std.json.Value {
         let kind = uig_text(part, "type")
         let out = std.json.object()
@@ -129,18 +139,75 @@ priv fn uim_step(events: std.sync.Channel<str>, ended: std.sync.Atomic<u64>, ste
     let _ = events.send("[\"step\",${event.encode()},$late]")
 }
 
-priv fn uim_generation(events: std.sync.Channel<str>, step: genai.Generation, track: bool, provider: str) {
+priv fn uim_generation(events: std.sync.Channel<str>, step: genai.Generation, track: bool, whole: bool, provider: str) {
     if !track { return }
+    let _ = events.send("[\"generation\",${uim_generation_json(step, whole, provider).encode()},false]")
+}
+
+priv fn uim_provider(name: str) -> genai.Provider {
+    if name == "anthropic" { genai.Provider.Anthropic } else if name == "gemini" { genai.Provider.Gemini } else { genai.Provider.OpenAI }
+}
+
+priv fn uim_generation_json(step: genai.Generation, whole: bool, provider: str) -> std.json.Value {
     let out = std.json.object()
     out.push("text", .Str(step.text.clone()))
     out.push("finishReason", .Str(step.finish_reason_label()))
     out.push("rawFinishReason", if step.finish_reason is .Some(reason) { .Str(reason.clone()) } else { .Null })
-    out.push("usage", (try step.sdk_usage(if provider == "anthropic" { genai.Provider.Anthropic } else if provider == "gemini" { genai.Provider.Gemini } else { genai.Provider.OpenAI })).ok() ?? .Null)
+    out.push("usage", (try step.sdk_usage(uim_provider(provider))).ok() ?? .Null)
     let calls: Vec<std.json.Value> = []
     for call in step.calls { calls.push(.Str("${call.id}:${call.name}")) }
-    out.push("calls", .List(calls.items))
     out.push("messages", .List(step.response_messages.clone().items))
-    let _ = events.send("[\"generation\",${out.finish().encode()},false]")
+    if !whole {
+        out.push("calls", .List(calls.items))
+        return out.finish()
+    }
+    out.push("reasoning", .List(step.sdk_reasoning().items))
+    let files: Vec<std.json.Value> = []
+    for file in step.files() {
+        let entry = std.json.object()
+        entry.push("base64", .Str(file.data.base64()))
+        entry.push("mediaType", .Str(file.media_type.clone()))
+        files.push(entry.finish())
+    }
+    out.push("files", .List(files.items))
+    out.push("sources", .List(step.sources.clone().items))
+    let parts: Vec<std.json.Value> = []
+    for call in step.calls { parts.push(uim_without((try call.part()).ok() ?? .Null, "error")) }
+    out.push("toolCalls", .List(parts.items))
+    out.push("results", .List(step.tool_outputs.clone().items))
+    out.push("providerMetadata", step.provider_metadata)
+    let response = std.json.object()
+    if step.response_id is .Some(id) { response.push("id", .Str(id.clone())) }
+    if step.model_id is .Some(id) { response.push("modelId", .Str(id.clone())) }
+    out.push("response", response.finish())
+    out.push("warnings", .List(step.sdk_warnings.clone().items))
+    out.finish()
+}
+
+priv fn uim_without(value: std.json.Value, name: str) -> std.json.Value {
+    let out = std.json.object()
+    if value is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != name { out.push(keys.get(i), values.get(i)) } } }
+    out.finish()
+}
+
+// What the SDK gives the agent's onEnd.
+priv fn uim_run_json(run: genai.AgentRun, provider: str) -> std.json.Value {
+    if run.steps.is_empty() { return .Null }
+    let last = run.steps[run.steps.len() - 1]
+    let out = std.json.object()
+    out.push("finishReason", .Str(last.finish_reason_label()))
+    out.push("rawFinishReason", if last.finish_reason is .Some(reason) { .Str(reason.clone()) } else { .Null })
+    if run.stopped_by() is .Some(reason) { out.push("stoppedBy", .Str(reason)) }
+    out.push("totalUsage", run.sdk_total_usage(uim_provider(provider)) catch { genai.SDKError { .. } => std.json.Value.Null, err => std.json.Value.Str(uig_error_tag(err)) })
+    let steps: Vec<std.json.Value> = []
+    let messages: Vec<std.json.Value> = []
+    for step in run.steps {
+        steps.push(uim_generation_json(step, true, provider))
+        for message in step.response_messages { messages.push(message.clone()) }
+    }
+    out.push("steps", .List(steps.items))
+    out.push("messages", .List(messages.items))
+    out.finish()
 }
 
 priv fn uim_clock(exact: bool) -> Option<u64> needs { UimClock } { if exact { .Some(UimClock.now()) } else { .None } }
@@ -179,6 +246,7 @@ priv fn uim_client(input: std.json.Value) -> genai.DirectChatTransport {
     let config = genai.AgentOptions { options, recover_invalid_tools: true, approvals: .Some(genai.AgentApprovals {}) }
     config.execute_prompt_approvals = true
     config.tool_call_concurrency = (extra.get("toolCallConcurrency") ?? .Null).as_u64()
+    if !uig_text(extra, "stopOn").is_empty() { config.stop_when.push(.HasToolCall([uig_text(extra, "stopOn")])) }
     let routes = extra.get("callers") ?? .Null
     if !routes.is_null() {
         let list: Vec<genai.ToolRoute> = []
@@ -260,12 +328,18 @@ priv fn uim_throw(move _call: genai.PreparedAgentCall) -> Result<genai.PreparedA
 
 // Another experimental_transform, which changes the text before the reply.
 priv layer UimUpper(move kind: str): genai.UIMessageStream needs { genai.UIMessageStream } {
+    let step: std.sync.Atomic<u64> = uim_step_atomic()
+    let held: std.sync.Channel<str> = uim_held()
+    defer uim_drop_held(move held)
     fn begin(tools: std.json.Value, messages: std.json.Value, redact: bool) fails { genai.Error } { genai.UIMessageStream.begin(tools, messages, redact)? }
-    fn part(part: std.json.Value) fails { genai.Error } { uim_change(kind, part)? }
+    fn part(part: std.json.Value) fails { genai.Error } { uim_change(kind, step, held, part)? }
     fn source_error(error: std.json.Value) { genai.UIMessageStream.source_error(error) }
     fn broke(error: genai.SDKError) { genai.UIMessageStream.broke(error) }
     fn broken() -> Option<genai.SDKError> { genai.UIMessageStream.broken() }
-    fn told_steps() -> Vec<genai.ToldStep> { genai.UIMessageStream.told_steps() }
+    fn changed_step() -> Option<genai.ToldStep> { genai.UIMessageStream.changed_step() }
+    fn settle_step(step: genai.Generation) fails { genai.Error } { genai.UIMessageStream.settle_step(step)? }
+    fn changed_finish() -> std.json.Value { genai.UIMessageStream.changed_finish() }
+    fn unsettled_outputs() -> Vec<str> { genai.UIMessageStream.unsettled_outputs() }
     fn started() -> bool { genai.UIMessageStream.started() }
     fn generated(step: genai.Generation) { genai.UIMessageStream.generated(step) }
     fn limit(timeout: std.json.Value, held: bool) -> bool { genai.UIMessageStream.limit(timeout, held) }
@@ -283,7 +357,49 @@ priv fn uim_shout(text: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn uim_change(kind: str, part: std.json.Value) needs { genai.UIMessageStream } fails { genai.Error } {
+priv fn uim_step_atomic() -> std.sync.Atomic<u64> { std.sync.Atomic.new<u64>(0) }
+
+// A change written as data: see `ruled` in parity/ui-stream-options.mjs.
+priv fn uim_drop_held(move held: std.sync.Channel<str>) { std.sync.Channel.release(move held) }
+
+priv fn uim_held() -> std.sync.Channel<str> { std.sync.Channel.new<str>(16) }
+
+priv fn uim_rules_change(rules: str, step: std.sync.Atomic<u64>, held: std.sync.Channel<str>, part: std.json.Value) needs { genai.UIMessageStream } fails { genai.Error } {
+    let name = uig_text(part, "type")
+    if name == "start-step" { let _ = step.fetch_add(1, .AcqRel) }
+    if name == "finish-step" { for next in uim_drain(held) { genai.UIMessageStream.part(next)? } }
+    let list = std.json.Value.parse(rules) ?? .Null
+    let rule = std.json.Value.Null
+    for i in 0..list.len() {
+        let item = list.at(i) ?? .Null
+        let only = (item.get("in") ?? .Null).as_u64()
+        if uim_has(item.get("on") ?? .Null, name) && (only.is_none() || only == .Some(step.load(.Acquire))) { rule = move item; break }
+    }
+    uim_send_all(rule.get("before") ?? .Null)?
+    if !uim_flag(rule, "drop") {
+        let out = std.json.object()
+        let set = rule.get("set") ?? .Null
+        let unset = rule.get("unset") ?? .Null
+        if part is .Object { keys, values } {
+            for i in 0..keys.len() { if set.get_view(keys.get(i)).is_none() && !uim_has(unset, keys.get(i)) { out.push(keys.get(i), values.get(i)) } }
+        }
+        if set is .Object { keys, values } { for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) } }
+        if uim_flag(rule, "hold") { let _ = held.send(out.finish().encode()) } else { genai.UIMessageStream.part(out.finish())? }
+    }
+    uim_send_all(rule.get("after") ?? .Null)?
+}
+
+priv fn uim_has(list: std.json.Value, name: str) -> bool {
+    for i in 0..list.len() { if (list.at(i) ?? .Null).as_str() == .Some(name.clone()) { return true } }
+    false
+}
+
+priv fn uim_send_all(parts: std.json.Value) needs { genai.UIMessageStream } fails { genai.Error } {
+    for i in 0..parts.len() { genai.UIMessageStream.part(parts.at(i) ?? .Null)? }
+}
+
+priv fn uim_change(kind: str, step: std.sync.Atomic<u64>, held: std.sync.Channel<str>, part: std.json.Value) needs { genai.UIMessageStream } fails { genai.Error } {
+    if kind.starts_with("[") { return uim_rules_change(kind, step, held, part)? }
     let name = uig_text(part, "type")
     match kind {
         "upper" => return genai.UIMessageStream.part(uim_upper(part, "text-delta"))?,
@@ -359,6 +475,7 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.C
     let steps = std.sync.Atomic.new<u64>(0)
     let error = ""
     let detail = ""
+    let finished = std.json.Value.Null
     let head = std.sync.Channel.new<str>(8)
     let copies = std.sync.Channel.new<str>(4096)
     let time = std.sync.Atomic.new<u64>(0)
@@ -369,26 +486,39 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.C
     let metadata = uig_text(settings, "metadata")
     let exact = !uim_flag(input, "bytes")
     let steps_too = uim_flag(input, "generation")
-    let transform = uig_text(input, "transform")
+    let mapped = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    defer std.sync.Shared.release_mutex(move mapped)
+    let given = input.get("transform") ?? .Null
+    let transform = if given.is_array() { given.encode() } else { uig_text(input, "transform") }
     let http = input.get("http") ?? .Null
-    if !http.is_null() {
+    if uig_text(input, "entry") == "checked" {
+        provide { UimTime(time), UimSink(frames, seen, ended, limit), genai.AgentUI, UimTape(replies, serial, bodies), UimTools(mapped.share()), UimInbox(told) } {
+            let _ = client.send_checked(request, uig_text(settings, "responseMessageId")) catch {
+                // This function has one error for every reply that the SDK cannot read.
+                genai.Error.InvalidResponse => { error = "AI_InvalidResponseDataError"; fail_marker() },
+                genai.Error.Cancelled => fail_marker(),
+                genai.SDKError { name, .. } => { error = name.clone(); fail_marker() },
+                err => { error = uig_error_tag(err); fail_marker() },
+            }
+        }
+    } else if !http.is_null() {
         let response = genai.StreamResponse { status: (http.get("status") ?? .Null).as_u64() ?? 200, status_text: uig_text(http, "statusText"),
             headers: http.get("headers") ?? .Null, keep_alive_ms: (http.get("keepAliveMs") ?? .Null).as_u64() }
         let pipe = genai.PipeOptions { copy_sse: uim_flag(http, "copy"), explicit_status_text: http.get_view("statusText").is_some() }
-        provide { UimTime(time), UimHttp(frames, head, copies), genai.AgentUIResponse(response, pipe), UimHooks(events, ended, steps, metadata, exact, steps_too, uig_text(input, "provider")),
-            genai.UIMessages(options), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, UimInbox(told) } {
-            uim_drive(client, request, mut error, mut detail, told, mut outcomes)
+        provide { UimTime(time), UimHttp(frames, head, copies), genai.AgentUIResponse(response, pipe), UimHooks(events, ended, steps, metadata, exact, steps_too, uim_flag(input, "whole"), uig_text(input, "provider")),
+            genai.UIMessages(options), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools(mapped.share()), UimInbox(told) } {
+            uim_drive(client, request, mut error, mut detail, told, mut outcomes, uig_text(input, "provider"), mut finished)
         }
     } else if transform == "word" || transform == "line" {
         let smooth = genai.SmoothStream.new(if transform == "word" { .Word } else { .Line })
-        provide { UimTime(time), UimSink(frames, seen, ended, limit), UimHooks(events, ended, steps, metadata, exact, steps_too, uig_text(input, "provider")), genai.UIMessages(options),
-            genai.SmoothUIMessages(smooth, .None), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, UimInbox(told) } {
-            uim_drive(client, request, mut error, mut detail, told, mut outcomes)
+        provide { UimTime(time), UimSink(frames, seen, ended, limit), UimHooks(events, ended, steps, metadata, exact, steps_too, uim_flag(input, "whole"), uig_text(input, "provider")), genai.UIMessages(options),
+            genai.SmoothUIMessages(smooth, .None), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools(mapped.share()), UimInbox(told) } {
+            uim_drive(client, request, mut error, mut detail, told, mut outcomes, uig_text(input, "provider"), mut finished)
         }
     } else {
-        provide { UimTime(time), UimSink(frames, seen, ended, limit), UimHooks(events, ended, steps, metadata, exact, steps_too, uig_text(input, "provider")), genai.UIMessages(options),
-            UimUpper(transform), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, UimInbox(told) } {
-            uim_drive(client, request, mut error, mut detail, told, mut outcomes)
+        provide { UimTime(time), UimSink(frames, seen, ended, limit), UimHooks(events, ended, steps, metadata, exact, steps_too, uim_flag(input, "whole"), uig_text(input, "provider")), genai.UIMessages(options),
+            UimUpper(transform), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools(mapped.share()), UimInbox(told) } {
+            uim_drive(client, request, mut error, mut detail, told, mut outcomes, uig_text(input, "provider"), mut finished)
         }
     }
     let heads = uim_drain(head)
@@ -412,6 +542,11 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.C
         out.push("head", .List(heads.items))
         out.push("copy", .List(copied.items))
     }
+    let conversions = mapped.with_mutex { mut lines => lines.clone() }
+    if uim_flag(input, "whole") {
+        out.push("run", finished)
+        out.push("mapped", .List(conversions.map({ line => std.json.Value.Str(line.clone()) }).items))
+    }
     if input.get_view("steering").is_some() { out.push("steering", .List(outcomes.items)) }
     if (input.get("bodies") ?? .Null).as_bool() == .Some(true) {
         out.push("bodies", .List(sent.items))
@@ -420,15 +555,17 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.C
     out.finish().encode()
 }
 
-priv fn uim_drive(client: genai.DirectChatTransport, request: genai.ChatRequest, mut error: str, mut detail: str, deliveries: std.sync.Channel<str>, mut outcomes: Vec<std.json.Value>)
+priv fn uim_drive(client: genai.DirectChatTransport, request: genai.ChatRequest, mut error: str, mut detail: str, deliveries: std.sync.Channel<str>, mut outcomes: Vec<std.json.Value>,
+    provider: str, mut ended: std.json.Value)
     needs { genai.StreamTransport, genai.Observer, genai.Tools, genai.Middleware, genai.UISink, genai.UIMessageStream, std.tasks.Tasks }
 {
-    let _ = client.stream(request) catch {
+    let run = client.stream(request) catch {
         genai.SDKError { name, message, .. } => { error = name.clone(); detail = message.clone(); fail_marker() },
         // The caller stopped its own run. The SDK reports no error for that.
         genai.Error.Cancelled => fail_marker(),
         err => { error = uig_error_tag(err); fail_marker() },
     }
+    ended = uim_run_json(run, provider)
     let told = uim_drain(deliveries)
     // Like the promise of each steer or queue call: a repeated ID shares the first outcome.
     for message in client.agent.options.steering {
