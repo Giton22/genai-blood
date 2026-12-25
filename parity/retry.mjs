@@ -5,7 +5,8 @@ import {MockLanguageModelV4} from 'ai/test';
 // so HTTP dates remain independent of machine timezone and test duration.
 export async function withRetryClock(now, run) {
   const timers = [];
-  const originalNow = Date.now, timeout = globalThis.setTimeout;
+  // The run can replace the Date class for a time, so the clock goes back to this one.
+  const RealDate = Date, originalNow = Date.now, timeout = globalThis.setTimeout;
   Date.now = () => now;
   globalThis.setTimeout = (fn, ms, ...args) => {
     timers.push(ms);
@@ -13,7 +14,7 @@ export async function withRetryClock(now, run) {
     return 0;
   };
   try { return await run(timers); }
-  finally { globalThis.setTimeout = timeout; Date.now = originalNow; }
+  finally { globalThis.setTimeout = timeout; RealDate.now = originalNow; }
 }
 
 export function diagnostic(error) {
