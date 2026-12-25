@@ -1,0 +1,323 @@
+namespace genai
+
+/// The body of one xAI Responses request, and the warnings of what xAI does not take.
+priv struct XaiRequest { body: std.json.Value, warnings: Vec<std.json.Value> = [] }
+
+priv fn xai_unsupported(feature: str, details: str = "") -> std.json.Value {
+    let note = with_field(with_field(.Null, "type", .Str("unsupported")), "feature", .Str(feature.clone()))
+    if details.is_empty() { note } else { with_field(note, "details", .Str(details.clone())) }
+}
+
+priv fn xai_note(message: str) -> std.json.Value { with_field(with_field(.Null, "type", .Str("other")), "message", .Str(message.clone())) }
+
+// The reasoning efforts that a model accepts for the portable setting.
+priv fn xai_efforts(id: str) -> Vec<str> {
+    match id {
+        "grok-4.7" | "grok-4.6" | "grok-4.5" => return ["low", "medium", "high", "xhigh"],
+        "grok-4-1" => return ["none", "low", "medium", "high"],
+        "grok-4" | "grok-3-mini" | "grok-4.3" | "grok-latest" => return ["none", "low", "medium", "high", "xhigh"],
+        "grok-4.20-reasoning" | "grok-4.20-non-reasoning" => return [],
+        _ => {},
+    }
+    if !id.starts_with("grok-") { return ["none", "low", "medium", "high"] }
+    let rest = id[5..id.len()].clone()
+    // Other names of the 4.20 models: a date of four digits before the last word.
+    if rest.starts_with("4.20-") {
+        let tail = rest[5..rest.len()].clone()
+        if tail.len() > 5 && decimal_digits(tail[0..4]) && tail[4..5] == "-" { tail = tail[5..tail.len()].clone() }
+        if tail == "reasoning" || tail == "non-reasoning" { return [] }
+    }
+    let modern = false
+    if rest.starts_with("4.") && rest.len() > 2 {
+        let digit = rest[2..3].clone()
+        let longer = rest.len() > 3 && decimal_digits(rest[3..4])
+        modern = (digit == "5" || digit == "6" || digit == "7" || digit == "8" || digit == "9") && !longer
+    } else {
+        let end: u64 = 0
+        while end < rest.len() && rest.byte(end) >= 48 && rest.byte(end) <= 57 { end += 1 }
+        let whole = end > 0 && (end == rest.len() || rest[end..end + 1] == "." || rest[end..end + 1] == "-")
+        modern = whole && rest.byte(0) != 48 && (end > 1 || rest.byte(0) >= 53)
+    }
+    if modern { ["low", "medium", "high"] } else { ["none", "low", "medium", "high"] }
+}
+
+/// Checks one provider's entry of providerOptions. No entry is null.
+priv fn vendor_settings(root: std.json.Value, name: str, shape: str) -> std.json.Value fails { SDKError } {
+    let given = root.get(name) ?? .Null
+    if given.is_null() { return .Null }
+    shaped_by(given, shape) ?? fail options_refusal(name, given, shape)
+}
+
+priv fn xai_request(id: str, call: std.json.Value) -> XaiRequest fails { SDKError } {
+    let out = XaiRequest { body: with_field(.Null, "model", .Str(id.clone())) }
+    let options = vendor_settings(call.get("providerOptions") ?? .Null, "xai", r#"{"obj":{"reasoningEffort?":{"in":["none","low","medium","high","xhigh"]},"reasoningSummary?":{"in":["auto","concise","detailed"]},"logprobs?":"bool","topLogprobs?":{"whole":[0,8]},"minP?":{"range":[0,1]},"maxTurns?":"int","parallelToolCalls?":"bool","promptCacheKey?":"str","safetyIdentifier?":"str","serviceTier?":{"in":["default","priority"]},"store?":"bool","previousResponseId?":"str","user?":"str","include??":{"list":{"in":["file_search_call.results","web_search_call.action.sources","code_interpreter_call.outputs","reasoning.encrypted_content","no_inline_citations"]}}}}"#)?
+    for name in ["frequencyPenalty", "presencePenalty", "stopSequences"] {
+        if !(call.get(name) ?? .Null).is_null() { out.warnings.push(xai_unsupported(name)) }
+    }
+    out.body = with_field(out.body, "input", xai_input(call.get("prompt") ?? .Null, mut out.warnings)?)
+    let tools = xai_tools(call.get("tools") ?? .Null, mut out.warnings)?
+    let stored = (options.get("store") ?? .Null).as_bool() ?? true
+    let include = options.get("include") ?? .Null
+    if !stored {
+        let listed: Vec<std.json.Value> = []
+        for i in 0..include.len() { listed.push(include.at(i) ?? .Null) }
+        listed.push(.Str("reasoning.encrypted_content"))
+        include = .List(listed.items)
+    }
+    let effort = (options.get("reasoningEffort") ?? .Null).as_str()
+    let asked = json_text(call, "reasoning")
+    // The choice of a tool comes before the reasoning in the list of warnings.
+    let choice = if (call.get("tools") ?? .Null).len() == 0 { std.json.Value.Null } else { xai_tool_choice(call, mut out.warnings) }
+    if effort.is_none() && !asked.is_empty() && asked != "provider-default" {
+        let found = reasoning_effort(asked, xai_efforts(id))
+        if found.warning is .Some(note) { out.warnings.push(note) }
+        if !found.effort.is_empty() { effort = .Some(found.effort.clone()) }
+    }
+    let top = options.get("topLogprobs") ?? .Null
+    if json_flag(options, "logprobs") || !top.is_null() { out.body = with_field(out.body, "logprobs", .Bool(true)) }
+    mapped_field(mut out.body, options, "topLogprobs", "top_logprobs")
+    for (name, wire) in [("maxOutputTokens", "max_output_tokens"), ("temperature", "temperature"), ("topP", "top_p"), ("topK", "top_k"), ("seed", "seed")] {
+        copy_named(mut out.body, call, name, wire)
+    }
+    copy_named(mut out.body, options, "minP", "min_p")
+    let format = call.get("responseFormat") ?? .Null
+    if json_text(format, "type") == "json" {
+        let shape = with_field(.Null, "type", .Str("json_object"))
+        if format.get_view("schema") is .Some(schema) && !schema.is_null() {
+            shape = with_field(with_field(.Null, "type", .Str("json_schema")), "strict", .Bool(true))
+            let name = format.get("name") ?? .Null
+            shape = with_field(shape, "name", if name.is_null() { .Str("response") } else { name })
+            copy_json_field(mut shape, format, "description")
+            shape = with_field(shape, "schema", schema)
+        }
+        out.body = with_field(out.body, "text", with_field(.Null, "format", shape))
+    }
+    if effort is .Some(level) { out.body = with_field(out.body, "reasoning", with_field(.Null, "effort", .Str(level.clone()))) }
+    if !stored { out.body = with_field(out.body, "store", .Bool(false)) }
+    if !include.is_null() { out.body = with_field(out.body, "include", include) }
+    for (name, wire) in [("previousResponseId", "previous_response_id"), ("maxTurns", "max_turns"), ("parallelToolCalls", "parallel_tool_calls"),
+        ("promptCacheKey", "prompt_cache_key"), ("safetyIdentifier", "safety_identifier"), ("serviceTier", "service_tier"), ("user", "user")] {
+        copy_named(mut out.body, options, name, wire)
+    }
+    if !tools.is_empty() { out.body = with_field(out.body, "tools", .List(tools.items)) }
+    if !choice.is_null() { out.body = with_field(out.body, "tool_choice", choice) }
+    out
+}
+
+priv fn xai_item(part: std.json.Value, key: str) -> std.json.Value {
+    let value = ((part.get("providerOptions") ?? .Null).get("xai") ?? .Null).get(key) ?? .Null
+    if value.is_str() { value } else { .Null }
+}
+
+/// A file as the URL that xAI reads: its own address or a data URL with the complete media type.
+priv fn xai_image_url(part: std.json.Value) -> str fails { SDKError } {
+    let data = part.get("data") ?? .Null
+    if json_text(data, "type") == "url" { return json_text(data, "url") }
+    let kind = json_text(part, "mediaType")
+    let content = json_text(data, "data")
+    if !kind.contains("/") || kind.ends_with("/*") {
+        let found: Option<str> = (try sniff_media(content, "image")).ok() ?? .None
+        kind = found ?? fail SDKError.unsupported_functionality(
+            "file of media type \"$kind\" must specify subtype since it could not be auto-detected")
+    }
+    "data:$kind;base64,$content"
+}
+
+priv fn xai_input(prompt: std.json.Value, mut warnings: Vec<std.json.Value>) -> std.json.Value fails { SDKError } {
+    let input: Vec<std.json.Value> = []
+    for i in 0..prompt.len() {
+        let message = prompt.at(i) ?? .Null
+        let role = json_text(message, "role")
+        let content = message.get("content") ?? .Null
+        if role == "system" {
+            input.push(with_field(with_field(.Null, "role", .Str("system")), "content", content))
+            continue
+        }
+        let parts: Vec<std.json.Value> = []
+        for j in 0..content.len() {
+            let part = content.at(j) ?? .Null
+            match role {
+                "user" => parts.push(xai_user_part(part)?),
+                "assistant" => xai_assistant_part(part, mut input, mut warnings),
+                _ => {
+                    if json_text(part, "type") == "tool-approval-response" { continue }
+                    let row = with_field(.Null, "type", .Str("function_call_output"))
+                    row = with_field(row, "call_id", part.get("toolCallId") ?? .Null)
+                    input.push(with_field(row, "output", xai_tool_output(part.get("output") ?? .Null)?))
+                },
+            }
+        }
+        if role == "user" { input.push(with_field(with_field(.Null, "role", .Str("user")), "content", .List(parts.items))) }
+    }
+    .List(input.items)
+}
+
+priv fn xai_user_part(part: std.json.Value) -> std.json.Value fails { SDKError } {
+    if json_text(part, "type") == "text" {
+        return with_field(with_field(.Null, "type", .Str("input_text")), "text", part.get("text") ?? .Null)
+    }
+    let data = part.get("data") ?? .Null
+    let kind = json_text(part, "mediaType")
+    let file = with_field(.Null, "type", .Str("input_file"))
+    match json_text(data, "type") {
+        "reference" => return with_field(file, "file_id", .Str(resolve_provider_reference("xai", data.get("reference") ?? .Null)?)),
+        "text" => fail SDKError.unsupported_functionality("text file parts"),
+        _ => {},
+    }
+    if kind == "image" || kind.starts_with("image/") {
+        let image = with_field(with_field(.Null, "type", .Str("input_image")), "image_url", .Str(xai_image_url(part)?))
+        let settings = vendor_settings(part.get("providerOptions") ?? .Null, "xai", r#"{"obj":{"imageDetail?":{"in":["low","high","auto"]}}}"#)?
+        copy_named(mut image, settings, "imageDetail", "detail")
+        return image
+    }
+    if json_text(data, "type") == "url" { return with_field(file, "file_url", data.get("url") ?? .Null) }
+    fail SDKError.unsupported_functionality("file part media type $kind as inline data (xAI Responses requires a URL or a Files API reference for non-image files)")
+}
+
+priv fn xai_assistant_part(part: std.json.Value, mut input: Vec<std.json.Value>, mut warnings: Vec<std.json.Value>) {
+    let id = xai_item(part, "itemId")
+    let kind = json_text(part, "type")
+    match kind {
+        "text" => {
+            let row = with_field(with_field(.Null, "role", .Str("assistant")), "content", part.get("text") ?? .Null)
+            input.push(if id.is_null() { row } else { with_field(row, "id", id) })
+        },
+        "tool-call" => {
+            if json_flag(part, "providerExecuted") { return }
+            let call_id = part.get("toolCallId") ?? .Null
+            let row = with_field(.Null, "type", .Str("function_call"))
+            row = with_field(row, "id", if id.is_null() { call_id.clone() } else { id })
+            row = with_field(with_field(row, "call_id", call_id), "name", part.get("toolName") ?? .Null)
+            if part.get_view("input") is .Some(given) { row = with_field(row, "arguments", .Str(given.encode())) }
+            input.push(with_field(row, "status", .Str("completed")))
+        },
+        "tool-result" => {},
+        "reasoning" => {
+            let sealed = xai_item(part, "reasoningEncryptedContent")
+            if id.is_null() && sealed.is_null() {
+                warnings.push(xai_note("Reasoning parts without itemId or encrypted content cannot be sent back to xAI. Skipping."))
+                return
+            }
+            let summary: Vec<std.json.Value> = []
+            let text = json_text(part, "text")
+            if !text.is_empty() { summary.push(with_field(with_field(.Null, "type", .Str("summary_text")), "text", .Str(text))) }
+            let row = with_field(with_field(.Null, "type", .Str("reasoning")), "id", if id.is_null() { .Str("") } else { id })
+            row = with_field(with_field(row, "summary", .List(summary.items)), "status", .Str("completed"))
+            input.push(if sealed.is_null() { row } else { with_field(row, "encrypted_content", sealed) })
+        },
+        _ => warnings.push(xai_note("xAI Responses API does not support $kind in assistant messages")),
+    }
+}
+
+priv fn xai_tool_output(output: std.json.Value) -> std.json.Value fails { SDKError } {
+    let value = output.get("value") ?? .Null
+    match json_text(output, "type") {
+        "text" | "error-text" => return value,
+        "execution-denied" => {
+            let reason = output.get("reason") ?? .Null
+            return if reason.is_null() { .Str("tool execution denied") } else { reason }
+        },
+        "json" | "error-json" => return .Str(value.encode()),
+        _ => {},
+    }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..value.len() {
+        let item = value.at(i) ?? .Null
+        let media = json_text(item, "mediaType")
+        let source = json_text(item.get("data") ?? .Null, "type")
+        if json_text(item, "type") == "text" {
+            parts.push(with_field(with_field(.Null, "type", .Str("input_text")), "text", item.get("text") ?? .Null))
+        } else if json_text(item, "type") == "file" && (media == "image" || media.starts_with("image/")) && (source == "data" || source == "url") {
+            parts.push(with_field(with_field(.Null, "type", .Str("input_image")), "image_url", .Str(xai_image_url(item)?)))
+        }
+    }
+    .List(parts.items)
+}
+
+priv fn xai_tool_args(tool: std.json.Value, shape: str) -> std.json.Value fails { SDKError } {
+    let args = tool.get("args") ?? .Null
+    shaped_by(args, shape) ?? fail shape_refusal(args, shape) ?? SDKError.type_validation(args, .Absent)
+}
+
+priv fn xai_tools(tools: std.json.Value, mut warnings: Vec<std.json.Value>) -> Vec<std.json.Value> fails { SDKError } {
+    let out: Vec<std.json.Value> = []
+    for i in 0..tools.len() {
+        let tool = tools.at(i) ?? .Null
+        let name = json_text(tool, "name")
+        if json_text(tool, "type") != "provider" {
+            let row = with_field(with_field(.Null, "type", .Str("function")), "name", .Str(name))
+            copy_json_field(mut row, tool, "description")
+            row = with_field(row, "parameters", tool.get("inputSchema") ?? .Null)
+            mapped_field(mut row, tool, "strict", "strict")
+            out.push(row)
+            continue
+        }
+        let kind = ""
+        let args: std.json.Value = .Null
+        match json_text(tool, "id") {
+            "xai.web_search" => {
+                kind = "web_search"
+                args = xai_tool_args(tool, r#"{"obj":{"allowedDomains?":{"list":"str"},"excludedDomains?":{"list":"str"},"enableImageSearch?":"bool","enableImageUnderstanding?":"bool"}}"#)?
+                xai_list_limit(tool, args, ["allowedDomains", "excludedDomains"], 5)?
+            },
+            "xai.x_search" => {
+                kind = "x_search"
+                args = xai_tool_args(tool, r#"{"obj":{"allowedXHandles?":{"list":"str"},"excludedXHandles?":{"list":"str"},"fromDate?":"str","toDate?":"str","enableImageUnderstanding?":"bool","enableVideoUnderstanding?":"bool"}}"#)?
+                xai_list_limit(tool, args, ["allowedXHandles", "excludedXHandles"], 20)?
+            },
+            "xai.code_execution" => kind = "code_interpreter",
+            "xai.view_image" => kind = "view_image",
+            "xai.view_x_video" => kind = "view_x_video",
+            "xai.image_generation" => {
+                kind = "image_generation"
+                args = xai_tool_args(tool, r#"{"obj":{"action?":{"in":["auto","generate","edit"]}}}"#)?
+            },
+            "xai.file_search" => {
+                kind = "file_search"
+                args = xai_tool_args(tool, r#"{"obj":{"vectorStoreIds":{"list":"str"},"maxNumResults?":"num"}}"#)?
+            },
+            "xai.mcp" => {
+                kind = "mcp"
+                args = xai_tool_args(tool, r#"{"obj":{"serverUrl":"str","serverLabel?":"str","serverDescription?":"str","allowedTools?":{"list":"str"},"headers?":{"map":"str"},"authorization?":"str"}}"#)?
+            },
+            _ => { warnings.push(xai_unsupported("provider-defined tool $name")); continue },
+        }
+        let row = with_field(.Null, "type", .Str(kind))
+        for (field, wire) in [("allowedDomains", "allowed_domains"), ("excludedDomains", "excluded_domains"), ("enableImageSearch", "enable_image_search"),
+            ("allowedXHandles", "allowed_x_handles"), ("excludedXHandles", "excluded_x_handles"), ("fromDate", "from_date"), ("toDate", "to_date"),
+            ("enableImageUnderstanding", "enable_image_understanding"), ("enableVideoUnderstanding", "enable_video_understanding"), ("action", "action"),
+            ("vectorStoreIds", "vector_store_ids"), ("maxNumResults", "max_num_results"), ("serverUrl", "server_url"), ("serverLabel", "server_label"),
+            ("serverDescription", "server_description"), ("allowedTools", "allowed_tools"), ("headers", "headers"), ("authorization", "authorization")] {
+            copy_named(mut row, args, field, wire)
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn xai_list_limit(tool: std.json.Value, args: std.json.Value, names: Vec<str>, limit: u64) fails { SDKError } {
+    for name in names {
+        if (args.get(name) ?? .Null).len() > limit {
+            fail issues_refusal(tool.get("args") ?? .Null, [outside_limit("array", json_number(limit.to_f64()), true, [.Str(name.clone())], " items")])
+        }
+    }
+}
+
+priv fn xai_tool_choice(call: std.json.Value, mut warnings: Vec<std.json.Value>) -> std.json.Value {
+    let choice = call.get("toolChoice") ?? .Null
+    let kind = json_text(choice, "type")
+    if choice.is_null() { return .Null }
+    if kind != "tool" { return .Str(kind) }
+    let name = json_text(choice, "toolName")
+    let tools = call.get("tools") ?? .Null
+    for i in 0..tools.len() {
+        let tool = tools.at(i) ?? .Null
+        if json_text(tool, "name") != name { continue }
+        if json_text(tool, "type") == "provider" {
+            warnings.push(xai_unsupported("toolChoice for server-side tool \"$name\""))
+            return .Null
+        }
+        return with_field(with_field(.Null, "type", .Str("function")), "name", .Str(name))
+    }
+    .Null
+}

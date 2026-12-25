@@ -1,0 +1,154 @@
+namespace genai
+
+/// The provider request of one planned text row. The header carries the betas of a Claude batch.
+priv fn batch_text_request(host: BatchVendor, key: str, row: std.json.Value, output: Option<Output>, betas: Vec<str> = [])
+    -> Request fails { Error, SDKError }
+{
+    let provider: Provider = match host { .Anthropic => .Anthropic, .Google => .Gemini, _ => .Responses }
+    let model = Model { provider, id: ui_property_string(row, "modelId"), api_key: key.clone() }
+    let call = row.get("options") ?? .Null
+    let config = batch_call_options(call)?
+    config.output = output.clone()
+    if !betas.is_empty() { config.headers = with_field(.Null, "anthropic-beta", .Str(std.text.join(betas, ","))) }
+    let prompt: Vec<std.json.Value> = []
+    let turns = call.get("prompt") ?? .Null
+    for i in 0..turns.len() { prompt.push(turns.at(i) ?? .Null) }
+    let messages = native_prompt(model, prompt, mut config)?
+    prepare(model, messages, config) catch {
+        Error.InvalidInput { field: reason } => {
+            // The name of the refused provider options follows the dot.
+            if !reason.starts_with("providerOptions.") { fail Error.InvalidInput(reason.clone()) }
+            let name = reason[16..reason.len()].clone()
+            let shape = match host { .Anthropic => claude_option_shape(), .Google => google_option_shape(), _ => openai_responses_option_shape() }
+            fail options_refusal(name, config.provider_settings.get(name) ?? .Null, shape)
+        },
+        _ => ?,
+    }
+}
+
+priv fn batch_call_options(call: std.json.Value) -> Options fails { Error } {
+    let config = Options.sdk()
+    config.max_tokens = (call.get("maxOutputTokens") ?? .Null).as_u64() ?? 0
+    config.temperature = batch_number(call, "temperature")?
+    config.top_p = batch_number(call, "topP")?
+    config.presence_penalty = batch_number(call, "presencePenalty")?
+    config.frequency_penalty = batch_number(call, "frequencyPenalty")?
+    let limit = call.get("topK") ?? .Null
+    if !limit.is_null() { config.top_k = .Some(limit.as_u64() ?? fail Error.InvalidInput("topK")) }
+    let seed = call.get("seed") ?? .Null
+    if !seed.is_null() { config.seed = .Some(seed.as_i64() ?? fail Error.InvalidInput("seed")) }
+    let stops = call.get("stopSequences") ?? .Null
+    if !stops.is_null() && !stops.is_array() { fail .InvalidInput("stopSequences") }
+    for i in 0..stops.len() { config.stop_sequences.push((stops.at(i) ?? .Null).as_str() ?? fail Error.InvalidInput("stopSequences")) }
+    let level = call.get("reasoning") ?? .Null
+    if !level.is_null() { config.reasoning = .Some(level.as_str() ?? fail Error.InvalidInput("reasoning")) }
+    if call.get_view("providerOptions") is .Some(settings) {
+        config.provider_settings = settings.to_owned()
+        config.provider_settings_present = true
+    }
+    let tools = call.get("tools") ?? .Null
+    for i in 0..tools.len() { config.tools.push(batch_tool(tools.at(i) ?? .Null)) }
+    let choice = call.get("toolChoice") ?? .Null
+    config.tool_choice = match json_text(choice, "type") {
+        "none" => .None, "required" => .Required, "tool" => .Named(json_text(choice, "toolName")), _ => .Auto,
+    }
+    config
+}
+
+priv fn batch_number(call: std.json.Value, name: str) -> Option<f64> fails { Error } {
+    let value = call.get(name) ?? .Null
+    if value.is_null() { return .None }
+    .Some(json_number_f64(value) ?? fail Error.InvalidInput(name.clone()))
+}
+
+priv fn batch_tool(entry: std.json.Value) -> Tool {
+    let name = json_text(entry, "name")
+    if json_text(entry, "type") == "provider" { return provider_tool(json_text(entry, "id"), name, entry.get("args") ?? .Null) }
+    let tool = Tool { name, schema: (entry.get("inputSchema") ?? .Null).encode() }
+    tool.description = json_text(entry, "description")
+    tool.description_present = entry.get_view("description").is_some()
+    tool.strict = (entry.get("strict") ?? .Null).as_bool()
+    tool.provider_options = entry.get("providerOptions") ?? .Null
+    let examples = entry.get("inputExamples") ?? .Null
+    if examples.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..examples.len() { rows.push(examples.at(i) ?? .Null) }
+        tool.input_examples = .Some(rows)
+    }
+    tool
+}
+
+/// One Gemini image request: its content as a prompt that asks for an image.
+priv fn google_image_request(key: str, row: std.json.Value) -> Request fails { Error, SDKError } {
+    let call = row.get("options") ?? .Null
+    if !(call.get("mask") ?? .Null).is_null() { fail SDKError.unsupported_functionality("mask-based image editing in Google batches") }
+    if (json_number_f64(call.get("n") ?? .Null) ?? 1.0) > 1.0 { fail SDKError.unsupported_functionality("multiple images per Google batch request") }
+    let warnings: Vec<std.json.Value> = []
+    if !(call.get("size") ?? .Null).is_null() { warnings.push(xai_unsupported("size", batch_size_note())) }
+    let parts: Vec<std.json.Value> = []
+    let prompt = call.get("prompt") ?? .Null
+    if !prompt.is_null() { parts.push(with_field(with_field(.Null, "type", .Str("text")), "text", prompt)) }
+    let files = call.get("files") ?? .Null
+    for i in 0..files.len() {
+        let file = files.at(i) ?? .Null
+        let remote = json_text(file, "type") == "url"
+        let data = project_fields(file, if remote { ["type", "url"] } else { ["data"] })
+        if !remote { data = with_field(data, "type", .Str("data")) }
+        let part = with_field(with_field(.Null, "type", .Str("file")), "data", data)
+        parts.push(with_field(part, "mediaType", if remote { .Str("image/*") } else { file.get("mediaType") ?? .Null }))
+    }
+    let given = call.get("providerOptions") ?? .Null
+    let search = vendor_settings(given, "google", r#"{"obj":{"googleSearch?":{"loose":{"searchTypes?":{"obj":{"webSearch?":{"obj":{}},"imageSearch?":{"obj":{}}}},"timeRangeFilter?":{"obj":{"startTime":"str","endTime":"str"}}}}}}"#)?
+    let settings = vendor_settings(given, "google", google_option_shape())?
+    let picture = settings.get("imageConfig") ?? .Null
+    let ratio = call.get("aspectRatio") ?? .Null
+    let own = without_fields(settings, ["responseModalities", "imageConfig"])
+    let image: Vec<std.json.Value> = [.Str("IMAGE")]
+    own = with_field(own, "responseModalities", .List(image.items))
+    if !ratio.is_null() { picture = with_field(picture, "aspectRatio", ratio) }
+    if !picture.is_null() { own = with_field(own, "imageConfig", picture) }
+    let changed = with_field(.Null, "providerOptions", with_field(.Null, "google", own))
+    let turn = with_field(with_field(.Null, "role", .Str("user")), "content", .List(parts.items))
+    let turns: Vec<std.json.Value> = [turn]
+    changed = with_field(changed, "prompt", .List(turns.items))
+    copy_json_field(mut changed, call, "seed")
+    if search.get_view("googleSearch") is .Some(args) {
+        let tool = with_field(with_field(.Null, "type", .Str("provider")), "id", .Str("google.google_search"))
+        let tools: Vec<std.json.Value> = [with_field(with_field(tool, "name", .Str("google_search")), "args", args)]
+        changed = with_field(changed, "tools", .List(tools.items))
+    }
+    let request = batch_text_request(.Google, key, with_field(row, "options", changed), .None)?
+    for warning in request.sdk_warnings { warnings.push(warning.clone()) }
+    request.sdk_warnings = move warnings
+    request
+}
+
+priv fn batch_size_note() -> str { "This model does not support the `size` option. Use `aspectRatio` instead." }
+
+/// One xAI image request. A batch always answers with the image itself.
+priv fn xai_image_request(id: str, call: std.json.Value) -> XaiRequest fails { SDKError } {
+    let out = XaiRequest { body: with_field(.Null, "model", .Str(id.clone())) }
+    if !(call.get("size") ?? .Null).is_null() { out.warnings.push(xai_unsupported("size", batch_size_note())) }
+    for name in ["seed", "mask"] { if !(call.get(name) ?? .Null).is_null() { out.warnings.push(xai_unsupported(name)) } }
+    let expiry = r#"{"whole":[3600,2592000]}"#
+    let options = vendor_settings(call.get("providerOptions") ?? .Null, "xai", "{\"obj\":{\"aspect_ratio?\":\"str\",\"output_format?\":\"str\",\"sync_mode?\":\"bool\",\"resolution?\":{\"in\":[\"1k\",\"1.5k\",\"2k\"]},\"quality?\":{\"in\":[\"low\",\"medium\",\"high\",\"auto\"]},\"user?\":\"str\",\"responseFormat?\":{\"in\":[\"url\",\"b64_json\"]},\"storageOptions?\":{\"obj\":{\"filename\":{\"text\":1},\"expiresAfter?\":$expiry,\"publicUrl?\":{\"or\":[\"bool\",{\"obj\":{\"expiresAfter?\":$expiry}}]}}}}}")?
+    if json_text(options, "responseFormat") == "url" {
+        out.warnings.push(xai_unsupported("providerOptions.xai.responseFormat", "Batch image requests always use `b64_json`."))
+    }
+    if options.get_view("storageOptions").is_some() { out.warnings.push(xai_unsupported("providerOptions.xai.storageOptions")) }
+    copy_json_field(mut out.body, call, "prompt")
+    copy_json_field(mut out.body, call, "n")
+    out.body = with_field(out.body, "response_format", .Str("b64_json"))
+    for name in ["aspect_ratio", "output_format", "sync_mode", "resolution", "quality", "user"] { copy_json_field(mut out.body, options, name) }
+    mapped_field(mut out.body, call, "aspectRatio", "aspect_ratio")
+    let images: Vec<std.json.Value> = []
+    let files = call.get("files") ?? .Null
+    for i in 0..files.len() {
+        let file = files.at(i) ?? .Null
+        let url = if json_text(file, "type") == "url" { json_text(file, "url") } else { "data:${json_text(file, "mediaType")};base64,${json_text(file, "data")}" }
+        images.push(with_field(with_field(.Null, "url", .Str(url)), "type", .Str("image_url")))
+    }
+    if images.len() == 1 { out.body = with_field(out.body, "image", images[0].clone()) }
+    else if images.len() > 1 { out.body = with_field(out.body, "images", .List(images.items)) }
+    out
+}

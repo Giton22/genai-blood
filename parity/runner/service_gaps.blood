@@ -241,7 +241,8 @@ priv fn service_gateway_post(input: std.json.Value, log: std.sync.Shared<std.syn
     if input.get_view("vendor").is_some() { row.push("method", .Str(if request.body.is_empty() { "GET" } else { "POST" })) }
     row.push("url", .Str(request.url.clone()))
     row.push("headers", .List(request.headers.map { line => std.json.Value.Str(line.clone()) }.items))
-    row.push("body", .Str(request.body.clone()))
+    // Long prompts are a run of one letter, which the record leaves out.
+    row.push("body", .Str(if request.body.len() > 10000000 { request.body.replace("x".repeat(1000), "") } else { request.body.clone() }))
     service_row(log, row.finish())
     let index = count.load(.Acquire)
     let reply = service_reply(input, count, stopped)?
@@ -291,6 +292,12 @@ priv layer ServiceGatewayTape(input: view std.json.Value, log: view std.sync.Sha
     }
     fn get(request: genai.Request) -> genai.Response fails { genai.Error } {
         let reply = service_gateway_post(input, log, count, stopped, request)?
+        reply.headers = service_reply_headers(reply.headers)
+        reply
+    }
+    fn post_bytes(request: genai.Request, bytes: [u8]) -> genai.Response fails { genai.Error } {
+        let text = std.bytes.to_str(bytes) catch { _ => fail .InvalidInput("upload") }
+        let reply = service_gateway_post(input, log, count, stopped, genai.Request { body: text, ..request.clone() })?
         reply.headers = service_reply_headers(reply.headers)
         reply
     }
@@ -415,6 +422,21 @@ priv fn video_job(input: std.json.Value) -> std.json.Value needs { genai.Transpo
     }
 }
 
+priv fn filled_requests(requests: std.json.Value) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for i in 0..requests.len() {
+        let row = requests.at(i) ?? .Null
+        if (row.get("fill") ?? .Null).as_u64() is .Some(count) {
+            let copy = std.json.object()
+            if row is .Object { keys, values } { for j in 0..keys.len() { copy.push(keys[j].clone(), values[j].clone()) } }
+            copy.push("prompt", .Str("x".repeat(count)))
+            row = copy.finish()
+        }
+        rows.push(row)
+    }
+    .List(rows.items)
+}
+
 priv fn provider_batch(input: std.json.Value) -> std.json.Value needs { genai.Transport } fails { genai.Error, genai.SDKError } {
     let host: genai.BatchVendor = match service_text(input, "vendor") { "openai" => .OpenAI, "anthropic" => .Anthropic, "google" => .Google, _ => .XAI }
     let service = genai.BatchService { host, api_key: "synthetic", base_url: optional_text(input, "baseURL"),
@@ -423,6 +445,12 @@ priv fn provider_batch(input: std.json.Value) -> std.json.Value needs { genai.Tr
     let payload = input.get("payload") ?? .Null
     let batch = payload.get("batch") ?? .Null
     match service_text(input, "operation") {
+        "start" => {
+            let format: Option<genai.Output> = if payload.get_view("output") is .Some(spec) { .Some(output_fixture(spec)?) } else { .None }
+            let options = genai.BatchStartOptions { webhook_url: optional_text(payload, "webhookUrl"), output: format,
+                allow_system_in_messages: (payload.get("trusted") ?? .Null).as_bool() ?? false }
+            genai.start_batch(service, filled_requests(payload.get("requests") ?? .Null), options, payload.get("providerOptions") ?? .Null)?
+        },
         "list" => genai.list_batches(service, (payload.get("limit") ?? .Null).as_u64(), optional_text(payload, "cursor"))?,
         "status" => genai.batch_status(service, batch)?,
         _ => genai.cancel_batch(service, batch)?,

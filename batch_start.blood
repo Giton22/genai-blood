@@ -50,6 +50,18 @@ priv fn batch_model_error(message: str) -> SDKError {
 }
 
 priv fn plan_batch(requests: std.json.Value, options: BatchStartOptions) -> BatchPlan fails { Error, SDKError } {
+    let rows = plan_batch_rows(requests, options, "gateway")?
+    for row in rows {
+        if json_text(row, "type") != "text" {
+            fail SDKError.unsupported_functionality("batch request type: image",
+                .Some("The AI Gateway Batch API does not support batch requests with type \"image\"."))
+        }
+    }
+    BatchPlan { model: batch_model(requests)?, requests: .List(rows.items) }
+}
+
+/// Checks the SDK requests and converts each to {type, id, modelId, options} for a provider.
+priv fn plan_batch_rows(requests: std.json.Value, options: BatchStartOptions, provider: str) -> Vec<std.json.Value> fails { Error, SDKError } {
     if !requests.is_array() { fail .InvalidInput("requests") }
     if requests.len() == 0 { fail batch_argument("requests must not be empty", requests) }
     let ids: Set<str> = Set.new()
@@ -61,27 +73,43 @@ priv fn plan_batch(requests: std.json.Value, options: BatchStartOptions) -> Batc
     let format = if options.output is .Some(spec) { spec.response_format() } else { std.json.Value.Null }
     let definitions = std.json.object().finish()
     let rows: Vec<std.json.Value> = []
-    let image = false
     for i in 0..requests.len() {
         let row = requests.at(i) ?? .Null
         let kind = ui_property_string(row, "type")
-        if kind == "image" { image = true; continue }
+        if kind == "image" { rows.push(plan_image_row(row)?); continue }
         if kind != "text" {
             let issue = batch_argument("Unsupported batch request type \"$kind\".", row.get("type") ?? .Null)
             if row.get_view("type").is_none() { issue.details = without_fields(issue.details, ["value"]) }
             fail issue
         }
-        rows.push(plan_batch_row(row, options, format, mut definitions)?)
+        rows.push(plan_batch_row(row, options, format, mut definitions, provider)?)
     }
-    if image {
-        fail SDKError.unsupported_functionality("batch request type: image",
-            .Some("The AI Gateway Batch API does not support batch requests with type \"image\"."))
-    }
-    BatchPlan { model: batch_model(requests)?, requests: .List(rows.items) }
+    rows
 }
 
-priv fn plan_batch_row(row: std.json.Value, options: BatchStartOptions, format: std.json.Value, mut definitions: std.json.Value)
-    -> std.json.Value fails { Error, SDKError }
+priv fn plan_image_row(row: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+    let content = image_prompt(row.get("prompt") ?? .Null)?
+    let call = project_fields(content, ["prompt"])
+    let count = row.get("n") ?? .Null
+    call = with_field(call, "n", if count.is_null() { std.json.Value.Number(std.json.Number { text: "1" }) } else { count })
+    for name in ["size", "aspectRatio", "seed"] { copy_json_field(mut call, row, name) }
+    for name in ["files", "mask"] { copy_json_field(mut call, content, name) }
+    let settings = row.get("providerOptions") ?? .Null
+    call = with_field(call, "providerOptions", if settings.is_null() { std.json.object().finish() } else { settings })
+    batch_row(row, "image", call)
+}
+
+priv fn batch_row(row: std.json.Value, kind: str, call: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", .Str(kind.clone()))
+    out.push("id", .Str(json_text(row, "id")))
+    out.push("modelId", row.get("model") ?? .Null)
+    out.push("options", call)
+    out.finish()
+}
+
+priv fn plan_batch_row(row: std.json.Value, options: BatchStartOptions, format: std.json.Value, mut definitions: std.json.Value,
+    provider: str) -> std.json.Value fails { Error, SDKError }
 {
     let prompt = standardize_prompt(row, options.allow_system_in_messages)?
     let id = json_text(row, "id")
@@ -100,15 +128,10 @@ priv fn plan_batch_row(row: std.json.Value, options: BatchStartOptions, format: 
     let call = project_fields(row, ["maxOutputTokens","temperature","topP","topK","presencePenalty","frequencyPenalty",
         "stopSequences","seed","reasoning","providerOptions"])
     if !format.is_null() { call = with_field(call, "responseFormat", format) }
-    call = with_field(call, "prompt", .List(prompt.language_model_messages(.None, "gateway")?.items))
+    call = with_field(call, "prompt", .List(prompt.language_model_messages(.None, provider)?.items))
     if !tools.is_empty() { call = with_field(call, "tools", .List(tools.items)) }
     call = with_field(call, "toolChoice", batch_tool_choice(row)?)
-    let out = std.json.object()
-    out.push("type", .Str("text"))
-    out.push("id", .Str(id))
-    out.push("modelId", row.get("model") ?? .Null)
-    out.push("options", call)
-    out.finish()
+    batch_row(row, "text", call)
 }
 
 priv fn batch_integer(row: std.json.Value, name: str, least: Option<f64>) fails { SDKError } {
