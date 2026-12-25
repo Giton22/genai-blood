@@ -56,7 +56,7 @@ function timeoutCases() {
   const claude = 'event: message_start\ndata: '+JSON.stringify({type:'message_start',message:{id:'m',model:'c',role:'assistant',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}})+'\n\n';
   const created = 'data: '+JSON.stringify({type:'response.created',response:{id:'r',created_at:1,model:'m',service_tier:null}})+'\n\n', progress = 'data: '+JSON.stringify({type:'response.in_progress',response:{id:'r',created_at:1,model:'m'}})+'\n\n';
   for (const [provider,...bodies] of [['compatible','',': wait\n\n',text],['anthropic',': wait\n\n',claude],['responses','',created,created+progress],['gemini','',': wait\n\n']]) for (const body of bodies) {
-    for (const timeout of [{firstChunkMs:120},{stepMs:120}]) cases.push({...base,provider,entry:'stream',timeout,replies:[{...open,body,later:[{after:400,body:''}]}]});
+    for (const timeout of [{firstChunkMs:120},{stepMs:120}]) cases.push({...base,provider,entry:'stream',timeout,replies:[{...open,body,later:[{after:1200,body:''}]}]});
   }
   for (const timeout of [null,400,{},{totalMs:400},{stepMs:400},{firstChunkMs:400,chunkMs:400},{chunkMs:400},{toolMs:400}]) for (const entry of functions) cases.push({...base,entry,timeout,replies:[late]});
   for (const [entry,timeout] of [['stream',undefined],['stream',{totalMs:400}],['pipe',{totalMs:120}],['direct',undefined]]) {

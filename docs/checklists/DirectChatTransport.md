@@ -2,7 +2,7 @@
 
 Verdict: VERIFIED. Every line has a comparison or a reason that comes from the language, the host, a library or a stricter check.
 
-SDK `ai@7.1.20`. 13 items: 11 compared, 2 without a comparison for the reason given, 0 open.
+SDK `ai@7.1.20`. 13 items: 12 compared, 1 without a comparison for the reason given, 0 open.
 Paths are below `bridge/node_modules/`; comparisons run the SDK function and the Blood runner on the same input.
 
 - `ai/src/ui/direct-chat-transport.ts:79` option `agent` — `parity/ui-stream-options.mjs` (streamOptionCases, sdkRun); `parity/ui-stream-options.mjs` (agentHistoryCases, sdkRun)
@@ -17,4 +17,4 @@ Paths are below `bridge/node_modules/`; comparisons run the SDK function and the
 - `ai/src/ui/direct-chat-transport.ts:92` a route for an unknown tool, and `toolCallConcurrency` 0: `AI_InvalidArgumentError` before the first write — `parity/ui-agent-call.mjs` (callCases, sdkRun)
 - `ai/src/ui/direct-chat-transport.ts:132` `reconnectToStream` gives null — `parity/agent-ui-gaps.mjs` (testAgentUIGaps)
 - `ai/src/ui/direct-chat-transport.ts:114` malformed tool call deltas: the thrown error or the error part, and the end of the stream — `parity/ui-agent-call.mjs` (malformedCases, sdkRun)
-- `ai/src/ui/direct-chat-transport.ts:114` a model that repeats a tool call ID in a later step — none. Reason: stricter check of the agent loop: the run ends with an error
+- `ai/src/ui/direct-chat-transport.ts:114` a model that repeats a tool call ID in the same or a later step — `parity/core-audit.mjs` (testRepeatedCalls, UI frames)

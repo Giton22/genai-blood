@@ -1345,7 +1345,7 @@ async function callerRunReference(input) {
   const make = name => ai.tool({ description: name, inputSchema: ai.jsonSchema({ type: 'object' }),
     execute: (value, options) => inTurn(options, async () => { calls.push({ run: name, input: value }); return { ran: name }; }) });
   const local = ai.experimental_toolCaller(make('local'), { type: 'local',
-    bind: targets => ({ ...make('local'), description: 'calls ' + Object.keys(targets), execute: (value, options) => inTurn(options, async () => {
+    bind: targets => ({ ...make('local'), description: 'calls ' + Object.entries(targets).map(([name, { providerOptions }]) => name + (providerOptions ? JSON.stringify(providerOptions) : '')), execute: (value, options) => inTurn(options, async () => {
       calls.push({ caller: 'local', targets: Object.entries(targets).map(([name, target]) => [name, target.providerOptions ?? null]) });
       if (!Object.hasOwn(targets, value.name ?? '')) throw new Error('no target');
       return { from: 'local', got: await targets[value.name].execute(value.input, { ...options, inside: true }) };
