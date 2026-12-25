@@ -698,10 +698,15 @@ async function gatewayCall(input) {
       if (input.operation.startsWith('batch-')) return { trace, ...(await batchCall(input, api, settings)) };
       if (input.operation.startsWith('video')) {
         const model = api.video('openai/demo');
-        const { response, ...result } = input.operation === 'video-status'
+        const result = input.operation === 'video-status'
           ? await ai.experimental_getVideoStatus(model, { ...settings, ...input.payload })
           : input.operation === 'video-start' ? await ai.experimental_startVideo({ ...settings, model, ...input.payload })
           : await ai.experimental_generateVideo({ ...settings, model, ...input.payload });
+        if (input.operation !== 'video') {
+          assert.ok(result.response.timestamp instanceof Date);
+          // videoJobCases compare the time.
+          result.response.timestamp = '2026-01-01T00:00:00.000Z';
+        }
         return { trace, result: input.operation !== 'video' ? JSON.parse(JSON.stringify(result))
           : { data: result.video.base64, mediaType: result.video.mediaType } };
       }
@@ -713,6 +718,8 @@ async function gatewayCall(input) {
       }
       return { trace, result: ranking.map(entry => ({ index: entry.originalIndex, score: entry.score })) };
     } catch (error) {
+      // The functions for started videos also report the text of an abort.
+      if (error.name === 'AbortError' && input.operation.startsWith('video-')) return { trace, error: { name: error.name, message: error.message } };
       return { trace, error: gatewayFailure(error) };
     }
   });

@@ -7,11 +7,21 @@ pub struct VideoPoll {
     pub timeout_ms: u64 = 600000,
 }
 
+/// The endpoint of the host that the Gateway calls when a video is finished.
+pub service VideoWebhook {
+    /// A new public URL for one started video.
+    fn url() -> str fails { Error }
+    /// Wait for the call of the Gateway. False says that it did not come within timeout_ms.
+    fn received(url: str, timeout_ms: u64) -> bool fails { Error }
+}
+
 /// A provider that starts videos and reports their status.
 priv service VideoJobs {
     fn limit() -> u64
+    /// The warnings are those of the provider.
     fn start(input: std.json.Value, media: VideoInputs, count: u64) -> std.json.Value fails { Error, SDKError }
-    fn status(operation: std.json.Value) -> std.json.Value fails { Error, SDKError }
+    /// The request and its retries end at the deadline, a time of the wall clock.
+    fn status(operation: std.json.Value, deadline: i64) -> std.json.Value fails { Error, SDKError }
 }
 
 priv layer GoogleJobs(service: view GoogleVideo): VideoJobs needs { Transport } {
@@ -19,55 +29,190 @@ priv layer GoogleJobs(service: view GoogleVideo): VideoJobs needs { Transport } 
     fn start(input: std.json.Value, media: VideoInputs, count: u64) -> std.json.Value fails { Error, SDKError } {
         google_job_start(service, input, media, count)?
     }
-    fn status(operation: std.json.Value) -> std.json.Value fails { Error, SDKError } { google_video_status(service, operation)? }
+    fn status(operation: std.json.Value, deadline: i64) -> std.json.Value fails { Error, SDKError } {
+        let settled = std.sync.Atomic.new<bool>(false)
+        provide { VideoRequests(deadline, settled) } { google_video_status(service, operation)? }
+    }
 }
 
 priv layer GatewayJobs(settings: view GatewaySettings, endpoint: view Endpoint, move key: str): VideoJobs needs { Transport } {
     fn limit() -> u64 { 9007199254740991 }
-    fn start(input: std.json.Value, _media: VideoInputs, count: u64) -> std.json.Value fails { Error, SDKError } {
-        let call = with_field(input, "n", .Number(std.json.Number { text: "$count" }))
-        gateway_job(settings, endpoint, key, "video-start", call)?
+    fn start(input: std.json.Value, media: VideoInputs, count: u64) -> std.json.Value fails { Error, SDKError } {
+        gateway_job_start(settings, endpoint, key, input, media, count, .Null)?
     }
-    fn status(operation: std.json.Value) -> std.json.Value fails { Error, SDKError } {
-        gateway_job(settings, endpoint, key, "video-status", with_field(.Null, "operation", operation))?
+    fn status(operation: std.json.Value, deadline: i64) -> std.json.Value fails { Error, SDKError } {
+        gateway_job(settings, endpoint, key, "video-status", with_field(.Null, "operation", operation), deadline)?
     }
 }
 
-priv fn gateway_job(settings: GatewaySettings, endpoint: Endpoint, key: str, op: str, input: std.json.Value) -> std.json.Value
-    needs { Transport } fails { Error, SDKError }
+/// Retries never wait past the deadline, and no request starts after it.
+/// A cancellation after a settled request came during the wait for the next one.
+priv layer VideoRequests(deadline: i64, settled: view std.sync.Atomic<bool>): Transport needs { Transport } {
+    fn new_response_id(serial: u64) -> str fails { Error } { Transport.new_response_id(serial)? }
+    fn new_tool_call_id(serial: u64) -> str fails { Error } { Transport.new_tool_call_id(serial)? }
+    fn new_source_id(serial: u64) -> Option<str> fails { Error } { Transport.new_source_id(serial)? }
+    fn new_idempotency_key(body: str) -> Option<str> { Transport.new_idempotency_key(body) }
+    fn monotonic_ns() -> u64 { Transport.monotonic_ns() }
+    fn cancelled() -> bool { Transport.cancelled() || Transport.wall_ms() >= deadline }
+    fn wall_ms() -> i64 { Transport.wall_ms() }
+    fn offset_seconds() -> i64 { Transport.offset_seconds() }
+    fn post_bytes(request: Request, bytes: [u8]) -> Response fails { Error } { Transport.post_bytes(request, bytes)? }
+    fn get(request: Request) -> Response fails { Error } { Transport.get(request)? }
+    fn post(request: Request) -> Response fails { Error } { settled_post(settled, request)? }
+    fn pause(ms: u64) {
+        let left = deadline - Transport.wall_ms()
+        if left <= 0 { return }
+        Transport.pause(if left.to_u64() < ms { left.to_u64() } else { ms })
+    }
+}
+
+priv fn settled_post(settled: std.sync.Atomic<bool>, request: Request) -> Response needs { Transport } fails { Error } {
+    let reply = Transport.post(request) catch {
+        Error.Cancelled => fail .Cancelled,
+        err => { settled.store(true, .Release); fail err },
+    }
+    settled.store(true, .Release)
+    reply
+}
+
+/// The result has the timestamp, the model ID and the headers of the reply.
+priv fn gateway_job(settings: GatewaySettings, endpoint: Endpoint, key: str, op: str, input: std.json.Value,
+    deadline: i64 = 8640000000000000) -> std.json.Value needs { Transport } fails { Error, SDKError }
 {
-    let body = gateway_request(settings, endpoint, key, op, input.encode()) catch {
-        Error.Cancelled => fail realtime_abort(),
+    if !is_visible(endpoint.model) { fail .InvalidInput("model") }
+    let settled = std.sync.Atomic.new<bool>(false)
+    let reply = provide { VideoRequests(deadline, settled) } { gateway_exchange(endpoint, key, op, input, settings)? } catch {
+        Error.Cancelled => fail (if settled.load(.Acquire) { SDKError.abort("Delay was aborted") } else { realtime_abort() }),
         GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
             let issue = GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry }
             fail gateway_final_error(issue)
         },
         _ => ?,
     }
-    let value = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+    let value = std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => fail .InvalidResponse }
     let response = with_field(.Null, "timestamp", .Str(format_utc_iso(Transport.wall_ms())))
-    with_field(value, "response", with_field(response, "modelId", .Str(endpoint.model.clone())))
+    response = with_field(response, "modelId", .Str(endpoint.model.clone()))
+    if !reply.headers.is_null() { response = with_field(response, "headers", reply.headers) }
+    with_field(value, "response", response)
+}
+
+/// The providerOptions of the input replace those of the endpoint.
+priv fn video_endpoint(endpoint: Endpoint, input: std.json.Value) -> Endpoint {
+    let out = endpoint.clone()
+    if input.get_view("providerOptions") is .Some(options) {
+        out.provider_options = if options.is_null() { "{}" } else { options.encode() }
+    }
+    out
+}
+
+priv fn gateway_video_call(input: std.json.Value, count: u64, webhook: std.json.Value) -> std.json.Value {
+    with_field(with_field(input, "n", .Number(std.json.Number { text: "$count" })), "webhookUrl", webhook)
+}
+
+/// The start of the Gateway repeats the warnings of the inputs, which come first.
+priv fn gateway_job_start(settings: GatewaySettings, endpoint: Endpoint, key: str, input: std.json.Value, media: VideoInputs,
+    count: u64, webhook: std.json.Value) -> std.json.Value needs { Transport } fails { Error, SDKError }
+{
+    let started = gateway_job(settings, endpoint, key, "video-start", gateway_video_call(input, count, webhook))?
+    let all = json_items(started.get("warnings") ?? .Null)
+    let own: Vec<std.json.Value> = []
+    for i in media.warnings.len()..all.len() { own.push(all[i].clone()) }
+    with_field(started, "warnings", .List(own.items))
+}
+
+/// Start videos of a Gateway model. The input is that of google_start_video, with fps, generateAudio and
+/// webhookUrl. Give the operation of the result to gateway_video_status.
+pub fn gateway_start_video(settings: GatewaySettings, endpoint: Endpoint, key: str, input: std.json.Value) -> std.json.Value
+    needs { Transport } fails { Error, SDKError }
+{
+    let count = started_count(input, endpoint.model, 9007199254740991)?
+    let call = gateway_video_call(input, count, input.get("webhookUrl") ?? .Null)
+    gateway_job(settings, video_endpoint(endpoint, input), key, "video-start", call)?
+}
+
+/// Read a started operation of a Gateway model once.
+pub fn gateway_video_status(settings: GatewaySettings, endpoint: Endpoint, key: str, operation: std.json.Value) -> std.json.Value
+    needs { Transport } fails { Error, SDKError }
+{
+    gateway_job(settings, endpoint, key, "video-status", with_field(.Null, "operation", operation))?
 }
 
 /// Start Veo videos, wait for them and download them. The result has videos with data and mediaType,
-/// warnings, responses and providerMetadata. More than four videos need several operations.
+/// uploadedVideos, warnings, responses and providerMetadata. More than four videos need several operations.
 /// The DownloadHost authorizes each destination. A finished URL contains the API key.
 pub fn google_generate_video(service: GoogleVideo, input: std.json.Value, poll: VideoPoll = VideoPoll {}, download: Download = Download {})
     -> std.json.Value needs { Transport, DownloadHost } fails { Error, SDKError }
 {
     let media = video_inputs(input)?
-    provide { GoogleJobs(service) } { run_video_jobs(input, media, media.warnings, poll, download)? }
+    provide { GoogleJobs(service) } { run_video_jobs(input, media, poll, download)? }
 }
 
 /// Like google_generate_video for a Gateway model, with the start and status requests of the Gateway.
-/// gateway_request("video") waits for the video in one request.
+/// The SDK does this if the call has the option poll.
 pub fn gateway_generate_video(settings: GatewaySettings, endpoint: Endpoint, key: str, input: std.json.Value,
     poll: VideoPoll = VideoPoll {}, download: Download = Download {}) -> std.json.Value
     needs { Transport, DownloadHost } fails { Error, SDKError }
 {
     let media = video_inputs(input)?
-    // The start reports the warnings of the inputs.
-    provide { GatewayJobs(settings, endpoint, key.clone()) } { run_video_jobs(input, media, [], poll, download)? }
+    let target = video_endpoint(endpoint, input)
+    provide { GatewayJobs(settings, target, key.clone()) } { run_video_jobs(input, media, poll, download)? }
+}
+
+/// Like gateway_generate_video, but one request stays open until its videos are finished.
+/// The SDK does this if the call has no poll and no webhook.
+pub fn gateway_generate_video_once(settings: GatewaySettings, endpoint: Endpoint, key: str, input: std.json.Value,
+    download: Download = Download {}) -> std.json.Value needs { Transport, DownloadHost } fails { Error, SDKError }
+{
+    let media = video_inputs(input)?
+    let target = video_endpoint(endpoint, input)
+    let jobs: Vec<VideoJob> = []
+    for count in video_batches(input, 9007199254740991)? {
+        let done = gateway_job(settings, target, key, "video-result", gateway_video_call(input, count, .Null))?
+        let job = video_job_of(done)
+        job.done = done
+        jobs.push(job)
+    }
+    video_output(jobs, media.warnings, download)?
+}
+
+/// Like gateway_generate_video, but the Gateway calls the webhook of the host when a video is finished.
+/// Each status is then read once. Verify the call with verify_gateway_webhook.
+pub fn gateway_generate_video_with_webhook(settings: GatewaySettings, endpoint: Endpoint, key: str, input: std.json.Value,
+    timeout_ms: u64 = 600000, download: Download = Download {}) -> std.json.Value
+    needs { Transport, DownloadHost, VideoWebhook } fails { Error, SDKError }
+{
+    let media = video_inputs(input)?
+    let target = video_endpoint(endpoint, input)
+    let counts = video_batches(input, 9007199254740991)?
+    let urls: Vec<str> = []
+    for _ in 0..counts.len() { urls.push(VideoWebhook.url()?) }
+    let jobs: Vec<VideoJob> = []
+    for i in 0..counts.len() {
+        jobs.push(video_job_of(gateway_job_start(settings, target, key, input, media, counts[i], .Str(urls[i].clone()))?))
+    }
+    let begun = Transport.wall_ms()
+    let poll = VideoPoll { timeout_ms }
+    for i in 0..jobs.len() {
+        if Transport.cancelled() { fail SDKError.abort("Delay was aborted") }
+        // A call that came during the wait for an earlier one still counts.
+        let came = VideoWebhook.received(urls[i], poll_left(begun, poll))?
+        if Transport.cancelled() { fail SDKError.abort("Delay was aborted") }
+        if !came { fail poll_timeout(poll) }
+        let state = gateway_video_status(settings, target, key, jobs[i].operation)?
+        note_video_state(mut jobs[i], state)?
+        if jobs[i].done.is_null() {
+            fail SDKError { name: "Error", message: "Video generation did not complete after webhook notification." }
+        }
+    }
+    video_output(jobs, media.warnings, download)?
+}
+
+/// The first video of a result. Videos that went to an upload destination have no data here.
+pub fn generated_video(result: std.json.Value) -> std.json.Value fails { SDKError } {
+    let videos = result.get("videos") ?? .Null
+    if videos.at_view(0) is .Some(video) { return video.to_owned() }
+    let details = with_field(.Null, "responses", result.get("responses") ?? .Null)
+    fail SDKError.no_video_generated(details, .Some("Videos were delivered to the upload destination. Use uploadedVideos instead of video."))
 }
 
 priv struct VideoJob {
@@ -77,48 +222,71 @@ priv struct VideoJob {
     done: std.json.Value = .Null,
 }
 
-priv fn run_video_jobs(input: std.json.Value, media: VideoInputs, early: Vec<std.json.Value>, poll: VideoPoll, download: Download)
+priv fn video_job_of(started: std.json.Value) -> VideoJob {
+    VideoJob { operation: started.get("operation") ?? .Null, warnings: json_items(started.get("warnings") ?? .Null),
+        metadata: started.get("providerMetadata") ?? .Null }
+}
+
+priv fn note_video_state(mut job: VideoJob, state: std.json.Value) fails { SDKError } {
+    if json_text(state, "status") == "error" { fail SDKError { name: "Error", message: json_text(state, "error") } }
+    for warning in json_items(state.get("warnings") ?? .Null) { job.warnings.push(warning.clone()) }
+    job.metadata = merge_video_metadata(job.metadata, state.get("providerMetadata") ?? .Null)
+    if json_text(state, "status") == "completed" { job.done = state.clone() }
+}
+
+priv fn run_video_jobs(input: std.json.Value, media: VideoInputs, poll: VideoPoll, download: Download)
     -> std.json.Value needs { VideoJobs, Transport, DownloadHost } fails { Error, SDKError }
 {
-    let left = video_count(input)?
-    let limit = VideoJobs.limit()
     let jobs: Vec<VideoJob> = []
-    while left > 0 {
-        let count = if left < limit { left } else { limit }
-        let started = VideoJobs.start(input, media, count)?
-        jobs.push(VideoJob { operation: started.get("operation") ?? .Null, warnings: json_items(started.get("warnings") ?? .Null),
-            metadata: started.get("providerMetadata") ?? .Null })
-        left -= count
-    }
+    for count in video_batches(input, VideoJobs.limit())? { jobs.push(video_job_of(VideoJobs.start(input, media, count)?)) }
     let begun = Transport.wall_ms()
-    loop {
+    let waiting = !jobs.is_empty()
+    while waiting {
         let remaining = poll_time(begun, poll)?
+        if Transport.cancelled() { fail SDKError.abort("Delay was aborted") }
         Transport.pause(if poll.interval_ms < remaining { poll.interval_ms } else { remaining })
         if Transport.cancelled() { fail SDKError.abort("Delay was aborted") }
         let _ = poll_time(begun, poll)?
-        let waiting = false
+        waiting = false
         for i in 0..jobs.len() {
             if !jobs[i].done.is_null() { continue }
-            let state = VideoJobs.status(jobs[i].operation)?
+            let state = VideoJobs.status(jobs[i].operation, poll_end(begun, poll)) catch {
+                SDKError { kind, name, message, details } => fail late_error(begun, poll, SDKError { kind, name, message, details }),
+                _ => ?,
+            }
             let _ = poll_time(begun, poll)?
-            if json_text(state, "status") == "error" { fail SDKError { name: "Error", message: json_text(state, "error") } }
-            for warning in json_items(state.get("warnings") ?? .Null) { jobs[i].warnings.push(warning.clone()) }
-            jobs[i].metadata = merge_video_metadata(jobs[i].metadata, state.get("providerMetadata") ?? .Null)
-            if json_text(state, "status") == "completed" { jobs[i].done = state } else { waiting = true }
+            note_video_state(mut jobs[i], state)?
+            if jobs[i].done.is_null() { waiting = true }
         }
-        if !waiting { break }
     }
-    video_output(jobs, early, download)?
+    video_output(jobs, media.warnings, download)?
+}
+
+priv fn poll_timeout(poll: VideoPoll) -> SDKError {
+    SDKError { name: "Error", message: "Video generation timed out after ${poll.timeout_ms}ms." }
+}
+
+/// A failure at the end of the wait is a timeout.
+priv fn late_error(begun: i64, poll: VideoPoll, issue: SDKError) -> SDKError needs { Transport } {
+    if poll_left(begun, poll) == 0 { poll_timeout(poll) } else { issue.clone() }
+}
+
+priv fn poll_end(begun: i64, poll: VideoPoll) -> i64 {
+    // The largest time that JavaScript knows.
+    if poll.timeout_ms > 8640000000000000 { 8640000000000000 } else { begun + poll.timeout_ms.to_i64() }
+}
+
+priv fn poll_left(begun: i64, poll: VideoPoll) -> u64 needs { Transport } {
+    let passed = Transport.wall_ms() - begun
+    let used = if passed > 0 { passed.to_u64() } else { 0 }
+    if used >= poll.timeout_ms { 0 } else { poll.timeout_ms - used }
 }
 
 /// The milliseconds before the end of the wait.
 priv fn poll_time(begun: i64, poll: VideoPoll) -> u64 needs { Transport } fails { SDKError } {
-    let passed = Transport.wall_ms() - begun
-    let used = if passed > 0 { passed.to_u64() } else { 0 }
-    if used >= poll.timeout_ms {
-        fail SDKError { name: "Error", message: "Video generation timed out after ${poll.timeout_ms}ms." }
-    }
-    poll.timeout_ms - used
+    let left = poll_left(begun, poll)
+    if left == 0 { fail poll_timeout(poll) }
+    left
 }
 
 priv fn video_output(jobs: Vec<VideoJob>, early: Vec<std.json.Value>, download: Download) -> std.json.Value

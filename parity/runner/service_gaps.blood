@@ -56,7 +56,7 @@ priv fn meet(entered: std.sync.Atomic<u64>, width: u64) {
 priv fn service_reply(input: std.json.Value, count: std.sync.Atomic<u64>, stopped: std.sync.Shared<std.sync.Mutex<bool>>) -> genai.Response fails { genai.Error } {
     let index = count.load(.Acquire)
     count.store(index + 1, .Release)
-    if service_text(input, "abort") == "request" { std.sync.Shared.with_mutex(stopped) { mut value => value = true } }
+    if service_text(input, "abort") == "request" || (input.get("abortAt") ?? .Null).as_u64() == .Some(index + 1) { std.sync.Shared.with_mutex(stopped) { mut value => value = true } }
     let replies = input.get("replies") ?? .Null
     let reply = replies.at(index) catch { std.NotFound { .. } => fail .InvalidInput("unexpected request") }
     genai.Response { status: (reply.get("status") ?? .Null).as_u64() ?? 0, body: (reply.get("body") ?? .Null).as_str() ?? "" }
@@ -287,7 +287,7 @@ priv layer ServiceGatewayTape(input: view std.json.Value, log: view std.sync.Sha
 {
     fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
         let reply = service_gateway_post(input, log, count, stopped, request)?
-        if request.capture_headers && input.get_view("vendor").is_some() { reply.headers = service_reply_headers(reply.headers) }
+        if request.capture_headers && (input.get_view("vendor").is_some() || service_text(input, "operation").starts_with("video-")) { reply.headers = service_reply_headers(reply.headers) }
         reply
     }
     fn get(request: genai.Request) -> genai.Response fails { genai.Error } {
@@ -403,6 +403,50 @@ priv layer VideoFiles(input: view std.json.Value): genai.DownloadHost {
     }
 }
 
+// The Gateway calls each URL so many milliseconds after its start, or never.
+priv layer VideoHooks(input: view std.json.Value, turn: view std.sync.Atomic<u64>): genai.VideoWebhook needs { genai.Transport } {
+    fn url() -> str { hook_url(turn) }
+    fn received(url: str, timeout_ms: u64) -> bool { hook_wait(input, url, timeout_ms) }
+}
+
+priv fn hook_url(turn: std.sync.Atomic<u64>) -> str { "https://hooks.example.test/${turn.fetch_add(1, .AcqRel)}" }
+
+priv fn hook_wait(input: std.json.Value, url: str, timeout_ms: u64) -> bool needs { genai.Transport } {
+    let index = std.text.parse_u64(url.replace("https://hooks.example.test/", "")) ?? 0
+    let after = ((input.get("webhook") ?? .Null).at(index) ?? .Null).as_i64() ?? 9007199254740991
+    let left = 1767225600000 + after - genai.Transport.wall_ms()
+    if left <= 0 { return true }
+    let wait = left.to_u64()
+    let shown = if wait <= timeout_ms { wait } else { timeout_ms }
+    if shown > 0 { genai.Transport.pause(shown) }
+    wait <= timeout_ms
+}
+
+priv fn gateway_video(input: std.json.Value, poll: genai.VideoPoll) -> std.json.Value
+    needs { genai.Transport, genai.DownloadHost } fails { genai.Error, genai.SDKError }
+{
+    let endpoint = genai.Endpoint { provider: "gateway", model: "openai/demo" }
+    let payload = input.get("payload") ?? .Null
+    let settings = gateway_settings(input)
+    let key = gateway_key(input)
+    if service_text(input, "operation") == "start" { return genai.gateway_start_video(settings, endpoint, key, payload)? }
+    if service_text(input, "operation") == "status" { return genai.gateway_video_status(settings, endpoint, key, payload.get("operation") ?? .Null)? }
+    if input.get_view("once").is_some() { return genai.gateway_generate_video_once(settings, endpoint, key, payload)? }
+    if input.get_view("webhook").is_none() { return genai.gateway_generate_video(settings, endpoint, key, payload, poll)? }
+    let turn = std.sync.Atomic.new<u64>(0)
+    provide { VideoHooks(input, turn) } { genai.gateway_generate_video_with_webhook(settings, endpoint, key, payload, poll.timeout_ms)? }
+}
+
+priv fn with_first_video(result: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if result is .Object { keys, values } { for i in 0..keys.len() { out.push(keys[i].clone(), values[i].clone()) } }
+    match move (try genai.generated_video(result)) {
+        .Ok(video) => out.push("video", video),
+        .Err(issue) => out.push("video", issue.json()),
+    }
+    out.finish()
+}
+
 priv fn video_job(input: std.json.Value) -> std.json.Value needs { genai.Transport } fails { genai.Error, genai.SDKError } {
     let payload = input.get("payload") ?? .Null
     let poll = genai.VideoPoll {}
@@ -410,8 +454,8 @@ priv fn video_job(input: std.json.Value) -> std.json.Value needs { genai.Transpo
     if (limits.get("intervalMs") ?? .Null).as_u64() is .Some(ms) { poll.interval_ms = ms }
     if (limits.get("timeoutMs") ?? .Null).as_u64() is .Some(ms) { poll.timeout_ms = ms }
     if service_text(input, "video") == "gateway" {
-        let endpoint = genai.Endpoint { provider: "gateway", model: "openai/demo" }
-        return provide { VideoFiles(input) } { genai.gateway_generate_video(gateway_settings(input), endpoint, gateway_key(input), payload, poll)? }
+        let result = provide { VideoFiles(input) } { gateway_video(input, poll)? }
+        return if service_text(input, "operation") == "generate" { with_first_video(result) } else { result }
     }
     let service = genai.GoogleVideo { api_key: "synthetic", model: "veo-demo",
         headers: service_texts(input.get("headers") ?? .Null), call_headers: service_texts(input.get("callHeaders") ?? .Null) }
@@ -420,7 +464,7 @@ priv fn video_job(input: std.json.Value) -> std.json.Value needs { genai.Transpo
     match service_text(input, "operation") {
         "start" => genai.google_start_video(service, payload)?,
         "status" => genai.google_video_status(service, payload.get("operation") ?? .Null)?,
-        _ => provide { VideoFiles(input) } { genai.google_generate_video(service, payload, poll)? },
+        _ => with_first_video(provide { VideoFiles(input) } { genai.google_generate_video(service, payload, poll)? }),
     }
 }
 
@@ -535,6 +579,8 @@ priv fn gateway_attempt(input: std.json.Value) -> std.json.Value
             let options = genai.BatchStartOptions { output: format, allow_system_in_messages: (payload.get("trusted") ?? .Null).as_bool() ?? false }
             return genai.gateway_generate_text(settings, endpoint, gateway_key(input), payload, options)?
         },
+        "video-start" => return genai.gateway_start_video(settings, endpoint, gateway_key(input), payload)?,
+        "video-status" => return genai.gateway_video_status(settings, endpoint, gateway_key(input), payload.get("operation") ?? .Null)?,
         "batch-status" => return genai.gateway_batch_status(settings, gateway_key(input), payload.get("batch") ?? .Null)?,
         "batch-cancel" => return genai.gateway_cancel_batch(settings, gateway_key(input), payload.get("batch") ?? .Null)?,
         _ => {},
