@@ -4,6 +4,7 @@ import {run,project} from './replay-agent.mjs';
 import {compareRequests} from './provider-options.mjs';
 import {fixtureModel} from './provider-http.mjs';
 import {capture,project as partsOnly} from './agent-parts.mjs';
+import {testUIStreamOptions} from './ui-stream-options.mjs';
 
 const user=content=>({role:'user',content}),assistant=content=>({role:'assistant',content}),toolTurn=content=>({role:'tool',content});
 const text=(value,openai)=>({type:'text',text:value,...(openai&&{providerOptions:{openai}})});
@@ -196,9 +197,15 @@ export async function testHistoryGaps(compare){
     [hi,assistant([call('a')]),assistant('x'),toolTurn([result('a')])],[hi,assistant([call('a',true)])],[hi,assistant([call('a',true),call('b')])],[hi,assistant([call('a',true),call('b')]),toolTurn([result('a')])],
     [hi,assistant([call('a')]),toolTurn([result('a')]),assistant([call('b')])],[hi,assistant([call('a')]),toolTurn([])],[hi,assistant([call('a')]),{role:'system',content:'S'},toolTurn([result('a')])],
     [hi,assistant([call('a')]),toolTurn([result('a')]),bye,assistant([call('a')]),toolTurn([result('a')])]];
-  // Blood also refuses a second result, a result without its call, one that names another tool, and in native
-  // messages an empty call ID. The SDK sends those.
-  const rows=[...[[hi,assistant([call('')])],[hi,assistant([call('a')]),toolTurn([result('c')])]].map(messages=>({provider:'chat',id:'gpt-4.1-mini',messages})),...histories.flatMap(messages=>[{messages},...(messages.some(turn=>turn.role==='system'||!turn.content.length)?[]:[{messages,native:true}])].map(row=>({provider:'chat',id:'gpt-4.1-mini',...row})))];
+  // Results without a call of their own and repeated calls. The SDK sends them. Native messages refuse them, so only JSON prompts are compared.
+  const other=(id,name,value)=>({...result(id,name),output:{type:'json',value}}),again=(id,toolName='lookup')=>({...call(id),toolName,input:{city:'Oslo'}});
+  const odd=[[hi,assistant([call('a')]),toolTurn([result('a'),other('a','lookup',2)]),bye],[hi,assistant([call('a')]),toolTurn([result('a')]),toolTurn([other('a','lookup',2)])],[hi,assistant([call('a')]),toolTurn([result('a')]),assistant('x'),toolTurn([other('a','lookup',2)]),bye],
+    [hi,toolTurn([result('c')]),bye],[hi,assistant([call('a')]),toolTurn([result('a'),result('c')]),bye],[hi,assistant([call('a')]),toolTurn([result('c'),result('a')])],[toolTurn([result('c')]),bye],[hi,toolTurn([result('a')]),assistant([call('a')]),toolTurn([result('a')])],
+    [hi,assistant([call('a')]),toolTurn([result('a','other')]),bye],[hi,assistant([call('a')]),toolTurn([result('a','')])],[hi,assistant([call('a'),call('a')]),toolTurn([result('a')])],[hi,assistant([call('a'),again('a')]),toolTurn([result('a')]),bye],
+    [hi,assistant([call('a'),again('a','other')]),toolTurn([result('a'),other('a','other',2)]),bye],[hi,assistant([call('a')]),assistant([again('a')]),toolTurn([result('a')])],[hi,assistant([call('a'),call('b'),again('a')]),toolTurn([result('b'),result('a')])],
+    [hi,assistant([call('a'),again('a')]),bye],[hi,assistant([call('a')]),toolTurn([result('c')]),bye],[hi,assistant([call('')]),toolTurn([result('')])],[hi,assistant([call('a',true),call('a')]),toolTurn([result('a')])],[hi,assistant([call('a',true)]),toolTurn([result('a'),result('a')])],
+    [hi,assistant([{...call('a'),toolName:''}]),toolTurn([result('a','')]),bye]];
+  const rows=[...odd.map(messages=>({provider:'chat',id:'gpt-4.1-mini',messages})),...[[hi,assistant([call('')])],[hi,assistant([call('a')]),toolTurn([result('c')])]].map(messages=>({provider:'chat',id:'gpt-4.1-mini',messages})),...histories.flatMap(messages=>[{messages},...(messages.some(turn=>turn.role==='system'||!turn.content.length)?[]:[{messages,native:true}])].map(row=>({provider:'chat',id:'gpt-4.1-mini',...row})))];
   // Results in a buffered reply whose call is missing. Some tools may answer in a later reply than their call.
   const use=(id,name)=>({type:'server_tool_use',id,name,input:{}}),found=id=>({type:'web_search_tool_result',tool_use_id:id,content:[]});
   const ran=id=>({type:'code_execution_tool_result',tool_use_id:id,content:{type:'code_execution_result',stdout:'1',stderr:'',return_code:0,content:[]}});
@@ -207,7 +214,34 @@ export async function testHistoryGaps(compare){
   for(const content of contents)for(const hosted of [undefined,[search],[code],[search,code],[fetching]])for(const native of [undefined,true])
     rows.push({provider:'anthropic',id:'claude-opus-4-6',native,hosted,messages:[hi],reply:{id:'r',type:'message',role:'assistant',model:'m',content:[...content,{type:'text',text:'x'}],stop_reason:'end_turn',stop_sequence:null,usage:{input_tokens:1,output_tokens:1}}});
   await compare('saved-history',rows,savedHistory);
-  await compareRequests(compare,histories.flatMap(messages=>['chat','responses','anthropic','gemini','compatible'].map(provider=>({provider,messages,trusted:true}))));
+  await compareRequests(compare,[...histories,...odd].flatMap(messages=>['chat','responses','anthropic','gemini','compatible'].map(provider=>({provider,messages,trusted:true}))));
+}
+
+/** Saved UI messages in which a tool call ID appears more than once. */
+export async function testRepeatedSavedCalls(compare){
+  let harness;
+  await testUIStreamOptions((operation,_,sdk,view)=>{harness??={operation,sdk,view};});
+  const rows=[],say=(id,value)=>({id,role:'user',parts:[{type:'text',text:value}]}),id='a1';
+  const states=[{state:'input-streaming'},{state:'input-available'},{state:'approval-requested',approval:{id}},{state:'approval-responded',approval:{id,approved:false,reason:'no'}},
+    {state:'output-available',output:{found:true}},{state:'output-available',output:{found:true},providerExecuted:true},{state:'output-available',output:{found:true},approval:{id,approved:true}},
+    {state:'output-error',errorText:'failed'},{state:'output-denied',approval:{id,approved:false}}];
+  const part=(state,name='work',city='Rome')=>({type:'tool-'+name,toolCallId:'c1',input:{city},...state}),step={type:'step-start'};
+  const saved=(...parts)=>({id:'m',role:'assistant',parts});
+  const add=(messages,at)=>{rows.push({what:'agent-stream',entry:at%2?'direct':'stream',messages,settings:{responseMessageId:'reply',track:true},provider:'chat',tools:['work','live','plain'],bodies:true,
+    replies:[answers('chat')]});};
+  states.forEach((first,i)=>states.forEach((second,j)=>{
+    const other=second.approval?{...second,approval:{...second.approval,id:'a2'}}:second,pair=[part(first),part(other,j%2?'work':'live','Oslo')];
+    add([say('u','Hi'),saved(step,...pair)],i+j);
+    add([say('u','Hi'),saved(step,...pair),say('v','Bye')],i+j+1);
+    add([say('u','Hi'),saved(step,pair[0],step,pair[1]),say('v','Bye')],i+j);
+    add([say('u','Hi'),saved(step,pair[0]),say('v','Bye'),{...saved(step,pair[1]),id:'n'},say('w','More')],i+j+1);
+  }));
+  // An approval that answers a call which already has a result, or one that is denied as well.
+  // Not covered: a repeated call ID next to an approved call that would run. Blood refuses that history.
+  const yes=(name,city)=>part({state:'approval-responded',approval:{id:'a2',approved:true}},name,city);
+  for(const first of states.filter(value=>value.state.startsWith('output')&&!value.providerExecuted))for(const name of ['work','live'])for(const city of ['Rome','Oslo'])add([say('u','Hi'),saved(step,part(first),yes(name,city))],rows.length);
+  add([say('u','Hi'),saved(step,yes('work','Rome'),part(states[3]))],0);add([say('u','Hi'),saved(step,part(states[3]),yes('work','Oslo'))],1);
+  for(let i=0;i<rows.length;i+=100)await compare(harness.operation,rows.slice(i,i+100),harness.sdk,harness.view);
 }
 
 /** URL query parameters of an OpenAI-compatible provider. */
@@ -364,6 +398,7 @@ export async function testWireGaps(compare){
   await testResponsesGaps(compare);
   await testClaudeGaps(compare);
   await testHistoryGaps(compare);
+  await testRepeatedSavedCalls(compare);
   await testCompatibleQuery(compare);
   await testNesting(compare);
   await testDoneEvents(compare);

@@ -330,3 +330,82 @@ test "a Claude tool that needs approval waits for it when late events follow" {
 priv layer ApprovalHost: Tools {
     fn execute(_call: ToolCall) -> str fails { Error } { fail .InvalidOutput }
 }
+
+// Turns between a user text and a closing user text.
+priv fn odd_history(turns: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$turns,{\"role\":\"user\",\"content\":\"Bye\"}]}")?
+}
+
+priv fn odd_call(id: str, name: str = "lookup") -> str {
+    "{\"type\":\"tool-call\",\"toolCallId\":\"$id\",\"toolName\":\"$name\",\"input\":{\"city\":\"Rome\"}}"
+}
+
+priv fn odd_result(id: str, name: str = "lookup") -> str {
+    "{\"role\":\"tool\",\"content\":[{\"type\":\"tool-result\",\"toolCallId\":\"$id\",\"toolName\":\"$name\",\"output\":{\"type\":\"json\",\"value\":1}}]}"
+}
+
+priv fn odd_calls(parts: Vec<str>) -> str {
+    "{\"role\":\"assistant\",\"content\":[${std.text.join(parts, ",")}]}"
+}
+
+test "a JSON prompt keeps odd tool histories that native messages refuse" {
+    let (one, answer) = (odd_calls([odd_call("a")]), odd_result("a"))
+    let twice = odd_calls([odd_call("a"), odd_call("a")])
+    let cases: Vec<(str, str)> = [("$one,$answer,$answer", "tool result"), (answer.clone(), "tool result"), ("$one,${odd_result("a", "other")}", "tool result"),
+        ("$twice,$answer", "tool call")]
+    let models: Vec<Model> = []
+    models.push(Model { provider: .OpenAI, id: "demo", api_key: "test" })
+    models.push(Model { provider: .Responses, id: "demo", api_key: "test" })
+    models.push(Model { provider: .Anthropic, id: "demo", api_key: "test" })
+    models.push(Model { provider: .Gemini, id: "demo", api_key: "test" })
+    for model in models {
+        for (turns, refusal) in cases {
+            let history = prepare_prompt(model, odd_history(turns)?)?
+            assert history.messages.all({ message => message.from_prompt })
+            let _ = prepare(model, history.messages, history.options)?
+            let native = history.messages.clone()
+            for i in 0..native.len() { native[i].from_prompt = false }
+            assert (try prepare(model, native, history.options)).err() == .Some(Error.InvalidInput(refusal.clone()))
+        }
+        let name = try { let _ = prepare_prompt(model, odd_history(one)?)?; "" } catch { SDKError { name, .. } => name, _ => ? }
+        assert name == "AI_MissingToolResultsError"
+    }
+}
+
+test "a lone saved result joins the user turns around it for Claude" {
+    let model = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let history = prepare_prompt(model, odd_history(odd_result("c"))?)?
+    let sent = std.json.Value.parse(prepare(model, history.messages, history.options)?.body)?.get("messages")?
+    assert sent.len() == 1 && sent.at(0)?.get("content")?.len() == 3
+}
+
+test "a saved history with a repeated call never runs an approved tool" {
+    let approval = r#"{"type":"tool-approval-request","toolCallId":"b","approvalId":"req-b"}"#
+    let approved = r#"{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"req-b","approved":true}]}"#
+    let repeated = [
+        // The approved call itself is repeated, or another call is.
+        "${odd_calls([odd_call("b"), odd_call("b"), approval.clone()])},$approved",
+        "${odd_calls([odd_call("a"), odd_call("a")])},${odd_result("a")},${odd_calls([odd_call("b"), approval.clone()])},$approved",
+        "${odd_calls([odd_call("a")])},${odd_result("a")},${odd_result("a")},${odd_calls([odd_call("b"), approval.clone()])},$approved",
+        "${odd_result("c")},${odd_calls([odd_call("b"), approval.clone()])},$approved",
+    ]
+    let agent = approval_prompt_agent()
+    agent.options.execute_prompt_approvals = true
+    provide { TwoSteps, PromptExecutionGuard, DefaultMiddleware, std.tasks.PoolTasks } {
+        for turns in repeated {
+            let source = std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$turns]}")?
+            let refused: Option<AgentRun> = try agent.generate_prompt(source)
+            assert refused.is_none()
+        }
+    }
+    // Without the repeated call the same approval runs the tool.
+    provide { TwoSteps, ApprovedHost, DefaultMiddleware, std.tasks.PoolTasks } {
+        let plain = "${odd_calls([odd_call("a")])},${odd_result("a")},${odd_calls([odd_call("b"), approval.clone()])},$approved"
+        let run = agent.generate_prompt(std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$plain]}")?)?
+        assert run.history[4].results.len() == 1 && run.history[4].results[0].value()? == .Str("sunny b")
+    }
+}
+
+priv layer ApprovedHost: Tools {
+    fn execute(call: ToolCall) -> str { "\"sunny ${call.id}\"" }
+}
