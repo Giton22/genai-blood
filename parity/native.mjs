@@ -623,6 +623,7 @@ await (await import('./experimental-gaps.mjs')).testExperimentalGaps(compare, co
 await (await import('./agent-ui-gaps.mjs')).testAgentUIGaps(compare, compareAsync);
 await (await import('./ui-gaps.mjs')).testUIGaps(compare, compareAsync);
 await (await import('./ui-stream-options.mjs')).testUIStreamOptions(compareAsync);
+await (await import('./ui-agent-call.mjs')).testUIAgentCall(compareAsync);
 await (await import('./ui-audit.mjs')).testUIAudit(compare, compareAsync);
 await (await import('./ui-history-audit.mjs')).testUIHistoryAudit(compareAsync);
 await (await import('./ui-chat-audit.mjs')).testUIChatAudit(compareAsync);

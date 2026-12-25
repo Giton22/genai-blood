@@ -1,0 +1,227 @@
+namespace genai
+
+priv fn call_text(content: str) -> str {
+    "data: {\"id\":\"r\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$content\"},\"finish_reason\":null}]}\n\n"
+}
+
+priv fn call_end() -> str {
+    "data: {\"id\":\"r\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+priv service CallClock {
+    fn now() -> u64
+    fn wait(ms: u64)
+}
+
+priv layer CallTime(ns: view std.sync.Atomic<u64>): CallClock {
+    fn now() -> u64 { call_now(ns) }
+    fn wait(ms: u64) { call_wait(ns, ms) }
+}
+
+priv fn call_now(ns: std.sync.Atomic<u64>) -> u64 { ns.load(.Acquire) }
+
+priv fn call_wait(ns: std.sync.Atomic<u64>, ms: u64) { let _ = ns.fetch_add(ms * 1000000, .AcqRel) }
+
+// Sends the first text, waits for `stall` ms, and then ends the reply.
+priv layer CallReply(log: view std.sync.Channel<str>, move first: str, move stall: u64): StreamTransport needs { Observer, CallClock } {
+    fn send(request: Request, mut stream: Stream) fails { Error } { call_reply(log, first, stall, request, mut stream)? }
+    fn monotonic_ns() -> u64 { CallClock.now() }
+}
+
+priv fn call_reply(log: std.sync.Channel<str>, first: str, stall: u64, request: Request, mut stream: Stream)
+    needs { Observer, CallClock } fails { Error }
+{
+    let _ = log.try_send("request ${request.body}")
+    stream.begin(Response { status: 200, body: first.clone() })?
+    stream.feed(first)?
+    for waited in 0..stall {
+        if Observer.cancelled() { fail .Cancelled }
+        CallClock.wait(1)
+        let limit = if first.is_empty() { request.timeouts.first_chunk_ms } else { request.timeouts.idle_ms }
+        if waited + 1 >= std.num.min(limit, request.timeouts.total_ms) { fail .Timeout }
+    }
+    stream.feed(call_end())?
+}
+
+priv layer CallHooks(log: view std.sync.Channel<str>, exact: bool): UIMessageHooks needs { CallClock } {
+    fn clock_ns() -> Option<u64> { call_clock(exact) }
+    fn on_step_end(_event: std.json.Value) { let _ = log.try_send("step") }
+    fn on_generation_step(step: Generation) { let _ = log.try_send("generation ${step.text}") }
+}
+
+priv fn call_clock(exact: bool) -> Option<u64> needs { CallClock } { if exact { .Some(CallClock.now()) } else { .None } }
+
+priv fn call_client(move call: AgentCall) -> DirectChatTransport {
+    let config = Options.sdk()
+    config.max_retries = 0
+    let model = Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
+    DirectChatTransport { agent: Agent { model, options: AgentOptions { options: config } }, call }
+}
+
+priv fn call_request() -> ChatRequest {
+    let user = std.json.Value.parse(r#"{"id":"u","role":"user","parts":[{"type":"text","text":"Hi"}]}"#) ?? .Null
+    ChatRequest { id: "chat", messages: [user] }
+}
+
+priv fn call_lines(move log: std.sync.Channel<str>, error: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let next = log.try_recv().ok()
+    while next is .Some(line) {
+        lines.push(line)
+        next = log.try_recv().ok()
+    }
+    std.sync.Channel.release(move log)
+    lines.push("result $error")
+    lines
+}
+
+priv fn call_run(client: DirectChatTransport, first: str, stall: u64, exact: bool) -> Vec<str> needs { std.tasks.Tasks } {
+    let log = std.sync.Channel.new<str>(64)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let time = std.sync.Atomic.new<u64>(0)
+    let error = ""
+    provide { CallTime(time), RunSink(log, seen, 0, false), CallHooks(log, exact), UIMessages(UIMessageStreamOptions { track: true }), UIMessageObserver,
+        CallReply(log, first.clone(), stall), RunTools, DefaultMiddleware } {
+        error = run_outcome(client, call_request())
+    }
+    call_lines(move log, error)
+}
+
+priv fn call_plan(move call: PreparedAgentCall) -> Result<PreparedAgentCall, SDKError> {
+    let next = move call
+    next.agent.options.options.system = "Be ${json_text(next.options ?? .Null, "tone")}"
+    .Ok(next)
+}
+
+priv fn call_refusal(move _call: PreparedAgentCall) -> Result<PreparedAgentCall, SDKError> { .Err(SDKError { name: "Error", message: "no plan" }) }
+
+test "call options are checked before prepare changes the call" {
+    let schema = Shape.object()
+    schema.field("tone", Shape.scalar("string"))?
+    let kind = with_field(with_field(.Null, "tone", .Str("kind")), "extra", .Bool(true))
+    let call = AgentCall { options: .Some(kind), schema: .Some(schema.clone()), prepare: .Some(call_plan) }
+    let lines = provide { std.tasks.PoolTasks } { call_run(call_client(call), call_text("Hello"), 0, false) }
+    assert lines[1].contains("\"content\":\"Be kind\"")
+    assert lines[lines.len() - 1] == "result "
+    let wrong = AgentCall { options: .Some(with_field(.Null, "tone", .Bool(true))), schema: .Some(schema) }
+    let refused = provide { std.tasks.PoolTasks } { call_run(call_client(wrong), call_text("Hello"), 0, false) }
+    assert refused.len() == 1 && refused[0] == "result AI_TypeValidationError"
+    let failed = provide { std.tasks.PoolTasks } { call_run(call_client(AgentCall { prepare: .Some(call_refusal) }), call_text("Hello"), 0, false) }
+    assert failed.len() == 1 && failed[0] == "result Error"
+}
+
+priv fn call_checked(client: DirectChatTransport) -> str
+    needs { StreamTransport, Tools, Middleware, UISink, std.tasks.Tasks }
+{
+    let _ = client.send_checked(call_request(), "reply") catch {
+        SDKError { name, .. } => return name.clone(),
+        err => return if err == .Cancelled { "cancelled" } else { "other" },
+    }
+    "none"
+}
+
+test "a route for an unknown tool is refused before the first write" {
+    let client = call_client(AgentCall {})
+    client.agent.options.callers = .Some(ToolRoutes { definitions: [], routes: [ToolRoute { name: "gone", callers: [DIRECT_TOOL_CALL] }] })
+    let lines = provide { std.tasks.PoolTasks } { call_run(client, call_text("Hello"), 0, false) }
+    assert lines.len() == 1 && lines[0] == "result AI_InvalidArgumentError"
+    let log = std.sync.Channel.new<str>(64)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let time = std.sync.Atomic.new<u64>(0)
+    let name = ""
+    provide { std.tasks.PoolTasks, CallTime(time), RunSink(log, seen, 0, false), AgentUI, CallReply(log, call_text("Hello"), 0), RunTools, DefaultMiddleware } {
+        name = call_checked(client)
+    }
+    let written = call_lines(move log, name)
+    assert written.len() == 1 && written[0] == "result AI_InvalidArgumentError"
+}
+
+priv fn call_limit(json: str, first: str, exact: bool) -> str needs { std.tasks.Tasks } {
+    let call = AgentCall { timeout: std.json.Value.parse(json) ?? .Null }
+    let lines = call_run(call_client(call), first, 100, exact)
+    for line in lines { if line.contains("\"type\":\"abort\"") { return json_text(std.json.Value.parse(line[6..line.len()]) ?? .Null, "reason") } }
+    lines[lines.len() - 1].clone()
+}
+
+test "each time limit ends the run with its own reason" {
+    provide { std.tasks.PoolTasks } {
+        for exact in [false, true] {
+            let text = call_text("Hello")
+            assert call_limit("50", text, exact) == "TimeoutError: The operation was aborted due to timeout"
+            assert call_limit("{\"stepMs\":50}", text, exact) == "TimeoutError: Step timeout of 50ms exceeded"
+            assert call_limit("{\"chunkMs\":50}", text, exact) == "TimeoutError: Chunk timeout of 50ms exceeded"
+            assert call_limit("{\"totalMs\":500,\"stepMs\":400,\"chunkMs\":300}", text, exact) == "result "
+        }
+        // Without a clock the limit counts from the request. Chat replies start with their first event.
+        assert call_limit("{\"firstChunkMs\":50}", "", false) == "TimeoutError: First chunk timeout of 50ms exceeded"
+        assert call_limit("{\"firstChunkMs\":50}", "", true) == "result "
+    }
+}
+
+test "a malformed reply ends with the SDK's error class" {
+    let nameless = "data: {\"id\":\"r\",\"model\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"type\":\"function\",\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n"
+    let log = provide { std.tasks.PoolTasks } { run_reply(UIMessageStreamOptions { track: true }, 200, "$nameless${call_end()}", 0, false) }
+    assert log.error == "other"
+    assert log.lines.any { line => line.starts_with("end ") && line.contains("\"name\":\"AI_InvalidResponseDataError\"") }
+    assert run_last(log) == "data: [DONE]"
+}
+
+test "the generation step comes before the reply's step" {
+    let lines = provide { std.tasks.PoolTasks } { call_run(call_client(AgentCall {}), call_text("Hello"), 0, false) }
+    let at = lines.len()
+    for i in 0..lines.len() { if lines[i] == "generation Hello" { at = i } }
+    assert at + 2 < lines.len()
+    assert lines[at + 1] == "step"
+    assert lines[at + 2].contains("\"type\":\"finish-step\"")
+}
+
+test "a smoothed reply sends whole words and keeps the end of the text" {
+    let log = std.sync.Channel.new<str>(64)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let time = std.sync.Atomic.new<u64>(0)
+    let error = ""
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, CallTime(time), RunSink(log, seen, 0, false), CallHooks(log, false), UIMessages(UIMessageStreamOptions {}),
+        SmoothUIMessages(SmoothStream.new(.Word), .Some(10)), UIMessageObserver, CallReply(log, "${call_text("Hello wor")}${call_text("ld again")}", 0),
+        RunTools, DefaultMiddleware } {
+        error = run_outcome(call_client(AgentCall {}), call_request())
+        assert std.sys.Clock.Test.reading() == 20000000
+    }
+    let deltas: Vec<str> = []
+    for line in call_lines(move log, error) {
+        if line.contains("text-delta") { deltas.push(json_text(std.json.Value.parse(line[6..line.len()]) ?? .Null, "delta")) }
+    }
+    assert deltas == ["Hello ", "world ", "again"]
+}
+
+priv layer CallHttp(log: view std.sync.Channel<str>): ResponseSink {
+    fn head(status: u64, text: Option<str>, headers: std.json.Value) { let _ = log.try_send("head $status ${text ?? "-"} ${json_text(headers, "x-a")}") }
+    fn write(frame: str, _index: u64) -> bool { log.try_send(frame.trim().clone()).is_ok() }
+    fn drain() -> bool { true }
+    fn end() { let _ = log.try_send("end") }
+    fn copy_frame(_frame: str) -> bool { log.try_send("copy").is_ok() }
+    fn copy_end(_failure: Option<ErrorCause>) { let _ = log.try_send("copied") }
+}
+
+priv fn call_http(client: DirectChatTransport, options: PipeOptions) -> Vec<str> needs { std.tasks.Tasks } {
+    let log = std.sync.Channel.new<str>(64)
+    let time = std.sync.Atomic.new<u64>(0)
+    let error = ""
+    let response = StreamResponse { status: 201, status_text: "Made", headers: with_field(.Null, "x-a", .Str("1")) }
+    provide { CallTime(time), CallHttp(log), AgentUIResponse(response, options), CallHooks(log, false), UIMessages(UIMessageStreamOptions {}), UIMessageObserver,
+        CallReply(log, call_text("Hello"), 0), RunTools, DefaultMiddleware } {
+        error = run_outcome(client, call_request())
+    }
+    call_lines(move log, error)
+}
+
+test "an agent response sends its head once and none for a refused request" {
+    provide { std.tasks.PoolTasks } {
+        let lines = call_http(call_client(AgentCall {}), PipeOptions { copy_sse: true })
+        assert lines[0] == "head 201 Made 1"
+        assert lines[1] == "copy" || lines[2] == "copy"
+        assert lines.filter({ line => line.starts_with("head") }).len() == 1
+        assert lines.contains("data: [DONE]") && lines.contains("copied") && lines[lines.len() - 2] == "end"
+        let refused = call_http(call_client(AgentCall { prepare: .Some(call_refusal) }), PipeOptions {})
+        assert refused.len() == 1 && refused[0] == "result Error"
+    }
+}
