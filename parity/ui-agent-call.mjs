@@ -80,6 +80,23 @@ function startCases() {
   return cases;
 }
 
+// Tool deltas that no SDK provider can use. Some break the stream off, so the
+// frames before them arrive on their own.
+function malformedCases() {
+  const cases = [], open = {headers:{'content-type':'text/event-stream'}}, row = value => 'data: '+JSON.stringify(value)+'\n\n';
+  const f = {name:'work',arguments:'{"city":"Rome"}'}, call = {index:0,id:'c1',type:'function',function:f};
+  const deltas = [{...call,function:{arguments:'{}'}},{...call,function:{name:null,arguments:'{}'}},{...call,function:{name:'',arguments:'{}'}},{index:0,function:{}},{...call,function:'work'},{...call,function:null},{...call,function:[]},
+    {index:0,id:'c1',type:'function'},{...call,type:'custom'},{...call,type:null},{...call,function:{name:7,arguments:'{}'}},{...call,function:{...f,arguments:7}},{...call,function:{...f,arguments:{city:'Rome'}}},{...call,id:7},{...call,index:'0'},'text',null];
+  const heads = [[],[delta({content:'use'})],[delta({content:'use'}),delta({tool_calls:[call]})]], tail = [delta({},'tool_calls'),usage].map(row).join('')+'data: [DONE]\n\n';
+  for (const provider of ['chat','compatible']) deltas.forEach((bad,at)=>heads.forEach((head,n)=>{
+    const next = n === 2 && bad?.index === 0 ? {...bad,index:1,...(bad.id === 'c1' ? {id:'c2'} : {})} : bad;
+    for (const entry of [entries[at%4],entries[(at+1)%4]]) cases.push({...base,entry,provider,bodies:true,tools:['work'],replies:[{...open,body:head.map(row).join(''),later:[{after:20,body:row(delta({tool_calls:[next]}))},{after:20,body:tail}]},answer]});
+  }));
+  // Does a replay follow?
+  for (const provider of ['chat','compatible']) for (const agent of [{streamRetries:1,maxRetries:1},{streamRetries:0,maxRetries:1}]) cases.push({...base,entry:'stream',provider,agent,tools:['work'],generation:true,replies:[{...open,body:row(delta({content:'use'})),later:[{after:20,body:row(delta({tool_calls:[deltas[0]]}))},{after:20,body:tail}]},answer]});
+  return cases;
+}
+
 function transformCases() {
   const cases = [], replies = [[words],[answer],[sse([delta({content:' \n '}),delta({content:'a b'}),delta({},'stop'),usage])],[broken]];
   for (const transform of ['word','line','upper']) functions.forEach((entry,at)=>{
@@ -129,5 +146,5 @@ function fileCases() {
 }
 
 export async function testUIAgentCall(compareAsync) {
-  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
+  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases(),malformedCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
 }

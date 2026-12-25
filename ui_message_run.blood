@@ -34,6 +34,9 @@ pub service UIMessageStream {
     fn part(part: std.json.Value) fails { Error }
     /// The complete error of the `error` part that follows.
     fn source_error(error: std.json.Value)
+    /// The run ended with an error that the client gets no chunk for.
+    fn broke(_error: SDKError) {}
+    fn broken() -> Option<SDKError> { .None }
     /// The run has produced its first part.
     fn started() -> bool
     /// A generation step ended. Its finish-step part follows.
@@ -63,6 +66,8 @@ pub layer UIMessages(move options: UIMessageStreamOptions): UIMessageStream need
     }
     fn part(part: std.json.Value) fails { Error } { write_message_part(state, options.chunk, part)? }
     fn source_error(error: std.json.Value) { state.with { mut run => run.source_error = error.clone() } }
+    fn broke(error: SDKError) { state.with { mut run => break_message_run(mut run, error) } }
+    fn broken() -> Option<SDKError> { state.with { run => run.broken.clone() } }
     fn started() -> bool { state.with { run => run.started } }
     fn generated(step: Generation) { UIMessageHooks.on_generation_step(step) }
     fn limit(timeout: std.json.Value, held: bool) -> bool { limit_message_run(limits, timeout, held) }
@@ -82,6 +87,7 @@ pub layer UIMessageObserver: Observer needs { UISink, UIMessageStream } {
     fn on_model_part(part: std.json.Value) fails { Error } { observe_message_part(part)? }
     fn on_model_finish(step: Generation, _started_step: bool) fails { Error } { UIMessageStream.generated(step) }
     fn on_stream_error(error: SDKError) fails { Error } { UIMessageStream.source_error(error.json()) }
+    fn on_broken_stream(error: SDKError) fails { Error } { UIMessageStream.broke(error) }
     fn cancelled() -> bool { UISink.cancelled() || UIMessageStream.overdue().is_some() }
 }
 
@@ -127,6 +133,12 @@ priv struct UIMessageRun {
     held: Option<HeldPart> = .None,
     /// The last source error with its message, which its part leaves out.
     source_error: std.json.Value = .Null,
+    broken: Option<SDKError> = .None,
+}
+
+priv fn break_message_run(mut run: UIMessageRun, error: SDKError) {
+    run.broken = .Some(error.clone())
+    fail_chunk_source(mut run.state, error.json())
 }
 
 priv struct HeldPart { part: std.json.Value, metadata: std.json.Value }
@@ -207,7 +219,8 @@ priv fn finish_message_run(state: std.sync.Mutex<UIMessageRun>, gone: bool) -> b
 }
 
 /// Run the agent and send its reply with the SDK's UI message stream options.
-/// Validation errors fail before the first write. Every later error is sent to
+/// A stream that the SDK breaks off ends without an error chunk and [DONE]:
+/// close its connection. Validation errors fail before the first write. Every later error is sent to
 /// the client, followed by on_end. A history that the provider call refuses is
 /// then returned as start_error, even if approved tools ran first, and other errors fail the call.
 pub fn DirectChatTransport.stream(client: DirectChatTransport, request: ChatRequest) -> AgentRun
@@ -244,6 +257,10 @@ pub fn DirectChatTransport.stream(client: DirectChatTransport, request: ChatRequ
             fail issue
         },
         err => {
+            if UIMessageStream.broken() is .Some(issue) {
+                end_message_stream(.None, false)?
+                fail issue.clone()
+            }
             let part = if err == .Cancelled { abort_chunk(run_reason(clock)) }
                        else { with_field(with_field(.Null, "type", .Str("error")), "error", raw_failure(err).json()) }
             end_message_stream(.Some(part), err == .ConsumerFailed)?

@@ -83,8 +83,10 @@ export async function sdkRun(input) {
     options[step] = event => record('step',event);
     options[input.legacy ? 'onFinish' : 'onEnd'] = event => record('end',event);
   }
+  // The frames that arrived before the stream broke off.
+  let sent = [];
   const collect = async stream => {
-    const chunks = [], reader = stream.getReader();
+    const chunks = sent, reader = stream.getReader();
     while (true) {
       const {done,value} = await reader.read();
       if (done) break;
@@ -117,20 +119,22 @@ export async function sdkRun(input) {
     else if (input.entry === 'response') {
       const response = await ai.createAgentUIStreamResponse({...call,...http});
       if (http) result.head = [{status:response.status,statusText:response.statusText,headers:[...response.headers]},'end'];
-      result.frames = frames(await response.text());
+      let text = '';
+      for await (const bytes of response.body) { text += Buffer.from(bytes).toString(); sent = [text]; }
+      result.frames = frames(text);
     }
     else {
       let body = '', head = {};
       const response = Object.assign(new EventEmitter(),{destroyed:false,setHeaders(list){ head.headers = [...list]; },
         writeHead(status,statusText=''){ Object.assign(head,{status,statusText}); },flush(){},
-        write(value){ body += Buffer.from(value).toString(); return true; },end(){ this.writableFinished = true; }});
+        write(value){ body += Buffer.from(value).toString(); sent = [body]; return true; },end(){ this.writableFinished = true; }});
       await ai.pipeAgentUIStreamToResponse({response,...call,...http});
       if (http) result.head = [head,...(response.writableFinished ? ['end'] : [])];
       result.frames = frames(body);
     }
   } catch (error) {
     if ((error instanceof TypeError && error.code !== 'ERR_INVALID_URL') || error instanceof RangeError) throw error;
-    result.frames = []; result.error = error.name; result.detail = error.message;
+    result.frames = sent; result.error = error.name; result.detail = error.message;
   } finally { globalThis.AI_SDK_LOG_WARNINGS = previous; }
   if (!input.bodies) delete result.detail;
   if (http) { await pause(0); result.copy = copied; }

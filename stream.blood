@@ -53,6 +53,9 @@ pub service Observer {
     /// stream retry decision. True permits one extra retry after the limit.
     fn retry_stream(_error: SDKError) -> bool { false }
     fn on_stream_error(_error: SDKError) fails { Error } {}
+    /// The reply broke off with an error that the SDK throws at the reader of
+    /// its stream. No error part follows, and the call fails.
+    fn on_broken_stream(_error: SDKError) fails { Error } {}
     fn cancelled() -> bool { false }
 }
 
@@ -355,7 +358,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if complete && outcome is .Err(.Timeout) { outcome = .Ok(()) }
         if outcome.is_ok() { stream.release_frames()? }
         if Observer.cancelled() { fail .Cancelled }
-        if outcome.is_ok() && stream.chat_tools.waiting.len() > 0 { fail .InvalidResponse }
+        if outcome.is_ok() { outcome = try flush_chat_calls(mut stream) }
         if stream.chat_tools.indexed && stream.chat_tools.labels.len() > 1 { stream.pending.sort_by(compare_chat_calls) }
         let missing_finish = outcome.is_ok() && stream.report_errors && stream.result.stream_error.is_none() &&
             format == .Chat && stream.result.finish_reason.is_none() && model.provider is .Compatible { .. }
@@ -368,7 +371,10 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 continue(attempt + 1)
             }
             failure = stream_failure(model.provider, request, stream, err)
-            if failure.is_none() { fail err.clone() }
+            if failure.is_none() {
+                if err == .InvalidResponse { stream.report_broken()? }
+                fail err.clone()
+            }
         } else if missing_finish {
             failure = .Some(SDKError { kind: .Some(.InvalidResponseData), name: "AI_InvalidResponseDataError", message: "Response stream ended without a finish reason." })
         }
@@ -697,6 +703,31 @@ priv fn Stream.transport_part(mut stream: Stream, move part: std.json.Value, wai
     if waits { stream.deferred.push(.Raw(move part)) } else { stream.emit_part(move part)? }
 }
 
+// Compatible deltas that never got a name can still continue another call.
+priv fn flush_chat_calls(mut stream: Stream) needs { Observer } fails { Error } {
+    if stream.chat_tools.waiting.len() == 0 { return }
+    stream.reason_end(.Null)?
+    stream.close_text()?
+    let held = std.mem.take(mut stream.chat_tools.waiting)
+    for key in held.keys_view() {
+        let part = held.lookup(key) ?? ChatToolDelta {}
+        if place_chat_delta(mut stream,key,part)? {
+            let delta = with_field(.Null,"index",.Number(std.json.Number { text: key.clone() }))
+            if part.id is .Some(id) { delta = with_field(delta,"id",.Str(id.clone())) }
+            stream.chat_tools.unnamed = .Some(with_field(delta,"function",with_field(.Null,"arguments",.Str(part.arguments ?? ""))))
+            fail .InvalidResponse
+        }
+    }
+    for fragment in std.mem.take(mut stream.fragments) { stream.output_arguments(fragment)? }
+}
+
+priv fn Stream.report_broken(mut stream: Stream) needs { Observer } fails { Error } {
+    let .Some(delta) = stream.chat_tools.unnamed.clone() else { return }
+    let ready = std.mem.take(mut stream.ready)
+    stream.deliver(move ready)?
+    Observer.on_broken_stream(SDKError.invalid_response_data(delta, .Some("Expected 'function.name' to be a string.")))?
+}
+
 // The SDK's compatible and Google providers send the metadata of their reply
 // at once. OpenAI's Chat provider does so when it stops waiting for output.
 priv fn tells_reply(stream: Stream, value: std.json.Value) -> bool {
@@ -803,6 +834,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
                 }
             }
             fail .StreamFailed
+        },
+        Error.InvalidResponse => {
+            if parsed is .Ok(value) { if tells_reply(stream,value) { stream.begin_step()? } }
+            fail .InvalidResponse
         },
         std.json.Bad { .. } => {
             if !stream.report_errors { fail .InvalidResponse }
