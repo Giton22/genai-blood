@@ -271,6 +271,32 @@ export async function testRepeatedSavedCalls(compare){
   for(let i=0;i<rows.length;i+=100)await compare(harness.operation,rows.slice(i,i+100),harness.sdk,harness.view);
 }
 
+/** Saved chats and prompts whose tool has an empty name. The SDK sends them, but it never runs such a tool. */
+export async function testUnnamedSavedCalls(compare){
+  let harness;
+  await testUIStreamOptions((operation,_,sdk,view)=>{harness??={operation,sdk,view};});
+  const say=(id,value)=>({id,role:'user',parts:[{type:'text',text:value}]}),id='a1',step={type:'step-start'},rows=[];
+  const states=[{state:'input-streaming'},{state:'input-available'},{state:'approval-requested',approval:{id}},{state:'approval-responded',approval:{id,approved:false,reason:'no'}},{state:'approval-responded',approval:{id,approved:true}},
+    {state:'output-available',output:1},{state:'output-available',output:{found:true},providerExecuted:true},{state:'output-available',output:1,preliminary:true},{state:'output-available',output:1,approval:{id,approved:true}},
+    {state:'output-error',errorText:'failed'},{state:'output-denied',approval:{id,approved:false}}];
+  const named={type:'tool-work',toolCallId:'c2',input:{city:'Oslo'},state:'output-available',output:1};
+  const add=(messages,provider)=>{for(const entry of ['stream','direct'])rows.push({what:'agent-stream',entry,messages,settings:{responseMessageId:'reply',track:true},provider,tools:['work','live','plain'],bodies:true,replies:[answers(provider)]});};
+  for(const provider of ['chat','anthropic'])for(const state of states)for(const kind of [{type:'tool-'},{type:'dynamic-tool',toolName:''}]){
+    const part={...kind,toolCallId:'c1',input:{},...state},saved=(...parts)=>({id:'m',role:'assistant',parts});
+    add([say('u','Hi'),saved(part)],provider);
+    add([say('u','Hi'),saved(step,part),say('v','Bye')],provider);
+    add([say('u','Hi'),saved(step,part,named),say('v','Bye')],provider);
+    // An approved call that runs next to it.
+    add([say('u','Hi'),saved(step,part,{...named,state:'approval-responded',output:undefined,approval:{id:'a2',approved:true}})],provider);
+  }
+  for(let i=0;i<rows.length;i+=100)await compare(harness.operation,rows.slice(i,i+100),harness.sdk,harness.view);
+  const call=(toolCallId,extra)=>({type:'tool-call',toolCallId,toolName:'',input:{city:'Rome'},...extra});
+  const result=(toolCallId,toolName='',output={type:'json',value:1})=>({type:'tool-result',toolCallId,toolName,output}),hi=user('Hi'),bye=user('Bye');
+  const histories=[[hi,assistant([call('a')]),toolTurn([result('a')])],[hi,assistant([call('a')]),toolTurn([result('a')]),bye],[hi,assistant([call('a')]),toolTurn([result('a','lookup')]),bye],[hi,assistant([call('a',{toolName:'lookup'})]),toolTurn([result('a')]),bye],
+    [hi,assistant([call('a'),call('b',{toolName:'lookup'})]),toolTurn([result('a'),result('b','lookup')])],[hi,toolTurn([result('a')]),bye],[hi,assistant([call('a')]),bye],[hi,assistant([call('a')]),toolTurn([result('a','',{type:'error-text',value:'no'})]),bye]];
+  await compareRequests(compare,histories.flatMap(messages=>['chat','responses','anthropic','gemini','compatible'].map(provider=>({provider,messages,trusted:true}))));
+}
+
 /** URL query parameters of an OpenAI-compatible provider. */
 export async function testCompatibleQuery(compare){
   const all=Array.from({length:127},(_,i)=>String.fromCharCode(i+1)).join('');
@@ -467,6 +493,7 @@ export async function testWireGaps(compare){
   await testClaudeGaps(compare);
   await testHistoryGaps(compare);
   await testRepeatedSavedCalls(compare);
+  await testUnnamedSavedCalls(compare);
   await testOverlappingBlocks(compare);
   await testToolRoutes(compare);
   await testCompatibleQuery(compare);

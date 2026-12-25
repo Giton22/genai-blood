@@ -352,7 +352,7 @@ test "a JSON prompt keeps odd tool histories that native messages refuse" {
     let (one, answer) = (odd_calls([odd_call("a")]), odd_result("a"))
     let twice = odd_calls([odd_call("a"), odd_call("a")])
     let cases: Vec<(str, str)> = [("$one,$answer,$answer", "tool result"), (answer.clone(), "tool result"), ("$one,${odd_result("a", "other")}", "tool result"),
-        ("$twice,$answer", "tool call")]
+        ("$twice,$answer", "tool call"), ("${odd_calls([odd_call("a", "")])},${odd_result("a", "")}", "tool call")]
     let models: Vec<Model> = []
     models.push(Model { provider: .OpenAI, id: "demo", api_key: "test" })
     models.push(Model { provider: .Responses, id: "demo", api_key: "test" })
@@ -403,6 +403,57 @@ test "a saved history with a repeated call never runs an approved tool" {
         let plain = "${odd_calls([odd_call("a")])},${odd_result("a")},${odd_calls([odd_call("b"), approval.clone()])},$approved"
         let run = agent.generate_prompt(std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$plain]}")?)?
         assert run.history[4].results.len() == 1 && run.history[4].results[0].value()? == .Str("sunny b")
+    }
+}
+
+test "a saved call without a tool name is sent and never runs" {
+    let approval = r#"{"type":"tool-approval-request","toolCallId":"b","approvalId":"req-b"}"#
+    let approved = r#"{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"req-b","approved":true}]}"#
+    let agent = approval_prompt_agent()
+    agent.options.execute_prompt_approvals = true
+    // The approval of such a call runs nothing. Another approved call still runs next to it.
+    provide { TwoSteps, PromptExecutionGuard, DefaultMiddleware, std.tasks.PoolTasks } {
+        let unnamed = "${odd_calls([odd_call("b", ""), approval.clone()])},$approved"
+        let refused: Option<AgentRun> = try agent.generate_prompt(std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$unnamed]}")?)
+        assert refused.is_none()
+    }
+    provide { TwoSteps, ApprovedHost, DefaultMiddleware, std.tasks.PoolTasks } {
+        let beside = "${odd_calls([odd_call("a", "")])},${odd_result("a", "")},${odd_calls([odd_call("b"), approval.clone()])},$approved"
+        let run = agent.generate_prompt(std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$beside]}")?)?
+        assert run.history[4].results.len() == 1 && run.history[4].results[0].value()? == .Str("sunny b")
+    }
+}
+
+priv layer UnnamedReply: Transport {
+    fn post(_request: Request) -> Response {
+        Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"# }
+    }
+}
+
+// The run fails, or no call has a result of a tool.
+priv fn never_ran(run: Option<AgentRun>) -> bool {
+    let .Some(done) = run else { return true }
+    done.steps.all({ step => step.tool_outputs.all({ output => json_text(output, "type") != "tool-result" }) })
+}
+
+test "a new call without a tool name from a model never runs" {
+    let config = AgentOptions { options: Options.sdk(), max_steps: 2 }
+    config.options.max_retries = 0
+    config.options.tools = [Tool { name: "lookup", schema: r#"{"type":"object"}"# }]
+    let claude = Model { provider: .Anthropic, id: "claude-test", api_key: "test" }
+    let unnamed = use_block(0, "a", "")
+    provide { PromptExecutionGuard, DefaultMiddleware, std.tasks.PoolTasks } {
+        let endings: Vec<Vec<str>> = [[], claude_says("late")]
+        for late in endings {
+            provide { Silent, MockStream([claude_frames_text(claude_frames(unnamed, uses_stop, late))]) } {
+                let run: Option<AgentRun> = try stream_agent(claude, gaps_history(), config)
+                assert never_ran(run)
+            }
+        }
+        provide { UnnamedReply } {
+            let run: Option<AgentRun> = try run_agent(Model { provider: .OpenAI, id: "demo", api_key: "test" }, gaps_history(), config)
+            assert never_ran(run)
+        }
     }
 }
 
