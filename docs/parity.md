@@ -1,27 +1,29 @@
-# Vercel AI SDK compatibility
+# AI SDK compatibility
 
-The baseline is `ai@7.1.20`. Offline suites run the same input through the SDK and through Blood, and compare requests, results, events, errors and callbacks. [Known differences](#known-differences) lists what does not match. See the [usage guide](advanced.md) for runtime requirements.
+The baseline is `ai@7.1.20`. Offline suites run the same input through the SDK and through Blood, and compare requests, results, events, errors and callbacks. [Known differences](#known-differences) lists what does not match. The [checklists](checklists) go through the SDK source of each function, and the [comparison log](comparisons.md) describes the fixtures. See the [usage guide](advanced.md) for runtime requirements.
 
-## Evidence by stage
+## Evidence
+
+The table lists the base suites. [compare.mjs](../parity/compare.mjs) runs them and then the suites of the comparison log, which start in [native.mjs](../parity/native.mjs).
 
 | Evidence | What it checks |
 | --- | --- |
-| 1. [Reference runner](../parity/compare.mjs) and [fixture catalog](../parity/fixtures.json) | A V4 mock plus real OpenAI Chat, OpenAI Responses, Anthropic and Google adapters with injected fetch. The Blood runner uses its own replay transport. Nine cases compare HTTP requests, attempts, text, usage counts, normalized and raw finish reasons, or error categories. |
-| 2. [Registry test](../tools/registry_tests.blood) and [content tests](../prompt/parts_tests.blood) | A custom codec round trip, model alias validation, mixed text and image input, provider options, response metadata, warning and usage fields. |
-| 3. [Decoder tests](../stream/stream_tests.blood) | All four SSE formats, split UTF-8, line endings, multi-line data, truncated or malformed input, usage and terminal snapshots. |
-| 3. [Loopback suite](../parity/stream.mjs) | The pinned compatible adapter supplies the expected request and text deltas. A real curl child connects to a temporary local server. The first delta unlocks the final frame. Further cases check 429 retries, 401, cancellation before and during delivery, consumer errors, early EOF, stalls, attempt counts and connection closure. |
-| 4. [UI clients](../parity/ui.mjs) and [Blood endpoint](../parity/runner/ui.blood) | Official text and SSE transports, `readUIMessageStream`, React `useChat` rendering, Vue Chat state, metadata, data and tool output. [Native tests](../ui/ui_tests.blood) cover validation and frame handling. |
-| 5. [Schemas](../schema/schema_tests.blood) and [tools](../tools/tools_tests.blood) | Local validation, partial JSON, tool-only replies, choice, repair, approval, replay protection and result encoding. |
-| 6. [Agent comparison](../parity/agent.mjs), [Blood tests](../agent/agent_tests.blood) and [MCP tests](../tools/mcp_tests.blood) | Full buffered request bodies, finish reasons, usage, text, pending counts and streamed UI events for approved, denied, skipped, pending and mixed calls. Pre-cancellation prevents requests. Blood tests cover parallel ordering and stop conditions. The [reference runner](../parity/compare.mjs) checks MCP envelopes against the SDK parser. |
-| 7. [Family tests](../providers/families_tests.blood), [worker round trip](../bridge/tests/blood.test.mjs) and [SDK fixtures](../bridge/tests/families.test.mjs) | Batch boundaries, order, dimensions, provider options, ranking, binary round trips, upload metadata and unsupported operations. |
-| 8. [Providers](../bridge/tests/providers.test.mjs), [Gateway and previews](../bridge/tests/preview.test.mjs) and [Workflow](../parity/ui.mjs) | Adapter factories and injected HTTP requests, V4 Gateway headers and body, video and batch job fixtures, decision, evaluation, extraction, a loopback WebSocket and Workflow reconnect at an event boundary. |
+| [Reference runner](../parity/compare.mjs) and [fixture catalog](../parity/fixtures.json) | A V4 mock plus real OpenAI Chat, OpenAI Responses, Anthropic and Google adapters with injected fetch. The Blood runner uses its own replay transport. Nine cases compare HTTP requests, attempts, text, usage counts, normalized and raw finish reasons, or error categories. |
+| [Registry test](../tools/registry_tests.blood) and [content tests](../prompt/parts_tests.blood) | A custom codec round trip, model alias validation, mixed text and image input, provider options, response metadata, warning and usage fields. |
+| [Decoder tests](../stream/stream_tests.blood) | All four SSE formats, split UTF-8, line endings, multi-line data, truncated or malformed input, usage and terminal snapshots. |
+| [Loopback suite](../parity/stream.mjs) | The pinned compatible adapter supplies the expected request and text deltas. A real curl child connects to a temporary local server. The first delta unlocks the final frame. Further cases check 429 retries, 401, cancellation before and during delivery, consumer errors, early EOF, stalls, attempt counts and connection closure. |
+| [UI clients](../parity/ui.mjs) and [Blood endpoint](../parity/runner/ui.blood) | Official text and SSE transports, `readUIMessageStream`, React `useChat` rendering, Vue Chat state, metadata, data and tool output. [Native tests](../ui/ui_tests.blood) cover validation and frame handling. |
+| [Schemas](../schema/schema_tests.blood) and [tools](../tools/tools_tests.blood) | Local validation, partial JSON, tool-only replies, choice, repair, approval, replay protection and result encoding. |
+| [Agent comparison](../parity/agent.mjs), [Blood tests](../agent/agent_tests.blood) and [MCP tests](../tools/mcp_tests.blood) | Full buffered request bodies, finish reasons, usage, text, pending counts and streamed UI events for approved, denied, skipped, pending and mixed calls. Pre-cancellation prevents requests. Blood tests cover parallel ordering and stop conditions. The [reference runner](../parity/compare.mjs) checks MCP envelopes against the SDK parser. |
+| [Family tests](../providers/families_tests.blood), [worker round trip](../bridge/tests/blood.test.mjs) and [SDK fixtures](../bridge/tests/families.test.mjs) | Batch boundaries, order, dimensions, provider options, ranking, binary round trips, upload metadata and unsupported operations. |
+| [Providers](../bridge/tests/providers.test.mjs), [Gateway and previews](../bridge/tests/preview.test.mjs) and [Workflow](../parity/ui.mjs) | Adapter factories and injected HTTP requests, V4 Gateway headers and body, video and batch job fixtures, decision, evaluation, extraction, a loopback WebSocket and Workflow reconnect at an event boundary. |
 
 Follow the [development commands](../README.md#development) with Blood on PATH. The JS suites rebuild the native runner. All fixtures use synthetic data. No live credentials are required. The React test currently emits a deprecation warning for `react-test-renderer`.
 
 ### Compatibility choices
 
-- `.OpenAI` preserves Chat Completions. `.Responses` selects the endpoint used by the SDK's default OpenAI factory. The initial GPT-4.1 fixture exposed a token-limit field mismatch, corrected for GPT-4 IDs.
-- The initial filtered-output fixture exposed an empty-text mismatch. The reference suite selects `allow_empty: true` to return a normalized finish reason with an empty string. Existing Blood calls default to `NoText`.
+- `.OpenAI` selects Chat Completions. `.Responses` selects the endpoint used by the SDK's default OpenAI factory.
+- A reply without text fails with `NoText` in the original Blood calls. The reference suite selects `allow_empty: true` to return an empty string and the finish reason, as the SDK does.
 - [Checked buffered calls](advanced.md#buffered-text-with-sdk-retry-defaults) default to two retries, use retry headers and preserve typed error histories. The original `Options {}` keeps zero retries by default and bounded backoff for explicit retries.
 - Streaming uses synchronous Blood services. The tests cover the compatible wire over real loopback HTTP and additional provider formats through incremental decoder fixtures. Native events are separate from AI SDK UI message events.
 - The runtime inventory marks an export as verified only after a line-by-line [checklist](checklists) of its SDK source has no open item.
@@ -36,12 +38,14 @@ The [version matrix](#version-matrix) separates the test harness and optional wo
 
 The [runtime inventory](ai-sdk-7.1.20.csv) lists 198 exports from `ai`, 34 from `ai/ui` and 27 from `ai/test`. These are names by entry point, including aliases and duplicates. They are **not a feature count**. The inventory comes from the named exports in the [published package](https://registry.npmjs.org/ai/-/ai-7.1.20.tgz) under `dist/{,ui/,test/}index.js`. It excludes internals, type-only exports, framework packages and provider packages. Audit those separately before claiming ecosystem parity.
 
-- **Unmapped** means there is no reviewed Blood equivalent yet.
-- **Partial** means related behavior exists. See the evidence above for the cases covered.
-- **Delegated** means an official JS client or optional worker provides the mapped behavior. The exposed subset can be narrower than the JS API.
-- **Verified** requires a linked cross-runtime test, a version and explicit coverage of supported options. Keep known differences visible, including unsupported provider features and features delegated to the JS client.
+Each entry has a status.
 
-The 259 entries currently include 259 verified, 0 partial, 0 delegated and 0 unmapped entries. Status describes the implementation path for an entry, and the tests above describe the specific behavior checked.
+- **Verified** requires a cross-runtime test, a version and a checklist without an open item. Known differences stay listed.
+- **Partial** means related behavior exists.
+- **Delegated** means an official JS client or the optional worker provides the behavior.
+- **Unmapped** means there is no reviewed Blood equivalent.
+
+The 259 entries currently include 259 verified, 0 partial, 0 delegated and 0 unmapped entries. A new SDK version can bring back the other three.
 
 ## Known differences
 
@@ -95,21 +99,21 @@ The [harness lockfile](../parity/package-lock.json) and [worker lockfile](../bri
 
 | Package | Reference suite | Worker | Scope |
 | --- | --- | --- | --- |
-| `@ai-sdk/anthropic` | 4.0.128 | 4.0.128 | Messages |
-| `@ai-sdk/cohere` | — | 4.0.104 | Text request fixture and factory probe |
+| `@ai-sdk/anthropic` | 4.0.128 | 4.0.128 | Messages, files, skills and batches |
+| `@ai-sdk/cohere` | — | 4.0.104 | Text, embeddings and reranking |
 | `@ai-sdk/gateway` | — | 4.0.180 | Gateway models, streams, media, realtime, batch and account |
-| `@ai-sdk/google` | 4.0.149 | 4.0.149 | Gemini generateContent |
-| `@ai-sdk/groq` | — | 4.0.102 | Text request fixture and factory probe |
+| `@ai-sdk/google` | 4.0.149 | 4.0.149 | Gemini generateContent, embeddings, batches and Veo video |
+| `@ai-sdk/groq` | — | 4.0.102 | Text |
 | `@ai-sdk/mcp` | 2.0.122 | — | JSON-RPC envelopes |
-| `@ai-sdk/mistral` | — | 4.0.107 | Text request fixture and factory probe |
-| `@ai-sdk/openai` | 4.0.144 | 4.0.144 | Chat Completions and Responses |
+| `@ai-sdk/mistral` | — | 4.0.107 | Text and embeddings |
+| `@ai-sdk/openai` | 4.0.144 | 4.0.144 | Chat Completions, Responses, embeddings, images, files, skills, batches and realtime |
 | `@ai-sdk/openai-compatible` | 3.0.112 | 3.0.112 | Compatible text and streaming fixtures, optional worker configuration |
 | `@ai-sdk/provider` | 4.0.43 | 4.0.43 | V4 model contracts |
 | `@ai-sdk/provider-utils` | 5.0.99 | 5.0.99 | Provider utilities |
 | `@ai-sdk/react` | 4.0.216 | — | useChat |
 | `@ai-sdk/vue` | 4.0.210 | — | Chat |
 | `@ai-sdk/workflow` | 2.0.142 | — | WorkflowChatTransport |
-| `@ai-sdk/xai` | — | 5.0.70 | Text request fixture and factory probe |
+| `@ai-sdk/xai` | — | 5.0.70 | Text, images, files and batches |
 | `ai` | 7.1.20 | 7.1.20 | Core, UI protocol, test doubles and delegated operations |
 | `react` | 19.2.4 | — | Hook host |
 | `react-dom` | 19.2.4 | — | React runtime dependency |
@@ -119,28 +123,15 @@ The [harness lockfile](../parity/package-lock.json) and [worker lockfile](../bri
 | `ws` | — | 8.23.4 | Realtime WebSocket |
 | `zod` | 4.3.6 | 4.3.6 | SDK schemas |
 
-## Roadmap and exit criteria
+## Adding a comparison
 
-| Stage | Work in Blood | Exit test |
-| --- | --- | --- |
-| 1. Reference harness | Use [AI SDK mocks](https://ai-sdk.dev/docs/ai-sdk-core/testing) for core behavior. Inject a fake fetch into real JS adapters and a fake `Transport` into Blood for provider tests. | Compare one successful request, malformed JSON, HTTP 429 and a reply with no text. Record existing mismatches first. |
-| 2. Model contract | Separate provider codecs from [request construction](../http/request.blood) and [response parsing](../http/response.blood). Add a model registry, custom adapters, typed content parts, provider options, raw and normalized finish reasons, warnings, usage details and metadata. | A fifth test provider can register without modifying core dispatch. Existing `generate_text` and `chat` calls still work. |
-| 3. Text and streaming | Add OpenAI Responses alongside Chat Completions. Support incremental transport reads, SSE decoding, backpressure, cancellation, configurable timeouts, retry rules and callbacks. Keep buffered and streamed requests distinct and share result assembly. | First delta arrives before EOF. Split UTF-8 characters and SSE events across reads. Abort mid-stream, release resources, and verify no duplicate output on failure. |
-| 4. UI protocol | Encode plain text and [UI message streams](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol). Support request validation, conversion, metadata, custom data, errors, aborts, resume and tool events as they land. | A pinned `readUIMessageStream` parser and a real `useChat` client consume the Blood endpoint without a custom parser. |
-| 5. Structured output and tools | Add [structured outputs](https://ai-sdk.dev/docs/ai-sdk-core/generating-structured-data), schema validation, partial outputs, tool choice, argument deltas, tool results, approval and repair. | Invalid inputs never invoke a tool. A tool-only reply yields a typed call. An approved call executes once and its result reaches the next turn. |
-| 6. Agents and integrations | Implement [ToolLoopAgent](https://ai-sdk.dev/docs/reference/ai-sdk-core/tool-loop-agent) behavior, stop conditions, step preparation, history management, parallel tools, middleware, MCP, telemetry and test helpers. | Compare ordered step traces, usage totals, stop reasons, approval denial and cancellation against the reference. |
-| 7. Other model families | Add independent interfaces for embeddings, reranking, images, transcription, speech, translation, file and skill uploads. Track [provider capabilities](https://ai-sdk.dev/providers/ai-sdk-providers) per endpoint and model. | Test batching, ordering, limits, binary handling, unsupported operations and provider-specific options with fixtures. |
-| 8. Ecosystem and preview APIs | Expand the provider catalog, Gateway client, framework bridges and workflow integrations. Track experimental APIs separately, including realtime, batch, video, evaluation, decision and extraction. | Each supported package has its own pinned matrix. A hosted service integration is tested against its protocol. Operating that service is a separate project. |
+1. Write the inputs as synthetic data with a dummy key. Never copy credentials or real conversations into fixtures.
+2. Give the same input to the SDK and to an operation of the [Blood runner](../parity/runner). For provider tests, inject a fake `fetch` into the real JS adapter and a fake `Transport` into Blood.
+3. Compare the method, URL, relevant headers, JSON body, results, errors, callbacks and number of attempts. Keep event order, missing fields and nulls. Normalize generated IDs and timestamps on both sides.
+4. Register a new operation in [programs.mjs](../parity/programs.mjs) if it belongs in a program other than `trace`, and call the suite from [native.mjs](../parity/native.mjs).
+5. Update the inventory, the checklist of the function and the [comparison log](comparisons.md). [inventory.mjs](../parity/inventory.mjs) fails if the counts or versions on this page are out of date.
 
-## Reference harness design
-
-The [Vercel OpenAI adapter](https://ai-sdk.dev/providers/ai-sdk-providers/openai) uses Responses by default. Keep separate fixtures for that endpoint and `openai.chat(modelId)` so that existing Blood Chat Completions callers retain their behavior.
-
-1. Save a synthetic request, provider response and expected semantic result as JSON. Use a dummy key, a fixed model, an explicit output limit of 1,024 and zero retries in both runners. Test defaults separately.
-2. Capture method, URL, relevant headers, parsed JSON body, visible text, usage, finish reason, errors and number of attempts. Normalize generated IDs and timestamps consistently. Preserve event order, missing fields, nulls and meaningful provider metadata.
-3. Run the same fixture through [genai.chat](../lib.blood). Compare the two traces. Publish a diff for every mismatch. Never copy credentials or real user conversations into fixtures.
-4. Add a streamed variant with an intentionally delayed final frame. Keep the [streaming transport](../stream/stream_curl.blood) separate from [buffered curl](../http/curl.blood) and read the status before delivering incremental body chunks. Test cleanup on cancellation and consumer failure.
-5. For UI streams, assert `Content-Type: text/event-stream`, `x-vercel-ai-ui-message-stream: v1`, matching part IDs, correct lifecycle events and the terminal `[DONE]` marker on success. Never forward provider SSE directly as UI events.
+The [OpenAI adapter](https://ai-sdk.dev/providers/ai-sdk-providers/openai) of the SDK uses Responses by default, so Chat Completions has its own fixtures with `openai.chat(modelId)`.
 
 ## Release policy
 

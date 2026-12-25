@@ -1,6 +1,11 @@
-# UI, tools and additional models
+# Usage guide
 
-Start with the [native text example](../README.md). Code fragments below use its `model` and the [chat history](../README.md#chat-with-history). The [compatibility matrix](parity.md) lists the versions and test evidence. Features are experimental.
+Start with the [native text example](../README.md). Code fragments below use its `model` and the [chat history](../README.md#chat-with-history). [AI SDK compatibility](parity.md) lists the versions and test evidence. Features are experimental.
+
+- Text: [checked calls](#buffered-text-with-sdk-retry-defaults), [prompts and files](#model-message-prompts), [streaming and provider settings](#streaming-with-sdk-retry-defaults), [structured output](#structured-output), [low-memory runs](#low-memory-runs)
+- Agents: [tools and agents](#tools-and-agents), [approvals](#agent-approval-policy), [provider tools](#provider-tools), [background tools](#anthropic-background-tools), [tool search](#deferred-tools), [MCP](#mcp-tool-sessions)
+- Clients: [UI streams](#ui-streams), [direct chat](#direct-chat-with-an-in-process-agent), [HTTP piping](#piping-to-an-http-server)
+- Other models: [reranking](#reranking-results), [embeddings](#embedding-results-and-batch-limits), [native families](#native-model-families), [worker, media and batches](#optional-sdk-worker), [Gateway](native.md#vercel-ai-gateway)
 
 ## Buffered text with SDK retry defaults
 
@@ -29,7 +34,7 @@ let reply = genai.generate_text_prompt(model,input)?
 
 To reuse the conversation with another native API, pass `genai.prepare_prompt(model,input)?`'s `messages` and `options` together. Preparation preserves separate instruction blocks and handles provider-specific message grouping. Pass `move options` as the third argument to carry your settings into that result. Prepare again if you change providers.
 
-Use an application-owned outer object. Copy only `messages` from untrusted client input. The host can explicitly allow leading system messages with `allow_system_in_messages`. The conversion handles text parts, [file attachments](#prompt-files) and completed local tool exchanges. Non-leading system turns remain unsupported.
+Use an application-owned outer object. Copy only `messages` from untrusted client input. The host can explicitly allow leading system messages with `allow_system_in_messages`. The conversion handles text parts, [file attachments](#prompt-files) and completed local tool exchanges. System messages after the first user turn need the same flag, and [the provider decides](#message-options-and-later-system-messages) whether it accepts them.
 
 For a tool run by the provider, keep the `tool-call` part with `providerExecuted: true` and its `tool-result` together in the assistant history. Preserve the provider options on each part. The adapter can replay stored Responses item IDs, Anthropic server and MCP blocks, or Gemini server tool and code execution parts. Chat adapters keep the function call. These history entries do not dispatch a local tool. Rebuild the prompt from the original history after editing the assistant text or switching providers. Only replay trusted provider history because it can reference stored items.
 
@@ -122,7 +127,7 @@ The UI sends reasoning events by default. Implement `fn send_reasoning() -> bool
 Set `Options.provider_settings` to the SDK's `providerOptions` object, and `Options.reasoning` to one of its reasoning levels. Settings for other providers in the object are ignored.
 
 ```blood
-let options = Options.sdk()
+let options = genai.Options.sdk()
 options.reasoning = .Some("high")
 options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"serviceTier":"standard_only"}}"#)?
 ```
@@ -955,7 +960,7 @@ The [backend](../http/backend.blood) launches one worker per invocation and exch
 - `generate_image`, `generate_speech` and `generate_video` return `Media` with a MIME type and bytes. `transcribe` and `translate_speech` return buffered text. Media input is limited to 24,000,000 bytes and crosses the worker boundary as base64. `upload_file` and `upload_skill` return provider result JSON.
 - `generate_speech_checked`, `transcribe_checked` and `upload_skill_checked` add the SDK's retries, media type rules, metadata and errors. Provide a `genai.MediaModel` layer that makes the provider call and returns its V4 result as JSON, with audio as base64. [native_media.blood](../native/native_media.blood) has ready layers: `NativeGatewayMedia` for Gateway speech and transcription, and `NativeUploads` for OpenAI, Anthropic and xAI uploads. `transcribe_url` transcribes audio at an address. It gives the address to a provider that reads it (`MediaModel.reads_url`), and otherwise downloads the audio once.
 - [decide and extract](../generation/decide.blood) ask a model for typed answers or fields, with the SDK's callbacks, retries and errors. Provide `GatewayAnswers` with your Gateway key, or your own `AnswerModel`.
-- [stream_speech, stream_transcription and stream_speech_translation](../media/media_run.blood) run a `StreamingMediaModel` that you supply and send each part to a `MediaSink`. The sink also gets warnings (`on_warnings`) and the finished result (`on_finish`), even if the stream fails afterwards. No provider is included, and the text for speech must be complete at the start.
+- [stream_speech, stream_transcription and stream_speech_translation](../media/media_run.blood) run a `StreamingMediaModel` that you supply and send each part to a `MediaSink`. The sink also gets warnings (`on_warnings`) and the finished result (`on_finish`), even if the stream fails afterwards. `GatewayMediaStream` is the included provider for [speech and transcription over the Gateway](native.md#speech-and-transcription-streams). Translation needs your own layer. The text for speech must be complete at the start.
 
 ### Preview operations
 
@@ -970,7 +975,7 @@ Pass an endpoint, a [Preview variant](../generation/preview.blood) and a JSON ob
 | `.VideoStart`, `.VideoStatus` | `prompt` and optional `duration` for start, `operation` for status |
 | `.Realtime` | `events` to send and terminal event type `until`, optional `sessionConfig` and `intent`. The exchange closes after the terminal event or fails after 1,024 events. |
 
-`gateway_start_batch` accepts `messages` and output formats besides prompts. [gateway_account.blood](../providers/gateway/gateway_account.blood) lists models, credits, spend and generation details, and creates client secrets. For OpenAI, Anthropic, Google and xAI, `start_batch`, `list_batches`, `batch_status`, `read_batch_results` and `cancel_batch` call the provider directly. `google_start_video` and `google_video_status` do the same for Google video. For Gateway videos, use `gateway_generate_video` to poll, `gateway_generate_video_once` for one open request, or `gateway_generate_video_with_webhook` with a `VideoWebhook` layer. `generated_video(result)?` returns the first video.
+`gateway_start_batch` accepts `messages` and output formats besides prompts. [gateway_account.blood](../providers/gateway/gateway_account.blood) lists models, credits, spend and generation details, and creates client secrets. For OpenAI, Anthropic, Google and xAI, `start_batch`, `list_batches`, `batch_status`, `read_batch_results` and `cancel_batch` call the provider directly. `google_start_video` and `google_video_status` do the same for Google video, and `google_generate_video` polls until the video is ready. For Gateway videos, use `gateway_generate_video` to poll, `gateway_generate_video_once` for one open request, or `gateway_generate_video_with_webhook` with a `VideoWebhook` layer. `generated_video(result)?` returns the first video.
 
 For Gateway batches, `gateway_batch_results(settings, endpoint, key, batch, options)?` returns `rows` and an optional `failure`, so the rows before a damaged line stay usable. Set `BatchResultOptions.tools` to check calls against their schemas. Files with a provider URL end the results. To fetch them, call `gateway_batch_results_with_files` with a `DownloadHost` that authorizes each destination.
 

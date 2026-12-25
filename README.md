@@ -2,7 +2,7 @@
 
 **Experimental.** genai-blood is an independent Blood project inspired by the [Vercel AI SDK](https://ai-sdk.dev/). It is unaffiliated with Vercel. APIs may change.
 
-A Blood library for text generation across OpenAI, Anthropic, Google Gemini, and OpenAI-compatible servers. Choose a provider and a model ID at the call site. The same code handles the response.
+A Blood library for language models from OpenAI, Anthropic, Google Gemini, the Vercel AI Gateway and OpenAI-compatible servers, with agents, chat UIs and other model families on top. Choose a provider and a model ID at the call site. The same code handles the response.
 
 ```blood
 namespace app
@@ -20,7 +20,33 @@ pub fn main() fails { genai.Error, std.sys.IoError } {
 }
 ```
 
-Native Blood also supports structured output, tools, agent loops, MCP tool sessions and UI streams. Native adapters also handle Gateway, Groq, xAI, Cohere and Mistral text, embeddings, Cohere reranking and single-image generation. [Native operations](docs/native.md) include file and skill uploads, batches and selected Gateway previews. An optional Node worker covers additional provider paths. See the [usage guide](docs/advanced.md) and [tested coverage](docs/parity.md).
+## What it includes
+
+Everything in this table runs in Blood without Node.
+
+| Area | Contents |
+| --- | --- |
+| Text | Buffered and streamed text, retries, time limits, [text middleware](docs/text-middleware.md), reasoning, sources and generated files |
+| [Structured output](docs/advanced.md#structured-output) | JSON Schema validation, `Shape` (similar to Zod), objects, arrays, choices and partial results |
+| [Tools and agents](docs/advanced.md#tools-and-agents) | Approvals, resumed runs, parallel and background tools, tool search, steering, provider tools and MCP sessions |
+| [Chat and UI](docs/chat-http.md) | AI SDK UI message streams, chat state with a queue and resume, HTTP, WebSocket and in-process transports |
+| Embeddings and reranking | Embeddings from OpenAI, Google, Cohere, Mistral and the Gateway. Reranking from Cohere and the Gateway |
+| Images and video | Images from OpenAI (also edits), xAI, Gemini and the Gateway. Video from Google Veo and the Gateway |
+| Speech and transcription | The Gateway, for complete files or as a stream over a WebSocket that you supply |
+| Files, skills and batches | Files for OpenAI, Anthropic and xAI. Skills for OpenAI and Anthropic. Batches for OpenAI, Anthropic, Google, xAI and the Gateway |
+| Realtime | OpenAI and Gateway sessions over a WebSocket that you supply |
+| [Vercel AI Gateway](docs/native.md#vercel-ai-gateway) | Text, agents and the families above, plus decisions, extraction, webhooks, credits and spend |
+| Telemetry | Events and traces with settings for what they may contain |
+
+Groq, xAI, Mistral and Cohere text is available through the smaller `Endpoint` interface. An [optional Node worker](docs/advanced.md#optional-sdk-worker) adds provider operations that have no native adapter, such as speech from OpenAI.
+
+| Guide | Read it for |
+| --- | --- |
+| [Usage guide](docs/advanced.md) | Prompts, streaming, structured output, tools, agents and UI streams |
+| [Choosing an API](docs/native.md) | Operations per provider, registries, middleware, uploads and the Gateway |
+| [Chat over HTTP](docs/chat-http.md) | Chat clients, resume and queued messages |
+| [Text middleware](docs/text-middleware.md) | JSON and reasoning extraction, event streams |
+| [AI SDK compatibility](docs/parity.md) | What is compared with `ai@7.1.20`, and the known differences |
 
 ## Try the example
 
@@ -51,6 +77,8 @@ blood run chat.main -- compatible MODEL_ID "Explain rainbows in one sentence."
 | `.Anthropic` | `ANTHROPIC_API_KEY` | [Messages](https://platform.claude.com/docs/en/api/messages/create) |
 | `.Gemini` | `GEMINI_API_KEY` | [generateContent](https://ai.google.dev/api/generate-content) with a bare model ID, without the `models/` prefix |
 | `.Compatible(base_url)` | `COMPATIBLE_BASE_URL` and optional `COMPATIBLE_API_KEY` | Chat Completions using `max_tokens` |
+
+Two more providers have no example command. `genai.gateway_model("openai/gpt-5", key)` returns a `Model` for the [Vercel AI Gateway](docs/native.md#vercel-ai-gateway). `.Custom(adapter)` uses [your own protocol](#registry-and-custom-adapters).
 
 The compatible example defaults to `http://127.0.0.1:11434/v1`. The library appends `/chat/completions`. Use a trusted HTTPS API root, or HTTP on `localhost` or `127.0.0.1`. Keep credentials separate for each server. The library takes the key directly on `Model`. For native text generation, only the example reads environment variables.
 
@@ -148,7 +176,7 @@ let answer = genai.chat(model, [message], genai.Options {
 })?
 ```
 
-The typed provider settings are `.OpenAI(store)`, `.Anthropic(user_id)` and `.Gemini(response_mime_type)`. Settings must match the provider. Check the selected model's image and format support.
+The typed provider settings are `.OpenAI(store)`, `.Anthropic(user_id)` and `.Gemini(response_mime_type)`. Settings must match the provider. For every other option, set `Options.provider_settings` to the SDK's `providerOptions` object, as described in [provider request settings](docs/advanced.md#provider-request-settings). Check the selected model's image and format support.
 
 ## Registry and custom adapters
 
@@ -207,7 +235,7 @@ All sources share the namespace `genai`, so a file can move between folders with
 | `unicode` | Generated character tables |
 | `bridge`, `parity`, `examples`, `docs` | The Node worker, the SDK comparisons, examples and guides |
 
-See the [AI SDK parity plan](docs/parity.md) and [runtime API inventory](docs/ai-sdk-7.1.20.csv) for the tested scenarios and current gaps.
+See [AI SDK compatibility](docs/parity.md) for the tested scenarios and known differences, and the [runtime API inventory](docs/ai-sdk-7.1.20.csv) for the Blood counterpart of each export.
 
 ```sh
 blood test
@@ -226,4 +254,4 @@ npm ci --prefix bridge --ignore-scripts
 npm test --prefix bridge
 ```
 
-The first command builds six comparison programs one after another. [parity/programs.mjs](parity/programs.mjs) lists them and builds a single one: `node parity/programs.mjs runs`.
+`npm test --prefix parity` first builds six comparison programs one after another. [parity/programs.mjs](parity/programs.mjs) lists them and builds a single one: `node parity/programs.mjs runs`.

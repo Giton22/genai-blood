@@ -1,12 +1,18 @@
 # Choosing a Blood API
 
-Use `Model` with `chat`, `stream_text` or `run_agent` when you need message history, streaming or tool execution. Use `Endpoint` with the [Native backend](../native/native_backend.blood) for additional provider and model families. The two paths have different option sets. A single Native instance holds a key for one provider. Requests for another provider fail before dispatch.
+Three interfaces cover different needs.
+
+- Use `Model` with `chat`, `stream_text` or `run_agent` when you need message history, streaming or tool execution. It supports OpenAI Chat and Responses, Anthropic, Gemini, compatible servers and the [Gateway](#vercel-ai-gateway).
+- Use `Endpoint` with the [Native backend](../native/native_backend.blood) for short calls to more providers. A single Native instance holds a key for one provider. Requests for another provider fail before dispatch.
+- Use the [checked functions](#checked-functions) for the SDK's results, retries and errors in the other model families.
+
+The option sets differ between these interfaces.
 
 ## Direct provider operations
 
 | Provider ID | Operations available through Native |
 | --- | --- |
-| `openai` | Responses text, embeddings, inline images, files, skills, list/status/cancel batches |
+| `openai` | Responses text, embeddings, inline images, files, skills and batch list, status and cancellation. [`start_batch` and `read_batch_results`](#checked-functions) do the rest |
 | `anthropic` | Text, files and skills, including version lookup |
 | `google` | Gemini text, embeddings and inline images |
 | `xai` | Text, inline images and files |
@@ -16,6 +22,27 @@ Use `Model` with `chat`, `stream_text` or `run_agent` when you need message hist
 | `gateway` | Text, embeddings, reranking, images, speech, transcription, decision, evaluation, extraction, video generation/start/status and batch start/status/cancel/results |
 
 Call `endpoint.capabilities()?` to inspect the backend's operation names. Availability depends on the selected model and provider. See the [provider fixtures](../bridge/tests/native.mjs) for exact payloads, response projections and tested options. Tests use synthetic inputs with injected responses. No hosted account, model availability or quota was tested.
+
+### Checked functions
+
+Each function needs the layer that makes its provider calls. Every service in the last column is also open to your own layer.
+
+| Function | Included providers | Layer |
+| --- | --- | --- |
+| `embed_checked`, `embed_many_checked` | OpenAI, Google, Cohere, Mistral | `NativeEmbedding(provider, key)` |
+| | Gateway | `GatewayEmbedding(settings, key)` |
+| `rerank_checked` | Cohere | `NativeCohereReranking(key)` |
+| | Gateway | `GatewayReranking(settings, key)` |
+| `generate_image_checked` | OpenAI, with edits | `NativeOpenAIImage(key)` |
+| | Gateway | `GatewayImage(settings, key)` |
+| `generate_speech_checked`, `transcribe_checked`, `transcribe_url` | Gateway | `NativeGatewayMedia(key, settings)` |
+| `stream_speech`, `stream_transcription` | Gateway | `GatewayMediaStream(settings, key)` |
+| `stream_speech_translation` | None | Your own `StreamingMediaModel` |
+| `upload_file_checked` | OpenAI, Anthropic, xAI | `NativeUploads(provider, key)` |
+| `upload_skill_checked` | OpenAI, Anthropic | `NativeUploads(provider, key)` |
+| `decide`, `extract` | Gateway | `GatewayAnswers(settings, key)` |
+| `start_batch`, `list_batches`, `batch_status`, `read_batch_results`, `cancel_batch` | OpenAI, Anthropic, Google, xAI | A `BatchService` argument and a `Transport` |
+| `google_start_video`, `google_video_status`, `google_generate_video` | Google Veo | A `GoogleVideo` argument and a `Transport` |
 
 The [checked embedding API](advanced.md#embedding-results-and-batch-limits) adds response metadata, retry handling and provider-specific batch limits. The [adapter comparisons](../bridge/tests/embedding.mjs) cover OpenAI, Mistral, Google and Cohere, including Google and Cohere multimodal requests.
 
@@ -172,13 +199,11 @@ See [the comparison callbacks](../parity/runner/model_stream.blood) for examples
 
 ### Batched image generation
 
-`generate_image_checked` accepts typed `ImageOptions` or the result of `ImageOptions.parse` on SDK-shaped JSON. Provide `std.tasks.PoolTasks` and a shareable `ImageModel`. The [test provider](../media/image_generation_tests.blood) shows the required methods. The existing `generate_image` convenience call still returns a single `Media` through `Backend`.
+`generate_image_checked` takes the result of `ImageOptions.parse` on SDK-shaped JSON. You can change its public fields afterwards. Other packages cannot write an `ImageOptions` literal, because the type has private fields. Provide `std.tasks.PoolTasks` and a shareable `ImageModel`. The [test provider](../media/image_generation_tests.blood) shows the required methods. The existing `generate_image` convenience call still returns a single `Media` through `Backend`.
 
 ```blood
-let options = genai.ImageOptions {
-    prompt: .Str("An ink drawing of a chestnut leaf"),
-    n: 3.0, max_images_per_call: .Some(2.0), size: .Some("1024x1024"),
-}
+let input = std.json.Value.parse(r#"{"prompt":"An ink drawing of a chestnut leaf","n":3,"maxImagesPerCall":2,"size":"1024x1024"}"#)?
+let options = genai.ImageOptions.parse(input)?
 let endpoint = genai.Endpoint { provider: "openai", model: "gpt-image-1" }
 provide { std.sys.Host, std.tasks.PoolTasks, genai.ParallelCurl, genai.NativeOpenAIImage(key) } {
     let result = genai.generate_image_checked(endpoint, options)?
@@ -197,7 +222,9 @@ let prompt = std.json.object()
 prompt.push("text", .Str("Make the sky cloudy"))
 let files: Vec<std.json.Value> = [.Str("data:image/png;base64,$input_png")]
 prompt.push("images", .List(files.items))
-let options = genai.ImageOptions { prompt: prompt.finish() }
+let input = std.json.object()
+input.push("prompt", prompt.finish())
+let options = genai.ImageOptions.parse(input.finish())?
 provide { std.tasks.PoolTasks, genai.ParallelUploadCurl(move root), genai.NativeOpenAIImage(key) } {
     let result = genai.generate_image_checked(endpoint, options)?
     let image = result.image()?
@@ -226,6 +253,36 @@ File results are JSON with the provider reference, media type, name and size, pl
 
 [Uploads](../media/upload.blood) buffer data in memory. A custom transport implements `post_bytes` and, for Anthropic version lookup, `get`. The built-in binary transport uses curl 8.3+ variable expansion. It passes headers and the URL in the child environment and the data through stdin. That child receives a minimal environment, so inherited proxy and CA settings may differ from regular JSON requests. Use a host transport for custom network policy.
 
+## Vercel AI Gateway
+
+`gateway_model` returns an ordinary `Model`. Use it for text, streams, objects and agents. The ID starts with the provider.
+
+```blood
+let gateway = genai.gateway_model("openai/gpt-5", key)
+let reply = genai.generate_text_checked(gateway, "Name three rivers in France.")?
+```
+
+`GatewaySettings` is the optional third argument. It sets the base URL, extra headers, team, retries and the deployment that requests report. With an empty key, `oidc_token` authenticates. Blood does not read any of these from the environment. The base URL receives your key and must use HTTPS, except on localhost.
+
+| Task | Functions |
+| --- | --- |
+| Other model families | The Gateway layers under [checked functions](#checked-functions), and the shorter `gateway_embed`, `gateway_rerank` and `gateway_request` |
+| Batches | `gateway_start_batch`, `gateway_batch_status`, `gateway_cancel_batch`, `gateway_batch_results` |
+| Video | `gateway_start_video` and `gateway_video_status`, or `gateway_generate_video`, which polls |
+| Account | `gateway_available_models`, `gateway_credits`, `gateway_spend_report`, `gateway_generation_info` |
+| Realtime | `gateway_realtime` on a server, `gateway_client_secret` for a browser |
+| Webhooks | `verify_gateway_webhook` |
+
+`verify_gateway_webhook` checks the signature and the age of a webhook and returns its JSON. It needs `std.sys.Clock`. Pass the unmodified body bytes and the `x-ai-gateway-signature` header, and limit the size of the body in your HTTP server.
+
+```blood
+let event = genai.verify_gateway_webhook(genai.GatewayWebhook { signature, body }, secret)?
+```
+
+### Speech and transcription streams
+
+`GatewayMediaStream` runs `stream_speech` and `stream_transcription` over a WebSocket. Supply a `RealtimeSocket` that allows a write while a read waits, and a `MediaSink` for the results. For transcription, `LiveAudio.next` returns the next audio bytes, or `.None` at the end. It fails for translation, which the Gateway layer does not support.
+
 ## Tools and agent steps
 
 - Set `Tool.defer_loading` and `AgentOptions.search = .Some(genai.ToolSearch {})` to discover tools for later steps. The [search tests](../tools/tool_search_tests.blood) cover eligibility and resumption.
@@ -237,6 +294,6 @@ File results are JSON with the provider reference, media type, name and size, pl
 
 ## Client and streaming boundaries
 
-[ChatState](../ui/chat/chat_state.blood) manages edits, regeneration, stop and error state. Pass explicit message IDs, or create them with `create_id_generator`. Set `ChatState.schema` to check message metadata and data parts as they arrive; a refused value fails the response. After a stop during a resume request, the status changes when the transport's answer arrives. `ui_message_warnings(messages)` returns the SDK's warning for the old `rawInput` field, and your application logs it. `WebSocketChatClient.abort` takes a `SocketAbort` reason, and `protocols` names the subprotocols for your socket. [HttpChatTransport](../ui/chat/chat_transport.blood) buffers HTTP responses. For incremental delivery, feed byte chunks into `ChatDecoder` and finish it at EOF. Direct chat streams through an agent and a UI sink. Browser rendering and framework hooks stay in the host.
+[ChatState](../ui/chat/chat_state.blood) manages edits, regeneration, stop and error state. Pass explicit message IDs, or create them with `create_id_generator`. Set `ChatState.schema` to check message metadata and data parts as they arrive; a refused value fails the response. After a stop during a resume request, the status changes when the transport's answer arrives. `ui_message_warnings(messages)` returns the SDK's warning for the old `rawInput` field, and your application logs it. `WebSocketChatClient.abort` takes a `SocketAbort` reason, and `protocols` names the subprotocols for your socket. The `send`, `reconnect` and `complete` methods of [HttpChatTransport](../ui/chat/chat_transport.blood) buffer the HTTP response. For incremental delivery, use [`stream_chat`](chat-http.md) with your own `ChatFetch`, or feed byte chunks into `ChatDecoder` and finish it at EOF. Direct chat streams through an agent and a UI sink. Browser rendering and framework hooks stay in the host.
 
-[RealtimeSession](../realtime/realtime.blood) maps OpenAI realtime events and manages connection state. Supply a `RealtimeSocket` implementation for network I/O. The session keeps the conversation in `messages`. Answer the calls from `take_calls()` with `add_tool_output`, and read reported errors with `take_problems()`. `status` is `Connected` as soon as the socket opens, while `phase()` returns `connected` only after the server created or updated the session. For a connection without conversation state, use `connect_realtime(session, key)?`. It returns a `RealtimeConnection` with `next`, `send`, `close` and `stop`, and reports abnormal close codes if your socket implements `closed_with`. Use [the worker](advanced.md#optional-sdk-worker) for additional operations outside the table. The library never automatically switches a failing native call to the worker.
+[RealtimeSession](../realtime/realtime.blood) maps realtime events and manages connection state. Create it with `RealtimeSession.openai(model, transcription)` or `gateway_realtime(settings, model, key)`. WebRTC is not included. Supply a `RealtimeSocket` implementation for network I/O. The session keeps the conversation in `messages`. Answer the calls from `take_calls()` with `add_tool_output`, and read reported errors with `take_problems()`. `status` is `Connected` as soon as the socket opens, while `phase()` returns `connected` only after the server created or updated the session. For a connection without conversation state, use `connect_realtime(session, key)?`. It returns a `RealtimeConnection` with `next`, `send`, `close` and `stop`, and reports abnormal close codes if your socket implements `closed_with`. Use [the worker](advanced.md#optional-sdk-worker) for additional operations outside the table. The library never automatically switches a failing native call to the worker.

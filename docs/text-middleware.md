@@ -28,7 +28,7 @@ let result = genai.stream_text(model, messages, options)?
 
 Use `ReasoningTags { opening: "[thought]", closing: "[/thought]" }` for literal delimiters. Set `separator` to change the newline between sections, or `start_with_reasoning: true` when the prompt already supplies the opening tag. Empty delimiters fail validation.
 
-An observer can implement `on_reasoning(part: std.json.Value)` to read V4 reasoning start, delta and end parts separately from `Event.Delta`. The built-in UI observers ignore that callback. The final `Generation.reasoning` contains extracted reasoning when the stream produced nonempty reasoning text. With a custom whole-generation callback the chain runs after collection.
+An observer can implement `on_reasoning(part: std.json.Value)` to read V4 reasoning start, delta and end parts separately from `Event.Delta`. The built-in UI observers ignore that callback. With `Options.sdk()` they send reasoning to the client as model parts instead, unless `UISink.send_reasoning()` returns false. The final `Generation.reasoning` contains extracted reasoning when the stream produced nonempty reasoning text. With a custom whole-generation callback the chain runs after collection.
 
 For decoded V4 results use `tags.generate(result)?`. For V4 streams call `tags.stream()?` once per request and `push(part)` on each part. A buffered result only extracts complete pairs. A stream switches channels on the opening tag and leaves the channel open if the closing tag never arrives. Treat the tags as formatting only. Keep sensitive information out of model output.
 

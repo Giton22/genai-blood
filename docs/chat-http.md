@@ -1,5 +1,7 @@
 # Chat HTTP requests in Blood
 
+This guide covers chat clients over HTTP. For an agent in the same process, use [DirectChatTransport](advanced.md#direct-chat-with-an-in-process-agent). For a WebSocket, [WebSocketChatClient](../http/websocket_client.blood) handles frames, resume, aborts and close codes over a socket that you supply.
+
 Use `HttpChatTransport.stream_chat` for incremental UI events. A host supplies `ChatHooks`, `ChatFetch` and `ChatListener`. The built-in buffered adapter uses the existing `Transport` service. Here is a listener that prints decoded chunks as JSON lines.
 
 ```blood
