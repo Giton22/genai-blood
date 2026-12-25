@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import * as ai from 'ai';
 import {diagnostic,withRetryClock} from './retry.mjs';
 
@@ -10,8 +11,13 @@ async function reference(input) {
     const trace=['image'];
     let calls=0;
     const model={
-      modelId:'image-1',provider:'mock',specificationVersion:'v4',
-      maxImagesPerCall:input.dynamic?async function({modelId}) {
+      modelId:input.modelId??'image-1',provider:'mock',specificationVersion:input.version??'v4',
+      maxImagesPerCall:input.limits?function({modelId}) {
+        assert.equal(this,model);
+        trace.push(['limit',modelId]);
+        if(input.limits[modelId]==='fail') throw new ai.APICallError({message:'busy',url:'mock',requestBodyValues:{},statusCode:400});
+        return input.limits[modelId];
+      }:input.dynamic?async function({modelId}) {
         trace.push(['limit',modelId]); return input.limit;
       }:input.limit,
       async doGenerate(call) {
@@ -31,7 +37,9 @@ async function reference(input) {
     const prompt=typeof input.prompt==='string'?input.prompt:
       {...input.prompt,images:input.prompt.images.map(data),mask:data(input.prompt.mask)};
     try {
-      const result=await ai.generateImage({...input,prompt,model});
+      // A wrapped model calls the limit of the model it wraps with its own ID.
+      const used=input.visible===undefined?model:ai.wrapImageModel({model,middleware:{overrideModelId:()=>input.visible}});
+      const result=await ai.generateImage({...input,prompt,model:used});
       trace.push(['first',result.image.base64]);
       trace.push(['result',{...result,images:result.images.map(file),
         calls:result.calls.map(call=>({...call,images:call.images.map(file)}))}]);
@@ -89,6 +97,21 @@ export async function testImages(compare) {
     {prompt:{images:['no!']}},{prompt:{images:['data:;base64,no!']}},{prompt:{images:[1]}}]) {
     cases.push({prompt:'test',groups:[[simple],[simple]],...extra});
   }
+  // Only two plain decimal texts are added.
+  const costs=['1','0.5','','1e3','-1','+1','1.','.5',' 1','0x1','abc',1,null,'10.00','000','0.0'];
+  for(const first of costs) for(const second of costs) {
+    cases.push({prompt:'sample',n:2,groups:[first,second].map(cost=>[{...simple,providerMetadata:{gateway:{images:[],cost}}}])});
+  }
+  // The model chooses its limit by model ID, directly and behind a wrapper.
+  const limits={a:2,b:3,d:0,e:'fail'};
+  for(const modelId of ['a','b','c','d','e']) for(const visible of [undefined,'a','b','c']) for(const maxImagesPerCall of [undefined,1]) {
+    const size=maxImagesPerCall??limits[visible??modelId]??1;
+    const groups=size>0?Array.from({length:Math.ceil(3/size)},()=>[simple]):[];
+    cases.push({prompt:'sample',n:3,modelId,visible,limits,maxImagesPerCall,groups});
+  }
+  for(const version of ['v1','v2','v3','v4','v5','']) for(const attempts of [[simple],[empty,busy,simple]]) cases.push({prompt:'sample',version,trace:true,groups:[attempts]});
+  for(const attempts of [[busy,busy,busy,simple],[empty,empty,empty,simple],[busy,busy,simple]]) cases.push({prompt:'sample',trace:true,groups:[attempts]});
+  for(const failed of [0,1,2]) cases.push({prompt:'sample',n:3,groups:[0,1,2].map(i=>[i===failed?denied:simple])});
   for(const maxRetries of [-1,0.5]) cases.push({prompt:'test',groups:[[simple]],maxRetries});
   const old=globalThis.AI_SDK_LOG_WARNINGS;
   try {
