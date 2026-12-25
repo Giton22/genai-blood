@@ -73,6 +73,8 @@ function repeatedRows() {
     // The other block keeps the ID apart, and a failed attempt ends what is open.
     if (order.length < 5) rows.push(row([{ type: 'text-start', id: 'a' }, ...parts, { type: 'text-delta', id: 'a', delta: 'A' }, { type: 'text-end', id: 'a' }, end()]));
     if (order.length < 5) rows.push(row([...parts, { type: 'error', error: 'busy' }], { recover: true, settings: { streamRetries: 1 } }));
+    // The error of a missing call shows the pieces under the IDs of the provider.
+    if (order.length < 5) rows.push(row([...parts, end()], { order: ['work'], tools: { work: { description: 'Works', schema: { type: 'object', properties: {} }, output: null } }, settings: { toolChoice: 'required' } }));
   }
   return rows;
 }
