@@ -3,6 +3,7 @@
 import * as ai from 'ai';
 import {EventEmitter} from 'node:events';
 import {z} from 'zod';
+import {createAnthropic} from '@ai-sdk/anthropic';
 import {fixtureModel,ids} from './provider-http.mjs';
 
 const plain = value => JSON.parse(JSON.stringify(value,(key,item)=>item instanceof Error ? {name:item.name,message:item.message} : item) ?? 'null');
@@ -14,18 +15,24 @@ const frames = text => text.split('\n\n').filter(Boolean).map(part=>{
 async function sdkRun(input) {
   const events = [];
   const record = (kind,event) => { events.push([kind,plain(event)]); };
-  const bodies = [];
+  const bodies = [], abort = new AbortController();
   let requests = 0;
-  const model = fixtureModel(input.provider,ids[input.provider],async (_,init) => {
+  const model = fixtureModel(input.provider,input.model ?? ids[input.provider],async (_,init) => {
     bodies.push(JSON.parse(init.body));
     const reply = input.replies[requests++];
     if (!reply) throw Error('unexpected request');
+    // The caller aborts after the client has read everything that arrived.
+    if (reply.abort) return new Response(new ReadableStream({start(c){
+      init.signal.addEventListener('abort',()=>c.error(init.signal.reason));
+      c.enqueue(new TextEncoder().encode(reply.body));
+      setTimeout(()=>abort.abort(),30);
+    }}),{status:200,headers:reply.headers});
     return new Response(reply.body,{status:reply.status ?? 200,headers:reply.headers});
   });
   const inputSchema = z.object({city:z.string()}).strict();
   const execute = async (_,{toolCallId}) => { if (toolCallId.startsWith('bad')) throw 'work failed'; return {found:true}; };
   const outputSchema = z.object({found:z.boolean()});
-  const tools = Object.fromEntries((input.tools ?? []).map(name=>[name,(name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
+  const tools = Object.fromEntries((input.tools ?? []).map(name=>[name,name === 'wait' ? createAnthropic({apiKey:'synthetic'}).tools.wait_20261101({}) : (name === 'live' ? ai.dynamicTool : ai.tool)({inputSchema,execute,
     ...(name === 'plain' ? {outputSchema} : {})})]));
   const shout = ({city}) => city === 'Oslo' ? {city} : {city:city+'!'};
   const agent = new ai.ToolLoopAgent({model,tools,maxRetries:0,onError(){},experimental_refineToolInput:{'shout-ask':shout,shout},
@@ -47,7 +54,6 @@ async function sdkRun(input) {
     options[step] = event => record('step',event);
     options[input.legacy ? 'onFinish' : 'onEnd'] = event => record('end',event);
   }
-  const abort = new AbortController();
   const collect = async stream => {
     const chunks = [], reader = stream.getReader();
     while (true) {
@@ -62,10 +68,11 @@ async function sdkRun(input) {
   globalThis.AI_SDK_LOG_WARNINGS = false;
   const result = {error:''};
   try {
-    const call = {agent,uiMessages:input.messages,abortSignal:abort.signal,...options};
+    const call = {agent,uiMessages:input.messages,abortSignal:abort.signal,...options,
+      ...(input.convertData ? {convertDataPart:part=>part.type === 'data-skip' ? undefined : {type:'text',text:'data '+(part.data?.name ?? '')}} : {})};
     if (input.entry === 'direct') {
       const client = new ai.DirectChatTransport({agent,...options});
-      result.frames = await collect(await client.sendMessages({messages:input.messages}));
+      result.frames = await collect(await client.sendMessages({messages:input.messages,abortSignal:abort.signal}));
     } else if (input.entry === 'stream') result.frames = await collect(await ai.createAgentUIStream(call));
     else if (input.entry === 'response') result.frames = frames(await (await ai.createAgentUIStreamResponse(call)).text());
     else {
@@ -76,7 +83,7 @@ async function sdkRun(input) {
       result.frames = frames(body);
     }
   } catch (error) {
-    if (error instanceof TypeError || error instanceof RangeError) throw error;
+    if ((error instanceof TypeError && error.code !== 'ERR_INVALID_URL') || error instanceof RangeError) throw error;
     result.frames = []; result.error = error.name; result.detail = error.message;
   } finally { globalThis.AI_SDK_LOG_WARNINGS = previous; }
   if (!input.bodies) delete result.detail;
@@ -116,6 +123,9 @@ const delta = (fields,finish_reason=null) => ({id:'r',created:1,model:'test',cho
 const usage = {id:'r',created:1,model:'test',choices:[],usage:{prompt_tokens:3,completion_tokens:2,total_tokens:5}};
 const work = (id,name='work',args='{"city":"Rome"}') => ({tool_calls:[{index:0,id,type:'function',function:{name,arguments:args}}]});
 const answer = sse([delta({content:'Hel'}),delta({content:'lo'}),delta({},'stop'),usage]);
+const claudeAnswer = {headers:{'content-type':'text/event-stream'},body:[{type:'message_start',message:{id:'m',model:'claude-test',role:'assistant',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}},
+  {type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'Hello'}},{type:'content_block_stop',index:0},
+  {type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:2}},{type:'message_stop'}].map(row=>`event: ${row.type}\ndata: ${JSON.stringify(row)}\n\n`).join('')};
 const thinking = sse([delta({reasoning_content:'hmm'}),delta({content:'ok'}),delta({},'stop'),usage]);
 const cited = sse([delta({content:'see'}),delta({annotations:[{type:'url_citation',url_citation:{url:'https://example.invalid/a',title:'A',start_index:0,end_index:3}}]}),delta({},'stop'),usage]);
 const called = (...args) => sse([delta({content:'use'}),delta(work(...args)),delta({},'tool_calls'),usage]);
@@ -161,6 +171,44 @@ export function streamOptionCases() {
   }));
   for (const entry of ['direct','stream']) for (const run of [runs[0],runs[1],runs[3],runs[4],runs[7]]) for (const cancelAfter of [1,2,3,4,5,6,7,8,9]) {
     cases.push({what:'agent-stream',entry,messages:[user],settings:{responseMessageId:'reply',track:true},cancelAfter,...run});
+  }
+  // The caller aborts the first or the second request.
+  const cut = {...sse([]),abort:true}, part = rows => ({...cut,body:rows.map(row=>'data: '+JSON.stringify(row)+'\n\n').join('')});
+  for (const entry of entries) for (const settings of [{responseMessageId:'reply',track:true},{track:true,custom:true},{sendStart:false,metadata:'all'},{responseMessageId:'reply',track:true,sendFinish:false}])
+    for (const replies of [[part([])],[part([delta({content:'Hel'})])],[part([delta({content:'use'}),delta(work('c1'))])],[called('c1'),part([])],[called('c1'),part([delta({content:'Hel'}),delta({content:'lo'})])]]) {
+      cases.push({what:'agent-stream',entry,messages:[user],settings,provider:'chat',tools:['work'],replies});
+    }
+  return cases;
+}
+
+// Whole histories with parts that the provider prompt must carry or drop.
+function contentCases() {
+  const cases = [], say = (text,extra={}) => ({type:'text',text,...extra}), data = (type,value,extra={}) => ({type:'data-'+type,data:value,...extra});
+  const file = (mediaType,url,extra={}) => ({type:'file',mediaType,url,...extra}), png = 'data:image/png;base64,iVBORw0KGgo=';
+  const done = {type:'tool-work',toolCallId:'c1',state:'output-available',input:{city:'Rome'},output:{found:true}};
+  const turn = (id,...parts) => ({id,role:'assistant',parts});
+  const lists = [
+    [{id:'u',role:'user',parts:[say('a'),say('b')]}],[{id:'u',role:'user',parts:[say('')]}],[{id:'s',role:'system',parts:[say('be'),say(' kind')]},user],
+    [{id:'u',role:'user',parts:[data('x',{name:'n'})]}],[{id:'u',role:'user',parts:[say('a'),data('x',{name:'n'}),data('skip',1),say('b')]}],[{id:'u',role:'user',parts:[data('skip',1)]}],
+    [{id:'u',role:'user',parts:[say('see'),file('image/png',png)]}],[{id:'u',role:'user',parts:[file('image/png','https://example.invalid/a/../b.png',{filename:'f'})]}],
+    [{id:'u',role:'user',parts:[file('image/png','nowhere')]}],[{id:'u',role:'user',parts:[file('text/plain','data:text/plain;base64,SGk=')]}],
+    [user,turn('a',say('one'),{type:'reasoning',text:'why'},say('two')),{...user,id:'v'}],[user,turn('a',data('x',{name:'n'}),say('one')),{...user,id:'v'}],[user,turn('a',data('x',{name:'n'}))],
+    [user,turn('a',{type:'source-url',sourceId:'s',url:'u'},say('one')),{...user,id:'v'}],[user,turn('a',{type:'custom',kind:'a.b'},say('one'))],[user,turn('a')],[user,turn('a'),{...user,id:'v'}],
+    [user,turn('a',{type:'step-start'},done,{type:'step-start'},say('found'),{type:'steering-message',id:'n',parts:[say('go on'),file('image/png',png)]},{type:'step-start'},say('ok'))],
+    [user,turn('a',{type:'step-start'},{...done,toolCallId:'c1'},{...done,toolCallId:'c2',output:'text'},{type:'step-start'},{...done,toolCallId:'c3'},{type:'step-start'},say('ok'))],
+    [user,{...user,id:'v'},turn('a',say('x')),turn('b',say('y')),{...user,id:'w'}],[turn('a',say('first')),user],
+  ];
+  // Claude reports calls that are still running. Their results arrive in a later step.
+  const busy = id => ({type:'tool-result',toolCallId:id,toolName:'work',output:{type:'text',value:'work ('+id+') is still running.'},providerOptions:{anthropic:{status:'running'}}});
+  const step = (...ids) => ({type:'step-start',runningToolResults:ids.map(busy)});
+  // Left out: a later step or turn that replays the result (`lateToolCallIds`). Blood refuses that
+  // history, because prompt_turns.blood does not read the saved "running" status.
+  const claude = [[user,turn('a',step('c1'),done)],[user,turn('a',step('c1','c2'),done,{...done,toolCallId:'c2'})]];
+  for (const messages of [...lists,...claude]) for (const convertData of [false,true]) for (const [entry,provider] of [['stream','chat'],['response','compatible'],['pipe','anthropic'],...(convertData ? [] : [['direct','anthropic']])]) {
+    // Another provider has no running status. A compatible model downloads images, which needs a network.
+    if (claude.includes(messages) && provider !== 'anthropic') continue;
+    if (provider === 'compatible' && JSON.stringify(messages).includes('https://example.invalid')) continue;
+    cases.push({what:'agent-stream',entry,messages,convertData,settings:{responseMessageId:'reply',track:true},provider,...(claude.includes(messages) ? {model:'claude-new',tools:['work','wait']} : {tools:['work']}),bodies:true,replies:[provider === 'anthropic' ? claudeAnswer : answer]});
   }
   return cases;
 }
@@ -216,5 +264,6 @@ export function agentHistoryCases(tools) {
 
 export async function testUIStreamOptions(compareAsync) {
   await compareAsync('ui-gaps',streamOptionCases(),sdkRun,project);
+  await compareAsync('ui-gaps',contentCases(),sdkRun,project);
   for (const tools of [['work','live','plain'],[]]) await compareAsync('ui-gaps',agentHistoryCases(tools),sdkRun,project);
 }

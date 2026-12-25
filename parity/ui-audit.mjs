@@ -1,6 +1,7 @@
 // Audit of the UI helper exports: inputs that the other suites leave out.
 import assert from 'node:assert/strict';
 import * as ai from 'ai';
+import {sdkWriter} from './ui-gaps.mjs';
 
 const plain = value => JSON.parse(JSON.stringify(value,(key,item)=>item instanceof Error ? {...item,name:item.name,message:item.message} : item) ?? 'null');
 // The same sequence on every run (mulberry32).
@@ -187,6 +188,75 @@ const describeId = (id,{prefix,separator='-',alphabet}) => {
 const idCases = [{},{prefix:'p'},{size:200},{prefix:'',size:200,alphabet:'abc'},{prefix:'p',separator:'__',alphabet:'01',size:200},{prefix:'p',separator:'ab',alphabet:'ba',size:200},
   {prefix:'p',separator:'ab',alphabet:'xaby',size:4},{prefix:'p',separator:'A'},{prefix:'p',separator:''},{separator:'A',size:300},{alphabet:'aab',size:300},{size:1,alphabet:'z'},{prefix:'p',size:0}];
 
+// Applications write and merge valid chunks in any order.
+function writerCases() {
+  const next = random(23), pick = list => list[Math.floor(next()*list.length)], chance = odds => next() < odds;
+  const start = {type:'tool-input-start',toolCallId:'c',toolName:'run'}, ready = {type:'tool-input-available',toolCallId:'c',toolName:'run',input:{a:1}};
+  const groups = [
+    [{type:'start'}],[{type:'start',messageId:'n',messageMetadata:{a:{b:1}}}],[{type:'start-step'}],[{type:'finish-step'}],[{type:'reset-step'}],[{type:'start-step'},{type:'finish-step'}],
+    [{type:'finish'}],[{type:'finish',finishReason:'length',messageMetadata:{a:{c:2}}}],[{type:'abort',reason:'r'}],[{type:'error',errorText:'e'}],[{type:'message-metadata',messageMetadata:{k:[1]}}],
+    [{type:'text-start',id:'t'},{type:'text-delta',id:'t',delta:'Hi'},{type:'text-end',id:'t',providerMetadata:meta}],[{type:'text-start',id:'t',providerMetadata:meta},{type:'text-delta',id:'t',delta:'é🌍'}],
+    [{type:'reasoning-start',id:'t'},{type:'reasoning-delta',id:'t',delta:'why'},{type:'reasoning-end',id:'t'}],[{type:'data-x',id:'d',data:1}],[{type:'data-x',id:'d',data:{n:2}}],[{type:'data-x',data:3,transient:true}],
+    [start,{type:'tool-input-delta',toolCallId:'c',inputTextDelta:'{"a":'},{type:'tool-input-delta',toolCallId:'c',inputTextDelta:'[1,'}],[{...start,dynamic:true,title:'T'}],[{...start,toolCallId:'d',inputEncoding:'text'},{type:'tool-input-delta',toolCallId:'d',inputTextDelta:'raw'}],
+    [ready,{type:'tool-output-available',toolCallId:'c',output:{x:1}}],[ready,{type:'tool-output-available',toolCallId:'c',output:1,preliminary:true},{type:'tool-output-available',toolCallId:'c',output:2}],[ready,{type:'tool-output-error',toolCallId:'c',errorText:'bad'}],
+    [ready,{type:'tool-approval-request',approvalId:'p',toolCallId:'c',reason:'r'}],[ready,{type:'tool-approval-request',approvalId:'p',toolCallId:'c'},{type:'tool-approval-response',approvalId:'p',approved:false,reason:'no'},{type:'tool-output-denied',toolCallId:'c'}],
+    [{type:'tool-input-error',toolCallId:'e',toolName:'run',input:'x',errorText:'bad'}],[{type:'file',url:'u',mediaType:'a/b'}],[{type:'source-url',sourceId:'s',url:'u'}],[{type:'custom',kind:'a.b'}],
+    [{type:'steering-message',id:'n',parts:[{type:'text',text:'go'}]}],[{type:'finish-step',runningToolResults:[{type:'tool-result',toolCallId:'c',toolName:'run',output:{type:'text',value:'busy'}}]}],
+  ];
+  const cases = [];
+  for (let n=0;n<1500;n++) {
+    const actions = [], open = [], waiting = [[]];
+    for (let k=1+Math.floor(next()*6);k>0;k--) pick(waiting).push(...pick(groups));
+    if (chance(0.5)) waiting.push([...pick(groups),...pick(groups)]);
+    if (chance(0.2)) waiting.push([...pick(groups)]);
+    for (let at=1;at<waiting.length;at++) { actions.push({op:'merge',id:'m'+at}); open.push('m'+at); }
+    let returned = false;
+    while (true) {
+      const ready = waiting.map((rows,at)=>rows.length ? at : -1).filter(at=>at >= 0 && (at === 0 || open.includes('m'+at)));
+      if (!ready.length) break;
+      const at = pick(ready), chunk = waiting[at].shift();
+      actions.push(at ? {op:'push',id:'m'+at,chunk} : {op:'write',chunk});
+      if (chance(0.04)) actions.push({op:'outcome',outcome:pick([{status:'completed'},{status:'aborted'},{status:'failed',error:'x'}])});
+      if (at && chance(0.05)) { actions.push({op:'fail',id:'m'+at,error:pick(['lost',{code:1}])}); open.splice(open.indexOf('m'+at),1); }
+      if (!returned && open.length && chance(0.08)) { actions.push(pick([{op:'return'},{op:'throw',error:'broke'}])); returned = true; }
+      if (chance(0.01)) break;
+    }
+    if (chance(0.1)) actions.push({op:'cancel'});
+    else { for (const id of open) actions.push({op:'close',id}); if (!returned) actions.push({op:'return'}); }
+    cases.push({what:'writer',track:chance(0.85),custom:chance(0.5),...(histories[n%histories.length] ? {originalMessages:histories[n%histories.length]} : {}),actions});
+  }
+  return cases;
+}
+
+// A Response with more than one bad option. The runtime words the error, so
+// compare the option that it names. Any other error fails the run.
+const responseFaults = [[/^keepAliveMs must be /,Error,'keepAliveMs'],[/^init\["status"\] must be in the range of 200 to 599/,RangeError,'status'],
+  [/^Response with null body status cannot have body$|^Response constructor: Invalid response status code/,TypeError,'status'],[/^Invalid statusText$/,TypeError,'statusText'],
+  [/^Headers\.append: |^Headers constructor: |^Cannot convert argument to a ByteString /,TypeError,'header']];
+async function sdkResponse({status,statusText,headers,keepAliveMs}) {
+  try {
+    const response = ai.createUIMessageStreamResponse({stream:ReadableStream.from([{type:'start'}]),status,statusText,headers,keepAliveMs});
+    await response.body.cancel();
+    return {status:response.status};
+  } catch (error) {
+    // The same text is used for a header and for the status text. Headers are read first.
+    if (error instanceof TypeError && error.message.startsWith('Cannot convert argument to a ByteString ') && /[^\x00-\xff]/.test(statusText ?? '')) {
+      if (!headers?.x || headers.x === '1') return {refused:'statusText'};
+    }
+    const row = responseFaults.find(([text,type])=>text.test(error.message) && error.constructor === type);
+    if (!row) throw error;
+    return {refused:row[2]};
+  }
+}
+function responseCases() {
+  const cases = [];
+  for (const status of [undefined,200,204,205,304,199,600,1000]) for (const statusText of [undefined,'OK','a\nb','a\u0100','\u007f'])
+    for (const headers of [undefined,{x:'1'},{'bad name':'x'},{x:'a\nb'},{x:'\u0100'},[['x']]]) for (const keepAliveMs of [undefined,0,2147483648]) cases.push({what:'audit-response',status,statusText,headers,keepAliveMs});
+  // A response that is refused never stops the SDK's timer, so use a valid interval only with valid options.
+  cases.push({what:'audit-response',keepAliveMs:5},{what:'audit-response',keepAliveMs:2147483647,headers:{x:'1'}});
+  return cases;
+}
+
 export async function testUIAudit(compare,compareAsync) {
   const ids = idCases.map(options=>({what:'audit-id',options}));
   const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
@@ -203,6 +273,8 @@ export async function testUIAudit(compare,compareAsync) {
   await compareAsync('equal-raw',equalTexts.flatMap(a=>equalTexts.map(b=>[a,b])),([a,b])=>ai.isDeepEqualData(JSON.parse(a),JSON.parse(b)));
   await compareAsync('ui-gaps',schemaCases.map(chunk=>({what:'chunk',chunk})),sdkSchema);
   await compareAsync('ui-gaps',chunkCases(),sdkChunk);
+  await compareAsync('ui-gaps',responseCases(),sdkResponse);
+  await compareAsync('ui-gaps',writerCases(),sdkWriter);
   // The SDK crashes when it merges metadata with items into a number, string or boolean.
   const cases = await usable(streamCases(),sdkStream,/^Cannot use 'in' operator to search for /,256);
   for (let at=0;at<cases.length;at+=2000) await compareAsync('ui-gaps',cases.slice(at,at+2000),sdkStream);

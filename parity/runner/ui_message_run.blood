@@ -20,7 +20,21 @@ priv layer UimTape(move replies: std.json.Value, serial: view std.sync.Atomic<u6
         let reply = uim_reply(replies, serial)?
         stream.begin(reply)?
         if reply.status == 200 { stream.feed(reply.body)? }
+        if uim_aborts(replies, serial) { fail .Cancelled }
     }
+}
+
+priv fn uim_aborts(replies: std.json.Value, serial: std.sync.Atomic<u64>) -> bool {
+    let reply = replies.at(serial.load(.Acquire) - 1) ?? .Null
+    (reply.get("abort") ?? .Null).as_bool() == .Some(true)
+}
+
+priv fn uim_data(part: std.json.Value) -> Option<std.json.Value> {
+    if uig_text(part, "type") == "data-skip" { return .None }
+    let out = std.json.object()
+    out.push("type", .Str("text"))
+    out.push("text", .Str("data ${uig_text(part.get("data") ?? .Null, "name")}"))
+    .Some(out.finish())
 }
 
 priv fn uim_reply(replies: std.json.Value, serial: std.sync.Atomic<u64>) -> genai.Response fails { genai.Error } {
@@ -82,6 +96,7 @@ priv fn uim_client(input: std.json.Value) -> genai.DirectChatTransport {
         let tool = genai.Tool { name: name.clone(),
             schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"# }
         tool.zod_type_errors = true
+        if name == "wait" { tool = genai.provider_tool("anthropic.wait_20261101", "wait") }
         tool.dynamic = name == "live"
         if name == "plain" {
             tool.output_schema = (try std.json.Value.parse(r#"{"type":"object","properties":{"found":{"type":"boolean"}},"required":["found"]}"#)).ok()
@@ -92,6 +107,8 @@ priv fn uim_client(input: std.json.Value) -> genai.DirectChatTransport {
     config.execute_prompt_approvals = true
     let model = if uig_text(input, "provider") == "compatible" {
         genai.Model { provider: .Compatible { base_url: "https://example.invalid/v1" }, id: "test", api_key: "synthetic" }
+    } else if uig_text(input, "provider") == "anthropic" {
+        genai.Model { provider: .Anthropic, id: (input.get("model") ?? .Null).as_str() ?? "claude-sonnet-4-5", api_key: "synthetic" }
     } else { genai.Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "synthetic" } }
     genai.DirectChatTransport { agent: genai.Agent { model, options: config } }
 }
@@ -102,6 +119,7 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks } {
         original_messages: settings.get("originalMessages") ?? .Null }
     let request = gaps_direct_request(input)
     let client = uim_client(input)
+    if (input.get("convertData") ?? .Null).as_bool() == .Some(true) { client.conversion.data_part = .Some(uim_data) }
     let frames = std.sync.Channel.new<str>(4096)
     let events = std.sync.Channel.new<str>(4096)
     let bodies = std.sync.Channel.new<str>(64)
@@ -113,8 +131,8 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks } {
         genai.UIMessages(options), genai.UIMessageObserver, UimTape(input.get("replies") ?? .Null, serial, bodies), UimTools, genai.DefaultMiddleware } {
         let _ = client.stream(request) catch {
             genai.SDKError { name, message, .. } => { error = name.clone(); detail = message.clone(); fail_marker() },
-            // The caller cancelled its own reader. The SDK reports no error for that.
-            genai.Error.Cancelled if input.get_view("cancelAfter").is_some() => fail_marker(),
+            // The caller stopped its own run. The SDK reports no error for that.
+            genai.Error.Cancelled => fail_marker(),
             err => { error = uig_error_tag(err); fail_marker() },
         }
     }

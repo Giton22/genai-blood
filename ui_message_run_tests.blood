@@ -24,8 +24,10 @@ priv layer RunHooks(log: view std.sync.Channel<str>): UIMessageHooks {
 
 priv layer RunReply(move status: u64, move body: str): StreamTransport needs { Observer } {
     fn send(_request: Request, mut stream: Stream) fails { Error } {
-        stream.begin(Response { status, body: body.clone() })?
-        if status == 200 { stream.feed(body)? }
+        // 499 stands for a caller that aborts after this text.
+        stream.begin(Response { status: if status == 499 { 200 } else { status }, body: body.clone() })?
+        if status == 200 || status == 499 { stream.feed(body)? }
+        if status == 499 { fail .Cancelled }
     }
 }
 
@@ -192,4 +194,38 @@ test "a UI message stream sends the input that a refined approval replaced" {
     std.sync.Channel.release(move log)
     assert first.contains(r#""inputSchemaInput":{"city":"Rome"}"#)
     assert second.contains("\"approvalId\":\"q\"") && !second.contains("inputSchemaInput")
+}
+
+priv const ABORTED: str = r#""type":"abort","reason":"AbortError: This operation was aborted""#
+
+test "an aborted run tells the client why and ends once" {
+    let text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n"
+    let log = provide { std.tasks.PoolTasks } { run_reply(UIMessageStreamOptions { track: true }, 499, text, 0, false) }
+    assert log.error == "cancelled"
+    assert run_last(log) == "data: [DONE]"
+    let last = log.lines[log.lines.len() - 2].clone()
+    assert last.contains("\"isAborted\":true") && last.contains("\"status\":\"aborted\"") && last.contains("Hel")
+    assert log.lines.any { line => line.contains(ABORTED) }
+}
+
+test "the direct send path gives the same abort reason" {
+    let config = Options.sdk()
+    config.max_retries = 0
+    let model = Model { provider: .OpenAI, id: "gpt-4.1-mini", api_key: "test" }
+    let client = DirectChatTransport { agent: Agent { model, options: AgentOptions { options: config } } }
+    let user = std.json.Value.parse(r#"{"id":"u","role":"user","parts":[{"type":"text","text":"Hi"}]}"#)?
+    let log = std.sync.Channel.new<str>(64)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let cancelled = false
+    provide { RunSink(log, seen, 0, false), AgentUI, RunReply(499, ""), RunTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        cancelled = (try client.send(ChatRequest { id: "chat", messages: [user] }, "r")).err() == .Some(Error.Cancelled)
+    }
+    let found = false
+    let next = log.try_recv().ok()
+    while next is .Some(line) {
+        if line.contains(ABORTED) { found = true }
+        next = log.try_recv().ok()
+    }
+    std.sync.Channel.release(move log)
+    assert cancelled && found
 }

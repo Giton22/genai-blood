@@ -8,13 +8,15 @@ const seen = error => 'seen ' + (typeof error === 'string' ? error : JSON.string
 
 // createUIMessageStream. Each action settles before the next one, so sources
 // interleave in the listed order. Frames compare as JSON text.
-async function sdkWriter(input) {
+export async function sdkWriter(input) {
   const result = {frames:[],steps:[],end:null,failure:null};
-  const returned = Promise.withResolvers(), sources = {};
+  const returned = Promise.withResolvers(), sources = {}, cancelled = new Set();
   let writer;
   const act = action => {
+    // A producer stops when its merged stream is cancelled.
+    if (cancelled.has(action.id) && ['push','close','fail'].includes(action.op)) return;
     if (action.op === 'write') writer.write(structuredClone(action.chunk));
-    else if (action.op === 'merge') writer.merge(new ReadableStream({start(c){ sources[action.id] = c; }}));
+    else if (action.op === 'merge') writer.merge(new ReadableStream({start(c){ sources[action.id] = c; },cancel(){ cancelled.add(action.id); }}));
     else if (action.op === 'push') sources[action.id].enqueue(structuredClone(action.chunk));
     else if (action.op === 'close') sources[action.id].close();
     else if (action.op === 'fail') sources[action.id].error(action.error);
@@ -50,7 +52,8 @@ async function sdkWriter(input) {
   })();
   await settle();
   for (const action of input.sync ? [] : input.actions) {
-    if (action.op === 'cancel') await reader.cancel('gone'); else act(action);
+    // Cancelling a failed stream repeats its error.
+    if (action.op !== 'cancel') act(action); else if (!result.failure) await reader.cancel('gone');
     await settle();
   }
   await reading;
