@@ -96,3 +96,45 @@ test "a streamed violation ends its step with one error and runs no tool" {
         assert OutputAudit.live() == 1 && OutputAudit.count() == 0
     }
 }
+
+test "direct checked calls report the violation and plain calls keep their errors" {
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let turns: Vec<Message> = [Message { role: .User, text: "Hi" }]
+    provide { WordsAndCall } {
+        for named in [false,true] {
+            let config = choice_options(if named { .Named("other") } else { .None }).options
+            let found: Option<SDKError> = .None
+            let _ = chat_checked(model,turns,config) catch {
+                SDKError { name, kind, message, details } => {
+                    found = .Some(SDKError { name, kind, message, details })
+                    Generation { text: "" }
+                },
+                _ => ?,
+            }
+            assert_violation(found)?
+            let expected = if named { Error.InvalidOutput } else { Error.InvalidTool("lookup") }
+            assert (try chat(model,turns,config)).err() == .Some(expected)
+        }
+        let warned = Message { role: .User, text: "Hi" }
+        warned.prompt_warnings.push(with_field(.Null,"type",.Str("deprecated")))
+        assert chat_checked(model,[warned],choice_options(.Auto).options)?.sdk_warnings.len() == 1
+    }
+}
+
+priv layer LooseSearchResult: Transport {
+    fn post(_req: Request) -> Response {
+        Response { status: 200, body: r#"{"id":"r","type":"message","role":"assistant","model":"m","content":[{"type":"web_search_tool_result","tool_use_id":"s","content":[]},{"type":"text","text":"x"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"# }
+    }
+}
+
+test "prompt calls refuse a provider result without its call" {
+    let model = Model { provider: .Anthropic, id: "claude-opus-4-6", api_key: "test" }
+    let input = std.json.Value.parse(r#"{"prompt":"Hi"}"#)?
+    provide { LooseSearchResult } {
+        let _ = generate_text_prompt(model,input) catch {
+            SDKError { name, message, .. } => { assert name == "Error" && message == "Tool call s not found."; return },
+            _ => ?,
+        }
+        assert false
+    }
+}

@@ -44,7 +44,7 @@ export async function callSettings(input) {
     const lookup = tool({ inputSchema: jsonSchema(lookupSchema, { validate: value => typeof value?.city === 'string'
       ? { success: true, value } : { success: false, error: new Error('no city') } }),
     ...(input.modelOutput ? { toModelOutput: () => input.modelOutput } : {}),
-    execute: input.mode.endsWith('plain') ? undefined : (_, { toolCallId }) => { trace.push(['execute', toolCallId]); return { weather: 'sunny' }; } });
+    execute: /plain|direct/.test(input.mode) ? undefined : (_, { toolCallId }) => { trace.push(['execute', toolCallId]); return { weather: 'sunny' }; } });
     const tools = input.tools ? Object.fromEntries(input.tools.map(name => [name, lookup])) : undefined;
     const settings = { model, tools, toolChoice: input.toolChoice, activeTools: input.activeTools, headers: input.callHeaders, maxRetries: input.maxRetries, topK: input.topK, frequencyPenalty: input.frequencyPenalty,
       providerOptions: input.providerOptions, stopWhen: ai.stepCountIs(input.maxSteps ?? 1) };
@@ -59,38 +59,55 @@ export async function callSettings(input) {
       experimental_refineToolInput: Object.fromEntries(input.tools.map(name => [name, value => { callbacks.push(`refine ${name}`); return value; }])),
     });
     const prompt = input.messages ? { messages: input.messages } : { prompt: 'Hi' };
+    const consume = async result => {
+      // Blood's step keeps its first error.
+      let first = true;
+      const violations = [];
+      for await (const part of result.fullStream) {
+        if (part.type === 'start-step') first = true;
+        if (part.type === 'error' && first) {
+          first = false;
+          if (ai.ToolChoiceViolationError.isInstance(part.error)) violations.push(reported(failure(part.error)));
+        }
+        if (input.mode === 'stream-plain' || input.mode === 'stream-direct') continue;
+        if (part.type === 'error') trace.push(['stream-error', reported(part.error)]);
+        if (part.type.startsWith('tool-')) trace.push([part.type, part.toolCallId ?? part.id]);
+        if (part.type === 'start-step') trace.push(['start-step', part.warnings]);
+        if (part.type === 'finish-step' || part.type === 'finish') trace.push([part.type, part.finishReason]);
+      }
+      const steps = (await result.steps).map(step);
+      trace.push(['violations', violations], ['steps', steps]);
+      return result;
+    };
     const step = step => ({ warnings: step.warnings, text: step.text, finishReason: step.finishReason, usage: step.usage,
       calls: step.toolCalls.map(call => call.toolCallId), rawFinishReason: step.rawFinishReason, results: step.toolResults.map(result => result.toolCallId) });
     try {
       const agent = new ai.ToolLoopAgent({ ...settings, onError });
-      if (input.mode === 'text' || input.mode === 'text-plain') {
+      if (input.mode.endsWith('resume')) {
+        // The first call asks for approval, and the second one continues from its messages.
+        const run = async (messages, toolChoice) => {
+          const agent = new ai.ToolLoopAgent({ ...settings, toolChoice, onError, toolApproval: () => 'user-approval' });
+          if (input.mode === 'agent-stream-resume') return consume(await agent.stream({ messages }));
+          const result = await agent.generate({ messages });
+          trace.push(['steps', result.steps.map(step)]);
+          return result;
+        };
+        const messages = input.messages ?? [{ role: 'user', content: 'Hi' }];
+        const asked = await run(messages, input.toolChoice);
+        const approvals = (await asked.content).filter(part => part.type === 'tool-approval-request').map(({ approvalId }) => ({ type: 'tool-approval-response', approvalId, approved: input.approved ?? true }));
+        await run([...messages, ...(await asked.response).messages, { role: 'tool', content: approvals }], input.resumeChoice);
+      } else if (input.mode === 'text' || input.mode === 'text-plain' || input.mode === 'text-direct') {
         trace.push(['steps', (await ai.generateText({ ...settings, ...prompt })).steps.map(step)]);
-      } else if (input.mode === 'agent') {
+      } else if (input.mode === 'agent' || input.mode === 'agent-history') {
         trace.push(['steps', (await agent.generate(prompt)).steps.map(step)]);
       } else if (input.mode === 'agent-ui') {
         for await (const chunk of await ai.createAgentUIStream({ agent, uiMessages: [{ id: 'u', role: 'user', parts: [{ type: 'text', text: 'Hi' }] }] })) {
           if (chunk.type === 'error' || chunk.type === 'finish') trace.push([chunk.type, chunk.errorText ?? chunk.finishReason]);
-          if (chunk.type.startsWith('tool-') && !(input.untracedInputs && /^tool-input-(start|delta)$/.test(chunk.type))) trace.push([chunk.type, chunk.toolCallId]);
+          if (chunk.type.startsWith('tool-')) trace.push([chunk.type, chunk.toolCallId]);
         }
       } else {
         const result = input.mode.startsWith('stream') ? ai.streamText({ ...settings, ...prompt, onError }) : await agent.stream(prompt);
-        // Blood's step keeps its first error.
-        let first = true;
-        const violations = [];
-        for await (const part of result.fullStream) {
-          if (part.type === 'start-step') first = true;
-          if (part.type === 'error' && first) {
-            first = false;
-            if (ai.ToolChoiceViolationError.isInstance(part.error)) violations.push(reported(failure(part.error)));
-          }
-          if (input.mode === 'stream-plain') continue;
-          if (part.type === 'error') trace.push(['stream-error', reported(part.error)]);
-          if (part.type.startsWith('tool-') && !(input.untracedInputs && part.type.startsWith('tool-input-'))) trace.push([part.type, part.toolCallId ?? part.id]);
-          if (part.type === 'start-step') trace.push(['start-step', part.warnings]);
-          if (part.type === 'finish-step' || part.type === 'finish') trace.push([part.type, part.finishReason]);
-        }
-        const steps = (await result.steps).map(step);
-        trace.push(['violations', violations], ['steps', steps]);
+        await consume(result);
       }
     } catch (error) {
       trace.push(['failed', failure(error)]);
@@ -287,11 +304,44 @@ function choiceCases() {
   return cases;
 }
 
+/** The same calls through Blood's functions that take prepared messages. */
+function directCases(cases) {
+  // stream_text reports neither prompt warnings nor a violated tool choice yet. Its change belongs in stream.blood.
+  const names = { agent: 'agent-history', 'agent-stream': 'agent-stream-history', 'text-plain': 'text-direct' };
+  // Saved approvals in the prompt run only through the prompt functions. Agent.generate fails with Blood's own error type, so it takes only the cases that end with an answer.
+  return cases.filter(input => names[input.mode] && !(input.mode === 'agent' && (input.toolChoice || input.activeTools)) &&
+    !input.messages?.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'tool-approval-response'))).map(input => ({ ...input, mode: names[input.mode] }));
+}
+
+/** An agent that waits for an approval and then continues. */
+function resumeCases() {
+  const cases = [];
+  const call = { id: 'a' };
+  const image = { type: 'content', value: [{ type: 'image-data', data: 'iVBORw0KGgo=', mediaType: 'image/png' }] };
+  for (const [provider, id] of Object.entries(ids)) for (const mode of ['agent-resume', 'agent-stream-resume']) {
+    const add = extra => cases.push({ op: 'call-settings', provider, id, mode, tools: ['lookup', 'other'], maxSteps: 2,
+      replies: [answer(provider, mode, [call]), answer(provider, mode, ['ok'])], ...extra });
+    for (const callHeaders of [undefined, { 'X-Trace': 'job', 'user-agent': 'mine/1' }]) {
+      add({ callHeaders });
+      add({ callHeaders, replies: [refusal(429), answer(provider, mode, [call]), refusal(503), answer(provider, mode, [{ id: 'b', name: 'other' }])] });
+    }
+    for (const approved of [true, false]) for (const modelOutput of [image, { type: 'text', value: 'x' }]) for (const topK of [undefined, 3]) {
+      add({ approved, modelOutput, topK });
+      add({ approved, modelOutput, topK, messages: [{ role: 'user', content: [{ type: 'image', image: 'iVBORw0KGgo=', mediaType: 'image/png' }] }] });
+    }
+    for (const resumeChoice of ['none', 'required', { type: 'tool', toolName: 'other' }]) for (const blocks of [['words'], [{ id: 'b' }], ['words', { id: 'b' }]]) {
+      add({ resumeChoice, replies: [answer(provider, mode, [call]), answer(provider, mode, blocks), answer(provider, mode, ['later'])] });
+    }
+  }
+  return cases;
+}
+
 export async function testCallSettings(compareAsync) {
   const old = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = false;
   try {
-    for (const cases of [headerCases(), warningCases(), choiceCases()]) {
+    const calls = [headerCases(), warningCases(), choiceCases()];
+    for (const cases of [...calls, ...calls.map(directCases), resumeCases()]) {
       for (let i = 0; i < cases.length; i += 80) await compareAsync('model-gaps', cases.slice(i, i + 80), callSettings);
     }
   } finally {

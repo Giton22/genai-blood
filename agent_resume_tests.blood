@@ -117,3 +117,51 @@ test "disconnecting from a saved stream only consumes approvals after dispatch s
         }
     }
 }
+
+priv layer TaggedSteps(move final_call: bool): Transport {
+    fn post(req: Request) -> Response {
+        assert req.headers.filter { line => line.starts_with("user-agent: ") }.len() == 1
+        assert req.headers.contains("user-agent: ai-sdk-agent/tool-loop ai/7.1.20")
+        if req.body.contains("tool_call_id") && !final_call {
+            return Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":"Nice"},"finish_reason":"stop"}]}"# }
+        }
+        Response { status: 200, body: r#"{"choices":[{"index":0,"message":{"content":"Hm","tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"# }
+    }
+}
+
+priv layer AskOlderImage: Tools {
+    fn decision(_call: ToolCall, _history: Vec<Message>) -> ApprovalDecision { ApprovalDecision { status: .UserApproval } }
+    fn execute(_call: ToolCall) -> str { "{}" }
+    fn to_model_output(_call: ToolCall, _output: std.json.Value) -> Option<std.json.Value> {
+        (try std.json.Value.parse(r#"{"type":"content","value":[{"type":"image-data","data":"iVBORw0KGgo=","mediaType":"image/png"}]}"#)).ok()
+    }
+}
+
+priv fn resumed_notes(model: Model, mut run: AgentRun, answer: ApprovalAnswer, config: AgentOptions) -> str
+    needs { Tools, Middleware, Transport, std.tasks.Tasks } fails { Error }
+{
+    let resumed = resume_agent(model,mut run,[answer.clone()],config) catch {
+        SDKError { name, .. } => return name.clone(),
+        _ => ?,
+    }
+    warned_settings(resumed.steps[0])
+}
+
+test "agents and their resumption tag each request once and keep warnings and violations" {
+    let config = AgentOptions.for_text(Options.sdk())
+    config.options.tools = [Tool { name: "lookup", schema: lookup_tool().schema }]
+    config.approvals = .Some(AgentApprovals {})
+    config.max_steps = 2
+    let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
+    let agent = Agent { model: model.clone(), options: config.clone() }
+    for violated in [false,true] {
+        provide { TaggedSteps(violated), AskOlderImage, DefaultMiddleware, std.tasks.PoolTasks } {
+            let run = agent.generate([Message { role: .User, text: "Hi" }])?
+            assert run.pending.len() == 1
+            if violated { config.options.tool_choice = .None }
+            let id = run.pending[0].id.clone()
+            assert resumed_notes(model,mut run,ApprovalAnswer { id, approved: true },config)? ==
+                (if violated { "AI_ToolChoiceViolationError" } else { "\"tool-result\" content of type \"image-data\"" })
+        }
+    }
+}
