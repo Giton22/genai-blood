@@ -1,8 +1,8 @@
 # createGateway
 
-Verdict: PARTIAL. SDK source: `@ai-sdk/gateway/src` (P = gateway-provider.ts, other files are named).
+Verdict: VERIFIED. What has no comparison comes from the language, the host or a stricter check. One SDK defect is not repeated: see the frame null of a browser session. SDK source: `@ai-sdk/gateway/src` (P = gateway-provider.ts, other files are named).
 Tags: [match] a comparison fails if Blood differs. [host] the caller supplies the value in Blood. [language] JavaScript only.
-[stricter] Blood refuses more. [missing] Blood has no operation, or no evidence exists.
+[stricter] Blood refuses more. [SDK defect] the SDK crashes with a TypeError and Blood does not.
 SG = parity/service-gaps.mjs, AJ = parity/account-jobs.mjs, PJ = parity/provider-jobs.mjs, EG = parity/experimental-gaps.mjs, GG = parity/gateway-gaps.mjs.
 
 ## Options
@@ -17,7 +17,7 @@ SG = parity/service-gaps.mjs, AJ = parity/account-jobs.mjs, PJ = parity/provider
 - P:437 teamIdOrSlug header, and `headers` replacing it. [match] the same three (new).
 - P:442 headers: order and replacement of the default headers. [match] AJ accountCases, SG gatewayBatchCases, gatewayModelCases.
 - P:448 fetch. [host] the Transport service.
-- P:456 webSocket. [missing] none: no Gateway WebSocket model.
+- P:456 webSocket. [host] The RealtimeSocket service. What goes over it is compared: streamed speech and transcription in parity/gateway-streams.mjs testGatewayMediaStreams, sessions in service-gaps.mjs gatewaySessionCases.
 - P:461, P:661 metadataCacheRefreshMillis: 0, 1000 and the default; before, at and after the limit. [match] AJ accountCases, `waits` (new).
 - P:467 _internal.currentDate. [host] Transport.wall_ms, used by the same cases.
 
@@ -46,7 +46,7 @@ SG = parity/service-gaps.mjs, AJ = parity/account-jobs.mjs, PJ = parity/provider
 ## Errors
 - errors/create-gateway-error.ts: every error type, status, param and generationId. [match] SG gatewayCases, AJ accountCases.
 - errors/as-gateway-error.ts: timeout and refused connection. [match] SG gatewayCases, gatewayBatchCases (`network`).
-- errors: cause and validationError. [missing] none: Blood gives its own error code as the cause.
+- errors: cause, response, validationError and generationId null, for every Gateway function. [match] service-gaps.mjs gatewayFailure and media-gaps.mjs chain compare every own field and each cause in full.
 - withRetry: attempts, delays, retry-after and RetryError. [match] SG gatewayCases, gatewayBatchCases, gatewayTextCases, gatewayModelCases.
 - Setup help in place of a failed authentication, development and production. [match] SG gatewayBatchCases, gatewayTextCases.
 
@@ -54,21 +54,27 @@ SG = parity/service-gaps.mjs, AJ = parity/account-jobs.mjs, PJ = parity/provider
 - P:641, P:772, P:947 languageModel, chat and the call itself with generateText: settings, messages, tools, tool choice, output, refused calls, warnings, metadata. [match] SG gatewayTextCases (new).
 - The nine tools of P:951 `tools` as provider definitions with arguments. [match] SG gatewayTextCases (new).
 - The typed factory functions and output schemas of `tools`. [language] none: use provider_tool with the same ID.
-- gateway-language-model.ts doStream. [missing] none.
-- Several steps with local tool execution (agents) on the Gateway. [missing] none: model wrappers are not in my files.
-- A URL file in a text reply. [missing] none: Blood refuses it, the SDK downloads it.
+- gateway-language-model.ts doStream: every stream part in any order, errors before and in the stream, retries, login, metadata, raw parts, agents and streamObject. [match] gateway-stream.mjs testGatewayParts, stream-run.mjs testGatewayStreams, agent-loop.mjs testGatewayAgentStreams, telemetry-events.mjs testTelemetryObjects.
+- A second block with the ID of an open block of the same kind gets a new ID; pieces after its end belong to the first block again; a failed attempt ends only the latest block of an ID. [match] parity/gateway-stream.mjs repeatedRows (every order of up to five starts, pieces and ends) and partRows.
+- gateway-language-model.ts doGenerate with every call option, answer part, usage form, refused reply, retry and login help. [match] gateway-model.mjs testGatewayModel, text-result.mjs testGatewayText.
+- Several steps with local tool execution (agents) on the Gateway. [match] text-result.mjs testGatewayText, agent-loop.mjs testGatewayAgents.
+- Objects with a Gateway model. [match] telemetry-events.mjs (gateway bodies), output-wire.mjs.
+- toolChoice none in a stream: the calls of a reply are withheld. [match] parity/stream-run.mjs testGatewayStreams.
+- A URL file in a text reply or a stream: experimental_download fetches it, one after the other, no retry, a failure ends the call; an object call fetches nothing and gives no reasoning for a reasoning file. [match] parity/gateway-model.mjs fileRows, parity/gateway-stream.mjs addressRows, parity/telemetry-events.mjs objectCases.
+- The same without experimental_download. [stricter] The SDK fetches the address itself. Blood never fetches an address of a provider by default and ends the call; native test "without a fetch of the host no address is fetched".
+- An aborted download in generateText. [language] The SDK rejects with the AbortError; an agent of Blood ends with Error.Cancelled, as for every abort, and a single call gives the AbortError. Native test "a fetch that the host stops ends a call with its error and an agent as stopped". Streams match (addressRows).
 - P:773 experimental_batch: start, status, results, cancel. [match] SG gatewayBatchCases, batchResultsCases, EG testBatchGaps.
 - P:783, P:784, P:948 embedding models: 2,048 values for each call, dimensions, usage, warnings, metadata. [match] SG gatewayModelCases.
 - token counts that are no whole numbers (1.5, -1, 1e21), and null: embedding, text, image, decision and extraction replies. [match] SG gatewayModelCases, gatewayTextCases, DG (new; Blood refused 1.5 for embeddings, fixed). A string count in a text reply: the SDK joins it to its sum (`"2"` becomes `"02"`), Blood keeps `"2"`. (SDK defect)
 - an abort of a request under way, for every operation. [match] SG `network: aborted` (new).
-- Parallel embedding calls (supportsParallelCalls). [missing] compared with maxParallelCalls 1 only.
+- Parallel embedding calls (supportsParallelCalls), also with a failure in a group. [match] service-gaps.mjs cases with "together": the replies wait until the whole group was sent.
 - P:763, P:949 image model: n, size, aspectRatio, seed, files, mask, options, usage, metadata, media types. [match] SG gatewayModelCases, `picture` (new).
 - Image model: retry after a Gateway failure. [match] 32 cases in parity/service-gaps.mjs (added by the coordinator).
 - P:803, P:804 reranking models: text and object documents, topN. [match] SG gatewayModelCases, GG group4EmbedRerankCases.
 - P:839, P:840 speech model: request fields and media type of the audio. [match] EG testNativeMediaGaps, SG gatewayModelCases.
-- Speech result fields warnings, usage, metadata and responses. [missing] none: Blood returns the audio only.
+- Speech result fields warnings, usage, metadata and responses. [match] media-gaps.mjs nativeMediaCases (generateSpeech). This line was wrong before.
 - P:875, P:876 transcription model: audio and media type, text. [match] EG testNativeMediaGaps.
-- Transcription segments, words, language, duration, warnings and metadata. [missing] none: Blood returns the text only.
+- Transcription segments, words, language, duration, warnings and metadata. [match] media-gaps.mjs nativeMediaCases (transcribe). This line was wrong before.
 - P:785, P:950 video model: one request, start, status and polling. [match] SG gatewayModelCases, PJ videoJobCases, EG testNativeMediaGaps. The video functions have their own audit later.
 - P:814-817, P:827, P:828 decision, evaluation and extraction models. [match] for replies in GG gatewayCases, SG gatewayModelCases. Their functions have their own audit later.
 - P:844 experimental_speech.getToken, P:880 experimental_transcription.getToken. [match] AJ accountCases (new).
@@ -76,8 +82,11 @@ SG = parity/service-gaps.mjs, AJ = parity/account-jobs.mjs, PJ = parity/provider
 - P:1012 an `api` other than live or realtime. [language] none: GatewaySocket has no such value.
 - P:573 client secret: route kind, lifetime, status errors that name the key. [match] AJ accountCases (new).
 - P:1026 getToken in a browser fails. [host] none: Blood runs on the server.
-- P:898 experimental_realtime sessions, gateway-realtime-model.ts and gateway-realtime-model-live.ts. [missing] none.
-- Speech and transcription over a WebSocket (doStream). [missing] none.
+- P:898 experimental_realtime sessions, gateway-realtime-model.ts and gateway-realtime-model-live.ts: route by model and by api, headers without a body type, login order, refused intent, every Live setting, option and event with its error text, frames as one event or a list, protocols and team of a browser. [match] service-gaps.mjs gatewayConnectCases (942) and gatewaySessionCases (175).
+- A team name outside visible ASCII with a login. [stricter] The SDK sends it in a header; Blood refuses it. A browser without a login sends it, as compared.
+- An audio format other than PCM16 in a browser Live session. [host] none: The SDK refuses it because its own player supports only PCM16. In Blood the host plays the audio.
+- The frame null on the Realtime route of a browser session. [SDK defect] none: the SDK ends with a TypeError; Blood adds the event null and stays connected.
+- Speech and transcription over a WebSocket (doStream): address, login, headers, first frame, frame sizes, every part whole and damaged, errors, close codes, abort. [match] parity/gateway-streams.mjs testGatewayMediaStreams (803 cases). onError of streamSpeech starts one microtask after its part, so the two lists are compared apart.
 
 ## Language only
 - P:749 `new provider()` fails. [language] none.
