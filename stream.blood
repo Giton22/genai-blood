@@ -203,6 +203,8 @@ pub struct Stream {
     priv retain_text: bool = true,
     priv saw_text: bool = false,
     priv saw_output: bool = false,
+    /// Text middleware made output, also if the provider sent none.
+    priv made_output: bool = false,
     priv text_open: bool = false,
     priv boundary: TextBoundary = .None,
     priv buffer_transform: bool = false,
@@ -473,7 +475,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             // A reported error already ends the model call.
             if (stream.parts || (stream.sdk && !object_api)) && format == .Anthropic && !stream.done && stream.result.stream_error.is_none() &&
-                ((!stream.message_started && !stream.emitted) || !stream.saw_output) {
+                ((!stream.message_started && !stream.emitted) || !(stream.saw_output || stream.made_output)) {
                 if !stream.raw_prefix.is_empty() { stream.begin_step()? }
                 let issue = SDKError.no_output_generated(.Some("No output generated. The model stream ended without a finish chunk."))
                 report_stream_error(mut stream,issue)?
@@ -496,7 +498,11 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             } else if !stream.done && format != .Chat {
                 stream.result.interrupted = true
                 stream.result.continuation_token = .None
-                if format == .Anthropic { stream.result.finish_reason = .None }
+                if format == .Anthropic {
+                    stream.result.finish_reason = .None
+                    // Claude's adapter ends a broken reply itself only if the server sent output.
+                    stream.result.unfinished = stream.sdk && stream.stopped.is_none() && !stream.saw_output
+                }
             }
         }
         if stream.sdk { stream.result.step_started = stream.started_step }
@@ -547,7 +553,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if !stream.result.interrupted && stream.stopped is .Some(stop) {
                 let timing = stop.timing.clone()
                 stream.result.performance = response_performance(mut timing,stream.result,model.provider,stop.ended)?
-            } else if format == .Anthropic && stream.result.stream_error.is_some() && !stream.done {
+            } else if stream.result.unfinished || (format == .Anthropic && stream.result.stream_error.is_some() && !stream.done) {
                 stream.timing = ModelTiming {}
                 stream.result.performance = response_performance(mut stream.timing,stream.result,model.provider,0)?
             } else {

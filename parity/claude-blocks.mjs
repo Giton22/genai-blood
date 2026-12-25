@@ -33,8 +33,9 @@ function reply({ pick, chance, next }, at, tools, custom, answers, breaks) {
   const blocks = Array.from({ length: pick([1, 2, 2, 3, 4]) }, () => chance(0.25) ? { kind: 'thinking', pieces: split(pick(['Let me see', 'Hm', ''])) } : { kind: 'text', pieces: split(pick(texts)), cited: chance(0.15), closed: !chance(0.06) });
   if (answers && chance(0.7)) blocks.splice(pick([0, 1, blocks.length]), 0, { kind: 'tool', name: 'json', pieces: split(pick(texts.slice(0, 3))) });
   if (tools) blocks.push({ kind: 'tool', pieces: ['{"x"', ':1}'] });
-  // A reply without output that breaks off is an error. Blood does not wait for what the custom middleware makes of its empty text.
-  const cut = !custom || blocks.some(block => block.pieces.length);
+  // The custom middleware makes output of an empty text. If such a reply breaks off, the SDK ends the step with the reason "other".
+  const silent = custom && chance(0.15);
+  if (silent) for (const block of blocks) if (block.kind !== 'tool') block.pieces = [];
   const waiting = blocks.map((block, index) => frames(index, block)), rows = [];
   // Blocks start in order. Every event of an open block can come next.
   let open = 1;
@@ -45,7 +46,7 @@ function reply({ pick, chance, next }, at, tools, custom, answers, breaks) {
   }
   // An error of the server while blocks are open.
   if (breaks) return { body: sse([begin(`b${at}`), ...rows.slice(0, Math.ceil(rows.length * pick([0.3, 0.6, 1]))), { type: 'error', error: { type: 'overloaded_error', message: 'busy' } }]) };
-  return { body: sse([begin(`r${at}`), ...rows, ...finish(tools ? 'tool_use' : 'end_turn', !(cut && chance(0.05)))]) };
+  return { body: sse([begin(`r${at}`), ...rows, ...finish(tools ? 'tool_use' : 'end_turn', !chance(silent ? 0.6 : 0.05))]) };
 }
 
 export const tool = { description: 'Works', schema: { type: 'object', properties: {} }, output: { found: 1 } };
