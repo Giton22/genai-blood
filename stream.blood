@@ -69,6 +69,9 @@ pub service Observer {
     fn settle_step(_step: Generation) fails { Error } {}
     /// The run's finish part, if a transform changed it.
     fn changed_finish() -> std.json.Value { .Null }
+    /// Claude ends a model call before its server closes the reply. The run reports that end after the reply, unless
+    /// you call report.send() here and return true. The reply is still open then.
+    fn on_model_call_end(_report: ModelCallEnd) -> bool { false }
     /// The delay of StreamTransform.Smooth after each word. Sleep here to pace the text as the SDK does.
     fn smooth_pause(_ms: u64) {}
     fn cancelled() -> bool { false }
@@ -250,6 +253,15 @@ pub struct Stream {
     /// The parts that were sent, while a transport runs.
     priv keeps_parts: bool = false,
     priv kept_parts: Vec<std.json.Value> = [],
+    /// What the reports of the ended model calls need, and the reports that the run still has to send.
+    priv end_plan: CallEndPlan = CallEndPlan {},
+    priv call_ends: Vec<ModelCallEnd> = [],
+    /// The end of a message whose content is not known yet.
+    priv call_stop: std.json.Value = .Null,
+    /// Errors after a complete message whose end is not reported yet.
+    priv late_errors: Vec<SDKError> = [],
+    /// The made ID of a call that the model gave none.
+    priv call_name: str = "",
     priv route: PartRoute = PartRoute {},
     // Parts for the steering messages in this request.
     priv steering: Vec<std.json.Value> = [],
@@ -353,6 +365,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.raw_chunks = parts && options.include.raw_chunks
         stream.keeps_chunks = model.provider is .Compatible { .. } && options.compatible_hooks.stream_metadata.is_some()
         stream.check_early_error = model.provider is .OpenAI | .Responses | .Anthropic
+        stream.end_plan = CallEndPlan { provider: object_provider(model,options), model: model.id.clone(), url: metadata.get("url") ?? .Null }
         if previews.agent_parts {
             stream.agent_start = .Some(agent_step_start(request,metadata))
         }
@@ -412,6 +425,8 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.timed = previews.agent_parts || previews.told
         if stream.timed { stream.timing.start = agent_now() }
         let outcome = try send_stream_attempt(request, mut stream, model.provider is .Gemini)
+        // Nothing else reports the broken choice of a complete message that an abort or another attempt follows.
+        if outcome.is_err() && between_messages(stream) && !has_calls(stream) && !Observer.cancelled() { tell_choice(mut stream)? }
         // An accepted request tells its messages even if no output follows.
         if stream.accepted && !stream.check_early_error { stream.emit_steering()? }
         previews.elements_ended = stream.output_progress.overflow
@@ -495,7 +510,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             stream.emit_steering()?
             stream.flush_responses_sources()?
             stream.flush_parallel_inputs()?
-            if !stream.response_failed {
+            if !stream.response_failed && !(stream.reopened && stream.stopped.is_some()) {
                 stream.result.finish_reason = if format == .Responses && terminal.kind == .Some(.StreamProvider) { .Some("error") } else { .None }
             }
             stream.result.stream_error = .Some(move terminal)
@@ -739,7 +754,7 @@ pub fn Stream.feed(mut stream: Stream, chunk: [u8]) needs { Observer } fails { E
         if stream.done { return }
         if event_byte(mut stream.events, b)? is .Some(data) {
             stream.accept_data(data)?
-            close_stopped(mut stream)
+            close_stopped(mut stream)?
         }
     }
 }
@@ -872,6 +887,8 @@ priv fn Stream.release_frames(mut stream: Stream) needs { Observer } fails { Err
 priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fails { Error } {
     if Observer.cancelled() { fail .Cancelled }
     if stream.check_early_error && stream.event_provider is .Some(.OpenAI) {
+        // The SDK skips this event, so the held frames wait on.
+        if data == "[DONE]" { stream.ended = true; return }
         if holds_chat_frame(stream, data) { return stream.held_frames.push(data.clone()) }
         if !chat_error_frame(stream, data) { stream.release_frames()? }
     }
@@ -1585,6 +1602,7 @@ priv fn report_stream_error(mut stream: Stream, issue: SDKError) needs { Observe
 priv fn report_error_in_order(mut stream: Stream, issue: SDKError, after_inputs: bool) needs { Observer } fails { Error } {
     stream.awaits_output = false
     pause_limits(mut stream.limits)
+    if stream.keeps_parts && stream.end_plan.calls_back && !stream.call_stop.is_null() && between_messages(stream) { return stream.late_errors.push(issue.clone()) }
     let deferred = after_inputs && stream.closed_inputs > 0 && !stream.withholds && Observer.ordered_errors() && stream.sdk
     if !deferred { report_open_error(mut stream,issue)? }
     if stream.agent_start.is_some() || deferred {

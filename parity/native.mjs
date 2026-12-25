@@ -641,6 +641,7 @@ await (await import('./agent-ui-gaps.mjs')).testAgentUIGaps(compare, compareAsyn
 await (await import('./ui-gaps.mjs')).testUIGaps(compare, compareAsync);
 await (await import('./ui-stream-options.mjs')).testUIStreamOptions(compareAsync);
 await (await import('./ui-agent-call.mjs')).testUIAgentCall(compareAsync);
+await (await import('./ui-agent-call.mjs')).testUIPreparedStep(compareAsync);
 await (await import('./ui-audit.mjs')).testUIAudit(compare, compareAsync);
 await (await import('./ui-history-audit.mjs')).testUIHistoryAudit(compareAsync);
 await (await import('./ui-chat-audit.mjs')).testUIChatAudit(compareAsync);
@@ -674,6 +675,7 @@ await (await import('./stream-run.mjs')).testStreamRetries(compareAsync);
 await (await import('./stream-views.mjs')).testStreamViews(compareAsync);
 await (await import('./stream-views.mjs')).testLowMemory(compareAsync);
 await (await import('./stream-views.mjs')).testLowMemoryTransforms(compareAsync);
+await (await import('./stream-run.mjs')).testRefusedRetries(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreams(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreamLimits(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreamAborts(compareAsync);

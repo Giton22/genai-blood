@@ -5,7 +5,7 @@ pub fn stream_agent(model: Model, history: Vec<Message>, config: AgentOptions) -
     needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     check_transforms(config)?
-    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), NoRecord, RunChanges(config.options.stream_transforms,config.options.output,false) } { provide { RecordedParts } { provide { AnnouncedCalls(false,config.call_id) } { provide { StreamDriver(false,false) } {
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), NoRecord, RunChanges(config.options.stream_transforms,config.options.output,false) } { provide { RecordedParts } { provide { AnnouncedCalls(false,config.call_id,run_telemetry(config.options)) } { provide { StreamDriver(false,false) } {
         agent_loop(model, history, config)?
     } } } }
 }
@@ -15,7 +15,7 @@ pub fn stream_agent_steered(model: Model, history: Vec<Message>, config: AgentOp
     needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     check_transforms(config)?
-    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), NoRecord, RunChanges(config.options.stream_transforms,config.options.output,false) } { provide { RecordedParts } { provide { AnnouncedCalls(false,config.call_id) } { provide { StreamDriver(false,false) } {
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), NoRecord, RunChanges(config.options.stream_transforms,config.options.output,false) } { provide { RecordedParts } { provide { AnnouncedCalls(false,config.call_id,run_telemetry(config.options)) } { provide { StreamDriver(false,false) } {
         steered_loop(model, history, config, mut steering)?
     } } } }
 }
@@ -81,14 +81,23 @@ priv fn ready_step(refusal: std.sync.Mutex<Option<SDKError>>, output: StepOutput
             if err == .ConsumerFailed { fail .MissingToolResults }
             fail err
         }
+        // The denials of the prompt come before every step, also before one that cannot start.
+        for denial in options.prompt_denials { emit_agent_part(prompt_denial_part(denial))? }
     }
     let error = issue ?? raw_failure(.InvalidOutput)
     let step = failed_start(error.clone())
+    // Only the first step tells its messages before its request.
+    if previews.step == 0 { emit_steering(steering, previews)? }
     report_violation(mut step, error)?
-    for i in previews.steered..steering.len() {
-        if previews.agent_parts { emit_agent_part(with_field(steering_part(steering[i]), "stepNumber", .Number(std.json.Number { text: "${previews.step}" })))? }
-    }
+    if previews.step > 0 { emit_steering(steering, previews)? }
     step
+}
+
+priv fn emit_steering(steering: Vec<SteeringMessage>, previews: InputPreviews) needs { Observer } fails { Error } {
+    if !previews.agent_parts { return }
+    for i in previews.steered..steering.len() {
+        emit_agent_part(with_field(steering_part(steering[i]), "stepNumber", .Number(std.json.Number { text: "${previews.step}" })))?
+    }
 }
 
 priv fn note_output(output: StepOutput) { output.seen.store(true, .Release) }
@@ -293,6 +302,15 @@ priv layer UIDriver: AgentDriver needs { StreamTransport, Observer, UISink, Midd
     fn complete(mut step: Generation, model: Model, options: Options, mut ids: Set<str>) fails { Error } { complete_answer(mut step, model, options, mut ids)? }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
         let before = reopen_step(sent, previews.step, steering.len())
+        // A prompt without its tool results never becomes a model call, and its step never starts.
+        let open = missing_results(history, options)
+        if !open.is_empty() {
+            for denial in options.prompt_denials { write_model_part(prompt_denial_part(denial))? }
+            for i in (before ?? 0)..steering.len() { write_model_part(steering_part(steering[i]))? }
+            let issue = SDKError.missing_tool_results(open)
+            Observer.on_stream_error(issue)?
+            return failed_start(issue)
+        }
         if !(options.sdk_defaults || options.stream_retries.is_some()) || !Observer.model_parts() {
             for i in (before ?? 0)..steering.len() { write_model_part(steering_part(steering[i]))? }
             if before.is_none() { UISink.write("data: {\"type\":\"start-step\"}\n\n")? }
@@ -450,8 +468,8 @@ priv fn stream_approved_ui(id: str, model: Model, move history: Vec<Message>, mo
         let outcome = try {
             let batch = prompt_approval_batch(model,mut history,review,config)?
             finish_stream_approvals(mut history,move batch,review,mut config)?
-            let open = unanswered_calls(history)
-            if !open.is_empty() { fail_first_step(open)? }
+            // The steps of the SDK's mode look for missing results themselves, after their preparation.
+            if !config.options.sdk_defaults && !unanswered_calls(history).is_empty() { fail_first_step(unanswered_calls(history))? }
             resumed_loop(model,history,config)?
         } catch {
             SDKError { name, message, details, kind } => {

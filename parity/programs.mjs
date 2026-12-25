@@ -5,7 +5,8 @@ const operations = {
   runs: ['text-run', 'text-timeout', 'stream-run', 'stream-timeout', 'claude-call', 'telemetry-events', 'completion'],
   services: ['service-gap', 'gateway-gap', 'model-gaps', 'model-live', 'saved-history', 'repairs', 'tool-routes', 'provider-gap', 'experimental', 'answers-run'],
   agents: ['agent-parts', 'agent-context', 'input-events', 'tool-schema-agent', 'background', 'discovery', 'replay-ui', 'replay-agent', 'model-prompt', 'output-stream', 'element-steps', 'structured', 'stream-object', 'generate-object'],
-  audits: ['agent-ui-gaps', 'ui-gaps', 'audit-run', 'audit-abort'],
+  ui: ['agent-ui-gaps', 'ui-gaps'],
+  audits: ['audit-run', 'audit-abort'],
 };
 const programs = { trace: 'parity.main', ...Object.fromEntries(Object.keys(operations).map(name => [name, `parity.${name}.main`])) };
 const folder = process.env.PARITY_PROGRAMS ?? 'parity';
