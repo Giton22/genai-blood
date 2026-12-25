@@ -37,6 +37,8 @@ pub service UIMessageStream {
     /// The run ended with an error that the client gets no chunk for.
     fn broke(_error: SDKError) {}
     fn broken() -> Option<SDKError> { .None }
+    /// The steps so far, before and after the transforms.
+    fn told_steps() -> Vec<ToldStep> { [] }
     /// The run has produced its first part.
     fn started() -> bool
     /// A generation step ended. Its finish-step part follows.
@@ -69,9 +71,10 @@ pub layer UIMessages(move options: UIMessageStreamOptions): UIMessageStream need
     fn broke(error: SDKError) { state.with { mut run => break_message_run(mut run, error) } }
     fn broken() -> Option<SDKError> { state.with { run => run.broken.clone() } }
     fn started() -> bool { state.with { run => run.started } }
-    fn generated(step: Generation) { UIMessageHooks.on_generation_step(step) }
+    fn told_steps() -> Vec<ToldStep> { state.with { run => run.told.clone() } }
+    fn generated(step: Generation) { state.with { mut run => run.generated = .Some(step.clone()) } }
     fn limit(timeout: std.json.Value, held: bool) -> bool { limit_message_run(limits, timeout, held) }
-    fn watch(part: std.json.Value) { watch_message_run(limits, part) }
+    fn watch(part: std.json.Value) { watch_message_part(state, limits, part) }
     fn overdue() -> Option<str> { overdue_message_run(limits) }
     fn finish(gone: bool) -> bool { finish_message_run(state, gone) }
 }
@@ -101,6 +104,29 @@ priv fn observe_message_part(part: std.json.Value) needs { UIMessageStream } fai
 priv fn new_run_limits() -> std.sync.Mutex<RunLimits> { std.sync.Mutex.new(RunLimits {}) }
 
 priv fn drop_run_limits(move limits: std.sync.Mutex<RunLimits>) { let _ = std.sync.Mutex.into_inner(move limits) }
+
+// Sees each part before the transforms.
+priv fn watch_message_part(state: std.sync.Mutex<UIMessageRun>, limits: std.sync.Mutex<RunLimits>, part: std.json.Value) needs { UIMessageHooks } {
+    state.with { mut run => watch_told(mut run, part) }
+    watch_message_run(limits, part)
+}
+
+priv fn watch_told(mut run: UIMessageRun, part: std.json.Value) {
+    // A retry starts the step again.
+    if part.is_null() { run.current = ToldStep {} } else { let _ = tell_part(mut run.current.source, part) }
+}
+
+// Ends the step in the record and returns it as the transforms left it.
+priv fn end_told(mut run: UIMessageRun) -> Option<Generation> {
+    let step = run.current.clone()
+    run.current = ToldStep {}
+    let generated = std.mem.take(mut run.generated)
+    let kept = if was_changed(step) { step.clone() } else { ToldStep {} }
+    let retold: Option<Generation> = if generated is .Some(value) { .Some(retold_step(step, value)) } else { .None }
+    if retold is .Some(value) { silence_step(mut kept, value) }
+    run.told.push(move kept)
+    retold
+}
 
 priv fn limit_message_run(limits: std.sync.Mutex<RunLimits>, timeout: std.json.Value, late: bool) -> bool needs { UIMessageHooks } {
     let now = UIMessageHooks.clock_ns()
@@ -134,11 +160,25 @@ priv struct UIMessageRun {
     /// The last source error with its message, which its part leaves out.
     source_error: std.json.Value = .Null,
     broken: Option<SDKError> = .None,
+    /// The parts of this step, and of the steps that ended.
+    current: ToldStep = ToldStep {},
+    told: Vec<ToldStep> = [],
+    /// The step whose finish-step part follows.
+    generated: Option<Generation> = .None,
 }
 
 priv fn break_message_run(mut run: UIMessageRun, error: SDKError) {
     run.broken = .Some(error.clone())
     fail_chunk_source(mut run.state, error.json())
+}
+
+// The SDK throws at the reader when a part does not fit in the message.
+priv fn note_refused_part(mut run: UIMessageRun) {
+    if !run.state.fatal || run.broken.is_some() { return }
+    let error = run.state.error.clone()
+    let name = json_text(error, "name")
+    run.broken = .Some(SDKError { kind: if name == "AI_UIMessageStreamError" { .Some(.UIMessageStream) } else { .None }, name: name.clone(),
+        message: json_text(error, "message"), details: without_fields(error, ["name", "message"]) })
 }
 
 priv struct HeldPart { part: std.json.Value, metadata: std.json.Value }
@@ -199,8 +239,15 @@ priv fn write_message_part(state: std.sync.Mutex<UIMessageRun>, options: UIChunk
 {
     // A part that the client no longer reads does not belong in its reply.
     if UISink.cancelled() { fail .Cancelled }
+    let ended = json_text(part, "type") == "finish-step"
+    let generated: Option<Generation> = if ended { state.with { mut run => end_told(mut run) } } else { .None }
+    if generated is .Some(step) { UIMessageHooks.on_generation_step(step) }
+    let issue: Option<str> = if ended { .None } else { state.with { mut run => tell_part(mut run.current.told, part) } }
     let metadata = UIMessageHooks.metadata(part)
-    let chunks = state.with { mut run => converted_part(mut run, options, part, metadata) }?
+    let chunks = state.with { mut run => converted_part(mut run, options, part, metadata) } catch { err => {
+        state.with { mut run => note_refused_part(mut run) }
+        fail err
+    } }
     for chunk in chunks {
         if UISink.cancelled() { fail .Cancelled }
         if json_text(chunk, "type") == "finish-step" {
@@ -209,6 +256,8 @@ priv fn write_message_part(state: std.sync.Mutex<UIMessageRun>, options: UIChunk
         }
         write_agent_chunk(chunk)?
     }
+    // The SDK reports a block that a transform did not start.
+    if issue is .Some(text) { write_message_part(state, options, with_field(with_field(.Null, "type", .Str("error")), "error", .Str(text.clone())))? }
 }
 
 priv fn finish_message_run(state: std.sync.Mutex<UIMessageRun>, gone: bool) -> bool needs { UIMessageHooks } {
@@ -242,11 +291,15 @@ pub fn DirectChatTransport.stream(client: DirectChatTransport, request: ChatRequ
     let now = StreamTransport.monotonic_ns()
     let clock = std.sync.Mutex.new(RunClock { started: now, step: now })
     defer drop_run_clock(move clock)
+    let turns = std.sync.Mutex.new(ToldTurns {})
+    defer drop_told_turns(move turns)
     let prompt = with_field(.Null, "prompt", .List(call.messages.items.clone()))
     try {
-        let run = provide { TimedTransport(call.timeout.clone(), !exact, !exact || !late, clock) } { stream_text_with_tools(call.agent.model, prompt, config)? }
+        let run = provide { TimedTransport(call.timeout.clone(), !exact, !exact || !late, clock), RetoldTurns(turns) } { stream_text_with_tools(call.agent.model, prompt, config)? }
         end_message_stream(.None, false)?
-        run
+        let retold = move run
+        retell_run(turns, mut retold)
+        retold
     } catch {
         SDKError { name, message, details, kind } => {
             let issue = SDKError { name, message, details, kind }

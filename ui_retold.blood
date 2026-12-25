@@ -1,0 +1,433 @@
+namespace genai
+
+// The SDK builds its steps, its callbacks and the messages of the next step
+// from the parts that come out of experimental_transform. Blood builds them
+// from the model's reply, so these functions repeat what a transform changed.
+
+priv struct ToldBlock {
+    /// text, reasoning, call, output, custom or file.
+    kind: str,
+    id: str,
+    text: str = "",
+    value: std.json.Value = .Null,
+    open: bool = false,
+}
+
+/// The parts of one step before and after the transforms.
+pub struct ToldStep {
+    priv source: Vec<ToldBlock> = [],
+    priv told: Vec<ToldBlock> = [],
+    /// The step has no assistant message.
+    priv silent: bool = false,
+}
+
+// Returns the SDK's error for a part of a block that never started.
+priv fn tell_part(mut blocks: Vec<ToldBlock>, part: std.json.Value) -> Option<str> {
+    let kind = json_text(part, "type")
+    let id = json_text(part, "id")
+    let block = if kind.starts_with("text-") { "text" } else { "reasoning" }
+    match kind {
+        "start-step" => blocks.clear(),
+        "text-start" | "reasoning-start" => blocks.push(ToldBlock { kind: block, id, open: true }),
+        "text-delta" | "reasoning-delta" | "text-end" | "reasoning-end" => {
+            let text = if kind.ends_with("-end") { "" } else if part.get_view("text").is_some() { json_text(part, "text") } else { json_text(part, "delta") }
+            let at = blocks.len()
+            while at > 0 {
+                at -= 1
+                if !blocks[at].open || blocks[at].kind != block || blocks[at].id != id { continue }
+                blocks[at].text.push(text)
+                if kind.ends_with("-end") { blocks[at].open = false }
+                return .None
+            }
+            return .Some("$block part $id not found")
+        },
+        "tool-call" => blocks.push(ToldBlock { kind: "call", id: json_text(part, "toolCallId"), value: part.get("input") ?? .Null }),
+        "custom" => blocks.push(ToldBlock { kind: "custom", id: json_text(part, "kind") }),
+        "file" | "reasoning-file" => blocks.push(ToldBlock { kind: "file", id: "" }),
+        "tool-result" => {
+            if !json_flag(part, "preliminary") {
+                blocks.push(ToldBlock { kind: "output", id: json_text(part, "toolCallId"), value: part.get("output") ?? .Null })
+            }
+        },
+        _ => (),
+    }
+    .None
+}
+
+priv fn was_changed(step: ToldStep) -> bool {
+    if step.source.len() != step.told.len() { return true }
+    for i in 0..step.source.len() {
+        if block_key(step.source[i]) != block_key(step.told[i]) || step.source[i].text != step.told[i].text ||
+            !is_deep_equal_data(step.source[i].value, step.told[i].value) { return true }
+    }
+    false
+}
+
+// A block of the reply with what became of it. No source means that the
+// transform added it, and no told block that it was left out.
+priv struct ToldPair { source: Option<ToldBlock> = .None, told: Option<ToldBlock> = .None }
+
+priv fn block_key(block: ToldBlock) -> str { "${block.kind} ${block.id}" }
+
+// Providers can use an ID again after its block ended, so count the uses.
+priv fn numbered_blocks(blocks: Vec<ToldBlock>) -> Map<str,u64> {
+    let places: Map<str,u64> = Map.new()
+    for i in 0..blocks.len() {
+        let uses: u64 = 0
+        while places.contains("$uses ${block_key(blocks[i])}") { uses += 1 }
+        let _ = places.insert("$uses ${block_key(blocks[i])}", i)
+    }
+    places
+}
+
+priv fn ToldStep.pairs(step: ToldStep) -> Vec<ToldPair> {
+    let places = numbered_blocks(step.told)
+    let origins = numbered_blocks(step.source)
+    let source_at: Map<u64,u64> = Map.new()
+    let known: Set<u64> = Set.new()
+    for key in origins.keys_view() {
+        if places.lookup(key) is .Some(at) {
+            let _ = source_at.insert(origins.lookup(key) ?? 0, at)
+            let _ = known.insert(at)
+        }
+    }
+    let pairs: Vec<ToldPair> = []
+    let next: u64 = 0
+    for i in 0..step.source.len() {
+        let source = step.source[i].clone()
+        if source_at.lookup(i) is .Some(at) {
+            for j in next..std.num.max(next, at) {
+                if !known.contains(j) { pairs.push(ToldPair { told: .Some(step.told[j].clone()) }) }
+            }
+            next = std.num.max(next, at + 1)
+            pairs.push(ToldPair { source: .Some(source), told: .Some(step.told[at].clone()) })
+        } else { pairs.push(ToldPair { source: .Some(source) }) }
+    }
+    for j in next..step.told.len() {
+        if !known.contains(j) { pairs.push(ToldPair { told: .Some(step.told[j].clone()) }) }
+    }
+    pairs
+}
+
+/// One item of the retold content: a changed item, or a new block after it.
+priv struct ToldItem { index: Option<u64> = .None, block: Option<ToldBlock> = .None, calls: u64 = 0 }
+
+// `items` describes the content that the step has now.
+priv fn retold_items(pairs: Vec<ToldPair>, items: Vec<ToldBlock>) -> Vec<ToldItem> {
+    let out: Vec<ToldItem> = []
+    let cursor: u64 = 0
+    let calls: u64 = 0
+    for pair in pairs {
+        if pair.source is .Some(given) {
+            let source = given.clone()
+            if source.kind == "output" { continue }
+            let found: Option<u64> = .None
+            // Text has no ID in the content.
+            if source.kind == "text" || source.kind == "reasoning" { source.id = "" }
+            for i in cursor..items.len() {
+                if items[i].kind != source.kind { continue }
+                if items[i].id == source.id && items[i].text == source.text { found = .Some(i); break }
+            }
+            if source.kind == "call" { calls += 1 }
+            if found is .Some(at) {
+                for i in cursor..at { out.push(ToldItem { index: .Some(i) }) }
+                cursor = at + 1
+                // An approval request belongs to its call.
+                if pair.told is .Some(block) { out.push(ToldItem { index: .Some(at), block: .Some(block.clone()) }) }
+                // A call that a transform hides still ran, and its result needs it.
+                else if source.kind == "call" { out.push(ToldItem { index: .Some(at) }) }
+                while cursor < items.len() && items[cursor].kind == "tool-approval-request" {
+                    out.push(ToldItem { index: .Some(cursor) })
+                    cursor += 1
+                }
+                continue
+            }
+            // Empty text has no place in the content yet.
+            if !source.text.is_empty() { continue }
+        }
+        if pair.told is .Some(block) {
+            if (block.kind == "text" || block.kind == "reasoning") && !block.text.is_empty() {
+                out.push(ToldItem { block: .Some(block.clone()), calls })
+            }
+        }
+    }
+    for i in cursor..items.len() { out.push(ToldItem { index: .Some(i) }) }
+    out
+}
+
+priv fn joined_blocks(blocks: Vec<ToldBlock>, kind: str) -> str {
+    let out = ""
+    for block in blocks { if block.kind == kind { out.push(block.text) } }
+    out
+}
+
+priv fn told_output(blocks: Vec<ToldBlock>, id: str) -> Option<std.json.Value> {
+    for block in blocks { if block.kind == "output" && block.id == id { return .Some(block.value.clone()) } }
+    .None
+}
+
+// The new output of a tool, if a transform changed it.
+priv fn ToldStep.output(step: ToldStep, id: str) -> Option<std.json.Value> {
+    let .Some(before) = told_output(step.source, id) else { return .None }
+    let .Some(after) = told_output(step.told, id) else { return .None }
+    if is_deep_equal_data(before, after) { .None } else { .Some(after) }
+}
+
+priv struct RetoldText { text: str, ends: Vec<u64>, items: Vec<ResponseText> }
+
+priv fn bare_item(item: ResponseText) -> bool {
+    item.text.is_empty() && item.reasoning_provider.is_none() && item.provider_metadata.is_null() && item.item_id.is_empty() && item.thought_signature.is_none()
+}
+
+priv fn adds_text(pair: ToldPair) -> bool {
+    let .Some(block) = pair.told else { return false }
+    let old = if pair.source is .Some(source) { source.text.clone() } else { "" }
+    block.kind == "text" && old.is_empty() && !block.text.is_empty()
+}
+
+priv fn retold_text(step: ToldStep, text: str, ends: Vec<u64>, items: Vec<ResponseText>) -> RetoldText {
+    let next = RetoldText { text: text.clone(), ends: ends.clone(), items: [] }
+    if joined_blocks(step.source, "text") == text {
+        next.text = joined_blocks(step.told, "text")
+        let count = step.source.filter({ block => block.kind == "text" }).len()
+        let sums: Vec<u64> = []
+        let at: u64 = 0
+        for block in step.told {
+            if block.kind != "text" || (block.text.is_empty() && ends.len() != count) { continue }
+            at += block.text.len()
+            sums.push(at)
+        }
+        next.ends = if sums.len() > 1 || !ends.is_empty() { move sums } else { [] }
+    }
+    let blocks: Vec<ToldBlock> = []
+    // Only Gemini sends reasoning without a signature or an item of its own.
+    let provider = "google"
+    let has_text = false
+    for item in items {
+        let kind = if item.file.is_some() { "file" } else if item.custom_kind.is_some() { "custom" } else if item.reasoning_provider.is_some() { "reasoning" } else { "text" }
+        if kind == "text" { has_text = true }
+        if item.reasoning_provider is .Some(name) { provider = name.clone() }
+        blocks.push(ToldBlock { kind, id: item.custom_kind.clone() ?? "", text: item.text.clone() })
+    }
+    let pairs = step.pairs()
+    // Text without items is one string, which cannot hold the place of a new block. Give every block an item then.
+    let split = !has_text && pairs.any({ pair => adds_text(pair) })
+    if split { for pair in mut pairs { if pair.told is .Some(block) { if block.kind == "text" { pair.source = .None } } } }
+    for entry in retold_items(pairs, blocks) {
+        if entry.index is .Some(i) {
+            let item = items[i].clone()
+            if entry.block is .Some(block) { item.text = block.text.clone() }
+            if entry.block.is_none() || !bare_item(item) { next.items.push(move item) }
+        } else if entry.block is .Some(block) {
+            // Without text items, `text` holds all of the text.
+            if block.kind == "text" && !has_text && !split { continue }
+            next.items.push(ResponseText { after_calls: entry.calls, text: block.text.clone(),
+                reasoning_provider: if block.kind == "reasoning" { .Some(provider.clone()) } else { .None } })
+        }
+    }
+    next
+}
+
+priv fn retell_calls(step: ToldStep, mut calls: Vec<ToolCall>) {
+    for pair in step.pairs() {
+        let .Some(source) = pair.source else { continue }
+        let .Some(told) = pair.told else { continue }
+        if source.kind != "call" || is_deep_equal_data(source.value, told.value) { continue }
+        for call in mut calls { if call.id == source.id { call.arguments = told.value.encode() } }
+    }
+}
+
+priv fn retell_results(step: ToldStep, mut results: Vec<ToolResult>) {
+    for result in mut results {
+        // A host's own model output does not follow from the value.
+        if result.model_output.is_some() || !(result.kind is .Json | .Text) { continue }
+        if step.output(result.id) is .Some(value) {
+            result.kind = if value.is_str() { .Text } else { .Json }
+            result.json = value.encode()
+        }
+    }
+}
+
+priv fn retold_content(step: ToldStep, content: std.json.Value) -> std.json.Value {
+    let blocks: Vec<ToldBlock> = []
+    for i in 0..content.len() {
+        let part = content.at(i) ?? .Null
+        let kind = json_text(part, "type")
+        blocks.push(ToldBlock { kind: if kind == "tool-call" { "call" } else if kind == "reasoning-file" { "file" } else { kind.clone() },
+            id: if kind == "custom" { json_text(part, "kind") } else { json_text(part, "toolCallId") }, text: json_text(part, "text") })
+    }
+    let parts: Vec<std.json.Value> = []
+    for entry in retold_items(step.pairs(), blocks) {
+        let part = if entry.index is .Some(i) { content.at(i) ?? .Null } else { std.json.Value.Null }
+        if entry.block is .Some(block) {
+            if block.kind == "call" {
+                if !is_deep_equal_data(part.get("input") ?? .Null, block.value) && step.recalled(block) { part = with_field(part, "input", block.value) }
+            } else if block.kind == "custom" || block.kind == "file" {}
+            else if part.is_null() { part = extracted_part(block.kind, block.text) }
+            else if block.kind == "text" && block.text.is_empty() && part.get_view("providerOptions").is_none() { continue }
+            else { part = with_field(part, "text", .Str(block.text.clone())) }
+        }
+        parts.push(move part)
+    }
+    .List(parts.items)
+}
+
+priv fn ToldStep.recalled(step: ToldStep, told: ToldBlock) -> bool {
+    for block in step.source { if block.kind == "call" && block.id == told.id { return !is_deep_equal_data(block.value, told.value) } }
+    false
+}
+
+priv fn retold_answers(step: ToldStep, content: std.json.Value) -> std.json.Value {
+    let parts: Vec<std.json.Value> = []
+    for i in 0..content.len() {
+        let part = content.at(i) ?? .Null
+        let kind = json_text(part.get("output") ?? .Null, "type")
+        if json_text(part, "type") == "tool-result" && (kind == "text" || kind == "json") {
+            if step.output(json_text(part, "toolCallId")) is .Some(value) {
+                let output = with_field(.Null, "type", .Str(if value.is_str() { "text" } else { "json" }))
+                part = with_field(part, "output", with_field(output, "value", value))
+            }
+        }
+        parts.push(move part)
+    }
+    .List(parts.items)
+}
+
+/// The step as the SDK reports it after the transforms.
+priv fn retold_step(told: ToldStep, step: Generation) -> Generation {
+    let next = step.clone()
+    if !was_changed(told) { return next }
+    let texts = retold_text(told, step.text, step.text_block_ends, step.response_text)
+    next.text = texts.text.clone()
+    next.text_block_ends = texts.ends.clone()
+    next.response_text = texts.items.clone()
+    if step.reasoning is .Some(reasoning) {
+        if joined_blocks(told.source, "reasoning") == reasoning {
+            next.reasoning = if told.told.any({ block => block.kind == "reasoning" }) { .Some(joined_blocks(told.told, "reasoning")) } else { .None }
+        }
+    }
+    retell_calls(told, mut next.calls)
+    for part in mut next.tool_outputs {
+        if json_text(part, "type") != "tool-result" { continue }
+        if told.output(json_text(part, "toolCallId")) is .Some(value) { part = with_field(part, "output", value) }
+    }
+    next.response_messages = []
+    if !step.response_messages.any({ message => json_text(message, "role") == "assistant" }) {
+        let added = retold_content(told, .Null)
+        if added.len() > 0 { next.response_messages.push(with_field(with_field(.Null, "role", .Str("assistant")), "content", added)) }
+    }
+    for message in step.response_messages {
+        let content = message.get("content") ?? .Null
+        if json_text(message, "role") == "tool" { next.response_messages.push(with_field(message, "content", retold_answers(told, content))); continue }
+        let retold = retold_content(told, content)
+        if retold.len() > 0 { next.response_messages.push(with_field(message, "content", retold)) }
+    }
+    next
+}
+
+priv fn told_calls(step: ToldStep, calls: Vec<ToolCall>) -> bool {
+    let ids: Vec<str> = []
+    for block in step.source { if block.kind == "call" { ids.push(block.id.clone()) } }
+    if ids.len() != calls.len() { return false }
+    for i in 0..ids.len() { if calls[i].id != ids[i] { return false } }
+    true
+}
+
+/// Change the messages that a step added after `start`.
+priv fn retell_messages(step: ToldStep, start: u64, mut messages: Vec<Message>) {
+    if !was_changed(step) { return }
+    for i in start..messages.len() {
+        if messages[i].role != .Assistant || messages[i].text != joined_blocks(step.source, "text") || !told_calls(step, messages[i].calls) { continue }
+        let texts = retold_text(step, messages[i].text, messages[i].text_block_ends, messages[i].response_text)
+        messages[i].text = texts.text.clone()
+        messages[i].text_block_ends = if texts.ends.len() > 1 { texts.ends.clone() } else { [] }
+        messages[i].response_text = texts.items.clone()
+        retell_calls(step, mut messages[i].calls)
+        for j in i+1..messages.len() { retell_results(step, mut messages[j].results) }
+        return
+    }
+}
+
+/// How much of the history the last step has already sent.
+@derive(Copy)
+priv struct ToldTurns { step: Option<u64> = .None, base: u64 = 0, len: u64 = 0 }
+
+priv fn drop_told_turns(move turns: std.sync.Mutex<ToldTurns>) { let _ = std.sync.Mutex.into_inner(move turns) }
+
+/// Gives the caller's Middleware the history that the SDK would give it.
+priv layer RetoldTurns(turns: view std.sync.Mutex<ToldTurns>): Middleware needs { Middleware, UIMessageStream } {
+    fn trace(channel: str, event: TraceEvent) { Middleware.trace(channel, event) }
+    fn prepare_context(step: u64, history: Vec<Message>, mut context: AgentContext) fails { Error } { retold_context(turns, step, history, mut context)? }
+    fn prepare(step: u64, mut history: Vec<Message>, mut options: Options) fails { Error } { retold_prepare(turns, step, mut history, mut options)? }
+    fn poll_steering(step: u64, mut steering: Steering) { Middleware.poll_steering(step, mut steering) }
+    fn interrupts() -> bool { Middleware.interrupts() }
+    fn poll_interrupt(step: u64, mut steering: Steering) { Middleware.poll_interrupt(step, mut steering) }
+    fn steer(info: StepInfo, mut steering: Steering) { Middleware.steer(info, mut steering) }
+    fn delivery(outcome: SteeringOutcome) { Middleware.delivery(outcome) }
+    fn observe(info: StepInfo) { Middleware.observe(info) }
+    fn cancelled() -> bool { Middleware.cancelled() }
+    fn stop(info: StepInfo) -> bool { Middleware.stop(info) }
+}
+
+// An interrupted step prepares its messages again from the same start.
+priv fn new_turns_start(turns: std.sync.Mutex<ToldTurns>, step: u64) -> u64 {
+    turns.with { held => if held.step == .Some(step) { held.base } else { held.len } }
+}
+
+priv fn retell_last(turns: std.sync.Mutex<ToldTurns>, step: u64, mut history: Vec<Message>) needs { UIMessageStream } {
+    let steps = UIMessageStream.told_steps()
+    if step == 0 || step > steps.len() { return }
+    let start = new_turns_start(turns, step)
+    retell_messages(steps[step - 1], start, mut history)
+    if steps[step - 1].silent { drop_empty_replies(start, mut history) }
+}
+
+priv fn silence_step(mut told: ToldStep, step: Generation) {
+    told.silent = !step.response_messages.any({ message => json_text(message, "role") == "assistant" })
+}
+
+// A reply without content adds no message.
+priv fn drop_empty_replies(start: u64, mut history: Vec<Message>) {
+    let empty = for i in start..history.len() { if empty_reply(history[i]) { break true } } else { false }
+    if !empty { return }
+    let kept: Vec<Message> = []
+    for i in 0..history.len() { if i < start || !empty_reply(history[i]) { kept.push(history[i].clone()) } }
+    history = move kept
+}
+
+priv fn empty_reply(message: Message) -> bool {
+    message.role == .Assistant && message.text.is_empty() && message.response_text.all({ item => bare_item(item) }) && message.calls.is_empty() &&
+        message.provider_results.is_empty() && message.parts.is_empty() && message.attachments.is_empty() && message.provider_approvals.is_empty()
+}
+
+priv fn retold_context(turns: std.sync.Mutex<ToldTurns>, step: u64, history: Vec<Message>, mut context: AgentContext)
+    needs { Middleware, UIMessageStream } fails { Error }
+{
+    let steps = UIMessageStream.told_steps()
+    if step == 0 || step > steps.len() || !(steps[step - 1].silent || was_changed(steps[step - 1])) { return Middleware.prepare_context(step, history, mut context)? }
+    let messages = history.clone()
+    retell_last(turns, step, mut messages)
+    Middleware.prepare_context(step, messages, mut context)?
+}
+
+priv fn retold_prepare(turns: std.sync.Mutex<ToldTurns>, step: u64, mut history: Vec<Message>, mut options: Options)
+    needs { Middleware, UIMessageStream } fails { Error }
+{
+    retell_last(turns, step, mut history)
+    Middleware.prepare(step, mut history, mut options)?
+    let base = new_turns_start(turns, step)
+    let len = history.len()
+    turns.with { mut held => held = ToldTurns { step: .Some(step), base, len } }
+}
+
+/// Give the finished run the same steps and history.
+priv fn retell_run(turns: std.sync.Mutex<ToldTurns>, mut run: AgentRun) needs { UIMessageStream } {
+    let steps = UIMessageStream.told_steps()
+    retell_last(turns, steps.len(), mut run.history)
+    let next: u64 = 0
+    for step in mut run.steps {
+        if !step.step_started || next >= steps.len() { continue }
+        step = retold_step(steps[next], step)
+        next += 1
+    }
+}

@@ -108,6 +108,28 @@ function transformCases() {
   return cases;
 }
 
+// The steps, the callbacks and the messages of the next step come from the parts that leave the transform.
+function retoldCases() {
+  const cases = [], kinds = ['word','line','upper','loud','plain','quiet','mute','note','think'], open = 'data: ', row = value => open+JSON.stringify(value)+'\n\n';
+  const claude = (...blocks) => ({headers:{'content-type':'text/event-stream'},body:[{type:'message_start',message:{id:'m',model:'c',role:'assistant',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:3,output_tokens:1}}},
+    ...blocks.flatMap(([content_block,...deltas],index)=>[{type:'content_block_start',index,content_block},...deltas.map(delta=>({type:'content_block_delta',index,delta})),{type:'content_block_stop',index}]),
+    {type:'message_delta',delta:{stop_reason:blocks.some(([{type}])=>type === 'tool_use') ? 'tool_use' : 'end_turn',stop_sequence:null},usage:{output_tokens:5}},{type:'message_stop'}].map(event=>'event: '+event.type+'\n'+row(event)).join('')});
+  const text = value => [{type:'text',text:''},{type:'text_delta',text:value}], use = id => [{type:'tool_use',id,name:'work',input:{}},{type:'input_json_delta',partial_json:'{"city":"Rome"}'}];
+  const think = value => [{type:'thinking',thinking:'',signature:''},{type:'thinking_delta',thinking:value},{type:'signature_delta',signature:'s1'}];
+  const gemini = text => ({headers:{'content-type':'text/event-stream'},body:row({responseId:'g',candidates:[{content:{role:'model',parts:[{text}]},finishReason:'STOP'}],usageMetadata:{promptTokenCount:3,candidatesTokenCount:2,totalTokenCount:5}})});
+  const several = {tools:['work'],replies:[called('c1'),called('c2'),words]};
+  const reason = id => ({...sse([delta({reasoning_content:'I look '}),delta({reasoning_content:'it up'}),delta({content:'one mo'}),delta({content:'ment'}),delta({tool_calls:[{index:0,id,type:'function',function:{name:'work',arguments:'{"city":"Rome"}'}}]}),delta({},'tool_calls'),usage])});
+  const runs = [several,{...several,messages:[user,earlier,{...user,id:'v'}]},{...several,provider:'compatible',replies:[reason('c1'),reason('c2'),thinking]},{replies:[answer,words,answer],steering:[{id:'a',text:'More',queued:true},{id:'b',text:'More',queued:true}]},
+    {...several,provider:'anthropic',replies:[claude(think('let me see'),text('one word'),text('two words'),use('c1')),claude(use('c2'),use('c3')),claude(text('all done'))]},
+    ...['chat','anthropic','gemini'].map(provider=>({provider,replies:provider === 'chat' ? [sse([delta({},'stop'),usage]),answer] : provider === 'anthropic' ? [claude(text('')),claude(text('ok'))] : [gemini(''),gemini('ok')],steering:[{id:'a',text:'More',queued:true}]})),
+    {tools:['shout'],replies:[called('c1','shout'),words]},{tools:['ask'],replies:[called('c1','ask')]},{...several,replies:[called('bad1'),words]},
+    {...several,replies:[broken,called('c1'),words],agent:{streamRetries:1,maxRetries:1}},{...several,replies:[called('c1'),broken]}];
+  for (const transform of kinds) runs.forEach((run,at)=>cases.push({...base,...run,entry:functions[at%3],transform,bodies:true,generation:true}));
+  // The SDK refuses a delta whose block a transform did not start. Its run goes on unread, so no steering and no callbacks here.
+  for (const entry of entries.slice(1)) for (const run of [{replies:[answer]},{...several,provider:'anthropic',replies:[claude(use('c1')),claude(text('all done'))]},{replies:[broken]}]) cases.push({...base,...run,entry,transform:'bare',settings:{responseMessageId:'reply',track:run.replies.length === 1}});
+  return cases;
+}
+
 function steeringCases() {
   const cases = [], say = (id,queued=false) => ({id,text:'Say '+id,queued});
   const lists = [[],[say('a')],[say('a',true)],[say('a'),say('b')],[say('a',true),say('b',true)],[say('a',true),say('b')],[say('a'),say('a')],[{id:'e',text:''}]];
@@ -160,5 +182,5 @@ function fileCases() {
 }
 
 export async function testUIAgentCall(compareAsync) {
-  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases(),malformedCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
+  for (const cases of [callCases(),transformCases(),steeringCases(),stepCases(),fileCases(),httpCases(),timeoutCases(),startCases(),malformedCases(),retoldCases()]) await compareAsync('ui-gaps',cases,sdkRun,project);
 }
