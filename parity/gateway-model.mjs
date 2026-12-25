@@ -115,8 +115,33 @@ function promptRows(count) {
   return rows;
 }
 
+/** The files that a reply gives by an address, with every end that a download can have. */
+export const fileAddresses = { 'https://a.test/a.png': 'PNG', 'https://a.test/b.txt': 'Hi é😀', 'https://a.test/empty': '', 'https://a.test/none': null,
+  'https://a.test/refused': { fail: { name: 'AI_DownloadError', message: 'No' } }, 'https://a.test/broken': { fail: { name: 'Error', message: 'Broken pipe' } }, 'https://a.test/stopped': { fail: { name: 'AbortError', message: 'Stopped' } } };
+const addressed = (url, rest) => ({ type: 'file', mediaType: 'image/png', data: { type: 'url', url }, ...rest });
+const call = { type: 'tool-call', toolCallId: 'c1', toolName: 'work', input: '{}' };
+const work = { order: ['work'], tools: { work: { description: 'Work', schema: { type: 'object', properties: {} }, output: 'ok', hooks: true } }, stopWhen: [{ steps: 2 }] };
+
+export function fileRows(reply) {
+  const rows = [], add = (content, rest) => rows.push({ files: fileAddresses, ...rest, settings: { maxRetries: 2, ...rest?.settings }, replies: [reply(content), done, done] });
+  for (const url of [...Object.keys(fileAddresses), 'https://a.test/unknown', 'not an address', '', 'HTTPS://A.test/a b.png'])
+    for (const type of ['file', 'reasoning-file']) {
+      const file = addressed(url, { type });
+      add([file]); add([{ type: 'text', text: 'One' }, { ...file, providerMetadata: metadata }, { type: 'text', text: 'Two' }]);
+      add([{ type: 'reasoning', text: 'Hm' }, file, call, { type: 'text', text: 'Two' }], work);
+      add([call, file], { ...work, settings: { toolChoice: 'none' } }); add([file, { type: 'text', text: 'Two' }], { ...work, settings: { toolChoice: 'required' } });
+      add([{ type: 'text', text: '{"a":1}' }, file], { output: { kind: 'json' } });
+    }
+  // The files come one after the other, and the first failure ends the call.
+  const urls = Object.keys(fileAddresses);
+  for (const a of urls) for (const b of urls) add([addressed(a), { type: 'text', text: 'One' }, addressed(b), { type: 'file', mediaType: 'text/plain', data: { type: 'data', data: 'SGk=' } }, addressed(a, { type: 'reasoning-file' })]);
+  return rows;
+}
+
 export async function testGatewayModel(compare) {
-  for (const rows of [failureRows(), settingRows(), loginRows(), answerRows(500), promptRows(500)]) {
+  // An aborted download ends an agent of Blood with its own error for a stop, so only the stream cases compare it.
+  const files = fileRows(content => answer(content)).filter(row => !JSON.stringify(row.replies).includes('a.test/stopped'));
+  for (const rows of [files, failureRows(), settingRows(), loginRows(), answerRows(500), promptRows(500)]) {
     const cases = rows.map(row => JSON.stringify({ ...base, ...row, settings: { ...base.settings, ...row.settings } }));
     for (let i = 0; i < cases.length; i += 200) await compare('text-run', cases.slice(i, i + 200), input => gatewayRun(input));
   }

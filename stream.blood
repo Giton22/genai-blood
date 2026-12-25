@@ -68,6 +68,8 @@ pub service Observer {
     fn changed_finish() -> std.json.Value { .Null }
     /// The delay of StreamTransform.Smooth after each word. Sleep here to pace the text as the SDK does.
     fn smooth_pause(_ms: u64) {}
+    /// Fetch a file that the reply gives by its address. See Transport.reply_file.
+    fn reply_file(_url: str) -> Option<Vec<u8>> fails { SDKError } { fail unfetched_file() }
     fn cancelled() -> bool { false }
 }
 
@@ -338,6 +340,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.parts = parts
         stream.raw_chunks = parts && options.include.raw_chunks && format != .Gateway
         stream.gateway.raw = parts && options.include.raw_chunks
+        stream.gateway.withholds = format == .Gateway && (withheld || options.tool_choice is .None)
         stream.keeps_chunks = model.provider is .Compatible { .. } && options.compatible_hooks.stream_metadata.is_some()
         stream.check_early_error = model.provider is .OpenAI | .Responses | .Anthropic
         if previews.agent_parts {
@@ -438,6 +441,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
             if stream.sdk {
                 if next_stream_delay(mut retry, mut terminal, stream, options) is .Some(ms) {
+                    leave_covered(mut stream)
                     // Retries synthesize an end boundary without provider metadata.
                     if stream.parts && format == .Responses && stream.text_open && stream.pipeline.stages.is_empty() {
                         stream.text_open = false
@@ -966,10 +970,11 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             stream.show(start)?
         }
     }
+    if stream.format == .Gateway { fetch_ready_files(mut stream)? }
     if stream.sdk && (!stream.ready.is_empty() ||
         (stream.format == .Gemini && (!stream.pending.is_empty() || !stream.google.active.is_empty()))) {
         stream.emitted = true
-        stream.begin_step()?
+        if opens_step(stream) { stream.begin_step()? }
         let ready = move stream.ready
         stream.ready = []
         stream.deliver(move ready)?
@@ -1045,7 +1050,7 @@ priv enum DeferredPart {
     ReasonStart { id: str, metadata: std.json.Value },
     ReasonDelta { text: str, metadata: std.json.Value },
     ReasonEnd { metadata: std.json.Value },
-    GatewayText { text: str, metadata: std.json.Value }, GatewayEnd { metadata: std.json.Value },
+    GatewayText { text: str, metadata: std.json.Value, repeated: bool }, GatewayEnd { metadata: std.json.Value },
     Block { part: std.json.Value },
     ChatSegment { text: str, reasoning: bool },
     GoogleText { text: str, signature: Option<str>, thought: bool }, GoogleEnd,
@@ -1110,11 +1115,22 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
             .Raw(item) => {
                 let kind = json_text(item, "type")
                 if (kind == "tool-result" || kind == "tool-error") && !json_flag(item, "preliminary") { stream.closed_results += 1 }
+                if json_flag(item, "repeated") {
+                    stream.gateway.repeated = true
+                    stream.emit_part(without_fields(item, ["repeated"]))?
+                    stream.gateway.repeated = false
+                    continue
+                }
                 stream.emit_part(item.clone())?
                 stream.preview_part(item)?
             },
             .Custom(block) => {
-                if block.file is .Some(file) && stream.format == .Gateway { stream.emit_part(generated_file_part(block, file))? }
+                if block.file is .Some(file) && stream.format == .Gateway {
+                    let part = generated_file_part(block, file)
+                    // An error of the tool choice shows the file as the provider sent it.
+                    stream.note_arrival(if block.file_url is .Some(url) { with_field(part, "sourceUrl", .Str(url.clone())) } else { part.clone() })
+                    stream.pass_part(move part)?
+                }
                 else if block.file is .Some(file) {
                     stream.google.hidden = false
                     stream.close_text()?
@@ -1133,16 +1149,18 @@ priv fn Stream.deliver(mut stream: Stream, move parts: Vec<DeferredPart>) needs 
             .ReasonStart { id, metadata } => stream.reason_start(id, metadata)?,
             .ReasonDelta { text, metadata } => stream.reason_delta(text, metadata)?,
             .ReasonEnd(metadata) => stream.reason_end(metadata)?,
-            .GatewayText { text, metadata } => {
+            .GatewayText { text, metadata, repeated } => {
                 if !metadata.is_null() { stream.text_metadata = metadata.clone() }
                 // The SDK leaves out a piece without text and without provider data.
                 if text.is_empty() && metadata.is_null() { continue }
                 stream.gateway.delta_metadata = move metadata
+                stream.gateway.repeated = repeated
                 if text.is_empty() && stream.parts && !stream.output_progress.object_api {
                     stream.text_boundary(.Start)?
                     stream.output_delta("")?
                 } else { stream.accept_text(move text)? }
                 stream.gateway.delta_metadata = .Null
+                stream.gateway.repeated = false
             },
             .GatewayEnd(metadata) => {
                 if !metadata.is_null() { stream.text_metadata = metadata.clone() }
@@ -1240,7 +1258,9 @@ priv fn Stream.tell_block(mut stream: Stream, part: std.json.Value) needs { Obse
     let source = json_text(part, "id")
     let key = "${if thought { "reasoning" } else { "text" }}/$source"
     if kind.ends_with("-start") {
-        let id = if stream.parts { stream.reserve_id(if thought { "reasoning" } else { "text" }, source)? } else { source.clone() }
+        // A Gateway block has the ID that its provider gave.
+        let given = if stream.format == .Gateway { stream.gateway.names[source.parse_u64() ?? 0].clone() } else { source.clone() }
+        let id = if stream.parts { stream.reserve_id(if thought { "reasoning" } else { "text" }, given)? } else { move given }
         for side in mut stream.sides { if side.key == key { side.key = "" } }
         stream.sides.push(SideBlock { key: key.clone(), thought, id: move id, after: stream.closed_inputs, results: stream.closed_results })
     }
@@ -1287,7 +1307,7 @@ priv fn Stream.flush_block_output(mut stream: Stream) needs { Observer } fails {
 priv fn Stream.close_sides(mut stream: Stream, thought: bool) needs { Observer } fails { Error } {
     let (group, kind) = if thought { ("reasoning/", "reasoning-end") } else { ("text/", "text-end") }
     let keys: Vec<str> = []
-    for side in stream.sides { if side.key.starts_with(group) { keys.push(side.key.clone()) } }
+    for side in stream.sides { if side.key.starts_with(group) && ends_with_attempt(stream, side.key) { keys.push(side.key.clone()) } }
     for key in keys { stream.tell_block(v4_boundary(kind, key[group.len()..key.len()].clone()))? }
 }
 
@@ -1507,6 +1527,7 @@ priv fn Stream.reserve_id(mut stream: Stream, kind: str, original: str) -> str n
         }
     }
     stream.used_ids.insert("$kind/$id")
+    if stream.format == .Gateway && id != original { stream.gateway.renamed.push(RenamedBlock { kind: kind.clone(), shown: id.clone(), id: original.clone() }) }
     id
 }
 
@@ -1585,7 +1606,7 @@ priv fn Stream.pass_part(mut stream: Stream, move part: std.json.Value) needs { 
 
 // The error of a broken tool choice shows the answer in the order in which it came. A call has its place there.
 priv fn Stream.note_arrival(mut stream: Stream, part: std.json.Value) {
-    if stream.parts && stream.choice.is_some() { stream.result.arrived.push(part.clone()) }
+    if stream.parts && stream.choice.is_some() { stream.result.arrived.push(own_part(stream, part)) }
 }
 
 priv fn Stream.note_text(mut stream: Stream, delta: str) {
@@ -1599,7 +1620,7 @@ priv fn close_input(mut stream: Stream) {
 
 // A transport reports through the Observer that it was given, so a layer around the call does not see these parts.
 priv fn Stream.show(mut stream: Stream, part: std.json.Value) needs { Observer } fails { Error } {
-    if stream.keeps_parts { stream.kept_parts.push(part.clone()) }
+    if stream.keeps_parts { stream.kept_parts.push(kept_part(stream, part)) }
     if stream.route.on { return show_routed(mut stream.route,part,took_reply(stream,stream.check_early_error))? }
     Observer.on_model_part(part)?
 }

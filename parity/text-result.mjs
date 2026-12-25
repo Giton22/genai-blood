@@ -68,6 +68,18 @@ export function gatewayRequest(url, headers) {
   return [String(url), sent, client.replace(/(^| )ai-sdk.*$/, '')];
 }
 
+/** Downloads that a case prescribes for the files of a reply: text, a failure or nothing. As over a network, the
+ * answer never comes at once: a failure in the same turn would discard the parts that still wait in the SDK's streams. */
+export const downloads = (files, note) => async requests => {
+  for (const { url } of requests) note('fetch', String(url));
+  for (let turn = 0; turn < 5; turn++) await new Promise(setImmediate);
+  return requests.map(({ url }) => {
+    const entry = files[url];
+    if (entry?.fail) throw Object.assign(new Error(entry.fail.message), { name: entry.fail.name });
+    return typeof entry === 'string' ? { data: new TextEncoder().encode(entry), mediaType: 'text/other' } : null;
+  });
+};
+
 export async function textRun(text) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, value) => trace.push([kind, plain(value)]);
   const checked = schema => ai.jsonSchema(schema, { validate: value => (schema.required ?? []).every(key => Object.hasOwn(value, key))
@@ -104,6 +116,7 @@ export async function textRun(text) {
         result = await run({ ...input.settings, model: model(input.provider), tools, ...(input.output && { output: outputFixture(input.output) }),
           ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks,
           ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
+          ...(input.files && { experimental_download: downloads(input.files, note) }),
           _internal: { generateId: () => `generated-${sent}`, generateCallId: () => 'run-1', now: () => 0 } });
       } catch (error) {
         for (const ms of delays.splice(0)) note('wait', ms);

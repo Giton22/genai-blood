@@ -1,6 +1,6 @@
 // Streams of a Gateway model as the SDK's V4 parts: every part with the fields that it can have, blocks that overlap, errors and broken ends.
 import { randoms } from './core-audit.mjs';
-import { failureRows, gatewayRun, loginRows } from './gateway-model.mjs';
+import { failureRows, fileRows, gatewayRun, loginRows } from './gateway-model.mjs';
 import { sse, streamRun, streamView } from './stream-run.mjs';
 import { changes, several, stops, transformRun, transformView } from './stream-transform.mjs';
 
@@ -49,9 +49,6 @@ function partRows(count) {
     const queues = [...some(4, () => pick(others)()), ...(local ? [[...input('c1', 'work', '{"x":1}'), { type: 'tool-call', toolCallId: 'c1', toolName: 'work', input: pick(['{}', '{"x":1}', '']), ...own() }]] : [])];
     let parts = [];
     if (overlap) while (queues.some(queue => queue.length)) parts.push(pick(queues.filter(queue => queue.length)).shift()); else parts.push(...queues.flat());
-    // A second block with the ID of an open one breaks the protocol. Blood gives its text to the other block.
-    const open = new Set();
-    parts = parts.filter(part => { const [, type, edge] = /^(text|reasoning)-(start|end)$/.exec(part.type) ?? [], key = `${type} ${part.id}`; if (edge === 'start' && open.has(key)) return false; if (edge === 'start') open.add(key); else if (edge) open.delete(key); return true; });
     if (raw) parts.splice(Math.floor(parts.length / 2), 0, { type: 'raw', rawValue: { any: [i] } });
     const head = [...(chance(0.7) ? [{ type: 'stream-start', warnings: pick([[], [{ type: 'unsupported', feature: 'seed' }]]) }] : []), ...(chance(0.6) ? [{ type: 'response-metadata', ...pick([{ id: 'r1' }, { modelId: 'other' }, { id: 'r2', modelId: 'real', timestamp: '2020-01-01T00:00:00.000Z' }, {}]) }] : [])];
     rows.push(row([...head, ...parts, ...(chance(0.95) ? [end({ usage: pick(usages), finishReason: { unified: pick(['stop', 'length', 'content-filter', 'tool-calls', 'error', 'other']), ...(chance(0.6) && { raw: 'r' }) }, ...own() })] : [])],
@@ -61,6 +58,25 @@ function partRows(count) {
 }
 
 // The transforms of a run over the parts of a Gateway model: two steps with a tool, blocks next to each other, provider data and a failed stream.
+/** Files that come with an address, in every place of a stream. A stream waits for each of them. */
+const addressRows = () => fileRows(content => ({ body: sse([{ type: 'stream-start', warnings: [] }, ...content.flatMap((part, i) =>
+  part.type === 'text' ? text(String(i), part.text) : part.type === 'reasoning' ? [{ type: 'reasoning-start', id: String(i) }, { type: 'reasoning-delta', id: String(i), delta: part.text }, { type: 'reasoning-end', id: String(i) }] : [part]), end()]) }))
+  .flatMap(row => [undefined, ...(row.tools ? [1] : [])].map(streamRetries => JSON.stringify({ ...base, ...row, settings: { ...base.settings, ...row.settings, streamRetries } })));
+
+/** Every order of up to five starts, pieces and ends of one block. A start can repeat the ID of an open block, and a piece can have no block. */
+function repeatedRows() {
+  const orders = [[]], rows = [];
+  for (let from = 0, size = 1; size <= 5; size++) { const to = orders.length; for (; from < to; from++) for (const edge of ['start', 'delta', 'end']) orders.push([...orders[from], edge]); }
+  for (const type of ['text', 'reasoning']) for (const order of orders.slice(1)) {
+    const parts = order.map((edge, i) => ({ type: `${type}-${edge}`, id: '0', ...(edge === 'delta' && { delta: `${i} ` }), ...(i % 2 && { providerMetadata: { x: { i } } }) }));
+    rows.push(row([...parts, end()]));
+    // The other block keeps the ID apart, and a failed attempt ends what is open.
+    if (order.length < 5) rows.push(row([{ type: 'text-start', id: 'a' }, ...parts, { type: 'text-delta', id: 'a', delta: 'A' }, { type: 'text-end', id: 'a' }, end()]));
+    if (order.length < 5) rows.push(row([...parts, { type: 'error', error: 'busy' }], { recover: true, settings: { streamRetries: 1 } }));
+  }
+  return rows;
+}
+
 function transformRows() {
   const tools = { work: { description: 'Works', schema: { type: 'object', properties: {} }, output: { a: 1 } }, fail: { description: 'Fails', schema: { type: 'object', properties: {} }, output: null, broken: 'broken' } };
   const use = [{ type: 'stream-start', warnings: [] }, { type: 'reasoning-start', id: 'w' }, { type: 'reasoning-delta', id: 'w', delta: 'Let me see' }, { type: 'reasoning-end', id: 'w', providerMetadata: signed }, ...text('t', 'I will', ' look'),
@@ -83,6 +99,6 @@ export async function testGatewayParts(compare) {
   // The failures and logins of a buffered call. The answers after them are streams.
   const early = [...failureRows(), ...loginRows()].map(given => JSON.stringify({ ...base, ...given, settings: { ...base.settings, ...given.settings },
     replies: given.replies.map(reply => (reply.status ?? 200) === 200 ? done : reply) }));
-  for (const rows of [early, errorRows(), brokenRows(), partRows(800)])
+  for (const rows of [addressRows(), repeatedRows(), early, errorRows(), brokenRows(), partRows(800)])
     for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), input => gatewayRun(input, streamRun), streamView);
 }

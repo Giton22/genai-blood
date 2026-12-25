@@ -3,20 +3,38 @@ namespace genai
 // A streamed answer of a Gateway model. Each event holds one stream part of the SDK's V4 model.
 
 /// A text or a thought that has started and not ended. The number replaces its ID, which the provider can use again.
-priv struct GatewayBlock { id: str, thought: bool, index: u64 }
+priv struct GatewayBlock {
+    id: str,
+    thought: bool,
+    index: u64,
+    /// The application sees the block under this ID as well.
+    fresh: bool,
+    /// A later block took the ID while this one was open. Once that one ends, the ID means this block again.
+    covered: bool = false,
+}
+
+/// The ID that the application got for a block, in place of one that was in use.
+priv struct RenamedBlock { kind: str, shown: str, id: str }
 
 priv struct GatewayStream {
     blocks: Vec<GatewayBlock> = [],
     /// The IDs of all blocks, by number.
     names: Vec<str> = [],
+    /// The kind and the ID of each block that started.
+    started_ids: Set<str> = Set.new(),
+    renamed: Vec<RenamedBlock> = [],
     /// Provider data that came with the current piece of text.
     delta_metadata: std.json.Value = .Null,
     end_metadata: std.json.Value = .Null,
     /// The SDK repeats the last provider data of the step's first text in its next pieces.
     first_text: Option<str> = .None,
     kept_metadata: std.json.Value = .Null,
+    /// The provider data of the part being sent is such a repetition.
+    repeated: bool = false,
     finish: Option<Finish> = .None,
     warnings: Vec<std.json.Value> = [],
+    /// Tool choice none withholds the parts of tools, so they open no step.
+    withholds: bool = false,
     /// An event besides the start of the stream arrived. It opens the step.
     started: bool = false,
     /// The error of the current event.
@@ -29,20 +47,19 @@ priv struct GatewayStream {
 
 priv fn reads_parts(format: Wire) -> bool { format == .Anthropic || format == .Gateway }
 
-priv fn gateway_event(mut stream: Stream, data: str) -> str fails { std.json.Bad, Error } {
+priv fn gateway_event(mut stream: Stream, data: str) -> str fails { std.json.Bad } {
     let part = std.json.Value.parse(data)?
     let metadata = part.get("providerMetadata") ?? .Null
     let id = json_text(part, "id")
     let kind = json_text(part, "type")
-    if kind == "text-start" || kind == "text-delta" || kind == "text-end" {
-        if stream.gateway.first_text.is_none() { stream.gateway.first_text = .Some(id.clone()) }
-        if kind == "text-delta" && stream.gateway.first_text == .Some(id.clone()) {
+    if (kind == "text-delta" && !(json_text(part, "delta").is_empty() && metadata.is_null())) || kind == "text-end" {
+        if takes_first_text(mut stream, id) && kind == "text-delta" {
             if !metadata.is_null() { stream.gateway.kept_metadata = metadata.clone() }
-            else if !json_text(part, "delta").is_empty() { metadata = stream.gateway.kept_metadata.clone() }
+            else { metadata = stream.gateway.kept_metadata.clone() }
         }
     }
-    // The start of the stream alone opens no step.
-    if kind != "stream-start" && kind != "raw" { stream.gateway.started = true }
+    // The start of the stream alone opens no step, and neither does a part of a tool that the reader never gets.
+    if kind != "stream-start" && kind != "raw" && !(stream.gateway.withholds && withheld_part(part)) { stream.gateway.started = true }
     match kind {
         "stream-start" => {
             stream.gateway.warnings = json_items(part.get("warnings") ?? .Null)
@@ -57,7 +74,10 @@ priv fn gateway_event(mut stream: Stream, data: str) -> str fails { std.json.Bad
             if (part.get("timestamp") ?? .Null).as_str() is .Some(value) { stream.result.response_timestamp = .Some(value.clone()) }
             if (part.get("modelId") ?? .Null).as_str() is .Some(value) { stream.result.model_id = .Some(value.clone()) }
         },
-        "text-start" | "reasoning-start" => start_gateway_block(mut stream, id, kind == "reasoning-start", metadata),
+        "text-start" | "reasoning-start" => {
+            start_gateway_block(mut stream, id, kind == "reasoning-start", metadata)
+            if kind == "text-start" { let _ = takes_first_text(mut stream, id) }
+        },
         "text-delta" | "reasoning-delta" => {
             let thought = kind == "reasoning-delta"
             let text = json_text(part, "delta")
@@ -67,14 +87,14 @@ priv fn gateway_event(mut stream: Stream, data: str) -> str fails { std.json.Bad
                 if found.is_none() && stream.keeps_parts { stream.kept_parts.push(with_field(with_field(part, "text", .Str("")), "unsent", .Bool(true))) }
                 return ""
             }
-            let .Some(index) = found else { return lost_gateway_part(mut stream, part) }
+            let .Some(index) = found else { return lost_gateway_part(mut stream, part, metadata) }
             if is_side(stream, index, thought) { queue_side(mut stream, index, kind, text, metadata) }
             else if thought { queue_part(mut stream, .ReasonDelta { text, metadata }) }
-            else { queue_part(mut stream, .GatewayText { text, metadata }) }
+            else { queue_part(mut stream, .GatewayText { text, metadata, repeated: (part.get("providerMetadata") ?? .Null).is_null() && !metadata.is_null() }) }
         },
         "text-end" | "reasoning-end" => {
             let thought = kind == "reasoning-end"
-            let .Some(index) = gateway_block(stream, id, thought) else { return lost_gateway_part(mut stream, part) }
+            let .Some(index) = gateway_block(stream, id, thought) else { return lost_gateway_part(mut stream, part, metadata) }
             stream.gateway.blocks.retain { block => block.index != index }
             if is_side(stream, index, thought) {
                 queue_side(mut stream, index, kind, "", metadata)
@@ -114,9 +134,7 @@ priv fn gateway_event(mut stream: Stream, data: str) -> str fails { std.json.Bad
         "file" | "reasoning-file" => {
             let item = ResponseText { after_calls: gateway_calls(stream), text: "", provider_metadata: metadata }
             if kind == "reasoning-file" { item.reasoning_provider = .Some("gateway") }
-            item.file = .Some(gateway_file(part) catch {
-                SDKError { name, kind, message, details } => { stream.result.stream_error = .Some(SDKError { name, kind, message, details }); fail .StreamFailed },
-            })
+            place_gateway_file(mut item, part)
             stream.saw_output = true
             queue_part(mut stream, .Custom(move item))
         },
@@ -157,16 +175,27 @@ priv fn gateway_ended_call(stream: Stream, opening: std.json.Value, parts: Vec<s
 priv fn gateway_calls(stream: Stream) -> u64 { stream.result.calls.len() + stream.pending.len() }
 
 priv fn gateway_block(stream: Stream, id: str, thought: bool) -> Option<u64> {
-    for block in stream.gateway.blocks { if block.id == id && block.thought == thought { return .Some(block.index) } }
+    let covered: Option<u64> = .None
+    for block in stream.gateway.blocks {
+        if block.id != id || block.thought != thought { continue }
+        if !block.covered { return .Some(block.index) }
+        covered = .Some(block.index)
+    }
+    if covered.is_some() { return covered }
     .None
 }
 
 // The first open block carries the text of the step, and one that starts next to it is a side block. See claude_blocks.blood.
 priv fn start_gateway_block(mut stream: Stream, id: str, thought: bool, metadata: std.json.Value) {
-    stream.gateway.blocks.retain { block => block.id != id || block.thought != thought }
+    // The SDK gives a repeated ID a new name, so only a block with a name of its own can be found again.
+    stream.gateway.blocks.retain { block => block.id != id || block.thought != thought || block.fresh }
+    for block in mut stream.gateway.blocks { if block.id == id && block.thought == thought { block.covered = true } }
+    let label = "${if thought { "reasoning" } else { "text" }}/$id"
+    let fresh = !stream.used_ids.contains(label) && !stream.gateway.started_ids.contains(label)
+    stream.gateway.started_ids.insert(label)
     let index = stream.gateway.names.len()
     stream.gateway.names.push(id.clone())
-    stream.gateway.blocks.push(GatewayBlock { id: id.clone(), thought, index })
+    stream.gateway.blocks.push(GatewayBlock { id: id.clone(), thought, index, fresh })
     if starts_side(mut stream, index, thought) { return queue_side(mut stream, index, if thought { "reasoning-start" } else { "text-start" }, "", metadata) }
     if thought {
         stream.anthropic_thinking = .Some(index)
@@ -201,12 +230,15 @@ priv fn gateway_result_part(mut stream: Stream, part: std.json.Value, metadata: 
 }
 
 // The SDK tells an error for a piece of a block that did not start, and reads on.
-priv fn lost_gateway_part(mut stream: Stream, part: std.json.Value) -> str {
+priv fn lost_gateway_part(mut stream: Stream, part: std.json.Value, metadata: std.json.Value) -> str {
     let kind = json_text(part, "type")
     let shown = part.clone()
     if kind.ends_with("-delta") {
         shown = with_field(without_fields(part, ["delta"]), "text", .Str(json_text(part, "delta")))
         if !json_text(part, "delta").is_empty() { stream.saw_output = true }
+        if !metadata.is_null() && (part.get("providerMetadata") ?? .Null).is_null() {
+            shown = with_field(with_field(shown, "providerMetadata", metadata), "repeated", .Bool(true))
+        }
     }
     emit_provider_part(mut stream, move shown)
     let name = if kind.starts_with("text") { "text" } else { "reasoning" }
@@ -250,4 +282,77 @@ priv fn error_status(value: std.json.Value) -> Option<u64> {
     let text = value.as_str() ?? ""
     let status = if text.len() == 3 { std.num.parse_u64(text) ?? 0 } else { value.as_u64() ?? 0 }
     if status >= 400 && status <= 599 { .Some(status) } else { .None }
+}
+
+/// The parts that wait to be sent open the step, unless the reader gets none of them.
+priv fn opens_step(stream: Stream) -> bool {
+    !stream.gateway.withholds || stream.ready.any { part => match part {
+        .InputEnd => false,
+        .Raw(item) => !withheld_part(item),
+        _ => true,
+    } }
+}
+
+/// A file that comes with an address holds the stream until the host has fetched it.
+/// As in the SDK, a failure breaks the stream for its reader, and opens no step.
+priv fn fetch_ready_files(mut stream: Stream) needs { Observer } fails { Error } {
+    let ready = std.mem.take(mut stream.ready)
+    stream.ready = fetched_parts(mut stream, move ready)?
+    // These wait for the end of a step that can still be sent again.
+    let deferred = std.mem.take(mut stream.deferred)
+    stream.deferred = fetched_parts(mut stream, move deferred)?
+}
+
+priv fn fetched_parts(mut stream: Stream, move parts: Vec<DeferredPart>) -> Vec<DeferredPart> needs { Observer } fails { Error } {
+    for i in 0..parts.len() {
+        if !(parts[i] is .Custom(block) && block.unfetched) { continue }
+        let .Custom(held) = parts[i] else { continue }
+        let item = held.clone()
+        let url = (item.file_url ?? "").clone()
+        try { fill_file(mut item, url, Observer.reply_file(url)?)? } catch {
+            SDKError { name, kind, message, details } => {
+                stream.gateway.unread = .Some(SDKError { name, kind, message, details })
+                fail .InvalidResponse
+            },
+        }
+        parts[i] = .Custom(move item)
+    }
+    parts
+}
+
+/// The first text of a step is known by the ID that the reader sees: a block whose ID was taken has a name of its own.
+priv fn takes_first_text(mut stream: Stream, id: str) -> bool {
+    let name = id.clone()
+    if gateway_block(stream, id, false) is .Some(index) {
+        for block in stream.gateway.blocks { if block.index == index && !block.fresh { name = "#$index" } }
+    }
+    if stream.gateway.first_text.is_none() { stream.gateway.first_text = .Some(name.clone()) }
+    stream.gateway.first_text == .Some(name)
+}
+
+/// A failed attempt leaves the main block open as well when a later block took its ID.
+priv fn leave_covered(mut stream: Stream) {
+    if stream.format != .Gateway { return }
+    let ends = stream.gateway.blocks.filter { block => !block.covered }
+    if !ends.any({ block => !block.thought && stream.anthropic_text == .Some(block.index) }) { stream.text_open = false }
+    if !ends.any({ block => block.thought && stream.anthropic_thinking == .Some(block.index) }) { stream.reasoning.open = false }
+}
+
+/// The part as its provider sent it, without provider data that only the reader gets again.
+priv fn own_part(stream: Stream, part: std.json.Value) -> std.json.Value {
+    if stream.gateway.repeated { without_fields(part, ["providerMetadata"]) } else { part.clone() }
+}
+
+/// The event of the model call joins the pieces of a block by the ID that its provider gave.
+priv fn kept_part(stream: Stream, part: std.json.Value) -> std.json.Value {
+    let kind = json_text(part, "type")
+    if stream.gateway.renamed.is_empty() || !(kind.starts_with("text-") || kind.starts_with("reasoning-")) { return own_part(stream, part) }
+    let shown = json_text(part, "id")
+    for name in stream.gateway.renamed { if name.shown == shown && kind.starts_with("${name.kind}-") { return with_field(own_part(stream, part), "sourceId", .Str(name.id.clone())) } }
+    own_part(stream, part)
+}
+
+/// A failed attempt ends each ID once, so a block whose ID went to a later one stays open.
+priv fn ends_with_attempt(stream: Stream, key: str) -> bool {
+    stream.format != .Gateway || stream.gateway.blocks.any({ block => key.ends_with("/${block.index}") && !block.covered })
 }

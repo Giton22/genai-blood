@@ -8,7 +8,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGateway } from '@ai-sdk/gateway';
 import { outputFixture } from './output.mjs';
 import { withRetryClock } from './retry.mjs';
-import { agentRun, direct, gatewayRequest, names, textRows } from './text-result.mjs';
+import { agentRun, direct, downloads, gatewayRequest, names, textRows } from './text-result.mjs';
 import { gatewayLogin, problem as failure } from './provider-jobs.mjs';
 
 const wall = 1234, OriginalDate = Date;
@@ -83,6 +83,7 @@ export async function streamRun(text, transforms, wrap = model => model) {
           onChunk: ({ chunk }) => note('chunk', shown(chunk)), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
           ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
           ...(transforms && { experimental_transform: transforms(input.transforms, note) }),
+          ...(input.files && { experimental_download: downloads(input.files, note) }),
           _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
         // As in the comparison of `generate`, the cause has its JSON form. The message holds its text.
       } catch (error) { note('failed', { ...error, name: error.name, message: error.message }); return trace; }

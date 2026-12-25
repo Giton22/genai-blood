@@ -356,6 +356,9 @@ function objectCases() {
       for (const replies of [[refused], [crowded, reply('{"x":1}')], [crowded, crowded, crowded], [crowded, refused]]) add(key, { replies });
       for (const abort of [0, 1]) for (const replies of [[reply('{"x":1}')], [crowded, reply('{"x":1}')]]) add(key, { abort, replies });
     }
+    // An object call has no files, so it fetches none that a reply gives by an address.
+    const word = { type: 'text', text: '{"x":1}' }, file = { type: 'file', mediaType: 'image/png', data: { type: 'url', url: 'https://a.test/a.png' } };
+    for (const parts of [[word, file], [file, word], [file], [word, { ...file, type: 'reasoning-file' }]]) add('gateway', { replies: [v4(parts, streamed)] });
     const text = answered('chat', '{"x":1}', streamed);
     for (const audience of audiences) for (const answer of [text, refused]) add('chat', { registered: undefined, ...audience, replies: [answer] });
     for (const options of [{}, wide, ...Object.entries(wide).map(([key, value]) => ({ [key]: value })), { providerOptions: { openai: { user: 'u' } } }, { providerOptions: {} }, { headers: {} }]) add('chat', { options });

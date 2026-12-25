@@ -16,6 +16,8 @@ pub shareable service ModelCallHost {
     fn call_id() -> Option<str> { .None }
     /// Override with a monotonic clock. The default is the transport's clock.
     fn clock_ns() -> Option<u64> { .None }
+    /// Fetch a file that the reply gives by its address. See Transport.reply_file.
+    fn reply_file(_url: str) -> Option<Vec<u8>> fails { SDKError } { fail unfetched_file() }
     fn new_part_id(serial: u64) -> str fails { Error } { local_part_id(serial) }
     fn new_tool_call_id(serial: u64) -> str fails { Error } { local_chat_id(serial) }
     fn new_source_id(_serial: u64) -> Option<str> fails { Error } { .None }
@@ -66,6 +68,7 @@ pub layer ModelCallParts: Observer needs { ModelCallHost } {
     fn new_tool_call_id(serial: u64) -> str fails { Error } { ModelCallHost.new_tool_call_id(serial)? }
     fn new_source_id(serial: u64) -> Option<str> fails { Error } { ModelCallHost.new_source_id(serial)? }
     fn cancelled() -> bool { ModelCallHost.cancelled() }
+    fn reply_file(url: str) -> Option<Vec<u8>> fails { SDKError } { ModelCallHost.reply_file(url)? }
     fn on_event(_event: Event) {}
     fn on_model_part(part: std.json.Value) fails { Error } {
         let kind = json_text(part,"type")
@@ -329,9 +332,11 @@ priv fn deliver_calls(tools: Vec<Tool>, generation: Generation, history: Vec<Mes
 
 priv struct OpenBlock { reasoning: bool, id: str, index: u64 }
 
-priv fn append_block(mut content: Vec<std.json.Value>, mut open: Vec<OpenBlock>, part: std.json.Value, kind: str) {
+priv fn append_block(mut content: Vec<std.json.Value>, mut open: Vec<OpenBlock>, part: std.json.Value, kind: str, complete: bool) {
     let reasoning = kind.starts_with("reasoning-")
-    let id = json_text(part,"id")
+    let id = json_text(part,if !complete && part.get_view("sourceId").is_some() { "sourceId" } else { "id" })
+    // In a step, a second start with the ID of an open block starts a new one. The event of the model call goes on with the open block.
+    if complete && kind.ends_with("-start") { open.retain { block => block.reasoning != reasoning || block.id != id } }
     let found = open.find_index { block => block.reasoning == reasoning && block.id == id }
     let metadata = part.get("providerMetadata") ?? .Null
     let index = content.len()
@@ -362,13 +367,13 @@ priv fn block_content(parts: Vec<std.json.Value>, raw: std.json.Value, complete:
         let kind = json_text(part,"type")
         match kind {
             "text-start" | "text-delta" | "text-end" | "reasoning-start" | "reasoning-delta" | "reasoning-end" =>
-                append_block(mut content,mut open,part,kind),
+                append_block(mut content,mut open,part,kind,complete),
             "tool-call" => {
                 content.push(raw.at(position) ?? part.clone())
                 position += 1
             },
             "custom" | "source" => content.push(part.clone()),
-            "file" | "reasoning-file" => content.push(if !raw.is_null() { raw_file(part) } else { part.clone() }),
+            "file" | "reasoning-file" => content.push(if !raw.is_null() { raw_file(part) } else { project_fields(part,["type","file","providerMetadata"]) }),
             "tool-approval-request" => {
                 if raw.is_null() { content.push(part.clone()); continue }
                 let request = project_fields(part,["type","approvalId"])
@@ -402,9 +407,11 @@ priv fn raw_call(call: ToolCall) -> std.json.Value {
     part.finish()
 }
 
+/// A file as the provider sent it, with its data or with its address.
 priv fn raw_file(part: std.json.Value) -> std.json.Value {
     let file = part.get("file") ?? .Null
-    let data = with_field(with_field(.Null,"type",.Str("data")),"data",file.get("base64") ?? .Null)
+    let data = if part.get_view("sourceUrl") is .Some(url) { with_field(with_field(.Null,"type",.Str("url")),"url",url.to_owned()) }
+        else { with_field(with_field(.Null,"type",.Str("data")),"data",file.get("base64") ?? .Null) }
     let result = project_fields(part,["type","providerMetadata"])
     with_field(with_field(result,"mediaType",file.get("mediaType") ?? .Null),"data",data)
 }

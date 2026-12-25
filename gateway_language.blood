@@ -67,7 +67,7 @@ priv fn gateway_generation(settings: GatewaySettings, request: Request) -> Gener
 priv fn gateway_step(body: std.json.Value) -> Generation fails { SDKError } {
     let .List(parts) = body.get("content") ?? .Null else { fail gateway_damage(body) }
     let result = Generation { text: "" }
-    for i in 0..parts.len() { add_gateway_part(mut result, parts[i])? }
+    for i in 0..parts.len() { add_gateway_part(mut result, parts[i]) }
     let finish = body.get("finishReason") ?? .Null
     result.finish = gateway_finish(json_text(finish, "unified"))
     result.finish_reason = (finish.get("raw") ?? .Null).as_str()
@@ -119,7 +119,7 @@ priv fn gateway_usage(counts: std.json.Value) -> std.json.Value {
 
 priv fn gateway_damage(body: std.json.Value) -> SDKError { SDKError.invalid_response_data(body, .Some("Invalid Gateway model result.")) }
 
-priv fn add_gateway_part(mut step: Generation, part: std.json.Value) fails { SDKError } {
+priv fn add_gateway_part(mut step: Generation, part: std.json.Value) {
     let metadata = part.get("providerMetadata") ?? .Null
     let item = ResponseText { after_calls: step.calls.len(), text: "", provider_metadata: metadata.clone() }
     match json_text(part, "type") {
@@ -140,7 +140,7 @@ priv fn add_gateway_part(mut step: Generation, part: std.json.Value) fails { SDK
         },
         "file" | "reasoning-file" => {
             if json_text(part, "type") == "reasoning-file" { item.reasoning_provider = .Some("gateway") }
-            item.file = .Some(gateway_file(part)?)
+            place_gateway_file(mut item, part)
             append_item(mut step, item)
         },
         "source" => {
@@ -157,19 +157,45 @@ priv fn add_gateway_part(mut step: Generation, part: std.json.Value) fails { SDK
     }
 }
 
-/// A file of a reply comes with its data. A host downloads one that comes with an address.
-priv fn gateway_file(part: std.json.Value) -> GeneratedFile fails { SDKError } {
+/// A file of a reply comes with its data or with an address.
+priv fn place_gateway_file(mut item: ResponseText, part: std.json.Value) {
     let source = part.get("data") ?? .Null
-    if json_text(source, "type") == "url" { fail SDKError.unsupported_functionality("a file with an address in the reply of a Gateway model") }
-    let media = json_text(part, "mediaType")
+    if json_text(source, "type") == "url" {
+        item.file_url = .Some(json_text(source, "url"))
+        item.unfetched = true
+    }
     let metadata = part.get("providerMetadata") ?? .Null
-    GeneratedFile { data: .Base64(json_text(source, "data")), media_type: media, provider_metadata: if metadata.is_null() { .None } else { .Some(metadata) } }
+    item.file = .Some(GeneratedFile { data: .Base64(json_text(source, "data")), media_type: json_text(part, "mediaType"),
+        provider_metadata: if metadata.is_null() { .None } else { .Some(metadata) } })
+}
+
+priv fn unfetched_file() -> SDKError { SDKError.unsupported_functionality("a file with an address in the reply of a Gateway model") }
+
+/// Give a file the data that the host fetched for it.
+priv fn fill_file(mut item: ResponseText, url: str, move data: Option<Vec<u8>>) fails { SDKError } {
+    let .Some(bytes) = data else {
+        fail SDKError.download(url, .None, .None, .Some("Generated file URL $url must be downloaded, but the download function returned null"))
+    }
+    if item.file is .Some(file) { item.file = .Some(GeneratedFile { data: .Bytes(bytes.clone()), media_type: file.media_type.clone(), provider_metadata: file.provider_metadata.clone() }) }
+    item.unfetched = false
+}
+
+/// Fetch the files that a text reply gives by their addresses. As in the SDK, a failure is not retried.
+priv fn fetch_reply_files(mut step: Generation) needs { Transport } fails { SDKError } {
+    for i in 0..step.response_text.len() {
+        if step.response_text[i].unfetched {
+            let address = (step.response_text[i].file_url ?? "").clone()
+            fill_file(mut step.response_text[i], address, Transport.reply_file(address)?)?
+        }
+    }
 }
 
 /// The call without the errors of the SDK.
 priv fn gateway_reply_or_code(settings: GatewaySettings, request: Request) -> Generation needs { Transport } fails { Error } {
-    gateway_generation(settings, request) catch {
+    let step = gateway_generation(settings, request) catch {
         SDKError { name, details, .. } => fail generation_error_code(name, details),
         _ => ?,
     }
+    fetch_reply_files(mut step) catch { SDKError { name, details, .. } => fail generation_error_code(name, details) }
+    step
 }

@@ -1,0 +1,71 @@
+namespace genai
+
+// Files that a Gateway model gives by their address.
+
+priv layer FileAnswer(move body: str): Transport needs { Script } {
+    fn post(_request: Request) -> Response { Script.event("post"); Response { status: 200, body: body.clone() } }
+    fn reply_file(url: str) -> Option<Vec<u8>> fails { SDKError } {
+        Script.event(url)
+        if url.ends_with("broken") { fail SDKError { name: "Error", message: "Broken pipe" } }
+        if url.ends_with("stopped") { fail SDKError { name: "AbortError", message: "Stopped" } }
+        if url.ends_with("none") { .None } else { .Some(std.bytes.of_str("PNG")) }
+    }
+}
+
+priv layer FileRefusal(move body: str): Transport {
+    fn post(_request: Request) -> Response { Response { status: 200, body: body.clone() } }
+}
+
+priv fn file_answer(url: str) -> str {
+    r#"{"content":[{"type":"text","text":"{\"a\":1}"},{"type":"file","mediaType":"image/png","data":{"type":"url","url":"ADDRESS"},"providerMetadata":{"x":{"y":1}}}],"finishReason":{"unified":"stop"},"usage":{"inputTokens":{},"outputTokens":{}},"warnings":[]}"#.replace("ADDRESS", url)
+}
+
+priv fn file_problem(url: str) -> SDKError needs { Script } fails { Error } {
+    provide { FileAnswer(file_answer(url)) } {
+        let _step = generate_text_checked(gateway_model("openai/gpt-5", "synthetic"), "Hi") catch {
+            SDKError { name, kind, message, details } => return SDKError { name, kind, message, details },
+            _ => ?,
+        }
+        fail .InvalidOutput
+    }
+}
+
+test "the host fetches a file that a reply gives by its address" {
+    provide { Scripted([], script_state()), FileAnswer(file_answer("https://a.test/a.png")) } {
+        let step = generate_text_checked(gateway_model("openai/gpt-5", "synthetic"), "Hi")?
+        assert step.files().len() == 1 && step.files()[0].data.base64() == "UE5H" && step.files()[0].media_type == "image/png"
+        assert Script.events() == ["post", "https://a.test/a.png"]
+    }
+}
+
+test "a file that cannot be fetched ends the call without a retry" {
+    provide { Scripted([], script_state()) } {
+        assert file_problem("https://a.test/broken")?.message == "Broken pipe"
+        let missing = file_problem("https://a.test/none")?
+        assert missing.name == "AI_DownloadError" && missing.message == "Generated file URL https://a.test/none must be downloaded, but the download function returned null"
+        assert Script.events() == ["post", "https://a.test/broken", "post", "https://a.test/none"]
+    }
+}
+
+test "a fetch that the host stops ends a call with its error and an agent as stopped" {
+    provide { Scripted([], script_state()), FileAnswer(file_answer("https://a.test/stopped")), Lookup, DefaultMiddleware, std.tasks.PoolTasks } {
+        let problem = file_problem("https://a.test/stopped")?
+        assert problem.name == "AbortError" && problem.message == "Stopped"
+        let ended = try run_agent(gateway_model("openai/gpt-5", "synthetic"), history(), AgentOptions {})
+        assert ended.err() == .Some(Error.Cancelled)
+    }
+}
+
+test "without a fetch of the host no address is fetched" {
+    provide { FileRefusal(file_answer("https://a.test/a.png")) } {
+        let step: Option<Generation> = try generate_text_checked(gateway_model("openai/gpt-5", "synthetic"), "Hi")
+        assert step.is_none()
+    }
+}
+
+test "an object call fetches no file" {
+    provide { Scripted([], script_state()), FileAnswer(file_answer("https://a.test/broken")), DefaultObjectHooks, std.sys.Host } {
+        let found = generate_object(gateway_model("openai/gpt-5", "synthetic"), "Hi", Output.json())?
+        assert found.object()?.encode() == r#"{"a":1}"# && Script.events() == ["post"]
+    }
+}
