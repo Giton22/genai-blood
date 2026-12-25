@@ -125,18 +125,33 @@ priv fn parse_batch_call(session: ToolSession, mut ids: Set<str>, tools: Vec<Too
     parsed
 }
 
+// The result of an approved provider call can repeat the call. Its request is told once.
+priv fn first_report(calls: Vec<ToolCall>, index: u64) -> bool {
+    for i in 0..index { if calls[i].id == calls[index].id { return false } }
+    true
+}
+
 priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>,
     options: Option<AgentApprovals>, recover: bool = false, restriction: ToolChoice = .Auto,
     streaming: bool = false, held: HeldInputs = HeldInputs {}, context: AgentContext = AgentContext {},
     cached: Map<str,PreviewBinding> = Map.new(), declared: bool = false,
-    provider_events: Vec<ApprovalEvent> = [], redact: bool = false) -> AgentBatch needs { Tools, AgentDriver, Middleware } fails { Error }
+    provider_events: Vec<ApprovalEvent> = [], redact: bool = false, choice: ToolChoice = .Auto) -> AgentBatch needs { Tools, AgentDriver, Middleware } fails { Error }
 {
     let batch = AgentBatch {}
     let parsed_calls: Vec<AgentInput> = []
     let ids: Set<str> = Set.new()
     // A stream parses each call when it reports it.
     let later = streaming && recover
-    if !later { for call in calls { parsed_calls.push(parse_batch_call(session, mut ids, tools, call, history, recover, declared)?) } }
+    if !later {
+        for call in calls { parsed_calls.push(parse_batch_call(session, mut ids, tools, call, history, recover, declared)?) }
+        let checked = parsed_calls.map { item => item.call.clone() }
+        AgentDriver.parsed(checked)?
+        // Calls that break a named choice reach no callback. The caller reports the violation.
+        if !streaming && !checked.is_empty() && choice is .Named(name) && !checked.any({ call => call.name == name }) {
+            batch.calls = move checked
+            return batch
+        }
+    }
     let bindings = cached.clone()
     let previewed: u64 = 0
     for i in 0..calls.len() {
@@ -145,7 +160,9 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
         let checked = parsed.call
         batch.calls.push(checked.clone())
         AgentDriver.input_call(checked, redact)?
-        for event in provider_events { if event.request.call_id == checked.id { AgentDriver.input_approval(event, checked)? } }
+        if first_report(calls, i) {
+            for event in provider_events { if event.request.call_id == checked.id { AgentDriver.input_approval(event, checked)? } }
+        }
         if checked.provider_executed {
             // Input callbacks also observe provider calls to a declared tool.
             if checked.input_error.is_none() && hears_inputs(tools, checked.name) {

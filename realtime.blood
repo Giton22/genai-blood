@@ -17,6 +17,24 @@ pub service RealtimeSocket {
 @derive(Copy, Eq)
 pub enum RealtimeStatus { Disconnected, Connected, Error }
 
+/// How a model talks. The default is OpenAI Realtime.
+pub struct RealtimeProtocol {
+    /// The events on the wire already have their SDK form.
+    pub normalized: bool = false,
+    /// The session starts with session-start, and is ready after session-started.
+    pub starts_session: bool = false,
+    /// finish sends session-close, and session-closed confirms the end.
+    pub closes_session: bool = false,
+    /// Audio flows in both directions without turns.
+    pub continuous: bool = false,
+    /// The address of the socket, in place of the one of OpenAI.
+    pub url: Option<str> = .None,
+    /// The headers of the socket, in place of the key.
+    pub headers: Option<Vec<str>> = .None,
+}
+
+priv fn RealtimeProtocol.keeps_state(p: RealtimeProtocol) -> bool { p.starts_session || p.closes_session }
+
 pub struct RealtimeSession {
     pub model: str,
     pub transcription: bool = false,
@@ -27,6 +45,14 @@ pub struct RealtimeSession {
     pub session_id: Option<str> = .None,
     /// The conversation as UI messages. It survives a reconnect.
     pub messages: Vec<std.json.Value> = [],
+    pub protocol: RealtimeProtocol = RealtimeProtocol {},
+    /// The session of the server, or null: sessionId, delegationMode, transcripts, delegations, usage,
+    /// finalization (pending, confirmed or unconfirmed), terminationReason and isInputMuted.
+    pub session: std.json.Value = .Null,
+    priv closing: bool = false,
+    /// The settings of a continuous session, whose audio formats stay.
+    priv formats: std.json.Value = .Null,
+    priv commands: RealtimeCommands = RealtimeCommands {},
     priv open: bool = false,
     priv confirmed: bool = false,
     priv calls: Vec<ToolCall> = [],
@@ -39,17 +65,18 @@ pub fn RealtimeSession.openai(model: str, transcription: bool) -> RealtimeSessio
     RealtimeSession { model: model.clone(), transcription }
 }
 
-/// The status of an SDK session: disconnected, connecting, connected or error.
+/// The status of an SDK session: disconnected, connecting, connected, closing or error.
 /// It is connected after the server created or updated the session, not when the socket opens.
 pub fn RealtimeSession.phase(session: RealtimeSession) -> str {
     match session.status {
         .Error => "error",
         .Disconnected => "disconnected",
-        .Connected => if session.confirmed { "connected" } else { "connecting" },
+        .Connected => if session.closing { "closing" } else if session.confirmed { "connected" } else { "connecting" },
     }
 }
 
 pub fn RealtimeSession.url(session: RealtimeSession) -> str {
+    if session.protocol.url is .Some(address) { return address.clone() }
     if session.transcription { return "wss://api.openai.com/v1/realtime?intent=transcription" }
     let url = "wss://api.openai.com/v1/realtime?model="
     push_component(mut url, session.model)
@@ -58,7 +85,7 @@ pub fn RealtimeSession.url(session: RealtimeSession) -> str {
 
 pub fn RealtimeSession.connect(mut s: RealtimeSession, key: str, config: Option<std.json.Value>) needs { RealtimeSocket } fails { Error } {
     if s.open { fail .InvalidInput("already connected") }
-    if key.is_empty() || !is_visible(key) || s.model.is_empty() {
+    if (s.protocol.headers.is_none() && (key.is_empty() || !is_visible(key))) || s.model.is_empty() {
         s.status = .Error
         fail .InvalidInput("credentials")
     }
@@ -69,7 +96,9 @@ pub fn RealtimeSession.connect(mut s: RealtimeSession, key: str, config: Option<
         s.status = .Error
         fail .InvalidInput("sessionConfig")
     }
-    RealtimeSocket.open(s.url(), ["Authorization: Bearer $key"]) catch {
+    if s.max_events == 0 { fail .InvalidInput("max_events") }
+    let headers: Vec<str> = if s.protocol.headers is .Some(own) { own.clone() } else { ["Authorization: Bearer $key"] }
+    RealtimeSocket.open(s.url(), headers) catch {
         err => {
             s.status = .Error
             fail err
@@ -77,13 +106,17 @@ pub fn RealtimeSession.connect(mut s: RealtimeSession, key: str, config: Option<
     }
     s.open = true
     s.confirmed = false
+    s.closing = false
     s.status = .Connected
     s.session_id = .None
     s.talk = RealtimeTalk {}
+    s.commands = RealtimeCommands {}
     s.calls.clear()
+    if s.protocol.keeps_state() { s.session = realtime_session_state() }
+    if s.protocol.continuous { initial = continuous_config(initial) }
+    s.formats = initial.clone()
     if send_config {
-        let start = with_field(with_field(.Null,"type",.Str("session-update")), "config", initial)
-        s.send(start) catch {
+        write_realtime(s, with_field(realtime_start_event(s.protocol), "config", initial)) catch {
             err => {
                 s.close()
                 s.status = .Error
@@ -93,47 +126,132 @@ pub fn RealtimeSession.connect(mut s: RealtimeSession, key: str, config: Option<
     }
 }
 
+priv fn realtime_start_event(p: RealtimeProtocol) -> std.json.Value {
+    with_field(.Null, "type", .Str(if p.starts_session { "session-start" } else { "session-update" }))
+}
+
+/// Ends the session at once. The end of a session that keeps state stays unconfirmed.
 pub fn RealtimeSession.close(mut s: RealtimeSession) needs { RealtimeSocket } {
     if s.open { RealtimeSocket.close(1000) }
-    s.open = false
-    s.status = .Disconnected
+    s.leave()
 }
 
-pub fn RealtimeSession.send(s: RealtimeSession, event: std.json.Value) needs { RealtimeSocket } fails { Error } {
-    if !s.open { fail .InvalidInput("closed") }
+priv fn RealtimeSession.leave(mut s: RealtimeSession) {
+    s.open = false
+    s.closing = false
+    s.status = .Disconnected
+    if s.session.is_object() && json_text(s.session, "finalization") != "confirmed" {
+        s.session = with_field(s.session, "finalization", .Str("unconfirmed"))
+    }
+}
+
+/// Asks the server to end the session. Read on until receive returns None: the last event has the usage.
+/// A read that fails with Timeout meanwhile ends the wait, unconfirmed. A model without session-close ends at once.
+pub fn RealtimeSession.finish(mut s: RealtimeSession, event_id: Option<str> = .None) needs { RealtimeSocket } fails { Error } {
+    if s.closing { return }
+    if !s.protocol.closes_session || !s.open || !s.confirmed { return s.close() }
+    let event = with_field(.Null, "type", .Str("session-close"))
+    if event_id is .Some(id) {
+        check_command(s.commands, id)?
+        event = with_field(event, "eventId", .Str(id.clone()))
+    }
+    s.closing = true
+    send_command(mut s, event) catch { err => {
+        s.problems.push(realtime_problem(err))
+        s.close()
+    } }
+}
+
+/// Sends an event in its SDK form.
+pub fn RealtimeSession.send(mut s: RealtimeSession, event: std.json.Value) needs { RealtimeSocket } fails { Error } {
+    if !s.open || s.closing { fail .InvalidInput("closed") }
+    if s.protocol.keeps_state() && !s.confirmed { fail .InvalidInput("closed") }
+    let kind = json_text(event, "type")
+    if s.protocol.continuous && (kind == "input-audio-commit" || kind == "input-audio-clear") {
+        fail .Unsupported("JSON audio commands unsupported for this session transport")
+    }
+    if s.protocol.continuous && kind == "session-update" && changes_format(event.get("config") ?? .Null, s.formats) {
+        fail .InvalidInput("Changing Live WebSocket audio format requires reconnecting")
+    }
+    if kind == "session-close" { return s.finish((event.get("eventId") ?? .Null).as_str())? }
+    if kind == "session-start" && s.protocol.keeps_state() { fail .InvalidInput("Realtime session has already started") }
+    if s.session.is_null() { return write_realtime(s, event)? }
+    send_command(mut s, event)?
+}
+
+priv fn write_realtime(s: RealtimeSession, event: std.json.Value) needs { RealtimeSocket } fails { Error } {
     let wire = s.serialize(event)?
     if wire.is_null() { return }
-    RealtimeSocket.write(wire.encode())?
+    let text = js_json(wire)
+    if s.protocol.continuous && text.len() > 131072 {
+        fail .InvalidInput("Realtime frame exceeds the 131072-byte limit; reduce the event payload")
+    }
+    RealtimeSocket.write(text)?
 }
 
+// Audio of a continuous session has one rate in both directions, unless the caller sets two.
+priv fn continuous_config(config: std.json.Value) -> std.json.Value {
+    let input = config.get("inputAudioFormat") ?? .Null
+    let output = config.get("outputAudioFormat") ?? .Null
+    let format = with_field(with_field(.Null, "type", .Str("audio/pcm")), "rate", .Number(std.json.Number { text: "24000" }))
+    for given in [output.clone(), input.clone()] {
+        mapped_field(mut format, given, "type", "type")
+        mapped_field(mut format, given, "rate", "rate")
+    }
+    with_field(with_field(config, "inputAudioFormat", overlay(format, input)), "outputAudioFormat", overlay(format, output))
+}
+
+priv fn changes_format(update: std.json.Value, current: std.json.Value) -> bool {
+    for key in ["inputAudioFormat", "outputAudioFormat"] {
+        let next = update.get(key) ?? .Null
+        if next.is_null() { continue }
+        let used = current.get(key) ?? .Null
+        let rate = next.get("rate") ?? .Null
+        if json_text(next, "type") != json_text(used, "type") || (!rate.is_null() && rate.as_f64() != (used.get("rate") ?? .Null).as_f64()) { return true }
+    }
+    false
+}
+
+/// The next event, or None after the end. A failure ends the session, and take_problems has its text.
 pub fn RealtimeSession.receive(mut s: RealtimeSession) -> Option<std.json.Value> needs { RealtimeSocket } fails { Error } {
     if !s.open { return .None }
     let next = RealtimeSocket.read() catch {
         err => {
+            if s.closing && err == .Timeout {
+                s.close()
+                return .None
+            }
+            if err == .Timeout && !s.confirmed { s.problems.push("Realtime session startup timed out") }
             s.close()
             s.status = .Error
             fail err
         },
     }
     let .Some(raw) = next else {
-        s.close()
-        return .None
+        // This socket is already closed.
+        s.open = false
+        return s.ended()?
     }
     let value = parse_json(raw) catch {
         _ => {
-            s.close()
-            s.status = .Error
+            s.break_off("Invalid JSON in realtime server message")
             fail .InvalidResponse
         },
     }
-    let event = openai_realtime_event(value)
+    let event = if s.protocol.normalized { value } else { openai_realtime_event(value) }
     let kind = json_text(event, "type")
-    if kind == "session-created" || kind == "session-updated" { s.confirmed = true }
-    if kind == "session-created" { s.session_id = (event.get("sessionId") ?? .Null).as_str() }
-    if s.max_events > 0 {
-        if s.events.len() >= s.max_events { s.events = s.events.slice(s.events.len() - s.max_events + 1, s.events.len()) }
-        s.events.push(event.clone())
+    if kind == "session-started" && json_text(event, "delegationMode") == "provider" {
+        fail s.unsupported("Provider delegation mode; this realtime runtime supports client delegation only")
     }
+    if s.protocol.continuous && kind == "audio-delta" {
+        fail s.unsupported("Turn-based audio-delta in a continuous PCM session; use audio-chunk")
+    }
+    let muted = confirm_command(mut s.commands, event)
+    if kind == "session-created" { s.session_id = (event.get("sessionId") ?? .Null).as_str() }
+    if s.events.len() >= s.max_events { s.events = s.events.slice(s.events.len() - s.max_events + 1, s.events.len()) }
+    s.events.push(event.clone())
+    if s.session.is_null() && kind == "session-started" { s.session = realtime_session_state() }
+    if !s.session.is_null() { s.session = realtime_session_reduce(s.session, event, s.max_events, muted) }
     realtime_reduce(mut s, event) catch {
         err => {
             s.close()
@@ -141,7 +259,49 @@ pub fn RealtimeSession.receive(mut s: RealtimeSession) -> Option<std.json.Value>
             fail err
         },
     }
+    if kind == "session-closed" && !s.session.is_null() {
+        s.close()
+        return .Some(event)
+    }
+    let starts = if s.protocol.starts_session { kind == "session-started" } else { kind == "session-created" || kind == "session-updated" }
+    if starts && !s.closing { s.confirmed = true }
     .Some(event)
+}
+
+// A socket that ends on its own is a failure before the session is ready, and after an abnormal close code.
+priv fn RealtimeSession.ended(mut s: RealtimeSession) -> Option<std.json.Value> needs { RealtimeSocket } fails { Error } {
+    let confirmed = s.protocol.closes_session && json_text(s.session, "finalization") == "confirmed"
+    let issue: Option<str> = .None
+    if RealtimeSocket.closed_with() is .Some(end) && end.code != .Some(1000) {
+        let code = if end.code is .Some(number) { "$number" } else { "unknown" }
+        issue = .Some("Realtime WebSocket closed unexpectedly (code $code${if end.reason.is_empty() { "" } else { ": ${end.reason}" }})")
+    } else if !s.confirmed { issue = .Some("Realtime connection closed before becoming ready") }
+    if confirmed { issue = .None }
+    if issue is .Some(text) {
+        s.break_off(text)
+        fail .TransportFailed(.None)
+    }
+    s.close()
+    .None
+}
+
+priv fn RealtimeSession.break_off(mut s: RealtimeSession, text: str) needs { RealtimeSocket } {
+    s.problems.push(text.clone())
+    s.close()
+    s.status = .Error
+}
+
+priv fn RealtimeSession.unsupported(mut s: RealtimeSession, feature: str) -> Error needs { RealtimeSocket } {
+    s.break_off("'$feature' functionality not supported.")
+    .Unsupported(feature.clone())
+}
+
+priv fn realtime_problem(err: Error) -> str {
+    match err {
+        .Unsupported(feature) => "'$feature' functionality not supported.",
+        .InvalidInput(text) => text.clone(),
+        _ => "Realtime connection is closed",
+    }
 }
 
 priv fn mapped_field(mut target: std.json.Value, source: std.json.Value, key: str, dest: str) {
@@ -237,6 +397,7 @@ priv fn realtime_config(session: RealtimeSession, config: std.json.Value) -> std
 }
 
 pub fn RealtimeSession.serialize(session: RealtimeSession, event: std.json.Value) -> std.json.Value fails { Error } {
+    if session.protocol.normalized { return event.clone() }
     let kind = json_text(event,"type")
     if kind == "input-video-append" { return .Null }
     let wire = match kind {

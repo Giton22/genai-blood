@@ -1,0 +1,367 @@
+namespace genai
+
+/// The settings of decide and extract.
+pub struct AnswerOptions {
+    /// `YYYY-MM-DD`. extract resolves relative dates and dates without a year against it.
+    pub reference_date: Option<str> = .None,
+    pub max_output_tokens: Option<u64> = .None,
+    pub reasoning: Option<str> = .None,
+    pub max_retries: u64 = 2,
+    /// An object with the headers of the call.
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    /// Only the callbacks receive it. A model never does.
+    pub runtime_context: std.json.Value = .Null,
+    /// The downloaded files of the state, by URL. A URL without its file is refused, and nothing here opens it.
+    pub assets: Option<PromptAssets> = .None,
+    pub telemetry: TelemetrySettings = TelemetrySettings {},
+    /// Marks the events of this call in place of a random ID.
+    pub call_id: Option<str> = .None,
+}
+
+/// What a decision or extraction model receives. The state is a list of text, json and file parts.
+pub struct AnswerCall {
+    pub extraction: bool,
+    pub state: std.json.Value,
+    /// The questions of a decision or the fields of an extraction.
+    pub fields: std.json.Value,
+    pub reference_date: Option<str> = .None,
+    pub max_output_tokens: Option<u64> = .None,
+    pub reasoning: Option<str> = .None,
+    pub headers: std.json.Value = .Null,
+    pub provider_options: std.json.Value = .Null,
+    pub attempt: u64 = 0,
+}
+
+pub struct AnswerReply {
+    /// One answer for each question or field.
+    pub answers: std.json.Value,
+    pub usage: std.json.Value = .Null,
+    pub warnings: Vec<std.json.Value> = [],
+    /// The decimals of probabilities and scores. Only for decisions.
+    pub rounding: std.json.Value = .Null,
+    pub provider_metadata: std.json.Value = .Null,
+    pub response: std.json.Value = .Null,
+}
+
+/// A decision or extraction model. Failures that is_retryable accepts are sent again.
+pub service AnswerModel {
+    fn supported(endpoint: Endpoint, extraction: bool) -> Vec<str>
+    fn answer(endpoint: Endpoint, call: AnswerCall) -> AnswerReply fails { SDKError }
+    fn provider_name(endpoint: Endpoint) -> str { endpoint.provider.clone() }
+    /// Whether event and telemetry are used.
+    fn observe() -> bool { false }
+    /// onStart and onEnd, with the complete runtime context and headers.
+    fn event(_name: str, _event: std.json.Value) {}
+    /// The events of a telemetry integration, under their names in the SDK.
+    fn telemetry(_name: str, _event: std.json.Value) {}
+    fn trace(_channel: str, _event: TraceEvent) {}
+    fn cancelled() -> bool { false }
+    fn pause(_ms: u64) {}
+    fn wall_ms() -> i64 { 0 }
+    fn offset_seconds() -> i64 { 0 }
+}
+
+pub struct AnswerResult {
+    pub answers: std.json.Value,
+    pub usage: std.json.Value,
+    pub warnings: Vec<std.json.Value> = [],
+    pub rounding: std.json.Value = .Null,
+    pub provider_metadata: std.json.Value = .Null,
+    pub response: std.json.Value,
+}
+
+pub fn AnswerResult.json(result: AnswerResult) -> std.json.Value {
+    let out = std.json.object()
+    out.push("answers", result.answers)
+    out.push("usage", result.usage)
+    out.push("warnings", .List(result.warnings.clone().items))
+    if !result.rounding.is_null() { out.push("rounding", result.rounding) }
+    if !result.provider_metadata.is_null() { out.push("providerMetadata", result.provider_metadata) }
+    out.push("response", result.response)
+    out.finish()
+}
+
+pub fn AnswerCall.json(call: AnswerCall) -> std.json.Value {
+    let out = with_field(.Null, "state", call.state)
+    out = with_field(out, if call.extraction { "fields" } else { "questions" }, call.fields)
+    if call.reference_date is .Some(date) { out = with_field(out, "referenceDate", .Str(date.clone())) }
+    if call.max_output_tokens is .Some(limit) { out = with_field(out, "maxOutputTokens", .Number(std.json.Number { text: "$limit" })) }
+    if call.reasoning is .Some(level) { out = with_field(out, "reasoning", .Str(level.clone())) }
+    with_field(with_field(out, "headers", call.headers), "providerOptions", call.provider_options)
+}
+
+/// Answers choice, score, boolean and box questions about one state: a text, a JSON object, or a list of text, json and file parts.
+/// The answers are checked against the questions. A refused question fails with AI_DecisionRefusalError.
+/// experimental_evaluate of the SDK is the same function.
+pub fn decide(endpoint: Endpoint, state: std.json.Value, questions: std.json.Value, options: AnswerOptions = AnswerOptions {})
+    -> AnswerResult needs { AnswerModel, std.sys.Random } fails { Error, SDKError }
+{
+    answer_operation(endpoint, false, state, questions, options)?
+}
+
+/// Reads typed field values from one state. An empty text or list becomes null, and a refused field fails with AI_ExtractionRefusalError.
+pub fn extract(endpoint: Endpoint, state: std.json.Value, fields: std.json.Value, options: AnswerOptions = AnswerOptions {})
+    -> AnswerResult needs { AnswerModel, std.sys.Random } fails { Error, SDKError }
+{
+    answer_operation(endpoint, true, state, fields, options)?
+}
+
+priv fn answer_operation(endpoint: Endpoint, extraction: bool, state: std.json.Value, fields: std.json.Value, options: AnswerOptions)
+    -> AnswerResult needs { AnswerModel, std.sys.Random } fails { Error, SDKError }
+{
+    let provider = AnswerModel.provider_name(endpoint)
+    if options.max_output_tokens == .Some(0) {
+        fail SDKError.invalid_argument("maxOutputTokens", .Number(std.json.Number { text: "0" }), "maxOutputTokens must be >= 1")
+    }
+    let named = Endpoint { provider: provider.clone(), model: endpoint.model.clone() }
+    let schema = AnswerSchema { endpoint: named, extraction, supported: AnswerModel.supported(endpoint, extraction), fields: fields.clone(),
+        reference_date: if extraction { options.reference_date.clone() } else { .None } }
+    schema.check()?
+    let call = AnswerCall { extraction, state: state.clone(), fields: fields.clone(), reference_date: schema.reference_date.clone(), max_output_tokens: options.max_output_tokens,
+        reasoning: options.reasoning.clone(), headers: sdk_operation_headers(options.headers)?, provider_options: object_or_empty(options.provider_options) }
+
+    let watched = AnswerModel.observe()
+    let id = operation_call_id(options.call_id, watched)?
+    let label = if extraction { "extract" } else { "decide" }
+    let traced = options.telemetry.enabled
+    let failed = true
+    let span = "experimental_$label"
+    if traced { AnswerModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(span, .Start, id, provider, endpoint.model)) }
+    defer if traced { AnswerModel.trace(AI_SDK_TELEMETRY_TRACING_CHANNEL, operation_event(span, .Finish, id, provider, endpoint.model, failed)) }
+
+    let start: std.json.Value = .Null
+    if watched {
+        start = with_field(with_field(.Null, "callId", .Str(id.clone() ?? "")), "operationId", .Str("ai.$label"))
+        start = with_field(start, "runtimeContext", object_or_empty(options.runtime_context))
+        start = with_field(with_field(start, "provider", .Str(provider.clone())), "modelId", .Str(endpoint.model.clone()))
+        start = overlay(start, without_fields(call.json(), ["headers"]))
+        start = with_field(start, "maxRetries", .Number(std.json.Number { text: "${options.max_retries}" }))
+        if !options.headers.is_null() { start = with_field(start, "headers", options.headers) }
+        start = with_field(start, "providerOptions", call.provider_options)
+        answer_event("Start", start, extraction, options.telemetry)
+    }
+    let result = answered(endpoint, schema, mut call, start, options) catch {
+        issue => {
+            if watched { answer_telemetry("onError", with_field(project_fields(start, ["callId"]), "error", issue.json()), options.telemetry) }
+            fail issue
+        },
+    }
+    if watched { answer_event("End", overlay(start, result.json()), extraction, options.telemetry) }
+    failed = false
+    result
+}
+
+priv fn answered(endpoint: Endpoint, schema: AnswerSchema, mut call: AnswerCall, start: std.json.Value, options: AnswerOptions)
+    -> AnswerResult needs { AnswerModel } fails { SDKError }
+{
+    call.state = answer_state(call.state, options.assets)?
+    let phase = if schema.extraction { "Extraction" } else { "Decision" }
+    let event: std.json.Value = .Null
+    if !start.is_null() {
+        event = project_fields(start, ["callId", "provider", "modelId", "questions", "fields", "referenceDate"])
+        event = with_field(event, "operationId", .Str(if schema.extraction { "ai.extract.doExtract" } else { "ai.decide.doDecide" }))
+        event = with_field(event, "state", call.state)
+        answer_telemetry("experimental_on${phase}ModelCallStart", private_event(event, schema.extraction), options.telemetry)
+    }
+    let reply = answer_attempts(endpoint, mut call, options.max_retries)?
+    if AnswerModel.cancelled() { fail realtime_abort() }
+    if schema.extraction { reply.answers = normalize_extraction(reply.answers) }
+    let checked = AnswerSchema { endpoint: schema.endpoint.clone(), extraction: schema.extraction, supported: schema.supported.clone(),
+        fields: schema.fields.clone(), reference_date: schema.reference_date.clone(), state: call.state.clone() }
+    let _ = checked.parse_rounded(reply.answers, reply.rounding)?
+    if !event.is_null() {
+        for (name, value) in [("answers", reply.answers.clone()), ("usage", reply.usage.clone()), ("rounding", reply.rounding.clone()),
+            ("providerMetadata", reply.provider_metadata.clone()), ("response", reply.response.clone())] {
+            if !value.is_null() { event = with_field(event, name, value) }
+        }
+        event = with_field(event, "warnings", .List(reply.warnings.clone().items))
+        answer_telemetry("experimental_on${phase}ModelCallEnd", private_event(event, schema.extraction), options.telemetry)
+    }
+    let usage = project_fields(reply.usage, ["inputTokens", "outputTokens"])
+    if (usage.get("inputTokens") ?? .Null).as_f64() is .Some(a) && (usage.get("outputTokens") ?? .Null).as_f64() is .Some(b) {
+        usage = with_field(usage, "totalTokens", json_number(a + b))
+    }
+    let response = object_or_empty(reply.response)
+    if (response.get("timestamp") ?? .Null).is_null() { response = with_field(response, "timestamp", .Str(format_utc_iso(AnswerModel.wall_ms()))) }
+    if (response.get("modelId") ?? .Null).is_null() { response = with_field(response, "modelId", .Str(endpoint.model.clone())) }
+    AnswerResult { answers: reply.answers, usage: object_or_empty(usage), warnings: reply.warnings.clone(), rounding: if schema.extraction { .Null } else { reply.rounding },
+        provider_metadata: reply.provider_metadata, response }
+}
+
+priv fn answer_attempts(endpoint: Endpoint, mut call: AnswerCall, max_retries: u64) -> AnswerReply needs { AnswerModel } fails { SDKError } {
+    let retry = RetryState.new(max_retries)
+    loop {
+        if AnswerModel.cancelled() { fail realtime_abort() }
+        return AnswerModel.answer(endpoint, call) catch {
+            issue => {
+                let delay = operation_retry(mut retry, issue, AnswerModel.wall_ms(), AnswerModel.offset_seconds())?
+                if AnswerModel.cancelled() { fail SDKError.abort("Delay was aborted") }
+                AnswerModel.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+                if AnswerModel.cancelled() { fail SDKError.abort("Delay was aborted") }
+                call.attempt += 1
+                continue
+            },
+        }
+    }
+}
+
+/// The state as a list of parts. Only file parts change: their data gets one form, and a URL becomes its downloaded file.
+priv fn answer_state(state: std.json.Value, assets: Option<PromptAssets>) -> std.json.Value fails { SDKError } {
+    let parts: Vec<std.json.Value> = []
+    let .List(items) = state else {
+        let text = state.is_str()
+        let part = with_field(.Null, "type", .Str(if text { "text" } else { "json" }))
+        parts.push(with_field(part, if text { "text" } else { "value" }, state))
+        return .List(parts.items)
+    }
+    // The SDK looks for a missed download before it reads the content of any file.
+    let missed: Option<str> = .None
+    for i in 0..items.len() {
+        if json_text(items[i], "type") != "file" { continue }
+        let data = items[i].get("data") ?? .Null
+        let text = data.as_str() ?? json_text(data, if json_text(data, "type") == "data" { "data" } else { "url" })
+        if json_text(data, "type") == "data" && text.starts_with("data:") { let _ = answer_file(items[i], state)? }
+        let remote = json_text(data, "type") == "url" || (data.is_str() && !text.starts_with("data:") && text.contains("://"))
+        if remote && missed.is_none() { missed = .Some(text) }
+    }
+    if assets.is_none() && missed is .Some(url) {
+        fail SDKError.download(js_address(url), .None, .None,
+            .Some("URL file state requires experimental_download. For untrusted URLs, use createDownload({ fetch }) with a transport that validates DNS at connection time."))
+    }
+    for i in 0..items.len() {
+        parts.push(if json_text(items[i], "type") == "file" { answer_file(items[i], state)? } else { items[i].clone() })
+    }
+    for i in 0..parts.len() {
+        let data = parts[i].get("data") ?? .Null
+        if json_text(parts[i], "type") != "file" || json_text(data, "type") != "url" { continue }
+        if json_text(data, "url").starts_with("data:") { continue }
+        let given = json_text(data, "url")
+        if js_address(given) != given {
+            parts[i] = with_field(parts[i], "data", with_field(with_field(data, "url", .Str(js_address(given))), "originalUrl", .Str(given)))
+        }
+        parts[i] = resolve_prompt_file(parts[i].clone(), assets) catch {
+            SDKError { kind, name, message, details } => fail SDKError { kind, name, message, details },
+            _ => fail SDKError.invalid_argument("state", state, "invalid file data"),
+        }
+    }
+    .List(parts.items)
+}
+
+/// The text of `new URL(text)`.
+priv fn js_address(text: str) -> str { (try ui_normalize_url(text)).ok() ?? text }
+
+priv fn answer_file(part: std.json.Value, state: std.json.Value) -> std.json.Value fails { SDKError } {
+    let file = prompt_file(part) catch {
+        SDKError { kind, name, message, details } => fail SDKError { kind, name, message, details },
+        _ => fail SDKError.invalid_argument("state", state, "invalid file data"),
+    }
+    // A data URL under `url` stays one, and like every URL it needs the download of the caller.
+    let given = part.get("data") ?? .Null
+    if json_text(given, "type") == "url" && json_text(given, "url").starts_with("data:") { with_field(file, "data", given) } else { file }
+}
+
+/// The callback of the caller and then telemetry.
+priv fn answer_event(phase: str, event: std.json.Value, extraction: bool, settings: TelemetrySettings) needs { AnswerModel } {
+    AnswerModel.event("on$phase", event)
+    let safe = if extraction { with_field(without_fields(private_event(event, true), ["headers"]), "providerOptions", std.json.object().finish()) } else { event.clone() }
+    answer_telemetry(if extraction { "experimental_onExtract$phase" } else { "experimental_onDecide$phase" }, safe, settings)
+}
+
+priv fn answer_telemetry(name: str, event: std.json.Value, settings: TelemetrySettings) needs { AnswerModel } {
+    if settings.enabled { AnswerModel.telemetry(name, telemetry_view(event, settings)) }
+}
+
+/// Telemetry of an extraction has neither the addresses of files nor the provider options of the parts.
+priv fn private_event(event: std.json.Value, extraction: bool) -> std.json.Value {
+    let .Some(state) = event.get_view("state") else { return event.clone() }
+    let .List(items) = state else { return event.clone() }
+    if !extraction { return event.clone() }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let kind = json_text(items[i], "type")
+        if kind != "text" && kind != "file" { parts.push(items[i].clone()); continue }
+        let part = without_fields(items[i], ["providerOptions"])
+        if kind == "file" && is_file_location(part.get("data") ?? .Null) { part = with_field(part, "data", .Str("[redacted]")) }
+        parts.push(move part)
+    }
+    with_field(event, "state", .List(parts.items))
+}
+
+priv fn is_file_location(data: std.json.Value) -> bool {
+    if data.as_str() is .Some(text) {
+        let scheme = text.find(":") ?? 0
+        if scheme == 0 || text.starts_with("data:") { return false }
+        for i in 0..scheme {
+            let byte = text.byte(i)
+            let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+            if !letter && (i == 0 || !((byte >= 48 && byte <= 57) || byte == 43 || byte == 45 || byte == 46)) { return false }
+        }
+        return true
+    }
+    if !data.is_object() { return data.is_array() }
+    let kind = json_text(data, "type")
+    data.get_view("type").is_none() || kind == "url" || kind == "reference"
+}
+
+/// The Gateway as the model of decide and extract.
+pub layer GatewayAnswers(move settings: GatewaySettings, move key: str): AnswerModel needs { ParallelTransport } {
+    fn supported(_endpoint: Endpoint, extraction: bool) -> Vec<str> {
+        if extraction { ["text", "number", "date", "time", "datetime", "duration", "list"] } else { ["choice", "score", "boolean"] }
+    }
+    fn trace(channel: str, event: TraceEvent) { ParallelTransport.trace(channel, event) }
+    fn observe() -> bool { ParallelTransport.observe_answers() }
+    fn event(name: str, event: std.json.Value) { ParallelTransport.answer_event(name, event) }
+    fn telemetry(name: str, event: std.json.Value) { ParallelTransport.telemetry(name, event) }
+    fn cancelled() -> bool { ParallelTransport.cancelled() }
+    fn pause(ms: u64) { ParallelTransport.pause(ms) }
+    fn wall_ms() -> i64 { ParallelTransport.wall_ms() }
+    fn offset_seconds() -> i64 { ParallelTransport.offset_seconds() }
+    fn answer(endpoint: Endpoint, call: AnswerCall) -> AnswerReply fails { SDKError } { gateway_answer(settings, key, endpoint, call)? }
+}
+
+priv fn gateway_answer(settings: GatewaySettings, key: str, endpoint: Endpoint, call: AnswerCall) -> AnswerReply
+    needs { ParallelTransport } fails { SDKError }
+{
+    let family = if call.extraction { "extraction" } else { "decision" }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..call.state.len() {
+        let part = call.state.at(i) ?? .Null
+        let kind = json_text(part.get("data") ?? .Null, "type")
+        if json_text(part, "type") == "file" && kind != "data" && !(call.extraction && kind == "reference") {
+            fail SDKError.unsupported_functionality("Gateway $family file input: $kind data")
+        }
+        parts.push(part)
+    }
+    if !call.extraction {
+        validate_decision_provider_options(call.provider_options.encode()) catch {
+            _ => fail provider_options_argument("invalid gateway provider options"),
+        }
+    }
+    let body = overlay(with_field(.Null, "stateParts", .List(parts.items)), without_fields(call.json(), ["state", "headers"]))
+    let valid: fn(std.json.Value) -> bool = if call.extraction { valid_gateway_extraction } else { valid_gateway_decision }
+    let answer = gateway_model_call(settings, key, endpoint, family, call.headers, body, call.attempt, valid)?
+    let found = gateway_answers(answer.body, call.extraction) catch { _ => fail SDKError.invalid_response_data(answer.body) }
+    let given = project_fields(answer.body.get("usage") ?? .Null, ["inputTokens", "outputTokens"])
+    let usage = if (answer.body.get("usage") ?? .Null).is_null() { std.json.Value.Null } else { std.json.object().finish() }
+    for name in ["inputTokens", "outputTokens"] {
+        let count = given.get(name) ?? .Null
+        if !count.is_null() { usage = with_field(usage, name, count) }
+    }
+    let model = answer.body.get("model") ?? .Null
+    AnswerReply { answers: found, usage, warnings: answer.warnings.clone(), provider_metadata: answer.body.get("providerMetadata") ?? .Null,
+        rounding: if call.extraction || (answer.body.get("rounding") ?? .Null).is_null() { .Null } else { project_fields(answer.body.get("rounding") ?? .Null, ["probabilityDecimals", "scoreDecimals"]) },
+        response: with_field(answer.response, "modelId", if model.is_null() { .Str(endpoint.model.clone()) } else { model }) }
+}
+
+priv fn valid_gateway_decision(body: std.json.Value) -> bool { (try validate_answer_reply(body, false)).is_ok() }
+priv fn valid_gateway_extraction(body: std.json.Value) -> bool { (try validate_answer_reply(body, true)).is_ok() }
+
+/// The Gateway names the field whose type its model does not support.
+priv fn gateway_refused_field(endpoint: Endpoint, body: str) -> Option<SDKError> {
+    let error = (std.json.Value.parse(body) ?? .Null).get("error") ?? .Null
+    let param = error.get("param") ?? .Null
+    if json_text(error, "type") != "invalid_request_error" || json_text(param, "name") != "AI_ExtractionUnsupportedFieldTypeError" { return .None }
+    if !string_fields(param, ["fieldId", "fieldType"]) { return .None }
+    .Some(SDKError.extraction_unsupported_field_type(endpoint, json_text(param, "fieldId"), json_text(param, "fieldType")))
+}

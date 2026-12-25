@@ -1,0 +1,145 @@
+namespace parity
+
+priv fn answer_field(input: std.json.Value, name: str) -> std.json.Value { input.get(name) ?? .Null }
+
+priv fn answer_reply(input: std.json.Value, attempt: u64) -> std.json.Value { answer_field(input, "replies").at(attempt) ?? .Null }
+
+priv fn answers_aborted(input: std.json.Value, sent: std.sync.Atomic<u64>) -> bool {
+    let calls = sent.load(.SeqCst)
+    calls >= 1000 || (answer_field(input, "abort").as_u64() is .Some(limit) && calls >= limit)
+}
+
+priv fn answers_span(event: genai.TraceEvent) needs { std.sys.Stdio } {
+    let row = std.json.object()
+    row.push("type", .Str(event.kind.clone()))
+    row.push("phase", .Str(if event.phase == .Start { "start" } else { "finish" }))
+    for (name, value) in [("callId", event.call_id.clone()), ("operationId", event.operation_id.clone()), ("provider", event.provider.clone()), ("modelId", event.model.clone())] {
+        row.push(name, service_opt(value))
+    }
+    row.push("failed", .Bool(event.failed))
+    completion_event("span", row.finish())
+}
+
+/// A wait during which the case can abort the call.
+priv fn answers_wait(input: std.json.Value, sent: std.sync.Atomic<u64>, ms: u64) needs { std.sys.Stdio } {
+    completion_event("wait", .Number(std.json.Number { text: "$ms" }))
+    if answer_field(input, "abortWait").as_u64() == .Some(sent.load(.SeqCst)) { let _ = sent.fetch_add(1000, .SeqCst) }
+}
+
+/// The mock model of the comparison. It stops the call after the request that the case names.
+priv layer AnswerFixture(move input: std.json.Value, move sent: std.sync.Atomic<u64>): genai.AnswerModel needs { std.sys.Stdio } {
+    fn supported(_endpoint: genai.Endpoint, _extraction: bool) -> Vec<str> { service_texts(answer_field(input, "supported")) }
+    fn observe() -> bool { true }
+    fn event(name: str, event: std.json.Value) { completion_event(name, event) }
+    fn telemetry(name: str, event: std.json.Value) { completion_event(name, event) }
+    fn trace(_channel: str, event: genai.TraceEvent) { answers_span(event) }
+    fn cancelled() -> bool { answers_aborted(input, sent) }
+    fn pause(ms: u64) { answers_wait(input, sent, ms) }
+    fn answer(_endpoint: genai.Endpoint, call: genai.AnswerCall) -> genai.AnswerReply fails { genai.SDKError } {
+        completion_event("call", call.json())
+        let _ = sent.fetch_add(1, .SeqCst)
+        let reply = answer_reply(input, call.attempt)
+        if reply.get_view("failure") is .Some(failure) {
+            let details = std.json.object()
+            details.push("url", .Str("mock"))
+            details.push("requestBodyValues", std.json.object().finish())
+            for name in ["statusCode", "responseHeaders", "isRetryable"] {
+                if failure.get_view(name) is .Some(value) { details.push(name, value.to_owned()) }
+            }
+            fail genai.SDKError.api_call(answer_field(failure, "message").as_str() ?? "", details.finish())
+        }
+        genai.AnswerReply { answers: answer_field(reply, "answers"), usage: answer_field(reply, "usage"),
+            warnings: rerank_items(answer_field(reply, "warnings")), rounding: answer_field(reply, "rounding"),
+            provider_metadata: answer_field(reply, "providerMetadata"), response: answer_field(reply, "response") }
+    }
+}
+
+/// The Gateway side: every request and the events of the call.
+priv layer AnswerHTTP(move input: std.json.Value, move sent: std.sync.Atomic<u64>): genai.ParallelTransport needs { std.sys.Stdio } {
+    fn observe_answers() -> bool { true }
+    fn answer_event(name: str, event: std.json.Value) { completion_event(name, event) }
+    fn telemetry(name: str, event: std.json.Value) { completion_event(name, event) }
+    fn trace(_channel: str, event: genai.TraceEvent) { answers_span(event) }
+    fn cancelled() -> bool { answers_aborted(input, sent) }
+    fn pause(ms: u64) { answers_wait(input, sent, ms) }
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let out = std.json.object()
+        out.push("method", .Str("POST"))
+        out.push("url", .Str(request.url.clone()))
+        out.push("headers", .List(request.headers.map { line => std.json.Value.Str(line.clone()) }.items))
+        out.push("body", std.json.Value.parse(request.body) ?? .Null)
+        completion_event("request", out.finish())
+        let _ = sent.fetch_add(1, .SeqCst)
+        let reply = answer_reply(input, request.attempt)
+        if answer_field(reply, "status").as_u64() == .Some(0) { fail .TransportFailed(.None) }
+        let body = answer_field(reply, "body")
+        let headers = std.json.object()
+        headers.push("content-type", .Str("application/json"))
+        if answer_field(reply, "headers") is .Object { keys, values } { for i in 0..keys.len() { headers.push(keys[i], values[i].clone()) } }
+        genai.Response { status: answer_field(reply, "status").as_u64() ?? 200, body: body.as_str() ?? body.encode(), headers: headers.finish() }
+    }
+}
+
+priv fn answer_assets(input: std.json.Value) -> Option<genai.PromptAssets> fails { genai.Error } {
+    let .Some(files) = input.get_view("files") else { return .None }
+    let .Object { keys, values } = files else { return .None }
+    let requests: Vec<genai.DownloadRequest> = []
+    let results: Vec<Option<genai.Downloaded>> = []
+    for i in 0..keys.len() {
+        let data = std.enc.base64_decode_vec(answer_field(values[i], "data").as_str() ?? "", .Standard) catch { _ => fail .InvalidInput("data") }
+        requests.push(genai.DownloadRequest { url: keys[i].clone() })
+        results.push(.Some(genai.Downloaded { data: move data, media_type: .Some(answer_field(values[i], "mediaType").as_str() ?? "") }))
+    }
+    .Some(genai.PromptAssets.from_results(requests, results)?)
+}
+
+priv fn answer_options(input: std.json.Value) -> genai.AnswerOptions fails { genai.Error } {
+    let options = answer_field(input, "options")
+    let telemetry = answer_field(options, "telemetry")
+    let names: Vec<str> = []
+    if answer_field(telemetry, "includeRuntimeContext") is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i].as_bool() == .Some(true) { names.push(keys[i].clone()) } }
+    }
+    genai.AnswerOptions { reference_date: answer_field(options, "referenceDate").as_str(),
+        max_output_tokens: answer_field(options, "maxOutputTokens").as_u64(), reasoning: answer_field(options, "reasoning").as_str(),
+        max_retries: answer_field(options, "maxRetries").as_u64() ?? 2, headers: answer_field(options, "headers"),
+        provider_options: answer_field(options, "providerOptions"), runtime_context: answer_field(options, "runtimeContext"), assets: answer_assets(input)?,
+        telemetry: genai.TelemetrySettings { enabled: answer_field(telemetry, "isEnabled").as_bool() ?? true, record_inputs: answer_field(telemetry, "recordInputs").as_bool(),
+            record_outputs: answer_field(telemetry, "recordOutputs").as_bool(), function_id: answer_field(telemetry, "functionId").as_str(), include_runtime_context: names } }
+}
+
+priv fn fixture_answers(input: std.json.Value, model: genai.Endpoint, options: genai.AnswerOptions) -> genai.AnswerResult
+    needs { genai.AnswerModel, std.sys.Random } fails { genai.Error, genai.SDKError }
+{
+    let (state, fields) = (answer_field(input, "state"), answer_field(input, "fields"))
+    if answer_field(input, "mode").as_str() == .Some("extract") { return genai.extract(model, state, fields, options)? }
+    genai.decide(model, state, fields, options)?
+}
+
+priv fn run_answers(input: std.json.Value, model: genai.Endpoint)
+    needs { genai.AnswerModel, std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError }
+{
+    std.sys.Stdio.write_out("[\"answers\"")?
+    let result = fixture_answers(input, model, answer_options(input)?) catch {
+        genai.SDKError { name, kind, message, details } => {
+            let issue = genai.SDKError { name, kind, message, details }
+            completion_event("error", issue.json())
+            return print_line("]")?
+        },
+        _ => ?,
+    }
+    completion_event("result", result.json())
+    print_line("]")?
+}
+
+priv fn test_answers(input: std.json.Value) needs { std.sys.Stdio, std.sys.Random } fails { genai.Error, std.sys.IoError } {
+    if fixture_flag(input, "gateway") {
+        provide { AnswerHTTP(input.clone(), std.sync.Atomic.new<u64>(0)), genai.GatewayAnswers(genai.GatewaySettings {}, "synthetic") } {
+            run_answers(input, genai.Endpoint { provider: "gateway", model: "openai/demo" })?
+        }
+    } else {
+        provide { AnswerFixture(input.clone(), std.sync.Atomic.new<u64>(0)) } {
+            run_answers(input, genai.Endpoint { provider: "mock-provider", model: "mock-model-id" })?
+        }
+    }
+}

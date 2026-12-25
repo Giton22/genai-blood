@@ -46,3 +46,33 @@ test "streamed media calls pass their options and report one failure" {
     assert voice_error(false,false,.Transcription)? == "AI_UnsupportedFunctionalityError"
     assert voice_error(true,false,.Speech)? == "AbortError"
 }
+
+// Warnings come before the first part, and the result before the stream breaks.
+priv layer LateBreak: StreamingMediaModel needs { MediaSink } {
+    fn stream(_endpoint: Endpoint, _operation: MediaOperation, _params: std.json.Value, mut feed: MediaFeed) fails { SDKError } {
+        feed.push(std.json.Value.parse(r#"{"type":"stream-start","warnings":[{"type":"other","message":"w"}]}"#) ?? .Null)?
+        feed.push(std.json.Value.parse(r#"{"type":"finish","text":"hi"}"#) ?? .Null)?
+        fail SDKError.stream_provider("broken")
+    }
+}
+
+priv layer ValueSink: MediaSink needs { OutputAudit } {
+    fn on_part(_part: std.json.Value) {}
+    fn on_warnings(warnings: std.json.Value) { assert warnings.len() == 1; OutputAudit.open() }
+    fn on_finish(result: std.json.Value) { assert json_text(result,"text") == "hi"; OutputAudit.delivered() }
+}
+
+test "a stream that breaks after its result has given the warnings and the result" {
+    let model = Endpoint { provider: "mock", model: "m" }
+    let format = with_field(.Null,"type",.Str("pcm"))
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), ValueSink, LateBreak } {
+        let names: Vec<str> = []
+        let _ = stream_transcription(model,format) catch { SDKError { name, .. } => { names.push(name.clone()); .Null }, _ => ? }
+        assert OutputAudit.live() == 1 && OutputAudit.count() == 1
+        // Only version 4 translates, and versions 2 and 3 can stream speech and transcripts.
+        model.specification_version = "v3"
+        let _ = stream_speech_translation(model,format,"fr") catch { SDKError { name, .. } => { names.push(name.clone()); .Null }, _ => ? }
+        let _ = stream_transcription(model,format) catch { SDKError { name, .. } => { names.push(name.clone()); .Null }, _ => ? }
+        assert names == ["AI_StreamProviderError","AI_UnsupportedModelVersionError","AI_StreamProviderError"]
+    }
+}
