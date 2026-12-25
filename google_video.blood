@@ -1,0 +1,286 @@
+namespace genai
+
+/// Veo models of the Gemini API. The requests carry the API key to base_url.
+pub struct GoogleVideo {
+    pub api_key: str,
+    pub model: str,
+    /// HTTPS, or HTTP on localhost.
+    pub base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+    /// "Name: value" lines for every call.
+    pub headers: Vec<str> = [],
+    /// Lines for one call. They follow the headers above.
+    pub call_headers: Vec<str> = [],
+    pub max_retries: u64 = 2,
+}
+
+/// Start videos. The input has the prompt, frameImages, inputReferences, n, aspectRatio, resolution,
+/// duration, seed and providerOptions of the SDK. Give the operation of the result to google_video_status.
+/// A new idempotency key of the Transport makes a retry safe.
+pub fn google_start_video(service: GoogleVideo, input: std.json.Value) -> std.json.Value needs { Transport } fails { Error, SDKError } {
+    let count = video_count(input)?
+    if count > 4 {
+        fail SDKError { name: "Error", message: "Video model ${service.model} supports at most 4 video(s) per call, but $count were requested. Split the batch across multiple startVideo calls." }
+    }
+    let media = video_inputs(input)?
+    let started = google_job_start(service, input, media, count)?
+    let warnings = media.warnings.clone()
+    for warning in json_items(started.get("warnings") ?? .Null) { warnings.push(warning.clone()) }
+    with_field(started, "warnings", .List(warnings.items))
+}
+
+// The warnings are those of the provider.
+priv fn google_job_start(service: GoogleVideo, input: std.json.Value, media: VideoInputs, count: u64) -> std.json.Value
+    needs { Transport } fails { Error, SDKError }
+{
+    let warnings: Vec<std.json.Value> = []
+    let body = google_video_body(input, media, count, mut warnings)?
+    let headers = google_video_headers(service)?
+    if service.model.is_empty() || !is_visible(service.model) || service.model.contains("..") { fail .InvalidInput("model") }
+    for part in ["/", "?", "#", "\\", "%"] { if service.model.contains(part) { fail .InvalidInput("model") } }
+    let url = "${google_video_base(service)?}/models/${service.model}:predictLongRunning"
+    if gateway_line(headers, "idempotency-key").is_none() {
+        if Transport.new_idempotency_key(body.encode()) is .Some(token) { headers.push("idempotency-key: aisdk_vid_$token") }
+    }
+    headers = gateway_merge_headers(["Content-Type: application/json"], headers)?
+    let answer = google_video_call(service, Request { url, headers, body: body.encode(), capture_headers: true })?
+    let name = (answer.value.get("name") ?? .Null).as_str() ?? ""
+    if name.is_empty() { fail google_video_error("No operation name returned from API") }
+    let out = with_field(.Null, "operation", with_field(.Null, "operationName", .Str(name)))
+    out = with_field(out, "warnings", .List(warnings.items))
+    with_field(out, "response", google_video_response(service, answer))
+}
+
+/// Read a started operation once. The URL of a finished video on the origin of base_url
+/// contains the API key, as in the SDK, so do not log it or give it to a client.
+pub fn google_video_status(service: GoogleVideo, operation: std.json.Value) -> std.json.Value needs { Transport } fails { Error, SDKError } {
+    let name = json_text(operation, "operationName")
+    // The name is a path below the base URL, so it must stay one.
+    if name.is_empty() || !is_visible(name) || name.starts_with("/") { fail .InvalidInput("operation") }
+    for part in ["..", "//", "?", "#", "\\", "%"] { if name.contains(part) { fail .InvalidInput("operation") } }
+    let request = Request { url: "${google_video_base(service)?}/$name", headers: google_video_headers(service)?, body: "", capture_headers: true }
+    let answer = google_video_call(service, request)?
+    let response = google_video_response(service, answer)
+    let out = std.json.object()
+    if !json_flag(answer.value, "done") {
+        out.push("status", .Str("pending"))
+        out.push("response", response)
+        return out.finish()
+    }
+    let issue = answer.value.get("error") ?? .Null
+    if !issue.is_null() {
+        out.push("status", .Str("error"))
+        out.push("error", .Str("Video generation failed: ${json_text(issue, "message")}"))
+        out.push("response", response)
+        return out.finish()
+    }
+    let found = (answer.value.get("response") ?? .Null).get("generateVideoResponse") ?? .Null
+    let samples = found.get("generatedSamples") ?? .Null
+    if samples.len() == 0 { fail google_video_error("No videos in response. Response: ${google_operation(answer.value).encode()}") }
+    let videos: Vec<std.json.Value> = []
+    let sources: Vec<std.json.Value> = []
+    // The headers of one call do not change the key of a download.
+    let key = gateway_line(google_provider_headers(service)?, "x-goog-api-key") ?? ""
+    for i in 0..samples.len() {
+        let uri = json_text((samples.at(i) ?? .Null).get("video") ?? .Null, "uri")
+        if uri.is_empty() { continue }
+        let mark = if uri.contains("?") { "&" } else { "?" }
+        // Another host never receives the key.
+        let url = if !key.is_empty() && same_origin(uri, service.base_url) { "$uri${mark}key=$key" } else { uri.clone() }
+        let video = with_field(with_field(.Null, "type", .Str("url")), "url", .Str(url))
+        videos.push(with_field(video, "mediaType", .Str("video/mp4")))
+        sources.push(with_field(.Null, "uri", .Str(uri)))
+    }
+    if videos.is_empty() { fail google_video_error("No valid videos in response") }
+    out.push("status", .Str("completed"))
+    out.push("videos", .List(videos.items))
+    let none: Vec<std.json.Value> = []
+    out.push("warnings", .List(none.items))
+    out.push("response", response)
+    out.push("providerMetadata", with_field(.Null, "google", with_field(.Null, "videos", .List(sources.items))))
+    out.finish()
+}
+
+priv fn google_video_error(message: str) -> SDKError { SDKError.base("GOOGLE_VIDEO_GENERATION_ERROR", message) }
+
+priv fn video_count(input: std.json.Value) -> u64 fails { SDKError } {
+    let n = input.get("n") ?? .Null
+    if input.get_view("n").is_none() { return 1 }
+    if !is_js_integer(n) || (n.as_f64() ?? 0.0) < 1.0 {
+        fail SDKError { name: "Error", message: "Invalid n: expected a positive integer, received ${js_json(n)}." }
+    }
+    (n.as_f64() ?? 1.0).to_u64()
+}
+
+priv fn google_video_base(service: GoogleVideo) -> str fails { Error } {
+    let base = service.base_url.clone()
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    compatible_url(base)?
+    base.clone()
+}
+
+priv fn google_provider_headers(service: GoogleVideo) -> Vec<str> fails { Error } {
+    if service.api_key.is_empty() || !is_visible(service.api_key) { fail .InvalidInput("api_key") }
+    gateway_merge_headers(["x-goog-api-key: ${service.api_key}"], service.headers)?
+}
+
+priv fn google_video_headers(service: GoogleVideo) -> Vec<str> fails { Error } {
+    gateway_merge_headers(google_provider_headers(service)?, service.call_headers)?
+}
+
+priv fn gateway_line(headers: Vec<str>, name: str) -> Option<str> {
+    for line in headers { if header_name(line) == name { return .Some(line[name.len() + 1..].trim()) } }
+    .None
+}
+
+priv struct JobAnswer { value: std.json.Value, headers: std.json.Value }
+
+priv fn google_video_call(service: GoogleVideo, move request: Request) -> JobAnswer needs { Transport } fails { SDKError } {
+    let nodes = wire_nodes(r#"["string"],["number"],["boolean"],["nullable",0],["optional",3],["nullable",1],["optional",5],["nullable",2],["optional",7],["loose",{"code":6,"message":0,"status":4}],["nullable",9],["optional",10],["loose",{"uri":4}],["nullable",12],["optional",13],["loose",{"video":14}],["array",15],["nullable",16],["optional",17],["loose",{"generatedSamples":18}],["nullable",19],["optional",20],["loose",{"generateVideoResponse":21}],["nullable",22],["optional",23],["loose",{"name":4,"done":8,"error":11,"response":24}]"#)
+    let retry = RetryState.new(service.max_retries)
+    loop {
+        if Transport.cancelled() { fail SDKError.abort() }
+        let sent = if request.body.is_empty() { try Transport.get(request) } else { try Transport.post(request) }
+        match move (try { google_video_reply(request, job_reply(request, move sent)?, nodes)? }) {
+            .Ok(answer) => return answer,
+            .Err(issue) => job_retry(mut retry, issue)?,
+        }
+        request.attempt += 1
+    }
+}
+
+priv fn google_video_reply(request: Request, reply: Response, nodes: std.json.Value) -> JobAnswer fails { SDKError } {
+    if reply.status < 200 || reply.status >= 300 { fail http_failure(.Gemini, request, reply) }
+    JobAnswer { value: checked_reply(request, reply, nodes)?, headers: reply.headers.clone() }
+}
+
+priv fn google_video_response(service: GoogleVideo, answer: JobAnswer) -> std.json.Value needs { Transport } {
+    let out = with_field(.Null, "timestamp", .Str(format_utc_iso(Transport.wall_ms())))
+    out = with_field(out, "modelId", .Str(service.model.clone()))
+    with_field(out, "headers", if answer.headers.is_null() { std.json.object().finish() } else { answer.headers.clone() })
+}
+
+// The fields that the SDK schema keeps, in its order, for the text of an error.
+priv fn google_operation(value: std.json.Value) -> std.json.Value {
+    let out = project_fields(value, ["name", "done"])
+    if value.get_view("error") is .Some(error) { out = with_field(out, "error", project_fields(error, ["code", "message", "status"])) }
+    let .Some(response) = value.get_view("response") else { return out }
+    if !response.is_object() { return with_field(out, "response", response) }
+    let kept = std.json.object().finish()
+    if response.get_view("generateVideoResponse") is .Some(found) {
+        kept = with_field(kept, "generateVideoResponse", if found.is_object() { project_fields(found, ["generatedSamples"]) } else { found.to_owned() })
+    }
+    with_field(out, "response", kept)
+}
+
+priv fn google_video_body(input: std.json.Value, media: VideoInputs, count: u64, mut warnings: Vec<std.json.Value>)
+    -> std.json.Value fails { SDKError }
+{
+    let options = google_video_options(input.get("providerOptions") ?? .Null)?
+    let instance = std.json.object().finish()
+    if !media.prompt.is_null() { instance = with_field(instance, "prompt", media.prompt) }
+    if google_frame(media.image, mut warnings) is .Some(image) { instance = with_field(instance, "image", image) }
+    if media.frames is .Some(frames) {
+        for frame in frames {
+            if json_text(frame, "frameType") != "last_frame" { continue }
+            if google_frame(frame.get("image") ?? .Null, mut warnings) is .Some(image) { instance = with_field(instance, "lastFrame", image) }
+            break
+        }
+    }
+    let given = options.get("referenceImages") ?? .Null
+    if media.references is .Some(files) && !files.is_empty() {
+        let images: Vec<std.json.Value> = []
+        for file in files { if google_frame(file, mut warnings) is .Some(image) { images.push(google_asset(image)) } }
+        instance = with_field(instance, "referenceImages", .List(images.items))
+    } else if given is .List(items) {
+        let images: Vec<std.json.Value> = []
+        for i in 0..items.len() { images.push(google_option_image(items[i])) }
+        instance = with_field(instance, "referenceImages", .List(images.items))
+    }
+    let settings = with_field(.Null, "sampleCount", .Number(std.json.Number { text: "$count" }))
+    if ui_json_truthy(input, "aspectRatio") { settings = with_field(settings, "aspectRatio", input.get("aspectRatio") ?? .Null) }
+    if ui_json_truthy(input, "resolution") {
+        let size = input.get("resolution") ?? .Null
+        settings = with_field(settings, "resolution", match size.as_str() {
+            .Some("1280x720") => .Str("720p"), .Some("1920x1080") => .Str("1080p"), .Some("3840x2160") => .Str("4k"), _ => size,
+        })
+    }
+    if ui_json_truthy(input, "duration") { settings = with_field(settings, "durationSeconds", input.get("duration") ?? .Null) }
+    let seed = input.get("seed") ?? .Null
+    if !seed.is_null() { settings = with_field(settings, "seed", seed) }
+    if options is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key == "pollIntervalMs" || key == "pollTimeoutMs" || key == "referenceImages" { continue }
+            if (key == "personGeneration" || key == "negativePrompt") && values[i].is_null() { continue }
+            settings = with_field(settings, key, values[i])
+        }
+    }
+    let instances: Vec<std.json.Value> = [instance]
+    with_field(with_field(.Null, "instances", .List(instances.items)), "parameters", settings)
+}
+
+priv fn google_frame(file: std.json.Value, mut warnings: Vec<std.json.Value>) -> Option<std.json.Value> {
+    if file.is_null() { return .None }
+    if json_text(file, "type") == "url" {
+        let note = with_field(with_field(.Null, "type", .Str("unsupported")), "feature", .Str("URL-based image input"))
+        warnings.push(with_field(note, "details", .Str("Google Generative AI video models require base64-encoded images or GCS URIs. URL will be ignored.")))
+        return .None
+    }
+    let mime = json_text(file, "mediaType")
+    let image = with_field(.Null, "bytesBase64Encoded", file.get("data") ?? .Null)
+    .Some(with_field(image, "mimeType", .Str(if mime.is_empty() { "image/png" } else { mime })))
+}
+
+priv fn google_asset(image: std.json.Value) -> std.json.Value {
+    with_field(with_field(.Null, "image", image), "referenceType", .Str("asset"))
+}
+
+priv fn google_option_image(item: std.json.Value) -> std.json.Value {
+    for name in ["bytesBase64Encoded", "gcsUri"] {
+        if json_text(item, name).is_empty() { continue }
+        return google_asset(with_field(with_field(.Null, name, item.get(name) ?? .Null), "mimeType", .Str("image/png")))
+    }
+    let kept = std.json.object().finish()
+    for name in ["bytesBase64Encoded", "gcsUri"] { copy_json_field(mut kept, item, name) }
+    kept
+}
+
+priv fn google_video_options(root: std.json.Value) -> std.json.Value fails { SDKError } {
+    let options = root.get("google") ?? .Null
+    if options.is_null() { return .Null }
+    let nodes = wire_nodes(r#"["string"],["number"],["nullable",0],["optional",2],["nullable",1],["optional",4],["values",["dont_allow","allow_adult","allow_all"]],["nullable",6],["optional",7],["loose",{"bytesBase64Encoded":3,"gcsUri":3}],["array",9],["nullable",10],["optional",11],["loose",{"pollIntervalMs":5,"pollTimeoutMs":5,"personGeneration":8,"negativePrompt":3,"referenceImages":12}]"#)
+    let fault = invalid_wire(nodes, options)
+    for name in ["pollIntervalMs", "pollTimeoutMs"] {
+        if fault.is_some() { break }
+        if (options.get(name) ?? .Null).as_f64() is .Some(ms) { if ms <= 0.0 { fault = .Some(not_positive(options, name)) } }
+    }
+    let .Some(issue) = fault else { return options }
+    let details = with_field(.Null, "argument", .Str("providerOptions"))
+    caused_by(mut details, .Sdk(issue.clone()))
+    fail SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError", message: "invalid google provider options", details }
+}
+
+priv fn not_positive(options: std.json.Value, name: str) -> SDKError {
+    let issues = "[{\"origin\":\"number\",\"code\":\"too_small\",\"minimum\":0,\"inclusive\":false,\"path\":[\"$name\"],\"message\":\"Too small: expected number to be >0\"}]"
+    let message = std.json.format_pretty(issues) ?? issues.clone()
+    let fields = with_field(with_field(.Null, "name", .Str("ZodError")), "message", .Str(message.clone()))
+    SDKError.type_validation(options, .Custom { name: "ZodError", message, fields })
+}
+
+/// True only if both are plain absolute URLs with one scheme, host and port.
+priv fn same_origin(url: str, base: str) -> bool {
+    let left = url_origin(url)
+    left.is_some() && left == url_origin(base)
+}
+
+priv fn url_origin(url: str) -> Option<str> {
+    if !is_visible(url) || url.contains("\\") { return .None }
+    let lower = url.lower()
+    let port = if lower.starts_with("https://") { ":443" } else if lower.starts_with("http://") { ":80" } else { return .None }
+    let scheme = lower.split("://")[0].clone()
+    let rest = lower[scheme.len() + 3..lower.len()].clone()
+    let host = rest.split("/")[0].split("?")[0].split("#")[0].clone()
+    if host.is_empty() || host.contains("@") { return .None }
+    if host.ends_with(port) { host = host[0..host.len() - port.len()].clone() }
+    .Some("$scheme://$host")
+}

@@ -231,6 +231,7 @@ priv fn service_gateway_post(input: std.json.Value, log: std.sync.Shared<std.syn
     stopped: std.sync.Shared<std.sync.Mutex<bool>>, request: genai.Request) -> genai.Response fails { genai.Error }
 {
     let row = std.json.object()
+    if input.get_view("vendor").is_some() { row.push("method", .Str(if request.body.is_empty() { "GET" } else { "POST" })) }
     row.push("url", .Str(request.url.clone()))
     row.push("headers", .List(request.headers.map { line => std.json.Value.Str(line.clone()) }.items))
     row.push("body", .Str(request.body.clone()))
@@ -249,18 +250,22 @@ priv fn service_wait(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ms: u64) {
     service_row(log, row.finish())
 }
 
+priv fn service_reply_headers(own: std.json.Value) -> std.json.Value {
+    let headers = std.json.object()
+    headers.push("content-type", .Str("application/json"))
+    if own is .Object { keys, values } {
+        for i in 0..keys.len() { headers.push(keys.get(i).clone(), values.get(i).clone()) }
+    }
+    headers.finish()
+}
+
 // The model layers report reply headers, and every reply of these fixtures is JSON.
 priv layer ServiceModelTape(move input: std.json.Value, move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     move count: std.sync.Atomic<u64>, move stopped: std.sync.Shared<std.sync.Mutex<bool>>): genai.ParallelTransport
 {
     fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
         let reply = service_gateway_post(input, log, count, stopped, request)?
-        let headers = std.json.object()
-        headers.push("content-type", .Str("application/json"))
-        if reply.headers is .Object { keys, values } {
-            for i in 0..keys.len() { headers.push(keys.get(i).clone(), values.get(i).clone()) }
-        }
-        reply.headers = headers.finish()
+        reply.headers = service_reply_headers(reply.headers)
         reply
     }
     fn wall_ms() -> i64 { 1767225600000 }
@@ -273,9 +278,27 @@ priv layer ServiceGatewayTape(input: view std.json.Value, log: view std.sync.Sha
     count: view std.sync.Atomic<u64>, stopped: view std.sync.Shared<std.sync.Mutex<bool>>): genai.Transport
 {
     fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
-        service_gateway_post(input, log, count, stopped, request)?
+        let reply = service_gateway_post(input, log, count, stopped, request)?
+        if request.capture_headers && input.get_view("vendor").is_some() { reply.headers = service_reply_headers(reply.headers) }
+        reply
     }
-    fn wall_ms() -> i64 { 1767225600000 }
+    fn get(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let reply = service_gateway_post(input, log, count, stopped, request)?
+        reply.headers = service_reply_headers(reply.headers)
+        reply
+    }
+    fn wall_ms() -> i64 {
+        if input.get_view("polls").is_none() { return 1767225600000 }
+        // Each wait moves the clock of a poll.
+        std.sync.Shared.with_mutex(log) { mut rows =>
+            let now: i64 = 1767225600000
+            for text in rows {
+                let row = std.json.Value.parse(text) ?? .Null
+                if (row.get("wait") ?? .Null).as_i64() is .Some(ms) { now += ms }
+            }
+            now
+        }
+    }
     fn new_idempotency_key(_body: str) -> Option<str> { .Some("token") }
     fn pause(ms: u64) { service_wait(log, ms) }
     fn cancelled() -> bool { std.sync.Shared.with_mutex(stopped) { mut value => value } }
@@ -338,9 +361,56 @@ priv fn gateway_model(input: std.json.Value) -> std.json.Value
     }
 }
 
+priv layer VideoFiles(input: view std.json.Value): genai.DownloadHost {
+    fn fetch(url: str, mut buffer: genai.DownloadBuffer) fails { genai.SDKError } {
+        let file = (input.get("files") ?? .Null).get(url) ?? .Null
+        if file.is_null() { fail genai.SDKError.download(url, .Some(404), .Some("Not Found")) }
+        buffer.start(200, "OK", optional_text(file, "mediaType"), .None)?
+        let bytes = genai.DataContent.Base64(service_text(file, "data")).bytes_checked()?
+        buffer.write(bytes.view_of())?
+    }
+}
+
+priv fn video_job(input: std.json.Value) -> std.json.Value needs { genai.Transport } fails { genai.Error, genai.SDKError } {
+    let payload = input.get("payload") ?? .Null
+    let poll = genai.VideoPoll {}
+    let limits = input.get("poll") ?? .Null
+    if (limits.get("intervalMs") ?? .Null).as_u64() is .Some(ms) { poll.interval_ms = ms }
+    if (limits.get("timeoutMs") ?? .Null).as_u64() is .Some(ms) { poll.timeout_ms = ms }
+    if service_text(input, "video") == "gateway" {
+        let endpoint = genai.Endpoint { provider: "gateway", model: "openai/demo" }
+        return provide { VideoFiles(input) } { genai.gateway_generate_video(gateway_settings(input), endpoint, "synthetic", payload, poll)? }
+    }
+    let service = genai.GoogleVideo { api_key: "synthetic", model: "veo-demo",
+        headers: service_texts(input.get("headers") ?? .Null), call_headers: service_texts(input.get("callHeaders") ?? .Null) }
+    if optional_text(input, "baseURL") is .Some(url) { service.base_url = url }
+    if (input.get("maxRetries") ?? .Null).as_u64() is .Some(limit) { service.max_retries = limit }
+    match service_text(input, "operation") {
+        "start" => genai.google_start_video(service, payload)?,
+        "status" => genai.google_video_status(service, payload.get("operation") ?? .Null)?,
+        _ => provide { VideoFiles(input) } { genai.google_generate_video(service, payload, poll)? },
+    }
+}
+
+priv fn provider_batch(input: std.json.Value) -> std.json.Value needs { genai.Transport } fails { genai.Error, genai.SDKError } {
+    let host: genai.BatchVendor = match service_text(input, "vendor") { "openai" => .OpenAI, "anthropic" => .Anthropic, "google" => .Google, _ => .XAI }
+    let service = genai.BatchService { host, api_key: "synthetic", base_url: optional_text(input, "baseURL"),
+        headers: service_texts(input.get("headers") ?? .Null), call_headers: service_texts(input.get("callHeaders") ?? .Null) }
+    if (input.get("maxRetries") ?? .Null).as_u64() is .Some(limit) { service.max_retries = limit }
+    let payload = input.get("payload") ?? .Null
+    let batch = payload.get("batch") ?? .Null
+    match service_text(input, "operation") {
+        "list" => genai.list_batches(service, (payload.get("limit") ?? .Null).as_u64(), optional_text(payload, "cursor"))?,
+        "status" => genai.batch_status(service, batch)?,
+        _ => genai.cancel_batch(service, batch)?,
+    }
+}
+
 priv fn gateway_attempt(input: std.json.Value) -> std.json.Value
     needs { genai.Transport } fails { genai.Error, genai.GatewayError, genai.SDKError }
 {
+    if input.get_view("video").is_some() { return video_job(input)? }
+    if input.get_view("vendor").is_some() { return provider_batch(input)? }
     let settings = gateway_settings(input)
     let endpoint = genai.Endpoint { provider: "gateway", model: "openai/demo" }
     if input.get_view("providerOptions") is .Some(options) { endpoint.provider_options = options.encode() }

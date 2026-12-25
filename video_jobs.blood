@@ -1,0 +1,187 @@
+namespace genai
+
+/// How long to wait for a started video.
+@derive(Copy)
+pub struct VideoPoll {
+    pub interval_ms: u64 = 5000,
+    pub timeout_ms: u64 = 600000,
+}
+
+/// A provider that starts videos and reports their status.
+priv service VideoJobs {
+    fn limit() -> u64
+    fn start(input: std.json.Value, media: VideoInputs, count: u64) -> std.json.Value fails { Error, SDKError }
+    fn status(operation: std.json.Value) -> std.json.Value fails { Error, SDKError }
+}
+
+priv layer GoogleJobs(service: view GoogleVideo): VideoJobs needs { Transport } {
+    fn limit() -> u64 { 4 }
+    fn start(input: std.json.Value, media: VideoInputs, count: u64) -> std.json.Value fails { Error, SDKError } {
+        google_job_start(service, input, media, count)?
+    }
+    fn status(operation: std.json.Value) -> std.json.Value fails { Error, SDKError } { google_video_status(service, operation)? }
+}
+
+priv layer GatewayJobs(settings: view GatewaySettings, endpoint: view Endpoint, move key: str): VideoJobs needs { Transport } {
+    fn limit() -> u64 { 9007199254740991 }
+    fn start(input: std.json.Value, _media: VideoInputs, count: u64) -> std.json.Value fails { Error, SDKError } {
+        let call = with_field(input, "n", .Number(std.json.Number { text: "$count" }))
+        gateway_job(settings, endpoint, key, "video-start", call)?
+    }
+    fn status(operation: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+        gateway_job(settings, endpoint, key, "video-status", with_field(.Null, "operation", operation))?
+    }
+}
+
+priv fn gateway_job(settings: GatewaySettings, endpoint: Endpoint, key: str, op: str, input: std.json.Value) -> std.json.Value
+    needs { Transport } fails { Error, SDKError }
+{
+    let body = gateway_request(settings, endpoint, key, op, input.encode()) catch {
+        Error.Cancelled => fail SDKError.abort(),
+        GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry } => {
+            let issue = GatewayError { name, error_type, status, is_retryable, generation_id, generation_id_raw, message, details, cause, retry }
+            fail gateway_final_error(issue)
+        },
+        _ => ?,
+    }
+    let value = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+    let response = with_field(.Null, "timestamp", .Str(format_utc_iso(Transport.wall_ms())))
+    with_field(value, "response", with_field(response, "modelId", .Str(endpoint.model.clone())))
+}
+
+/// Start Veo videos, wait for them and download them. The result has videos with data and mediaType,
+/// warnings, responses and providerMetadata. More than four videos need several operations.
+/// The DownloadHost authorizes each destination. A finished URL contains the API key.
+pub fn google_generate_video(service: GoogleVideo, input: std.json.Value, poll: VideoPoll = VideoPoll {}, download: Download = Download {})
+    -> std.json.Value needs { Transport, DownloadHost } fails { Error, SDKError }
+{
+    let media = video_inputs(input)?
+    provide { GoogleJobs(service) } { run_video_jobs(input, media, media.warnings, poll, download)? }
+}
+
+/// Like google_generate_video for a Gateway model, with the start and status requests of the Gateway.
+/// gateway_request("video") waits for the video in one request.
+pub fn gateway_generate_video(settings: GatewaySettings, endpoint: Endpoint, key: str, input: std.json.Value,
+    poll: VideoPoll = VideoPoll {}, download: Download = Download {}) -> std.json.Value
+    needs { Transport, DownloadHost } fails { Error, SDKError }
+{
+    let media = video_inputs(input)?
+    // The start reports the warnings of the inputs.
+    provide { GatewayJobs(settings, endpoint, key.clone()) } { run_video_jobs(input, media, [], poll, download)? }
+}
+
+priv struct VideoJob {
+    operation: std.json.Value,
+    warnings: Vec<std.json.Value>,
+    metadata: std.json.Value,
+    done: std.json.Value = .Null,
+}
+
+priv fn run_video_jobs(input: std.json.Value, media: VideoInputs, early: Vec<std.json.Value>, poll: VideoPoll, download: Download)
+    -> std.json.Value needs { VideoJobs, Transport, DownloadHost } fails { Error, SDKError }
+{
+    let left = video_count(input)?
+    let limit = VideoJobs.limit()
+    let jobs: Vec<VideoJob> = []
+    while left > 0 {
+        let count = if left < limit { left } else { limit }
+        let started = VideoJobs.start(input, media, count)?
+        jobs.push(VideoJob { operation: started.get("operation") ?? .Null, warnings: json_items(started.get("warnings") ?? .Null),
+            metadata: started.get("providerMetadata") ?? .Null })
+        left -= count
+    }
+    let begun = Transport.wall_ms()
+    loop {
+        let remaining = poll_time(begun, poll)?
+        Transport.pause(if poll.interval_ms < remaining { poll.interval_ms } else { remaining })
+        if Transport.cancelled() { fail SDKError.abort("Delay was aborted") }
+        let _ = poll_time(begun, poll)?
+        let waiting = false
+        for i in 0..jobs.len() {
+            if !jobs[i].done.is_null() { continue }
+            let state = VideoJobs.status(jobs[i].operation)?
+            let _ = poll_time(begun, poll)?
+            if json_text(state, "status") == "error" { fail SDKError { name: "Error", message: json_text(state, "error") } }
+            for warning in json_items(state.get("warnings") ?? .Null) { jobs[i].warnings.push(warning.clone()) }
+            jobs[i].metadata = merge_video_metadata(jobs[i].metadata, state.get("providerMetadata") ?? .Null)
+            if json_text(state, "status") == "completed" { jobs[i].done = state } else { waiting = true }
+        }
+        if !waiting { break }
+    }
+    video_output(jobs, early, download)?
+}
+
+/// The milliseconds before the end of the wait.
+priv fn poll_time(begun: i64, poll: VideoPoll) -> u64 needs { Transport } fails { SDKError } {
+    let passed = Transport.wall_ms() - begun
+    let used = if passed > 0 { passed.to_u64() } else { 0 }
+    if used >= poll.timeout_ms {
+        fail SDKError { name: "Error", message: "Video generation timed out after ${poll.timeout_ms}ms." }
+    }
+    poll.timeout_ms - used
+}
+
+priv fn video_output(jobs: Vec<VideoJob>, early: Vec<std.json.Value>, download: Download) -> std.json.Value
+    needs { DownloadHost } fails { Error, SDKError }
+{
+    let videos: Vec<std.json.Value> = []
+    let warnings = early.clone()
+    let responses: Vec<std.json.Value> = []
+    let metadata = std.json.object().finish()
+    let uploaded: u64 = 0
+    for job in jobs {
+        for item in json_items(job.done.get("videos") ?? .Null) {
+            let kind = json_text(item, "type")
+            if kind == "uploaded" { uploaded += 1; continue }
+            videos.push(video_item(item, kind == "url", download)?)
+        }
+        for warning in job.warnings { warnings.push(warning.clone()) }
+        let response = job.done.get("response") ?? .Null
+        if !job.metadata.is_null() { response = with_field(response, "providerMetadata", job.metadata) }
+        responses.push(response)
+        metadata = merge_video_metadata(metadata, job.metadata)
+    }
+    if videos.is_empty() && uploaded == 0 {
+        fail SDKError.no_video_generated(with_field(.Null, "responses", .List(responses.items)))
+    }
+    let out = std.json.object()
+    out.push("videos", .List(videos.items))
+    out.push("uploadedVideos", .Number(std.json.Number { text: "$uploaded" }))
+    out.push("warnings", .List(warnings.items))
+    out.push("responses", .List(responses.items))
+    out.push("providerMetadata", metadata)
+    out.finish()
+}
+
+priv fn video_item(item: std.json.Value, linked: bool, download: Download) -> std.json.Value needs { DownloadHost } fails { Error, SDKError } {
+    let mime = json_text(item, "mediaType")
+    if !linked {
+        let data = with_field(.Null, "data", item.get("data") ?? .Null)
+        return with_field(data, "mediaType", .Str(if mime.is_empty() { "video/mp4" } else { mime }))
+    }
+    let file = download.fetch(json_text(item, "url"))?
+    let encoded = std.enc.base64_str(file.data, .Standard)
+    if mime.is_empty() || mime == "application/octet-stream" { mime = file.media_type ?? "" }
+    if mime.is_empty() || mime == "application/octet-stream" { mime = sniff_media(encoded, "video")? ?? "video/mp4" }
+    with_field(with_field(.Null, "data", .Str(encoded)), "mediaType", .Str(mime))
+}
+
+/// Providers keep the fields of both sides. The lists of videos follow each other.
+priv fn merge_video_metadata(target: std.json.Value, source: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = source else { return target.clone() }
+    let out = if target.is_null() { std.json.object().finish() } else { target.clone() }
+    for i in 0..keys.len() {
+        let known = out.get(keys[i]) ?? .Null
+        if !known.is_object() || !values[i].is_object() { out = with_field(out, keys[i], values[i]); continue }
+        let merged = overlay(known, values[i])
+        let before = known.get("videos") ?? .Null
+        let after = values[i].get("videos") ?? .Null
+        if before.is_array() && after.is_array() {
+            let all = json_items(before)
+            for video in json_items(after) { all.push(video.clone()) }
+            merged = with_field(merged, "videos", .List(all.items))
+        }
+        out = with_field(out, keys[i], merged)
+    }
+    out
+}

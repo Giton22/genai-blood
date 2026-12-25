@@ -8,6 +8,7 @@ import { createGateway, GatewayError } from '@ai-sdk/gateway';
 import { MockEmbeddingModelV4, MockRerankingModelV4, MockSpeechModelV4, MockTranscriptionModelV4 } from 'ai/test';
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
+import { batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
 
 const opt = value => value ?? null;
 
@@ -635,8 +636,8 @@ async function gatewayCall(input) {
         const model = api.video('openai/demo');
         const { response, ...result } = input.operation === 'video-status'
           ? await ai.experimental_getVideoStatus(model, { ...settings, ...input.payload })
-          : input.operation === 'video-start' ? await ai.experimental_startVideo({ ...settings, model, generateAudio: false, ...input.payload })
-          : await ai.experimental_generateVideo({ ...settings, model, generateAudio: false, ...input.payload });
+          : input.operation === 'video-start' ? await ai.experimental_startVideo({ ...settings, model, ...input.payload })
+          : await ai.experimental_generateVideo({ ...settings, model, ...input.payload });
         return { trace, result: input.operation !== 'video' ? JSON.parse(JSON.stringify(result))
           : { data: result.video.base64, mediaType: result.video.mediaType } };
       }
@@ -901,7 +902,7 @@ function gatewayModelCases() {
   const abouts = [gatewayAbout, { region: 'fra1' }, { requestId: 'r' }, { deploymentId: '', environment: 'production' }];
   const ready = [
     ['embed', undefined, two], ['rerank', undefined, ranking([1, 0.75])],
-    ['video-start', { prompt: 'Hi' }, { operation: { id: 'v' } }], ['video-status', { operation: { id: 'v' } }, { status: 'pending' }],
+    ['video-start', { prompt: 'Hi' }, { operation: { id: 'v' } }], ...[true, false, null].map(generateAudio => ['video-start', { prompt: 'Hi', generateAudio }, { operation: { id: 'v' } }]), ['video-status', { operation: { id: 'v' } }, { status: 'pending' }],
     ...['batch-status', 'batch-cancel', 'batch-results'].map(name => [name, { batch: { version: 1, provider: 'gateway.batch', id: 'b' } }, { status: 'pending' }]),
     ['batch-start', { requests: [{ type: 'text', id: 'r', model: 'openai/demo', prompt: 'Hi' }] }, { batchId: 'b', status: 'pending' }],
     ['image', { prompt: 'Hi' }, { images: ['iVBORw0KGgo='] }], ['speech', { text: 'Hi' }, { audio: 'SUQzBAAAAAAAAA==' }],
@@ -1460,6 +1461,8 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', gatewayCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayModelCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBloodGateway);
+    await compareAsync('service-gap', batchJobCases(), batchJobReference, projectJob);
+    await compareAsync('service-gap', videoJobCases(), videoJobReference, projectJob);
     await compareAsync('service-gap', steeringCases(), steeringReference);
     await compareAsync('service-gap', heldCases(), heldReference, projectHeld);
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);

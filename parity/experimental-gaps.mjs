@@ -435,12 +435,12 @@ async function gatewayReference(input) {
     } else if (input.kind === 'endpoint' && input.operation === 'video') {
       const video = await ai.experimental_generateVideo({ model: api.video(input.model), prompt: payload.prompt,
         duration: payload.duration, n: payload.n, aspectRatio: payload.aspectRatio, resolution: payload.resolution,
-        fps: payload.fps, seed: payload.seed, generateAudio: false, ...common });
+        fps: payload.fps, seed: payload.seed, generateAudio: payload.generateAudio, ...common });
       result = { mediaType: video.video.mediaType, data: base64Of(video.video.uint8Array) };
     } else if (input.kind === 'preview' && input.operation === 'video-start') {
       const started = await ai.experimental_startVideo({ model: api.video(input.model), prompt: payload.prompt,
         duration: payload.duration, n: payload.n, aspectRatio: payload.aspectRatio, resolution: payload.resolution,
-        fps: payload.fps, seed: payload.seed, webhookUrl: payload.webhookUrl, generateAudio: false, ...common });
+        fps: payload.fps, seed: payload.seed, webhookUrl: payload.webhookUrl, generateAudio: payload.generateAudio, ...common });
       result = JSON.parse(JSON.stringify(started));
       delete result.response;
     } else if (input.kind === 'preview' && input.operation === 'video-status') {
