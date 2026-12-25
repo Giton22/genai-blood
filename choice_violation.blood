@@ -33,7 +33,7 @@ priv fn named_violation(step: Generation, calls: Vec<ToolCall>, options: Options
 // The SDK checks the choice each time that a message of Claude stops. The
 // error describes the reply up to that stop.
 priv fn stopped_violation(stream: Stream, given: StreamChoice, reason: Option<str>) -> SDKError {
-    let step = finish_endpoint("anthropic", Generation { text: stream.result.text.clone(), finish_reason: reason.clone(),
+    let step = finish_endpoint("anthropic", Generation { text: stream.result.text.clone(), finish_reason: reason.clone(), arrived: stream.result.arrived.clone(),
         response_text: stream.result.response_text.clone(), custom_content: stream.result.custom_content.clone(), sources: stream.result.sources.clone(),
         provider_results: stream.result.provider_results.clone(), calls: stopped_calls(stream) })
     SDKError.tool_choice_violation(given.choice,raw_content(step),step.finish_reason_label(),given.provider,given.model_id)
@@ -89,8 +89,20 @@ priv fn end_recheck(mut step: Generation) {
     }
 }
 
+// Some calls have no end of their own in the stream. They follow the other parts.
+priv fn placed_calls(step: Generation, count: u64) -> Vec<std.json.Value> {
+    let parts = step.arrived.clone()
+    let placed = parts.filter({ part => json_text(part,"type") == "tool-call" }).len()
+    while placed < count {
+        parts.push(with_field(.Null,"type",.Str("tool-call")))
+        placed += 1
+    }
+    parts
+}
+
 /// The answer as the provider returned it, before tools are parsed.
 priv fn raw_content(step: Generation) -> Vec<std.json.Value> {
+    if !step.arrived.is_empty() { return call_content(placed_calls(step,step.calls.len()),.List(step.calls.map { call => raw_call(call) }.items)) }
     let content = step.custom_content.map { part => with_metadata(part) }
     let has_text = step.response_text.any { item => item.reasoning_provider.is_none() && item.custom_kind.is_none() }
     if !has_text && !step.text.is_empty() { content.push(extracted_part("text",step.text)) }
@@ -193,6 +205,8 @@ priv fn hide_calls(mut step: Generation) {
     step.call_stages.clear()
     step.provider_results.clear()
     step.provider_approval_requests.clear()
+    // The rest of the answer no longer follows a call.
+    for item in mut step.response_text { item.after_calls = 0 }
     step.following_inputs = step.following_inputs.filter { item => !withheld_part(item.part) }
 }
 
@@ -225,7 +239,8 @@ priv layer ChoiceView(move choice: ToolChoice, move provider: str, move model_id
         Observer.on_event(event)?
     }
     fn on_model_part(part: std.json.Value) fails { Error } {
-        if choice is .None && withheld_part(part) { return }
+        // A denial belongs to a call of the prompt.
+        if choice is .None && withheld_part(part) && json_text(part,"type") != "tool-output-denied" { return }
         Observer.on_model_part(part)?
     }
     fn on_model_finish(step: Generation, started_step: bool) fails { Error } {
