@@ -2,6 +2,7 @@
 import { randoms } from './core-audit.mjs';
 import { failureRows, gatewayRun, loginRows } from './gateway-model.mjs';
 import { sse, streamRun, streamView } from './stream-run.mjs';
+import { changes, several, stops, transformRun, transformView } from './stream-transform.mjs';
 
 const base = { provider: 'gateway', prompt: { prompt: 'Hi' }, stopWhen: [], settings: { maxRetries: 0, toolChoice: 'auto' } };
 const usage = { inputTokens: { total: 3, noCache: 3 }, outputTokens: { total: 2, text: 2 } };
@@ -59,7 +60,26 @@ function partRows(count) {
   return rows;
 }
 
+// The transforms of a run over the parts of a Gateway model: two steps with a tool, blocks next to each other, provider data and a failed stream.
+function transformRows() {
+  const tools = { work: { description: 'Works', schema: { type: 'object', properties: {} }, output: { a: 1 } }, fail: { description: 'Fails', schema: { type: 'object', properties: {} }, output: null, broken: 'broken' } };
+  const use = [{ type: 'stream-start', warnings: [] }, { type: 'reasoning-start', id: 'w' }, { type: 'reasoning-delta', id: 'w', delta: 'Let me see' }, { type: 'reasoning-end', id: 'w', providerMetadata: signed }, ...text('t', 'I will', ' look'),
+    { type: 'tool-input-start', id: 'c1', toolName: 'work' }, { type: 'tool-input-delta', id: 'c1', delta: '{"x":1}' }, { type: 'tool-input-end', id: 'c1' }, { type: 'tool-call', toolCallId: 'c1', toolName: 'work', input: '{"x":1}', providerMetadata: metadata },
+    end({ finishReason: { unified: 'tool-calls', raw: 'tools' } })];
+  const last = [...text('a', 'All is ', 'done now'), { type: 'source', sourceType: 'url', id: 's', url: 'https://a.test' }, { type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AAEC' } }, end({ providerMetadata: metadata })];
+  const beside = [{ type: 'text-start', id: 'a' }, { type: 'text-delta', id: 'a', delta: 'One ' }, { type: 'reasoning-start', id: 'b' }, { type: 'text-start', id: 'c' }, { type: 'text-delta', id: 'c', delta: 'two ' }, { type: 'reasoning-delta', id: 'b', delta: 'Hm' },
+    { type: 'text-delta', id: 'a', delta: 'three', providerMetadata: metadata }, { type: 'text-end', id: 'c' }, { type: 'reasoning-end', id: 'b' }, { type: 'text-end', id: 'a' }, end()];
+  const long = [...text('a', ...Array.from({ length: 60 }, (_, i) => `word${i} `)), end()], answer = parts => ({ body: sse(parts) }), given = { ...base, order: ['work', 'fail'], tools, stopWhen: [{ steps: 2 }] };
+  const rows = [];
+  for (const transforms of [...changes, ...several]) rows.push({ ...given, transforms, replies: [answer(use), answer(last), done] }, { ...given, transforms, replies: [answer(beside), done] },
+    { ...given, transforms, replies: [answer([...text('a', 'Lost'), { type: 'error', error: 'busy' }]), done, done] });
+  for (const transforms of stops) if (!/"text-end"\],"(nth|stop)/.test(JSON.stringify(transforms))) rows.push({ ...given, transforms, replies: [answer(long), done] });
+  return rows.map(entry => JSON.stringify(entry));
+}
+
 export async function testGatewayParts(compare) {
+  const changed = transformRows();
+  for (let i = 0; i < changed.length; i += 200) await compare('stream-run', changed.slice(i, i + 200), input => gatewayRun(input, transformRun), transformView);
   // The failures and logins of a buffered call. The answers after them are streams.
   const early = [...failureRows(), ...loginRows()].map(given => JSON.stringify({ ...base, ...given, settings: { ...base.settings, ...given.settings },
     replies: given.replies.map(reply => (reply.status ?? 200) === 200 ? done : reply) }));

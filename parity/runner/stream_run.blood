@@ -19,27 +19,105 @@ priv layer RunTape(input: view std.json.Value, move sent: std.sync.Atomic<u64>):
     }
 }
 
-priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>, move told: std.sync.Mutex<str>): genai.Observer needs { std.sys.Stdio } {
+priv layer RunReader(input: view std.json.Value, move made: std.sync.Atomic<u64>): genai.Observer needs { std.sys.Stdio } {
+    let asked: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    defer drop_asked(move asked)
     fn agent_parts() -> bool { true }
     fn agent_clock_ns() -> Option<u64> { .Some(0) }
     fn new_part_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
     fn new_tool_call_id(_serial: u64) -> str { "made-${made.fetch_add(1,.AcqRel)}" }
     fn new_source_id(_serial: u64) -> Option<str> { .Some("made-${made.fetch_add(1,.AcqRel)}") }
-    // The SDK asks its onError callback. Blood asks here, and tells an error that no attempt replaces once more.
+    // onError of the SDK covers both: the question for a retry, and an error that no retry follows.
     fn retry_stream(error: genai.SDKError) -> bool {
-        let issue = error.json()
-        completion_event("onError",issue)
-        told.with { mut last => last = issue.encode() }
+        completion_event("onError",error.json())
+        let text = error.json().encode()
+        asked.with { mut last => last = text.clone() }
         fixture_flag(input,"recover")
     }
     fn on_broken_stream(error: genai.SDKError) { completion_event("broken",error.json()) }
     fn on_stream_error(error: genai.SDKError) {
-        let issue = error.json()
-        let known = told.with { mut last => std.mem.replace(mut last,"") == issue.encode() }
-        if !known { completion_event("onError",issue) }
+        let text = error.json().encode()
+        if asked.with({ mut last => std.mem.take(mut last) }) != text { completion_event("onError",error.json()) }
     }
     fn on_model_part(part: std.json.Value) { completion_event("part",part) }
-    fn on_event(_event: genai.Event) {}
+    fn smooth_pause(ms: u64) { completion_event("pause",.Number(std.json.Number { text: "$ms" })) }
+    fn on_event(event: genai.Event) fails { genai.Error } {
+        if event is .Partial(json) && input.get_view("partials").is_some() { completion_event("partial",std.json.Value.parse(json) catch { _ => fail .InvalidOutput }) }
+    }
+    fn on_element(element: std.json.Value) { completion_event("element",element) }
+    fn on_element_error(issue: genai.SDKError) { completion_event("element",issue.json()) }
+}
+
+priv fn drop_asked(move asked: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move asked) }
+
+/// The transforms of parity/stream-transform.mjs.
+priv fn stream_changes(list: std.json.Value) -> Vec<genai.StreamTransform> {
+    audit_list(list).map { entry =>
+        let kind = gap_text(entry,"smooth")
+        if kind.is_empty() { genai.StreamTransform.Custom { apply: ruled_change, state: entry.clone() } }
+        else { genai.StreamTransform.smooth(genai.SmoothStream.new(if kind == "line" { .Line } else { .Word }),if entry.get_view("ms") is .Some(ms) { ms.as_u64() } else { .Some(10) }) }
+    }
+}
+
+priv fn ruled_text(rule: std.json.Value, key: str, value: str) -> bool { rule.get_view(key).is_none() || gap_text(rule,key) == value }
+
+priv fn ruled_put(state: std.json.Value, key: str, value: str) -> std.json.Value {
+    let out = std.json.object()
+    for name in text_keys(state) { if name != key { out.push(name,state.get(name) ?? .Null) } }
+    out.push(key,std.json.Value.parse(value) ?? .Null)
+    out.finish()
+}
+
+priv fn ruled_upper(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push(std.text.from_scalar(if c >= 97 && c <= 122 { c - 32 } else { c })) }
+    out
+}
+
+// A transform written as data: see `ruled` in parity/stream-transform.mjs. Its state keeps the rules, the step, the counts and the held parts.
+priv fn ruled_change(change: genai.StreamChange) -> Result<genai.StreamChanged, genai.SDKError> {
+    let state = change.state.clone()
+    let parts: Vec<std.json.Value> = []
+    let .Some(part) = change.part else {
+        for key in ["step","stream"] { for next in audit_list(state.get("held-$key") ?? .Null) { parts.push(next.clone()) } }
+        for next in audit_list(state.get("end") ?? .Null) { parts.push(next.clone()) }
+        return .Ok(genai.StreamChanged { parts })
+    }
+    let kind = gap_text(part,"type")
+    let step = (state.get("step") ?? .Null).as_u64() ?? 0
+    if kind == "start-step" { step += 1; state = ruled_put(state,"step","$step") }
+    if kind == "finish-step" {
+        for next in audit_list(state.get("held-step") ?? .Null) { parts.push(next.clone()) }
+        state = ruled_put(state,"held-step","[]")
+    }
+    let rule = std.json.Value.Null
+    let at: u64 = 0
+    for item in audit_list(state.get("rules") ?? .Null) {
+        let only = (item.get("in") ?? .Null).as_u64()
+        if uim_has(item.get("on") ?? .Null,kind) && (only.is_none() || only == .Some(step)) && ruled_text(item,"id",gap_text(part,"toolCallId")) &&
+            (item.get_view("has").is_none() || gap_text(part,"text").contains(gap_text(item,"has"))) { rule = item.clone(); break }
+        at += 1
+    }
+    if (rule.get("nth") ?? .Null).as_u64() is .Some(wanted) {
+        let count = ((state.get("seen-$at") ?? .Null).as_u64() ?? 0) + 1
+        state = ruled_put(state,"seen-$at","$count")
+        if count != wanted { rule = .Null }
+    }
+    for next in audit_list(rule.get("before") ?? .Null) { parts.push(next.clone()) }
+    let out = std.json.object()
+    let set = rule.get("set") ?? .Null
+    for key in text_keys(part) { if set.get_view(key).is_none() && !uim_has(rule.get("unset") ?? .Null,key) { out.push(key,if key == "text" && fixture_flag(rule,"upper") { std.json.Value.Str(ruled_upper(gap_text(part,key))) } else { part.get(key) ?? .Null }) } }
+    for key in text_keys(set) { out.push(key,set.get(key) ?? .Null) }
+    let changed = out.finish()
+    let hold = gap_text(rule,"hold")
+    if !hold.is_empty() {
+        let key = if hold == "end" { "held-stream" } else { "held-step" }
+        let held = audit_list(state.get(key) ?? .Null)
+        held.push(changed.clone())
+        state = ruled_put(state,key,std.json.Value.List(held.items).encode())
+    } else if !fixture_flag(rule,"drop") { parts.push(changed.clone()) }
+    for next in audit_list(rule.get("after") ?? .Null) { parts.push(next.clone()) }
+    .Ok(genai.StreamChanged { parts, state, stop: fixture_flag(rule,"stop") })
 }
 
 priv fn output_result(run: genai.AgentRun) -> std.json.Value {
@@ -70,8 +148,10 @@ priv fn stream_run(input: std.json.Value) -> std.json.Value needs { std.sys.Stdi
     let config = text_config(input)?
     config.options.include.raw_chunks = fixture_flag(settings.get("include") ?? .Null,"rawChunks")
     if gap_text(input,"provider") == "compatible" { config.options.compatible_name = "test" }
+    config.options.stream_transforms = stream_changes(input.get("transforms") ?? .Null)
+    add_middleware(mut config.options,input)?
     config.options.stream_retries = (settings.get("streamRetries") ?? .Null).as_u64()
-    provide { AuditHost(input.get("tools") ?? .Null,.Null,""), RunReader(input,std.sync.Atomic.new<u64>(0),std.sync.Mutex.new<str>("")), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
+    provide { AuditHost(input.get("tools") ?? .Null,.Null,""), RunReader(input,std.sync.Atomic.new<u64>(0)), genai.ToolInputObserver, RunTape(input,std.sync.Atomic.new<u64>(0)),
         TextPolicy(input,model,std.sync.Atomic.new<bool>(false)) } {
         let run = if input.get_view("agent") is .Some(fixture) {
             agent_loop_agent(model,config.clone(),input).stream_call(prompt.finish(),agent_loop_call(fixture.to_owned())?)?
@@ -86,6 +166,71 @@ priv fn stream_run(input: std.json.Value) -> std.json.Value needs { std.sys.Stdi
         if input.get_view("output").is_some() { result.push("output",output_result(run)) }
         result.finish()
     }
+}
+
+/// The middleware of parity/claude-blocks.mjs.
+priv fn add_middleware(mut options: genai.Options, input: std.json.Value) fails { genai.Error } {
+    for entry in audit_list(input.get("middleware") ?? .Null) {
+        options.transforms.push(match entry.as_str() ?? "" {
+            "reason" => .ExtractReasoning(genai.ReasoningTags.from_tag("think")),
+            "json" => .ExtractJson,
+            "custom" => .TransformJson(bracket),
+            _ => fail .InvalidInput("middleware"),
+        })
+    }
+}
+
+priv layer BlockReader: genai.Observer needs { std.sys.Stdio } {
+    fn on_event(event: genai.Event) fails { genai.Error } {
+        if event is .Delta(text) && !text.is_empty() { completion_event("text",.Str(text.clone())) }
+        if event is .Partial(json) { completion_event("partial",std.json.Value.parse(json) catch { _ => fail .InvalidOutput }) }
+    }
+    fn on_reasoning(part: std.json.Value) {
+        let row: Vec<std.json.Value> = [part.get("type") ?? .Null,part.get("id") ?? .Null,part.get("delta") ?? .Null]
+        completion_event("reasoning",.List(row.items))
+    }
+    fn on_element(element: std.json.Value) { completion_event("element",element) }
+}
+
+priv fn claude_call(input: std.json.Value) needs { std.sys.Stdio } fails { genai.Error, genai.SDKError } {
+    let options = text_config(input)?.options
+    options.tools = []
+    options.sdk_tool_choice = false
+    add_middleware(mut options,input)?
+    let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Hi" }]
+    provide { BlockReader, RunTape(input,std.sync.Atomic.new<u64>(0)) } {
+        let step = genai.stream_text(text_model("anthropic"),messages,options)?
+        if step.stream_error is .Some(issue) { return completion_event("failed",.Str(issue.name.clone())) }
+        let content = step.response_text.map { item =>
+            let row: Vec<std.json.Value> = [.Str(if item.reasoning_provider.is_some() { "reasoning" } else { "text" }),.Str(item.text.clone())]
+            std.json.Value.List(row.items)
+        }
+        let row = std.json.object()
+        row.push("text",.Str(step.text.clone()))
+        row.push("reasoning",if step.reasoning is .Some(text) { std.json.Value.Str(text.clone()) } else { .Null })
+        row.push("content",.List(content.items))
+        completion_event("result",row.finish())
+        if input.get_view("output").is_none() { return }
+        match (try step.checked_output()) {
+            .Ok(value) => completion_event("output",value),
+            .Err(issue) => {
+                let error = std.json.object()
+                error.push("error",.Str(issue.name.clone()))
+                completion_event("output",error.finish())
+            },
+        }
+    }
+}
+
+/// One streamed model call with middleware, in which several blocks can be open.
+priv fn test_claude_call(text: std.json.Value) needs { std.sys.Stdio } fails { genai.Error, std.sys.IoError } {
+    let input = std.json.Value.parse(text.as_str() ?? "") catch { std.json.Bad { .. } => fail .InvalidInput("json text") }
+    std.sys.Stdio.write_out("[\"call\"")?
+    claude_call(input) catch {
+        genai.SDKError { name, .. } => completion_event("failed",.Str(name.clone())),
+        _ => ?,
+    }
+    print_line("]")?
 }
 
 priv fn test_stream_run(text: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError } {

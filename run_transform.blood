@@ -1,0 +1,470 @@
+namespace genai
+
+// The experimental_transform of streamText. The parts of a run go through every transform in order, then through the
+// structured output, and only then to the application, the steps and the callbacks.
+
+/// What a transform gets: its state, and the next part of the stream or None at the end.
+pub struct StreamChange {
+    pub state: std.json.Value,
+    pub part: Option<std.json.Value> = .None,
+}
+
+/// The parts that follow and the state for the next call. `stop` ends the run, as the SDK's stopStream does.
+pub struct StreamChanged {
+    pub parts: Vec<std.json.Value> = [],
+    pub state: std.json.Value = .Null,
+    pub stop: bool = false,
+}
+
+pub enum StreamTransform {
+    /// Send text in words or lines. Observer.smooth_pause waits after each of them.
+    Smooth { stream: SmoothStream, delay_ms: Option<u64> },
+    /// Change any part. Each new stream, and each retry of one, begins with `state`.
+    /// After `stop` the run keeps a step only if the transform sends a finish-step part.
+    Custom { apply: fn(StreamChange) -> Result<StreamChanged, SDKError>, state: std.json.Value },
+}
+
+/// The SDK's smoothStream, which waits 10 ms after each word.
+pub fn StreamTransform.smooth(move stream: SmoothStream = SmoothStream.new(.Word), delay_ms: Option<u64> = .Some(10)) -> StreamTransform {
+    .Smooth { stream, delay_ms }
+}
+
+priv enum RouteItem {
+    Part(std.json.Value),
+    Pause(u64),
+    Partial(str),
+    Element(std.json.Value),
+    ElementError(SDKError),
+    Issue(SDKError),
+    Generated(Generation),
+}
+
+/// The state of one transform. The transforms hold functions, which a lock cannot share.
+priv struct StageState {
+    text: str = "",
+    id_value: Option<std.json.Value> = .None,
+    id_key: str = "missing",
+    kind: str = "",
+    metadata: Option<std.json.Value> = .None,
+    own: std.json.Value = .Null,
+}
+
+/// The SDK reads the first text block of each step as the output.
+priv struct RoutedOutput {
+    first: Option<str> = .None,
+    text: str = "",
+    chunk: str = "",
+    metadata: std.json.Value = .Null,
+    published: bool = false,
+    last: Option<str> = .None,
+    parser: ArrayPrefix = ArrayPrefix {},
+    emitted: u64 = 0,
+}
+
+priv struct RouteState {
+    open: bool = false,
+    stages: Vec<StageState> = [],
+    output: RoutedOutput = RoutedOutput {},
+    /// The array passed its limit, which ends the elements of the whole run.
+    overflow: bool = false,
+    /// The attempt before this one failed. Its first part starts the transforms again.
+    renewed: bool = false,
+    accepted: bool = false,
+    stopped: bool = false,
+    /// The run reads what it has after a stop.
+    settling: bool = false,
+    ended: bool = false,
+    failure: Option<SDKError> = .None,
+    errors: Vec<std.json.Value> = [],
+    /// The step before and after the transforms, and the last one that ended.
+    current: ToldStep = ToldStep {},
+    closed: ToldStep = ToldStep {},
+    /// The first step with the content of `current`.
+    first: u64 = 0,
+    late: Vec<LateContent> = [],
+    generated: Option<Generation> = .None,
+    /// The end of a changed step and everything after it.
+    waiting: Vec<RouteItem> = [],
+    source_end: std.json.Value = .Null,
+    told_end: std.json.Value = .Null,
+    steps: Vec<Generation> = [],
+    history: Vec<Message> = [],
+}
+
+/// The transforms while a transport reads the stream. It reports to the application itself.
+priv struct PartRoute {
+    on: bool = false,
+    transforms: Vec<StreamTransform> = [],
+    output: Option<Output> = .None,
+    state: RouteState = RouteState {},
+}
+
+/// A run that a transform stopped. `step` is a step that the transform ended itself.
+priv struct HaltedRun {
+    run: AgentRun,
+    step: Option<Generation> = .None,
+}
+
+/// The SDK adds parts that follow a finish-step to the content of that step, until another step starts.
+priv struct LateContent {
+    from: u64,
+    to: u64,
+    content: Vec<std.json.Value>,
+}
+
+priv service RunTransforms {
+    fn active() -> bool { false }
+    fn pass(_part: std.json.Value) fails { Error } {}
+    /// The stream ends here.
+    fn finish() fails { Error } {}
+    /// The state goes with the stream while a transport reads it.
+    fn lend() -> RouteState { RouteState {} }
+    fn restore(_state: RouteState) {}
+    /// Another attempt follows a stream that broke off.
+    fn retried() {}
+    fn generated(_step: Generation) {}
+    fn changed_step() -> Option<ToldStep> { .None }
+    fn unsettled_outputs() -> Vec<str> { [] }
+    fn settle(_step: Generation) fails { Error } {}
+    fn changed_finish() -> std.json.Value { .Null }
+    fn told_content() -> Vec<std.json.Value> { [] }
+    fn content_from() -> u64 { 0 }
+    fn end_steps(mut _steps: Vec<Generation>, _model: Model) -> Vec<LateContent> fails { Error } { [] }
+    fn failure() -> Option<SDKError> { .None }
+    /// True between a stop and `halts`.
+    fn cancelled() -> bool { false }
+    /// True if a transform stopped the run. Its end can then be read.
+    fn halts() -> bool { false }
+    fn halted() -> Option<HaltedRun> { .None }
+    fn begin_step(_history: Vec<Message>) {}
+    fn keep_step(_step: Generation, _history: Vec<Message>) {}
+}
+
+priv fn drop_route(move state: std.sync.Mutex<RouteState>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv layer RunChanges(transforms: view Vec<StreamTransform>, output: view Option<Output>): RunTransforms needs { Observer } {
+    let state: std.sync.Mutex<RouteState> = std.sync.Mutex.new<RouteState>(RouteState {})
+    defer drop_route(move state)
+    fn active() -> bool { !transforms.is_empty() }
+    fn pass(part: std.json.Value) fails { Error } { pass_part(state, transforms, output, part)? }
+    fn finish() fails { Error } { if !transforms.is_empty() { end_parts(state, transforms, output)? } }
+    fn lend() -> RouteState { state.with { mut held => std.mem.replace(mut held, RouteState {}) } }
+    fn restore(next: RouteState) { state.with { mut held => held = next.clone() } }
+    fn retried() { state.with { mut held => if held.accepted { held.renewed = true } } }
+    fn generated(step: Generation) { state.with { mut held => held.generated = .Some(step.clone()) } }
+    fn changed_step() -> Option<ToldStep> { state.with { held => if held.waiting.is_empty() { Option<ToldStep>.None } else { .Some(held.closed.clone()) } } }
+    fn unsettled_outputs() -> Vec<str> { state.with { mut held => if held.open { note_unsettled(mut held.current) } else { [] } } }
+    fn settle(step: Generation) fails { Error } { settle_route(state, step)? }
+    fn changed_finish() -> std.json.Value { state.with { held => if held.open { told_ending(held.told_end) } else { std.json.Value.Null } } }
+    fn told_content() -> Vec<std.json.Value> { state.with { held => told_list(held.closed.told) } }
+    fn content_from() -> u64 { state.with { held => held.first } }
+    fn end_steps(mut steps: Vec<Generation>, model: Model) -> Vec<LateContent> fails { Error } { add_late_content(state, mut steps, model, output)? }
+    fn failure() -> Option<SDKError> { state.with { held => held.failure.clone() } }
+    fn cancelled() -> bool { state.with { held => held.stopped && !held.settling } }
+    fn halts() -> bool { state.with { mut held => held.settling = held.stopped; held.stopped } }
+    fn halted() -> Option<HaltedRun> { state.with { held => halted_state(held) } }
+    fn begin_step(history: Vec<Message>) { state.with { mut held => held.history = history.clone() } }
+    fn keep_step(step: Generation, history: Vec<Message>) { state.with { mut held => held.steps.push(step.clone()); held.history = history.clone() } }
+}
+
+/// The finish part after the transforms, or null if none of them changed it. A run without the part has no reason and no usage.
+priv fn told_finish(source: std.json.Value, told: std.json.Value) -> std.json.Value {
+    if !source.is_null() && is_deep_equal_data(source, told) { .Null } else { told_ending(told) }
+}
+
+priv fn told_ending(told: std.json.Value) -> std.json.Value {
+    let part = if told.is_null() { with_field(with_field(.Null, "type", .Str("finish")), "finishReason", .Str("other")) } else { told.clone() }
+    if part.get_view("totalUsage").is_none() { part = with_field(part, "totalUsage", no_usage()) }
+    part
+}
+
+priv fn add_late_content(state: std.sync.Mutex<RouteState>, mut steps: Vec<Generation>, model: Model, output: Option<Output>) -> Vec<LateContent> fails { Error } {
+    let contents = state.with { mut held => note_late(mut held); held.late.clone() }
+    for late in contents {
+        for i in late.from..std.num.min(late.to, steps.len()) {
+            retell_content(late.content, mut steps[i])
+            if output.is_some() { resolve_stream_output(mut steps[i], model, Options { output: output.clone() })? }
+        }
+    }
+    contents
+}
+
+priv fn note_late(mut state: RouteState) {
+    let to = state.steps.len()
+    if state.first >= to { return }
+    let content = told_list(state.current.told)
+    if state.first + 1 == to && is_deep_equal_data(.List(content.clone().items), .List(told_list(state.closed.told).items)) { return }
+    state.late.push(LateContent { from: state.first, to, content })
+}
+
+priv fn halted_state(state: RouteState) -> Option<HaltedRun> {
+    if !state.stopped { return .None }
+    let run = AgentRun { history: state.history.clone(), steps: state.steps.clone() }
+    if state.waiting.is_empty() { return .Some(HaltedRun { run }) }
+    let start = state.closed.told.start
+    let step = Generation { text: "", step_started: true, request_metadata: start.get("request") ?? .Null, sdk_warnings: json_list(start.get("warnings") ?? .Null) }
+    .Some(HaltedRun { run, step: .Some(step) })
+}
+
+priv fn pass_part(state: std.sync.Mutex<RouteState>, transforms: Vec<StreamTransform>, output: Option<Output>, part: std.json.Value) needs { Observer } fails { Error } {
+    let items = state.with { mut held => route_part(mut held, transforms, output, part, held.accepted) }
+    deliver_items(items)?
+    // The end of a step still counts after a stop.
+    let kind = json_text(part, "type")
+    let (stopped, failed) = state.with { held => (held.stopped && !held.settling, held.failure.is_some()) }
+    if failed { fail .StreamFailed }
+    if stopped && kind != "finish-step" && kind != "finish" { fail .Cancelled }
+}
+
+priv fn end_parts(state: std.sync.Mutex<RouteState>, transforms: Vec<StreamTransform>, output: Option<Output>) needs { Observer } fails { Error } {
+    let items = state.with { mut held => end_route(mut held, transforms, output) }
+    deliver_items(items)?
+    if state.with({ held => held.failure.is_some() }) { fail .StreamFailed }
+}
+
+priv fn settle_route(state: std.sync.Mutex<RouteState>, step: Generation) needs { Observer } fails { Error } {
+    let items = state.with { mut held =>
+        held.generated = .None
+        std.mem.take(mut held.waiting)
+    }
+    if items.is_empty() { return Observer.settle_step(step)? }
+    Observer.on_model_finish(step, true)?
+    deliver_items(items)?
+}
+
+priv fn deliver_items(items: Vec<RouteItem>) needs { Observer } fails { Error } {
+    for item in items {
+        if Observer.cancelled() { fail .Cancelled }
+        match item {
+            .Part(part) => Observer.on_model_part(part)?,
+            .Pause(ms) => Observer.smooth_pause(ms),
+            .Partial(json) => Observer.on_event(.Partial(json.clone()))?,
+            .Element(value) => Observer.on_element(value)?,
+            .ElementError(issue) => Observer.on_element_error(issue)?,
+            .Issue(issue) => Observer.on_stream_error(issue)?,
+            .Generated(step) => Observer.on_model_finish(step, true)?,
+        }
+    }
+}
+
+/// Reports a part that a transport read.
+priv fn show_routed(mut route: PartRoute, part: std.json.Value, accepted: bool) needs { Observer } fails { Error } {
+    let items = route_part(mut route.state, route.transforms, route.output, part, accepted)
+    deliver_items(items)?
+    if route.state.failure.is_some() { fail .StreamFailed }
+    if route.state.stopped { fail .Cancelled }
+}
+
+priv fn route_part(mut state: RouteState, transforms: Vec<StreamTransform>, output: Option<Output>, part: std.json.Value, accepted: bool) -> Vec<RouteItem> {
+    if state.stopped || state.ended { return [] }
+    let items: Vec<RouteItem> = []
+    if !state.open { open_stages(mut state, transforms) }
+    if state.renewed && accepted {
+        for item in end_route_stages(mut state, transforms) { items.push(item.clone()) }
+        items = tell_items(mut state, output, items)
+        open_stages(mut state, transforms)
+        state.output = RoutedOutput {}
+        state.current = ToldStep { source: StepContent { start: state.current.source.start.clone() }, told: StepContent { start: state.current.told.start.clone() } }
+        state.renewed = false
+    }
+    let kind = json_text(part, "type")
+    if kind == "finish" { state.source_end = part.clone() }
+    if kind == "error" { state.errors.push(part.get("error") ?? .Null) }
+    let _ = tell_part(mut state.current.source, part)
+    let made = route_stages(mut state, transforms, 0, [RouteItem.Part(part.clone())])
+    if state.stopped {
+        state.ended = true
+        for item in end_route_stages(mut state, transforms) { made.push(item.clone()) }
+    }
+    for item in tell_items(mut state, output, made) { items.push(item.clone()) }
+    items
+}
+
+priv fn end_route(mut state: RouteState, transforms: Vec<StreamTransform>, output: Option<Output>) -> Vec<RouteItem> {
+    if state.ended || !state.open { return [] }
+    state.ended = true
+    let made = end_route_stages(mut state, transforms)
+    tell_items(mut state, output, made)
+}
+
+priv fn open_stages(mut state: RouteState, transforms: Vec<StreamTransform>) {
+    state.open = true
+    state.stages = transforms.map { transform => StageState { own: first_state(transform) } }
+}
+
+priv fn first_state(transform: StreamTransform) -> std.json.Value { if transform is .Custom { state, .. } { state.clone() } else { .Null } }
+
+priv fn route_stages(mut state: RouteState, transforms: Vec<StreamTransform>, from: u64, given: Vec<RouteItem>) -> Vec<RouteItem> {
+    let items = given.clone()
+    for i in from..state.stages.len() {
+        let next: Vec<RouteItem> = []
+        for item in items {
+            let .Part(part) = item else { next.push(item.clone()); continue }
+            for made in route_stage(mut state, transforms, i, .Some(part.clone())) { next.push(made.clone()) }
+        }
+        items = move next
+    }
+    items
+}
+
+priv fn end_route_stages(mut state: RouteState, transforms: Vec<StreamTransform>) -> Vec<RouteItem> {
+    let items: Vec<RouteItem> = []
+    for i in 0..state.stages.len() {
+        let last = route_stage(mut state, transforms, i, .None)
+        for item in route_stages(mut state, transforms, i + 1, last) { items.push(item.clone()) }
+    }
+    items
+}
+
+priv fn route_stage(mut state: RouteState, transforms: Vec<StreamTransform>, index: u64, part: Option<std.json.Value>) -> Vec<RouteItem> {
+    if state.failure.is_some() || index >= transforms.len() { return [] }
+    let stop = false
+    let made = stage_items(transforms[index], mut state.stages[index], part, mut stop) catch { issue => {
+        state.failure = .Some(issue.clone())
+        let none: Vec<RouteItem> = []
+        none
+    } }
+    if stop { state.stopped = true }
+    made
+}
+
+priv fn stage_items(transform: StreamTransform, mut held: StageState, part: Option<std.json.Value>, mut stop: bool) -> Vec<RouteItem> fails { SDKError } {
+    match transform {
+        .Smooth { stream, delay_ms } => {
+            let .Some(value) = part else { return [] }
+            smooth_items(stream, delay_ms, mut held, value)?
+        },
+        .Custom { apply, .. } => match move apply(StreamChange { state: held.own.clone(), part: part.clone() }) {
+            .Ok(changed) => {
+                held.own = changed.state.clone()
+                if changed.stop { stop = true }
+                changed.parts.map { item => RouteItem.Part(item.clone()) }
+            },
+            .Err(issue) => fail issue.clone(),
+        },
+    }
+}
+
+priv fn smooth_items(config: SmoothStream, delay_ms: Option<u64>, mut held: StageState, part: std.json.Value) -> Vec<RouteItem> fails { SDKError } {
+    let stream = config.clone()
+    stream.text = held.text.clone()
+    stream.id_value = held.id_value.clone()
+    stream.id_key = held.id_key.clone()
+    stream.kind = held.kind.clone()
+    stream.metadata = held.metadata.clone()
+    let batch = begin_smooth(mut stream, part)?
+    let items = batch.immediate.map { item => RouteItem.Part(item.clone()) }
+    if batch.detect {
+        let offset: u64 = 0
+        loop {
+            let .Some(item) = next_smooth(stream, mut offset)? else { break }
+            items.push(.Part(item.clone()))
+            if delay_ms is .Some(ms) { items.push(.Pause(ms)) }
+        }
+        retain_smooth(mut stream, offset)
+    }
+    held.text = stream.text.clone()
+    held.id_value = stream.id_value.clone()
+    held.id_key = stream.id_key.clone()
+    held.kind = stream.kind.clone()
+    held.metadata = stream.metadata.clone()
+    items
+}
+
+// The output, the record of the step and its end, in this order for each part.
+priv fn tell_items(mut state: RouteState, output: Option<Output>, items: Vec<RouteItem>) -> Vec<RouteItem> {
+    let ready: Vec<RouteItem> = []
+    for item in items {
+        let .Part(part) = item else { queue_item(mut state, mut ready, item); continue }
+        for next in output_items(mut state.output, mut state.overflow, output, part) {
+            if next is .Part(told) { tell_route(mut state, mut ready, told) } else { queue_item(mut state, mut ready, next) }
+        }
+    }
+    ready
+}
+
+priv fn queue_item(mut state: RouteState, mut ready: Vec<RouteItem>, item: RouteItem) {
+    if state.waiting.is_empty() { ready.push(item.clone()) } else { state.waiting.push(item.clone()) }
+}
+
+priv fn tell_route(mut state: RouteState, mut ready: Vec<RouteItem>, part: std.json.Value) {
+    let kind = json_text(part, "type")
+    if kind == "start-step" { note_late(mut state); state.first = state.steps.len(); state.current.unsettled = [] }
+    if kind == "finish" { state.told_end = part.clone() }
+    // The model reports its own errors. This one comes from a transform.
+    let error = part.get("error") ?? .Null
+    if kind == "error" && !state.errors.any({ known => is_deep_equal_data(known, error) }) { queue_item(mut state, mut ready, .Issue(error_from(error))) }
+    let issue = tell_part(mut state.current.told, part)
+    if kind != "finish-step" || !state.waiting.is_empty() {
+        queue_item(mut state, mut ready, .Part(part.clone()))
+        // The SDK reports a block that a transform did not start.
+        if issue is .Some(text) { queue_item(mut state, mut ready, .Part(with_field(with_field(.Null, "type", .Str("error")), "error", .Str(text.clone())))) }
+        return
+    }
+    state.closed = state.current.clone()
+    if was_changed(state.closed) { state.waiting.push(.Part(part.clone())); return }
+    if std.mem.take(mut state.generated) is .Some(step) { ready.push(.Generated(step.clone())) }
+    ready.push(.Part(part.clone()))
+}
+
+priv fn error_from(value: std.json.Value) -> SDKError {
+    if value.as_str() is .Some(text) { return SDKError { name: "Error", message: text.clone() } }
+    SDKError { name: json_text(value, "name"), message: json_text(value, "message"), details: without_fields(value, ["name", "message"]) }
+}
+
+priv fn take_output(mut state: RoutedOutput) -> RouteItem {
+    let part = with_field(with_field(.Null, "type", .Str("text-delta")), "id", .Str(state.first.clone() ?? ""))
+    part = with_field(part, "text", .Str(std.mem.take(mut state.chunk)))
+    .Part(if state.metadata.is_null() { part } else { with_field(part, "providerMetadata", state.metadata) })
+}
+
+priv fn output_items(mut state: RoutedOutput, mut overflow: bool, output: Option<Output>, part: std.json.Value) -> Vec<RouteItem> {
+    let kind = json_text(part, "type")
+    if kind == "start-step" { state = RoutedOutput {} }
+    let items: Vec<RouteItem> = []
+    if kind == "finish-step" && !state.chunk.is_empty() { items.push(take_output(mut state)) }
+    let text = kind == "text-start" || kind == "text-delta" || kind == "text-end"
+    if text && state.first.is_none() { state.first = .Some(json_text(part, "id")) }
+    if !text || state.first != .Some(json_text(part, "id")) || kind == "text-start" {
+        items.push(.Part(part.clone()))
+        return items
+    }
+    if kind == "text-end" {
+        if !state.chunk.is_empty() { items.push(take_output(mut state)) }
+        items.push(.Part(part.clone()))
+        return items
+    }
+    let delta = json_text(part, "text")
+    let metadata = part.get("providerMetadata") ?? .Null
+    state.chunk.push(delta)
+    if !metadata.is_null() { state.metadata = metadata.clone() }
+    if output.is_some() { state.text.push(delta) }
+    if delta.is_empty() && !metadata.is_null() {
+        items.push(.Part(part.clone()))
+        return items
+    }
+    let .Some(spec) = output else {
+        if !delta.is_empty() || !state.published { items.push(take_output(mut state)) }
+        state.published = true
+        return items
+    }
+    let .Some(value) = output_snapshot(mut state.parser, spec, state.text, delta) else { return items }
+    let json = value.encode()
+    let key = value.as_str() ?? json.clone()
+    if state.last == .Some(key.clone()) { return items }
+    state.last = .Some(move key)
+    items.push(take_output(mut state))
+    items.push(.Partial(move json))
+    if spec.mode != .Array || overflow { return items }
+    while state.emitted < value.len() {
+        let index = state.emitted
+        if spec.maximum.as_f64() is .Some(high) && index.to_f64() >= high {
+            overflow = true
+            items.push(.ElementError(array_overflow(value, spec.maximum)))
+            return items
+        }
+        items.push(.Element(value.at(index) ?? .Null))
+        state.emitted += 1
+    }
+    items
+}

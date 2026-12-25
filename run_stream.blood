@@ -8,7 +8,6 @@ priv shareable service RunRecord {
     fn opening() -> std.json.Value { .Null }
     fn sent(_part: std.json.Value) {}
     fn received(_part: std.json.Value) {}
-    fn sent_parts() -> Vec<std.json.Value> { [] }
     /// The start event of the step, until the step ends or fails.
     fn step_opened(_event: std.json.Value) {}
     fn step_closed() -> std.json.Value { .Null }
@@ -17,6 +16,13 @@ priv shareable service RunRecord {
     fn name_call(_id: str) {}
     fn call_name() -> str { "" }
     fn received_parts() -> Vec<std.json.Value> { [] }
+    /// The content of the step, and the content that steps got after their end.
+    fn content() -> Vec<std.json.Value> { [] }
+    fn retold(_content: Vec<std.json.Value>, _from: u64) {}
+    /// The first step that has this content.
+    fn content_from() -> Option<u64> { .None }
+    fn late(_contents: Vec<LateContent>) {}
+    fn late_contents() -> Vec<LateContent> { [] }
     /// The SDK reports the end of the model call before the error of a broken tool choice.
     fn await_end(_waiting: bool) {}
     fn awaits_end() -> bool { false }
@@ -50,6 +56,9 @@ priv struct PartLog {
     priv open: std.json.Value = .Null,
     priv name: str = "",
     priv sent: Vec<std.json.Value> = [],
+    priv told: Option<Vec<std.json.Value>> = .None,
+    priv told_from: Option<u64> = .None,
+    priv late: Vec<LateContent> = [],
     priv received: Vec<std.json.Value> = [],
     priv waiting: bool = false,
     priv held: Vec<HeldReport> = [],
@@ -67,6 +76,7 @@ priv layer StreamRecord(on: bool): RunRecord {
     fn opening() -> std.json.Value {
         log.with { mut state =>
             state.sent.clear()
+            state.told = .None
             state.received.clear()
             state.name = ""
             state.call.clone()
@@ -79,8 +89,13 @@ priv layer StreamRecord(on: bool): RunRecord {
     fn call_name() -> str { log.with { state => state.name.clone() } }
     fn sent(part: std.json.Value) { if on { log.with { mut state => state.sent.push(part.clone()) } } }
     fn received(part: std.json.Value) { if on { log.with { mut state => state.received.push(part.clone()) } } }
-    fn sent_parts() -> Vec<std.json.Value> { log.with { state => state.sent.clone() } }
+    /// The content of a streamed step comes from the parts that the application got, in their order.
+    fn content() -> Vec<std.json.Value> { log.with { state => if state.told is .Some(told) { told.clone() } else { recorded_content(state.sent) } } }
     fn received_parts() -> Vec<std.json.Value> { log.with { state => state.received.clone() } }
+    fn retold(content: Vec<std.json.Value>, from: u64) { if on { log.with { mut state => state.told = .Some(content.clone()); state.told_from = .Some(from) } } }
+    fn content_from() -> Option<u64> { log.with { state => state.told_from } }
+    fn late(contents: Vec<LateContent>) { log.with { mut state => state.late = contents.clone() } }
+    fn late_contents() -> Vec<LateContent> { log.with { state => state.late.clone() } }
     fn await_end(waiting: bool) { log.with { mut state => state.waiting = waiting } }
     fn awaits_end() -> bool { log.with { state => state.waiting } }
     fn hold(report: HeldReport) { log.with { mut state => state.held.push(report.clone()) } }
@@ -88,9 +103,15 @@ priv layer StreamRecord(on: bool): RunRecord {
 }
 
 /// Keeps the parts that go to the application.
-priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord } {
-    fn on_event(event: Event) fails { Error } { Observer.on_event(event)? }
-    fn on_model_finish(step: Generation, started_step: bool) fails { Error } { Observer.on_model_finish(step,started_step)? }
+priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord, RunTransforms } {
+    fn on_event(event: Event) fails { Error } {
+        if event is .Retry(_) { RunTransforms.retried() }
+        Observer.on_event(event)?
+    }
+    fn on_model_finish(step: Generation, started_step: bool) fails { Error } {
+        if RunTransforms.active() { RunTransforms.generated(step) } else { Observer.on_model_finish(step,started_step)? }
+    }
+    fn smooth_pause(ms: u64) { Observer.smooth_pause(ms) }
     fn on_element(element: std.json.Value) fails { Error } { Observer.on_element(element)? }
     fn object_clock_ms() -> Option<u64> { Observer.object_clock_ms() }
     fn on_element_error(issue: SDKError) fails { Error } { Observer.on_element_error(issue)? }
@@ -133,35 +154,46 @@ priv layer RecordedParts: Observer needs { Observer, Middleware, RunRecord } {
         Observer.on_broken_stream(error)?
     }
     fn stream_broke() -> bool { Observer.stream_broke() }
-    fn changed_step() -> Option<ToldStep> { Observer.changed_step() }
-    fn settle_step(step: Generation) fails { Error } { Observer.settle_step(step)? }
-    fn unsettled_outputs() -> Vec<str> { Observer.unsettled_outputs() }
-    fn changed_finish() -> std.json.Value { Observer.changed_finish() }
-    fn cancelled() -> bool { Observer.cancelled() }
+    fn changed_step() -> Option<ToldStep> { if RunTransforms.changed_step() is .Some(told) { .Some(told.clone()) } else { Observer.changed_step() } }
+    fn settle_step(step: Generation) fails { Error } { if RunTransforms.active() { RunTransforms.settle(step)? } else { Observer.settle_step(step)? } }
+    fn unsettled_outputs() -> Vec<str> { both_unsettled(RunTransforms.unsettled_outputs(),Observer.unsettled_outputs()) }
+    fn changed_finish() -> std.json.Value { last_finish(RunTransforms.changed_finish(),Observer.changed_finish()) }
+    fn cancelled() -> bool { RunTransforms.cancelled() || Observer.cancelled() }
     fn on_model_part(part: std.json.Value) fails { Error } {
         if RunRecord.awaits_end() && json_text(part,"type") == "error" && json_text(part.get("error") ?? .Null,"name") == "AI_ToolChoiceViolationError" {
             return RunRecord.hold(.Part(part.clone()))
         }
         RunRecord.received(part)
+        if RunTransforms.active() { return RunTransforms.pass(part)? }
         RunRecord.sent(part)
         Observer.on_model_part(part)?
     }
 }
 
+// The application's own layer can change a step again.
+priv fn both_unsettled(first: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let ids = first.clone()
+    for id in more { if !ids.contains(id) { ids.push(id.clone()) } }
+    ids
+}
+
+priv fn last_finish(first: std.json.Value, last: std.json.Value) -> std.json.Value { if last.is_null() { first.clone() } else { last.clone() } }
+
 /// Each attempt of a streamed model call has its own start event.
-priv layer AnnouncedCalls(on: bool, call_id: view Option<str>): StreamTransport needs { StreamTransport, Observer, Middleware, RunRecord } {
+priv layer AnnouncedCalls(on: bool, call_id: view Option<str>): StreamTransport needs { StreamTransport, Observer, Middleware, RunRecord, RunTransforms } {
     fn send(request: Request, mut stream: Stream) fails { Error } {
-        if !on { return StreamTransport.send(request,mut stream)? }
+        if !on { return send_routed(request,mut stream)? }
         let opening = RunRecord.opening()
         send_callback(.ModelCallStart,opening,call_id)
         stream.keeps_parts = true
-        let sent = try StreamTransport.send(request,mut stream)
+        let sent = try send_routed(request,mut stream)
         stream.keeps_parts = false
         let parts = std.mem.take(mut stream.kept_parts)
+        let routed = RunTransforms.active()
         for i in 0..parts.len() {
             // What follows the end of the model call belongs to the step alone.
             if i < (stream.kept_end ?? parts.len()) { RunRecord.received(parts[i]) }
-            if !json_flag(parts[i],"unsent") { RunRecord.sent(parts[i]) }
+            if !routed && !json_flag(parts[i],"unsent") { RunRecord.sent(parts[i]) }
         }
         for issue in std.mem.take(mut stream.late_errors) { RunRecord.hold(.Issue(issue.clone())) }
         if stream.result.response_id.is_none() { RunRecord.name_call(Observer.new_part_id(0)?) }
@@ -197,29 +229,63 @@ priv fn recorded_content(parts: Vec<std.json.Value>) -> Vec<std.json.Value> {
     block_content(known,.Null,true)
 }
 
+// The transport reports to the application itself, so the transforms go with the stream.
+priv fn send_routed(request: Request, mut stream: Stream) needs { StreamTransport, RunTransforms } fails { Error } {
+    if !RunTransforms.active() { return StreamTransport.send(request,mut stream)? }
+    stream.route.on = true
+    stream.route.state = RunTransforms.lend()
+    let sent = try StreamTransport.send(request,mut stream)
+    stream.route.state.accepted = took_reply(stream,stream.check_early_error)
+    RunTransforms.restore(stream.route.state)
+    stream.route.on = false
+    stream.route.state = RouteState {}
+    sent?
+}
+
 /// Reports the open step as failed. A step that ended or failed before is not reported again.
 priv fn step_failed(error: std.json.Value) needs { Middleware, RunRecord } {
     let open = RunRecord.step_closed()
-    if !open.is_null() { Middleware.on_run_event(.StepError,with_field(open,"error",error)) }
+    if open.is_null() { return }
+    let lates = RunRecord.late_contents()
+    if !lates.is_empty() { open = with_field(open,"steps",.List(with_late(json_items(open.get("steps") ?? .Null),lates).items)) }
+    Middleware.on_run_event(.StepError,with_field(open,"error",error))
+}
+
+// The events of these steps, with the content that came after their end.
+priv fn with_late(steps: Vec<std.json.Value>, lates: Vec<LateContent>) -> Vec<std.json.Value> {
+    let changed = steps.clone()
+    for late in lates {
+        for i in late.from..std.num.min(late.to,changed.len()) { changed[i] = with_field(changed[i],"content",.List(late.content.clone().items)) }
+    }
+    changed
 }
 
 /// Reports an error that ends the run before its first step.
-priv fn refused_run(issue: SDKError) -> AgentRun needs { Observer, RunRecord } fails { Error } {
-    if !RunRecord.sent_parts().any({ part => json_text(part,"type") == "start" }) { start_agent_parts()? }
+priv fn refused_run(issue: SDKError) -> AgentRun needs { Observer, RunRecord, RunTransforms } fails { Error } {
+    if !RunRecord.received_parts().any({ part => json_text(part,"type") == "start" }) { start_agent_parts()? }
     Observer.on_stream_error(issue)?
     emit_agent_part(compatible_block("error","error",issue.fields()))?
+    RunTransforms.finish()?
     AgentRun { history: [], start_error: .Some(issue.clone()) }
 }
 
 /// The properties of the SDK result. Its reasoning keeps the metadata of the parts, and a run that a later request
 /// ended has no finish of its own.
-priv fn run_report(event: std.json.Value, failed: bool) -> std.json.Value {
+priv fn run_report(event: std.json.Value, failed: bool, finish: std.json.Value) -> std.json.Value {
     let last = event.get("finalStep") ?? .Null
     let reasoning = json_items(last.get("content") ?? .Null).filter { part => json_text(part,"type").starts_with("reasoning") }
     let report = with_field(without_fields(event,["output","callId"]),"reasoning",.List(reasoning.items))
-    if !failed { return report }
+    if !failed {
+        if finish.is_null() { return report }
+        // The result takes its reason from the finish part, and the last step has its own.
+        report = without_fields(report,["rawFinishReason"])
+        copy_json_field(mut report,finish,"rawFinishReason")
+        return with_field(report,"finishReason",finish.get("finishReason") ?? .Str("other"))
+    }
     with_field(without_fields(report,["rawFinishReason"]),"finishReason",.Str("other"))
 }
+
+priv fn no_step_output() -> SDKError { SDKError.no_output_generated(.Some("No output generated. Check the stream for errors.")) }
 
 // The SDK's usage before any step has only names without values.
 priv fn no_usage() -> std.json.Value {

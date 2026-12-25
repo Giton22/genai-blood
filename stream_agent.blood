@@ -4,14 +4,25 @@ namespace genai
 pub fn stream_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> AgentRun
     needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
-    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), StreamDriver(false,false) } { agent_loop(model, history, config)? }
+    check_transforms(config)?
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), NoRecord, RunChanges(config.options.stream_transforms,config.options.output) } { provide { RecordedParts, AnnouncedCalls(false,config.call_id) } { provide { StreamDriver(false,false) } {
+        agent_loop(model, history, config)?
+    } } }
 }
 
 /// As stream_agent, with a steering object that the caller keeps. It serves one run only.
 pub fn stream_agent_steered(model: Model, history: Vec<Message>, config: AgentOptions, mut steering: Steering) -> AgentRun
     needs { StreamTransport, Observer, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
-    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), StreamDriver(false,false) } { steered_loop(model, history, config, mut steering)? }
+    check_transforms(config)?
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), NoRecord, RunChanges(config.options.stream_transforms,config.options.output) } { provide { RecordedParts, AnnouncedCalls(false,config.call_id) } { provide { StreamDriver(false,false) } {
+        steered_loop(model, history, config, mut steering)?
+    } } }
+}
+
+// Transforms change SDK parts. Other observers get none.
+priv fn check_transforms(config: AgentOptions) needs { Observer } fails { Error } {
+    if !config.options.stream_transforms.is_empty() && !Observer.agent_parts() { fail .Unsupported("stream_transforms without agent_parts") }
 }
 
 /// Tells an interrupted step's second call what the first one already sent.
@@ -74,7 +85,7 @@ priv fn ready_step(refusal: std.sync.Mutex<Option<SDKError>>, output: StepOutput
 
 priv fn note_output(output: StepOutput) { output.seen.store(true, .Release) }
 
-priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer, Middleware, Tools } {
+priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver needs { StreamTransport, Observer, Middleware, Tools, RunRecord, RunTransforms } {
     let sent: StepOutput = step_output()
     let refusal: std.sync.Mutex<Option<SDKError>> = no_refusal()
     defer drop_refusal(move refusal)
@@ -88,6 +99,8 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
     fn complete(mut step: Generation, model: Model, options: Options, mut ids: Set<str>) fails { Error } { if !Observer.agent_parts() || step.response_id.is_none() { complete_answer(mut step, model, options, mut ids)? } }
     fn generate(model: Model, history: Vec<Message>, options: Options, mut ids: Set<str>, steering: Vec<SteeringMessage>, mut previews: InputPreviews) -> Generation fails { Error } {
         previews.agent_parts = Observer.agent_parts()
+        previews.routed = RunTransforms.active()
+        if previews.routed { RunTransforms.begin_step(history) }
         previews.told = observed()
         let before = reopen_step(sent, previews.step, steering.len())
         let again = before.is_some()
@@ -127,11 +140,19 @@ priv layer StreamDriver(move started: bool, move approvals: bool): AgentDriver n
     }
     fn finish_tools(delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, config: AgentOptions) fails { Error } {
         if Observer.agent_parts() { end_agent_step(refusal, delivery, mut step, mut history, start, model, options, config)? }
+        if RunTransforms.active() {
+            RunRecord.retold(RunTransforms.told_content(), RunTransforms.content_from())
+            RunTransforms.keep_step(step, history)
+        }
     }
+    fn halts() -> bool { RunTransforms.halts() }
+    fn halted() -> Option<HaltedRun> { RunTransforms.halted() }
     fn unsettled_outputs() -> Vec<str> { if Observer.agent_parts() { Observer.unsettled_outputs() } else { [] } }
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
         if Observer.agent_parts() {
             agent_run_finish(run,model.provider)?
+            RunTransforms.finish()?
+            RunRecord.late(RunTransforms.end_steps(mut run.steps, model)?)
             run.changed_finish = Observer.changed_finish()
         }
     }
@@ -145,8 +166,15 @@ priv fn end_agent_step(refusal: std.sync.Mutex<Option<SDKError>>, delivery: Step
 {
     if step.step_started { Observer.on_model_finish(step,true)? }
     agent_step_finish(delivery,step,model)?
-    if Observer.changed_step() is .Some(told) {
+    // The application's own layer can change the step again, after the transforms of the run.
+    loop {
+        let .Some(told) = Observer.changed_step() else { return }
         let issue = retell_step(told, mut step, mut history, start, model, options, config)?
+        if options.output.is_some() {
+            step.output = .None
+            step.output_error = .None
+            resolve_stream_output(mut step, model, options)?
+        }
         refusal.with { mut held => held = issue.clone() }
         Observer.settle_step(step)?
     }
@@ -358,6 +386,7 @@ pub fn resume_agent_ui(id: str, model: Model, mut previous: AgentRun, answers: V
 }
 
 priv fn check_agent_ui_config(config: AgentOptions) fails { Error } {
+    if !config.options.stream_transforms.is_empty() { fail .Unsupported("stream_transforms without agent_parts") }
     if config.tool_call_concurrency == .Some(0) { fail .InvalidInput("toolCallConcurrency") }
     if config.max_steps == 0 { fail .InvalidInput("max_steps") }
 }
