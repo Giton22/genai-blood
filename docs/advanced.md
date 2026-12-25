@@ -360,7 +360,7 @@ Snapshots are provisional. A provider can fail after producing text, and final v
 
 Replace `DefaultObjectHooks` with an `ObjectHooks` layer to observe `onStart`, `onStepStart`, `onStepEnd`, `onFinish` and streaming `onError` events. Its `repair_text(text,cause)` can return replacement JSON once after a parse or validation failure. Returning `.None` preserves the failure. A repair changes the final value only, leaving previous stream events intact.
 
-Set `Options.headers` to a JSON object of extra HTTP headers for one object call. A header replaces one with the same name, and `anthropic-beta` values are merged with the betas of the request. Line breaks and values that are not strings are refused.
+Set `Options.headers` to a JSON object of extra HTTP headers for one call. Text, stream, agent and object calls send them with every attempt and step. A header replaces one with the same name, and `anthropic-beta` values are merged with the betas of the request. Line breaks and values that are not strings are refused.
 
 ### Single model calls
 
@@ -388,7 +388,7 @@ Run `blood run tool_demo.main` from the repository root for a complete [calculat
 
 Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. As in the pinned SDK, `.None` sends the declarations with a choice that forbids calls. To keep declarations private, omit them from `tools` or set `active_tools: .Some([])`. Set `Tool.strict` to `.Some(true)` to request provider schema enforcement. Local validation still applies.
 
-By default `.Named("lookup")` rejects a batch containing another tool. With `Options.sdk_tool_choice: true`, a named choice requires at least one matching call, and the same batch can run additional active tools. Use `active_tools: .Some(["lookup"])` to allow only that tool. For raw V4 model content, [ToolChoice.check](../tool_errors.blood) reports a typed SDK error with the provider, model ID, finish reason and original content. Interrupted responses may omit required calls.
+By default `.Named("lookup")` rejects a batch containing another tool. With `Options.sdk_tool_choice: true`, a named choice requires at least one matching call, and the same batch can run additional active tools. Use `active_tools: .Some(["lookup"])` to allow only that tool. An answer that breaks the choice fails with `AI_ToolChoiceViolationError` in prompt calls and buffered text runs. A streamed step reports the error, runs none of its tools and finishes with `error`. For raw V4 model content, [ToolChoice.check](../tool_errors.blood) reports a typed SDK error with the provider, model ID, finish reason and original content. Interrupted responses may omit required calls.
 
 Use `ToolResult.from_output(call, output)?` with SDK objects of type `json`, `text`, `error-json`, `error-text`, `execution-denied` or `content`. The [provider encoder](../tool_output.blood) distinguishes JSON strings from text and sends denials in the provider's expected format. A plain `ToolResult` still defaults to JSON. An executed tool that returns a JSON string is sent to the model as text. Preserve Gemini calls across turns to retain provider IDs and thought signatures. Streaming argument deltas are previews. Always validate the completed calls before execution.
 
@@ -912,6 +912,7 @@ The [backend](../backend.blood) launches one worker per invocation and exchanges
 - For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. For typed Gateway errors, retries, a base URL or extra headers, use `gateway_request`, `gateway_embed` or `gateway_rerank` with `GatewaySettings`. The base URL receives your API key and must use HTTPS, except on localhost. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.
 - [Embedding and ranking](../families.blood) calls include `embed`, `embed_many` and `rerank(endpoint, query, documents, top)`. Batches preserve input order and check row counts and dimensions. Ranked rows contain the original index and score.
 - `generate_image`, `generate_speech` and `generate_video` return `Media` with a MIME type and bytes. `transcribe` and `translate_speech` return buffered text. Media input is limited to 24,000,000 bytes and crosses the worker boundary as base64. `upload_file` and `upload_skill` return provider result JSON.
+- `generate_speech_checked`, `transcribe_checked` and `upload_skill_checked` add the SDK's retries, media type rules, metadata and errors. Provide a `genai.MediaModel` layer that makes the provider call and returns its V4 result as JSON, with audio as base64.
 
 ### Preview operations
 
