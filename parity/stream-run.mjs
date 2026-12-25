@@ -43,6 +43,8 @@ const promised = ['text', 'reasoningText', 'reasoning', 'content', 'finishReason
 /** Runs all work that does not wait for a timer or for the caller. */
 export const settled = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
 const reasonOf = ({ reason, name = 'Error' }) => typeof reason !== 'string' || name === '' ? reason : Object.assign(new Error(reason), { name });
+/** One event at a time, as from a network, so that the SDK cannot read past an error before it handles it. */
+const paced = body => { const events = body.split(/(?<=\n\n)/); return new ReadableStream({ async pull(out) { for (let i = 0; i < 4; i++) await new Promise(next => setImmediate(next)); if (events.length) out.enqueue(new TextEncoder().encode(events.shift())); else out.close(); } }, { highWaterMark: 0 }); };
 
 /** `transforms` makes the experimental_transform of a run from the data in its input, and `wrap` gives the model its middleware. */
 export async function streamRun(text, transforms, wrap = model => model) {
@@ -69,7 +71,7 @@ export async function streamRun(text, transforms, wrap = model => model) {
         note('post', JSON.parse(init.body));
         const { status = 200, body, headers } = input.replies[sent++];
         if (due('post')) { await settled(); stop(); throw init.signal.reason; }
-        return new Response(status === 200 && due('rows') ? halted(body, init.signal) : body, { status, headers: { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...headers } });
+        return new Response(status === 200 && due('rows') ? halted(body, init.signal) : input.paced && status === 200 ? paced(body) : body, { status, headers: { 'content-type': status === 200 ? 'text/event-stream' : 'application/json', ...headers } });
       } });
       const model = name => { const provider = connect(name); return wrap(name === 'chat' ? provider.chat(models[name]) : name === 'responses' ? provider.responses(models[name]) : provider(models[name]), input.middleware); };
       // The start of the reply arrives, and the caller aborts when it waits for the rest.
