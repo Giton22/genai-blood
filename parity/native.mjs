@@ -652,6 +652,8 @@ await (await import('./wire-gaps.mjs')).testWireGaps(compareAsync);
 await (await import('./service-gaps.mjs')).testServiceGaps(compare, compareAsync);
 await (await import('./core-audit.mjs')).testCoreAudit(compare, compareAsync);
 await (await import('./core-audit.mjs')).testToolAborts(compareAsync);
+await (await import('./core-audit.mjs')).testRepeatedCalls(compareAsync);
+await (await import('./core-audit.mjs')).testMendedCalls(compareAsync);
 await (await import('./text-result.mjs')).testTextResults(compareAsync);
 await (await import('./text-result.mjs')).testTextTimeouts(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentCalls(compareAsync);

@@ -1,0 +1,160 @@
+namespace genai
+
+// Local servers can give each call the ID "call_0". A run in the SDK's mode executes all of them.
+
+priv layer RepeatTools: Tools {
+    fn context_decision(_call: ToolCall, _history: Vec<Message>, _runtime: std.json.Value) -> Option<ApprovalDecision> {
+        .Some(ApprovalDecision { status: .NotApplicable })
+    }
+    fn execute(call: ToolCall) -> str { std.json.encode(tool_text(call)) }
+}
+
+priv fn tool_text(call: ToolCall) -> str {
+    let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => .Null }
+    json_text(input, "city")
+}
+
+priv fn repeat_call(city: str) -> str {
+    "{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"$city\\\"}\"}}"
+}
+
+priv fn repeat_reply(cities: Vec<str>) -> (str, u64) {
+    let calls = std.text.join(cities.map { city => repeat_call(city) }, ",")
+    ("{\"id\":\"r\",\"created\":1,\"model\":\"demo\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$calls]},\"finish_reason\":\"tool_calls\"}]}", 0)
+}
+
+priv fn saved_call(city: str) -> str {
+    "{\"type\":\"tool-call\",\"toolCallId\":\"call_0\",\"toolName\":\"lookup\",\"input\":{\"city\":\"$city\"}}"
+}
+
+priv fn saved_turn(parts: str) -> str { "{\"role\":\"assistant\",\"content\":[$parts]}" }
+
+/// The name and message of the error of a run, or an empty text.
+priv fn repeat_failure(input: std.json.Value, config: AgentOptions) -> str needs { Transport, Tools, Middleware, std.tasks.Tasks } {
+    let _ = generate_text_with_tools(script_model(), input, config) catch {
+        SDKError { name, message, .. } => return "$name: $message",
+        err => return "$err",
+    }
+    ""
+}
+
+priv layer RepeatFrames(frames: view std.sync.Channel<str>): UISink {
+    fn write(bytes: str) fails { Error } { if frames.send(bytes.clone()).is_err() { fail .ConsumerFailed } }
+}
+
+test "a call in a later step can repeat an ID" {
+    let replies: Vec<(str,u64)> = [repeat_reply(["Rome"]), repeat_reply(["Oslo"]), (script_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ScriptTransport, DefaultMiddleware, RepeatTools, std.tasks.PoolTasks } {
+        let run = generate_text_with_tools(script_model(), abort_prompt(), script_config())?
+        assert run.steps.len() == 3
+        assert run.response_messages.map { message => json_text(message, "role") } == ["assistant", "tool", "assistant", "tool", "assistant"]
+        let sent = std.json.Value.parse(Script.bodies()[2])?.get("messages")?
+        assert json_text(sent.at(2)?, "content") == "Rome" && json_text(sent.at(4)?, "content") == "Oslo"
+    }
+}
+
+test "two calls of one reply can share an ID" {
+    let replies: Vec<(str,u64)> = [repeat_reply(["Rome", "Oslo"]), (script_answer("Done", false), 0)]
+    provide { Scripted(replies, script_state()), ScriptTransport, DefaultMiddleware, RepeatTools, std.tasks.PoolTasks } {
+        let run = generate_text_with_tools(script_model(), abort_prompt(), script_config())?
+        // Both ran. The SDK keeps the first call for each ID in a buffered step.
+        let sent = std.json.Value.parse(Script.bodies()[1])?.get("messages")?
+        assert json_text(sent.at(2)?, "content") == "Rome" && json_text(sent.at(3)?, "content") == "Oslo"
+        assert run.steps[0].calls.map { call => tool_text(call) } == ["Rome", "Rome"]
+    }
+}
+
+test "repeated calls that wait for an answer have different approval IDs" {
+    let tool = lookup_tool()
+    tool.approval = true
+    let calls: Vec<ToolCall> = [ToolCall { id: "call_0", name: "lookup", arguments: "{\"city\":\"Rome\"}" }, ToolCall { id: "call_0", name: "lookup", arguments: "{\"city\":\"Oslo\"}" }]
+    provide { GapsTools, NoModel, DefaultMiddleware } {
+        let session = ToolSession.new()
+        let batch = agent_batch(mut session, [tool.clone()], calls, history(), .Some(AgentApprovals {}), true, .Auto, true)?
+        assert batch.execute.is_empty() && batch.approvals.len() == 2
+        assert batch.approvals[0].request.id != batch.approvals[1].request.id
+        // Outside the SDK's mode an ID stays unique.
+        let strict = ToolSession.new()
+        assert (try agent_batch(mut strict, [lookup_tool()], calls, history(), .None)).err() == .Some(Error.InvalidInput("tool call id"))
+    }
+}
+
+test "an answer runs the call of its own message and never an ambiguous one" {
+    let request = r#"{"type":"tool-approval-request","approvalId":"p","toolCallId":"call_0"}"#
+    let result = r#"{"role":"tool","content":[{"type":"tool-result","toolCallId":"call_0","toolName":"lookup","output":{"type":"text","value":"old"}}]}"#
+    let answer = r#"{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"p","approved":true}]}"#
+    let config = script_config()
+    config.execute_prompt_approvals = true
+    // The saved turns, and the output of the call that ran.
+    let cases: Vec<(str,str)> = [
+        ("${saved_turn(saved_call("Rome"))},$result,${saved_turn("${saved_call("Oslo")},$request")}", "Oslo"),
+        ("${saved_turn("${saved_call("Rome")},${saved_call("Oslo")},$request")}", ""),
+        ("${saved_turn("${saved_call("Rome")},$request")},$result,${saved_turn(saved_call("Oslo"))}", ""),
+    ]
+    for (turns, output) in cases {
+        let input = std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},$turns,$answer]}")?
+        let replies: Vec<(str,u64)> = [(script_answer("Done", false), 0)]
+        provide { Scripted(replies, script_state()), ScriptTransport, DefaultMiddleware, RepeatTools, std.tasks.PoolTasks } {
+            let failure = repeat_failure(input, config)
+            if output.is_empty() {
+                assert failure.starts_with("AI_InvalidToolApprovalError") && Script.bodies().is_empty()
+            } else {
+                assert failure.is_empty()
+                let sent = std.json.Value.parse(Script.bodies()[0])?.get("messages")?
+                assert json_text(sent.at(4)?, "content") == output
+            }
+        }
+    }
+}
+
+test "a missing result names each repeated ID once" {
+    let input = std.json.Value.parse(r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"tool-call","toolCallId":"call_0","toolName":"lookup","input":{}}]},{"role":"tool","content":[{"type":"tool-result","toolCallId":"call_0","toolName":"lookup","output":{"type":"text","value":"old"}}]},{"role":"assistant","content":[{"type":"tool-call","toolCallId":"call_0","toolName":"lookup","input":{}},{"type":"tool-approval-request","approvalId":"p","toolCallId":"call_0"}]},{"role":"tool","content":[{"type":"tool-approval-response","approvalId":"p","approved":true}]}]}"#)?
+    let config = script_config()
+    config.execute_prompt_approvals = true
+    config.options.tools[0].no_execute = true
+    provide { Scripted([], script_state()), ScriptTransport, DefaultMiddleware, RepeatTools, std.tasks.PoolTasks } {
+        assert repeat_failure(input, config) == "AI_MissingToolResultsError: Tool result is missing for tool call call_0."
+    }
+}
+
+test "the first live frame of a call carries what its tool declares" {
+    let call = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"#
+    let config = script_config()
+    config.max_steps = 1
+    config.options.tools[0].title = .Some("Weather")
+    config.options.tools[0].dynamic = true
+    config.options.tools[0].metadata = with_field(.Null, "a", .Bool(true))
+    let frames = std.sync.Channel.new<str>(64)
+    let body: Vec<str> = ["data: $call\n\ndata: [DONE]\n\n"]
+    provide { RepeatFrames(frames), AgentUI, MockStream(move body), RepeatTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        assert (try stream_agent_ui("r", script_model(), history(), config)).is_ok()
+    }
+    let start = ""
+    let next = frames.try_recv().ok()
+    while next is .Some(frame) {
+        if frame.contains("tool-input-start") { start = frame }
+        next = frames.try_recv().ok()
+    }
+    std.sync.Channel.release(move frames)
+    assert start.contains("\"title\":\"Weather\"") && start.contains("\"dynamic\":true") && start.contains("\"toolMetadata\":{\"a\":true}")
+}
+
+test "a live frame of a search names no kind" {
+    let call = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"find","arguments":"{\"query\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"#
+    let config = script_config()
+    config.max_steps = 1
+    config.search = .Some(ToolSearch { name: "find" })
+    let frames = std.sync.Channel.new<str>(64)
+    let body: Vec<str> = ["data: $call\n\ndata: [DONE]\n\n"]
+    provide { RepeatFrames(frames), AgentUI, MockStream(move body), RepeatTools, DefaultMiddleware, std.tasks.PoolTasks } {
+        assert (try stream_agent_ui("r", script_model(), history(), config)).is_ok()
+    }
+    let start = ""
+    let next = frames.try_recv().ok()
+    while next is .Some(frame) {
+        if frame.contains("tool-input-start") { start = frame }
+        next = frames.try_recv().ok()
+    }
+    std.sync.Channel.release(move frames)
+    assert !start.is_empty() && !start.contains("dynamic")
+}

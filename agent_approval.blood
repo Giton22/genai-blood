@@ -55,7 +55,7 @@ priv struct AgentBatch {
 
 priv fn denied_result(call: ToolCall, reason: Option<str>) -> ToolResult {
     let json = if reason is .Some(message) { std.json.encode(message) } else { "null" }
-    ToolResult { id: call.id.clone(), name: call.name.clone(), kind: .Denied, json }
+    ToolResult { occurrence: call.occurrence, id: call.id.clone(), name: call.name.clone(), kind: .Denied, json }
 }
 
 // What a stream held behind its complete calls: parts for the observer, and fragments for the tools.
@@ -106,9 +106,10 @@ priv fn parse_batch_call(session: ToolSession, mut ids: Set<str>, tools: Vec<Too
     recover: bool, declared: bool) -> AgentInput needs { Tools } fails { Error }
 {
     // IDs only guard host calls. A provider can reuse the ID of a finished
-    // call, and an approved call has the ID of its approval request.
+    // call, and an approved call has the ID of its approval request. As the SDK,
+    // recovery also runs host calls that share an ID: some servers number the calls of each reply from zero.
     let repeated = !ids.insert(call.id.clone()) || session.consumed.contains(call.id)
-    if call.id.is_empty() || (repeated && !call.provider_executed) {
+    if call.id.is_empty() || (repeated && !call.provider_executed && !recover) {
         fail .InvalidInput("tool call id")
     }
     let parsed = if call.provider_executed {
@@ -131,13 +132,15 @@ priv fn first_report(calls: Vec<ToolCall>, index: u64) -> bool {
     true
 }
 
-priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>,
+priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, proposed: Vec<ToolCall>, history: Vec<Message>,
     options: Option<AgentApprovals>, recover: bool = false, restriction: ToolChoice = .Auto,
     streaming: bool = false, held: HeldInputs = HeldInputs {}, context: AgentContext = AgentContext {},
     cached: Map<str,PreviewBinding> = Map.new(), declared: bool = false,
     provider_events: Vec<ApprovalEvent> = [], redact: bool = false, choice: ToolChoice = .Auto) -> AgentBatch needs { Tools, AgentDriver, Middleware } fails { Error }
 {
     let batch = AgentBatch {}
+    let calls = proposed.clone()
+    for call in mut calls { call.occurrence = count_call(mut session, call.id) }
     let parsed_calls: Vec<AgentInput> = []
     let ids: Set<str> = Set.new()
     // A stream parses each call when it reports it.
@@ -211,7 +214,8 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
             batch.execute.push(move checked)
             continue
         }
-        let id = "${policy.prefix}${checked.id}"
+        // An answer must name one request, also when a server repeats its call IDs.
+        let id = "${policy.prefix}${checked.id}${if checked.occurrence > 0 { "#${checked.occurrence}" } else { "" }}"
         let request = ToolApproval { id, call_id: checked.id.clone() }
         if decision.status != .Denied {
             if policy.secret is .Some(key) {
@@ -228,7 +232,36 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
     }
     send_held(held, mut batch, mut previewed, history, mut bindings, tools, context.tools_context)?
     for call in calls { let _ = session.consumed.insert(call.id.clone()) }
+    if recover && !streaming { join_decisions(mut batch) }
     batch
+}
+
+// A buffered SDK step keeps one request and one answer for each ID. A call that must not run
+// also stops the other calls with its ID.
+priv fn join_decisions(mut batch: AgentBatch) {
+    let joined: Vec<ApprovalEvent> = []
+    let blocked: Set<str> = Set.new()
+    for event in batch.approvals {
+        if event.decision.status != .Approved { let _ = blocked.insert(event.request.call_id.clone()) }
+        let known = for old in mut joined {
+            if old.request.call_id != event.request.call_id { continue }
+            old.request = event.request.clone()
+            if event.decision.status != .UserApproval { old.decision = event.decision.clone() }
+            break true
+        } else { false }
+        if !known { joined.push(event.clone()) }
+    }
+    if joined.len() == batch.approvals.len() && batch.execute.all({ call => !blocked.contains(call.id) }) { return }
+    batch.execute = batch.execute.filter { call => !blocked.contains(call.id) }
+    batch.pending = joined.filter({ event => event.decision.status == .UserApproval }).map({ event => event.request.clone() })
+    let denied: Vec<ToolResult> = []
+    for i in 0..batch.synthetic.len() {
+        let result = batch.synthetic[i]
+        let final = !batch.synthetic[i + 1..batch.synthetic.len()].any({ later => later.kind == .Denied && later.id == result.id })
+        if result.kind != .Denied || final { denied.push(result.clone()) }
+    }
+    batch.synthetic = move denied
+    batch.approvals = move joined
 }
 
 // Calls to tools without execution stay unanswered. Returns whether there were any.
@@ -243,10 +276,10 @@ priv fn ordered_results(calls: Vec<ToolCall>, executed: Vec<ToolResult>, synthet
     let i: u64 = 0
     let j: u64 = 0
     for call in calls {
-        if i < executed.len() && executed[i].id == call.id {
+        if i < executed.len() && answers_call(executed[i],call) {
             results.push(executed[i].clone())
             i += 1
-        } else if j < synthetic.len() && synthetic[j].id == call.id {
+        } else if j < synthetic.len() && answers_call(synthetic[j],call) {
             results.push(synthetic[j].clone())
             j += 1
         }

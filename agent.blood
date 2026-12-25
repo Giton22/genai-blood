@@ -464,6 +464,7 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
     needs { AgentDriver, Tools, Middleware, std.tasks.Tasks, BackgroundQueue } fails { Error }
 {
     let session = ToolSession.new()
+    for message in history { for call in message.calls { count_call(mut session, call.id) } }
     let text_ids: Set<str> = Set.new()
     let loaded: Set<str> = Set.new()
     let waiting: Set<str> = Set.new()
@@ -512,7 +513,8 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             // streamText delivers nothing after an abort. generateText still counts these as delivered.
             let stopped = AgentDriver.operation() == "streamText" && (Middleware.cancelled() || AgentDriver.cancelled())
             if !stopped { for item in steering_resolve(mut steering, i, run.history)? { delivered.push(item.clone()) } }
-            previews = InputPreviews { agent: true, step: i }
+            previews = InputPreviews { agent: true, step: i, declared: config.options.tools.clone() }
+            register_searches(mut previews.declared, config)?
             if AgentDriver.input_previews() && !(options.tool_choice is .None) && !tools.authorized.is_empty() {
                 previews.allowed = tools.authorized.clone()
                 previews.contexts = context.tools_context.clone()
@@ -579,22 +581,24 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
         step.following_inputs = step.following_inputs[batch.reported..step.following_inputs.len()].to_vec()
         lead_batch(staged, mut batch)
         let calls = batch.calls
+        let streaming = AgentDriver.operation() == "streamText"
+        // The content of a buffered SDK step shows the first call for each ID, although all its calls ran.
+        let listed = if options.sdk_defaults && !streaming { first_calls(calls) } else { calls.clone() }
         let local_calls = calls.filter { call => !call.provider_executed }
         step.approvals = batch.approvals.clone()
         run.pending = batch.pending.clone()
         let violation = named_violation(step, calls, options, model)
-        step.calls = calls.clone()
+        step.calls = listed.clone()
         if violation is .Some(issue) && !AgentDriver.violated(mut step, issue)? {
             run.start_error = .Some(issue.clone())
             return run
         }
-        let streaming = AgentDriver.operation() == "streamText"
         let snapshot = options.sdk_defaults || !step.request_metadata.is_null()
         let assistant = Message { role: .Assistant, text: step.text.clone(),
             response_text: step.response_text.filter { item => sent_item(item) },
             provider_results: step.provider_results.clone(),
             text_block_ends: if step.text_block_ends.len() > 1 { step.text_block_ends.clone() } else { [] },
-            calls: calls.map { item => history_call(item) } }
+            calls: listed.map { item => history_call(item) } }
         for item in step.following_inputs { AgentDriver.input_after(item.part, last_calls)? }
         step.following_inputs.clear()
         let rejected = (options.sdk_defaults || options.stream_retries.is_some()) && !(step.finish is .ToolCalls | .Stop)
@@ -660,7 +664,12 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             results = ordered_results(local_calls, [], batch.synthetic)
             for part in tool_output_parts(local_calls, results, streaming)? { step.tool_outputs.push(part.clone()) }
         }
-        let answered = !local_calls.is_empty() && results.len() == local_calls.len()
+        let answered = !local_calls.is_empty() && if config.recover_invalid_tools { local_calls.all({ call => results.any({ result => result.id == call.id }) }) }
+            else { results.len() == local_calls.len() }
+        // An answer counts for all calls with its ID.
+        if config.recover_invalid_tools && answered { held = false }
+        if config.recover_invalid_tools { run.pending = run.pending.filter { request => !results.any({ result => result.id == request.call_id }) } }
+        if options.sdk_defaults { group_results(calls, mut results, step.approvals, streaming) }
         if snapshot { step.response_messages = step_response_messages(step,results,streaming)? }
         if !results.is_empty() {
             let warnings = result_warnings(results)?
