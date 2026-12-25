@@ -49,6 +49,8 @@ priv struct AgentBatch {
     priv approvals: Vec<ApprovalEvent> = [],
     priv synthetic: Vec<ToolResult> = [],
     priv pending: Vec<ToolApproval> = [],
+    /// Count of the held parts that were reported.
+    priv reported: u64 = 0,
 }
 
 priv fn denied_result(call: ToolCall, reason: Option<str>) -> ToolResult {
@@ -56,46 +58,101 @@ priv fn denied_result(call: ToolCall, reason: Option<str>) -> ToolResult {
     ToolResult { id: call.id.clone(), name: call.name.clone(), kind: .Denied, json }
 }
 
+// What a stream held behind its complete calls: parts for the observer, and fragments for the tools.
+priv struct HeldInputs {
+    priv parts: Vec<AfterInput> = [],
+    priv previews: Vec<ToolInputPreview> = [],
+}
+
+priv fn held_inputs(step: Generation) -> HeldInputs {
+    HeldInputs { parts: step.following_inputs.clone(), previews: step.following_previews.clone() }
+}
+
+priv fn provider_approvals(step: Generation) -> Vec<ApprovalEvent> {
+    step.provider_approval_requests.map { request =>
+        ApprovalEvent { request: ToolApproval { id: request.approval_id.clone(), call_id: request.call_id.clone() },
+            decision: ApprovalDecision { status: .UserApproval, reason: .None } }
+    }
+}
+
+// An abort inside a callback ends a stream before its next part. A text call completes the step first.
+priv fn check_input_abort() needs { Middleware, AgentDriver } fails { Error } { if !AgentDriver.settles() { check_cancel()? } }
+
+// Sends what the model sent before its next call. A tool hears its fragment after the part of that fragment.
+priv fn send_held(held: HeldInputs, mut batch: AgentBatch, mut previewed: u64, history: Vec<Message>,
+    mut bindings: Map<str,PreviewBinding>, tools: Vec<Tool>, contexts: std.json.Value)
+    needs { Tools, AgentDriver, Middleware } fails { Error }
+{
+    let count = batch.calls.len()
+    while batch.reported < held.parts.len() && held.parts[batch.reported].count <= count {
+        let part = held.parts[batch.reported].part
+        batch.reported += 1
+        AgentDriver.input_after(part, batch.calls)?
+        let start = json_text(part, "type") == "tool-input-start"
+        if !start && json_text(part, "type") != "tool-input-delta" || previewed >= held.previews.len() { continue }
+        let next = held.previews[previewed]
+        if next.after_calls <= count && next.start == start && next.id == json_text(part, "id") {
+            deliver_preview(next, history, mut bindings, tools, contexts)?
+            previewed += 1
+        }
+    }
+    while previewed < held.previews.len() && held.previews[previewed].after_calls <= count {
+        deliver_preview(held.previews[previewed], history, mut bindings, tools, contexts)?
+        previewed += 1
+    }
+}
+
+priv fn parse_batch_call(session: ToolSession, mut ids: Set<str>, tools: Vec<Tool>, call: ToolCall, history: Vec<Message>,
+    recover: bool, declared: bool) -> AgentInput needs { Tools } fails { Error }
+{
+    // IDs only guard host calls. A provider can reuse the ID of a finished
+    // call, and an approved call has the ID of its approval request.
+    let repeated = !ids.insert(call.id.clone()) || session.consumed.contains(call.id)
+    if call.id.is_empty() || (repeated && !call.provider_executed) {
+        fail .InvalidInput("tool call id")
+    }
+    let parsed = if call.provider_executed {
+        if recover { recover_agent_call(tools, call, history, declared) } else {
+            match (try validated_agent_call(tools, call)) {
+                .Ok(valid) => valid,
+                .Err(err) => invalid_agent_call(tools, call, err),
+            }
+        }
+    } else if recover { recover_agent_call(tools, call, history, declared) } else {
+        let valid = checked_call(tools, call, false)?
+        refine_agent_call(valid, tool_input(valid)?, tool_input(if accepts_call(tools, call) { call } else { valid })?) catch { _ => fail .InvalidTool(valid.name.clone()) }
+    }
+    parsed
+}
+
 priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolCall>, history: Vec<Message>,
     options: Option<AgentApprovals>, recover: bool = false, restriction: ToolChoice = .Auto,
-    streaming: bool = false, previews: Vec<ToolInputPreview> = [], context: AgentContext = AgentContext {},
-    cached: Map<str,PreviewBinding> = Map.new(), declared: bool = false) -> AgentBatch needs { Tools } fails { Error }
+    streaming: bool = false, held: HeldInputs = HeldInputs {}, context: AgentContext = AgentContext {},
+    cached: Map<str,PreviewBinding> = Map.new(), declared: bool = false,
+    provider_events: Vec<ApprovalEvent> = [], redact: bool = false) -> AgentBatch needs { Tools, AgentDriver, Middleware } fails { Error }
 {
     let batch = AgentBatch {}
     let parsed_calls: Vec<AgentInput> = []
     let ids: Set<str> = Set.new()
-    for call in calls {
-        // IDs only guard host calls. A provider can reuse the ID of a finished
-        // call, and an approved call has the ID of its approval request.
-        let repeated = !ids.insert(call.id.clone()) || session.consumed.contains(call.id)
-        if call.id.is_empty() || (repeated && !call.provider_executed) {
-            fail .InvalidInput("tool call id")
-        }
-        let parsed = if call.provider_executed {
-            if recover { recover_agent_call(tools, call, history, declared) } else {
-                match (try validated_agent_call(tools, call)) {
-                    .Ok(valid) => valid,
-                    .Err(err) => invalid_agent_call(tools, call, err),
-                }
-            }
-        } else if recover { recover_agent_call(tools, call, history, declared) } else {
-            let valid = checked_call(tools, call, false)?
-            refine_agent_call(valid, tool_input(valid)?) catch { _ => fail .InvalidTool(valid.name.clone()) }
-        }
-        parsed_calls.push(move parsed)
-    }
-    let cursor: u64 = 0
+    // A stream parses each call when it reports it.
+    let later = streaming && recover
+    if !later { for call in calls { parsed_calls.push(parse_batch_call(session, mut ids, tools, call, history, recover, declared)?) } }
     let bindings = cached.clone()
-    for parsed in move parsed_calls {
-        deliver_previews(previews, mut cursor, batch.calls.len(), history, mut bindings, tools, context.tools_context)?
+    let previewed: u64 = 0
+    for i in 0..calls.len() {
+        send_held(held, mut batch, mut previewed, history, mut bindings, tools, context.tools_context)?
+        let parsed = if later { parse_batch_call(session, mut ids, tools, calls[i], history, recover, declared)? } else { parsed_calls[i].clone() }
         let checked = parsed.call
         batch.calls.push(checked.clone())
+        AgentDriver.input_call(checked, redact)?
+        for event in provider_events { if event.request.call_id == checked.id { AgentDriver.input_approval(event, checked)? } }
         if checked.provider_executed {
             // Input callbacks also observe provider calls to a declared tool.
             if checked.input_error.is_none() && hears_inputs(tools, checked.name) {
                 checked.context = completed_context(bindings, tools, checked, context.tools_context)?
                 if !streaming { preview_input(checked.name, checked.id, "", true, history, checked.context)? }
                 Tools.on_input_available(checked, history)?
+                check_input_abort()?
             }
             continue
         }
@@ -109,6 +166,7 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
         let early: Option<PendingDecision> = .None
         if streaming && options.is_some() {
             early = .Some(begin_decision(checked, history, tools, context)?)
+            check_input_abort()?
         }
         checked.context = completed_context(bindings, tools, checked, context.tools_context)?
         if !streaming { preview_input(checked.name, checked.id, "", true, history, checked.context)? }
@@ -118,11 +176,14 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
                 if tool.name == checked.name && tool.approval && !Tools.approve(checked) { fail .Denied(checked.id.clone()) }
             }
             batch.execute.push(move checked)
+            check_input_abort()?
             continue
         }
         checked.context = .None
         let pending = if early is .Some(status) { status.clone() } else { begin_decision(checked, history, tools, context)? }
+        // The SDK asks for this decision while the tool still hears its input.
         let decision = finish_decision(pending, checked, history, context.runtime_context)
+        check_input_abort()?
         if decision.status == .Default {
             decision.status = .NotApplicable
             for tool in tools {
@@ -143,10 +204,12 @@ priv fn agent_batch(mut session: ToolSession, tools: Vec<Tool>, calls: Vec<ToolC
         request.input_schema_input = parsed.original
         if decision.status == .UserApproval { batch.pending.push(request.clone()) }
         else if decision.status == .Denied { batch.synthetic.push(denied_result(checked, decision.reason)) }
-        else { batch.execute.push(move checked) }
-        batch.approvals.push(ApprovalEvent { request, decision })
+        else { batch.execute.push(checked.clone()) }
+        let event = ApprovalEvent { request, decision }
+        AgentDriver.input_approval(event, checked)?
+        batch.approvals.push(move event)
     }
-    deliver_previews(previews, mut cursor, batch.calls.len(), history, mut bindings, tools, context.tools_context)?
+    send_held(held, mut batch, mut previewed, history, mut bindings, tools, context.tools_context)?
     for call in calls { let _ = session.consumed.insert(call.id.clone()) }
     batch
 }

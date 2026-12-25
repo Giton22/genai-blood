@@ -1,0 +1,310 @@
+namespace parity
+
+// Runner side of parity/ui-overlap-audit.mjs. It plays the host of one chat:
+// it owns the streams, the resume questions and the generated IDs.
+
+@derive(Copy)
+priv struct OvlAsk { generation: u64, answered: bool = false }
+
+priv struct OvlHost {
+    // One generation per stream, in the order they opened. Zero is refused.
+    replies: Vec<u64> = [],
+    asks: Vec<OvlAsk> = [],
+    // Replies whose lost connection starts a resume, one entry per caller.
+    watched: Vec<u64> = [],
+    stubborn: bool = false,
+    replay: bool = false,
+    callbacks: bool = false,
+    serial: u64 = 0,
+}
+
+priv struct OvlRow { requests: Vec<std.json.Value> = [], asks: Vec<std.json.Value> = [], errors: Vec<std.json.Value> = [], events: Vec<std.json.Value> = [], rejected: bool = false }
+
+priv layer OvlCallbacks(calls: view std.sync.Channel<str>): genai.ChatCallbacks {
+    fn on_tool_call(call: std.json.Value) fails { genai.SDKError } {
+        ovl_call(calls, "tool", call, uig_text(call.get("input") ?? .Null, "q"))?
+    }
+    fn on_data(part: std.json.Value) fails { genai.SDKError } { ovl_call(calls, "data", part, uig_text(part, "data"))? }
+}
+
+priv fn ovl_call(calls: std.sync.Channel<str>, kind: str, value: std.json.Value, key: str) fails { genai.SDKError } {
+    let _ = calls.send("[\"$kind\",${value.encode()}]")
+    if key == "boom" { fail genai.SDKError { name: "Error", message: "callback failed" } }
+    if key == "net" { fail genai.SDKError { name: "TypeError", message: "Fetch failed" } }
+    if key == "gone" { fail genai.SDKError { name: "AbortError", message: "gone" } }
+}
+
+priv fn ovl_id(host: OvlHost) -> str { "g${host.serial}" }
+
+priv fn ovl_resume(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow, options: genai.ChatRequestOptions) {
+    // A resume ends the one before it.
+    let live = ovl_live(queue, host)
+    host.asks.push(OvlAsk { generation: queue.start_resume(options) })
+    ovl_stopped(queue, mut row, live)
+    let asked = options.metadata ?? .Null
+    row.asks.push(asked.clone())
+}
+
+// The finish events that live replies would have if the next step ends them.
+priv fn ovl_live(queue: genai.ChatQueue, host: OvlHost) -> Vec<(u64, std.json.Value)> {
+    let out: Vec<(u64, std.json.Value)> = []
+    for generation in host.replies {
+        if generation == 0 || !queue.is_current(generation) { continue }
+        if queue.finish_event(generation, .Stopped) is .Some(event) { out.push((generation, event)) }
+    }
+    out
+}
+
+priv fn ovl_stopped(queue: genai.ChatQueue, mut row: OvlRow, live: Vec<(u64, std.json.Value)>) {
+    for entry in live { if !queue.is_current(entry.0) { row.events.push(entry.1.clone()) } }
+}
+
+// The error callback of the application.
+priv fn ovl_error(mut row: OvlRow, issue: genai.SDKError) {
+    let entry: Vec<std.json.Value> = [.Str(issue.name.clone()), .Str(issue.message.clone())]
+    row.errors.push(.List(entry.items))
+}
+
+// A reply ended with an error.
+priv fn ovl_failed(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow, generation: u64, end: genai.ChatEnd) {
+    if queue.finish_event(generation, end) is .Some(event) { row.events.push(event) }
+    let watchers = host.watched.filter({ watched => watched == generation }).len()
+    host.watched = host.watched.filter({ watched => watched != generation })
+    if end != .Disconnected { return }
+    for _ in 0..watchers { ovl_resume(mut queue, mut host, mut row, genai.ChatRequestOptions {}) }
+}
+
+priv fn ovl_message(mut host: OvlHost, action: std.json.Value) -> std.json.Value {
+    let target = (action.get("id") ?? .Null).as_str()
+    let draft = action.get("draft") ?? .Null
+    if draft.is_null() { return if target.is_some() { uic_edited(action) } else { action.get("message") ?? .Null } }
+    let files = draft.get("files") ?? .Null
+    let value = genai.ChatDraft { text: (draft.get("text") ?? .Null).as_str(), metadata: (try draft.get("metadata")).ok() }
+    for i in 0..files.len() { value.files.push(files.at(i) ?? .Null) }
+    if target is .Some(id) { return value.edit(id) }
+    let id = ovl_id(host)
+    host.serial += 1
+    value.message(id)
+}
+
+priv fn ovl_chunks(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow, generation: u64, chunks: std.json.Value)
+    needs { genai.ChatCallbacks }
+{
+    for i in 0..chunks.len() {
+        if !queue.is_current(generation) { return }
+        let chunk = chunks.at(i) ?? .Null
+        let result = if host.callbacks { try queue.push_calling(generation, chunk) } else { try queue.push(generation, chunk) }
+        match result {
+            .Ok(_) => {},
+            .Err(.Cancelled) => ovl_failed(mut queue, mut host, mut row, generation, .Stopped),
+            .Err(_) => {
+                let issue = queue.state.failure() ?? genai.SDKError { name: "none", message: "" }
+                let lost = genai.is_network_error(issue)
+                ovl_error(mut row, issue)
+                ovl_failed(mut queue, mut host, mut row, generation, if lost { .Disconnected } else { .Failed })
+            },
+        }
+    }
+}
+
+priv fn ovl_end(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow, generation: u64, error: std.json.Value) fails { genai.Error } {
+    let issue = genai.SDKError { name: uig_text(error, "name"), message: uig_text(error, "message") }
+    if issue.name == "AbortError" {
+        queue.abort(generation)
+        ovl_failed(mut queue, mut host, mut row, generation, .Stopped)
+        return
+    }
+    let lost = genai.is_network_error(issue)
+    queue.failed(generation, .StreamFailed, lost)?
+    ovl_error(mut row, issue)
+    ovl_failed(mut queue, mut host, mut row, generation, if lost { .Disconnected } else { .Failed })
+}
+
+// The entry counted from the end, as the cases name it.
+priv fn ovl_back(count: u64, back: Option<u64>) -> Option<u64> {
+    let steps = back ?? 0
+    if steps >= count { .None } else { .Some(count - 1 - steps) }
+}
+
+priv fn ovl_answer(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow, action: std.json.Value) fails { genai.Error } {
+    let .Some(index) = ovl_back(host.asks.len(), (action.get("ask") ?? .Null).as_u64()) else { return }
+    let ask = host.asks[index]
+    // An aborted question gives no answer, unless the transport ignores that.
+    if ask.answered || (!host.stubborn && !queue.is_current(ask.generation)) { return }
+    host.asks[index].answered = true
+    match uig_text(action, "kind") {
+        "found" => {
+            let fresh = !queue.can_resume()
+            let found = queue.resume_found(ask.generation, ovl_id(host), host.replay)?
+            host.replies.push(if found { ask.generation } else { 0 })
+            if found && fresh { host.serial += 1 }
+        },
+        "missing" => queue.resume_missing(ask.generation),
+        _ => {
+            let error = action.get("error") ?? .Null
+            if uig_text(error, "name") == "AbortError" { return queue.resume_missing(ask.generation) }
+            if queue.is_current(ask.generation) { ovl_error(mut row, genai.SDKError { name: uig_text(error, "name"), message: uig_text(error, "message") }) }
+            queue.resume_failed(ask.generation, .TransportFailed(.None))
+        },
+    }
+}
+
+priv fn ovl_asked(queue: genai.ChatQueue, host: OvlHost) -> Vec<u64> {
+    let asked: Vec<u64> = []
+    for ask in host.asks { if !ask.answered && queue.is_current(ask.generation) { asked.push(ask.generation) } }
+    asked
+}
+
+// The transport of a stopped question fails with the abort, unless it ignores it.
+priv fn ovl_aborted(mut queue: genai.ChatQueue, host: OvlHost, asked: Vec<u64>) {
+    if host.stubborn { return }
+    for generation in asked { if !queue.is_current(generation) { queue.resume_missing(generation) } }
+}
+
+// Requests that waited for the answer of a stopped question.
+priv fn ovl_next(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow) {
+    while true {
+        match (try queue.next_request(ovl_id(host))) {
+            .Ok(next) => {
+                if next.is_none() { return }
+                ovl_sent(mut host, mut row, next)
+            },
+            .Err(_) => row.rejected = true,
+        }
+    }
+}
+
+priv fn ovl_step(mut queue: genai.ChatQueue, mut host: OvlHost, mut row: OvlRow, action: std.json.Value)
+    needs { genai.ChatCallbacks } fails { genai.Error }
+{
+    let kind = uig_text(action, "kind")
+    let id = (action.get("id") ?? .Null).as_str()
+    let options = uic_options(action)
+    let next: Option<genai.ChatDispatch> = .None
+    if kind == "found" || kind == "missing" || kind == "unanswered" {
+        ovl_answer(mut queue, mut host, mut row, action)?
+        return ovl_next(mut queue, mut host, mut row)
+    }
+    if kind == "resume" { return ovl_resume(mut queue, mut host, mut row, options) }
+    let newest = if host.replies.is_empty() { 0 } else { host.replies[host.replies.len() - 1] }
+    if kind == "again" {
+        if queue.can_resume() { ovl_resume(mut queue, mut host, mut row, genai.ChatRequestOptions {}) }
+        else if queue.is_current(newest) { host.watched.push(newest) }
+        return
+    }
+    if kind == "chunks" || kind == "close" || kind == "error" {
+        let .Some(index) = ovl_back(host.replies.len(), (action.get("reply") ?? .Null).as_u64()) else { return }
+        let generation = host.replies[index]
+        if !queue.is_current(generation) { return }
+        if kind == "chunks" { return ovl_chunks(mut queue, mut host, mut row, generation, action.get("chunks") ?? .Null) }
+        if kind == "error" { return ovl_end(mut queue, mut host, mut row, generation, action.get("error") ?? .Null)? }
+        if queue.finish_event(generation, .Completed) is .Some(event) { row.events.push(event) }
+        next = queue.finish(generation, ovl_id(host))?
+        return ovl_sent(mut host, mut row, next)
+    }
+    let live = ovl_live(queue, host)
+    let asked = ovl_asked(queue, host)
+    match kind {
+        "send" => {
+            let message = ovl_message(mut host, action)
+            next = queue.submit(message, ovl_id(host), options)?
+        },
+        "edit" => {
+            let message = ovl_message(mut host, action)
+            match (try queue.submit(message, ovl_id(host), options, true)) {
+                .Ok(sent) => next = sent.clone(),
+                .Err(_) => row.rejected = true,
+            }
+        },
+        "continue" => {
+            // The SDK continues beside a live reply also with its queue.
+            let concurrent = queue.concurrent
+            queue.concurrent = true
+            let sent = try queue.continue_chat(ovl_id(host), options)
+            queue.concurrent = concurrent
+            next = .Some(sent?)
+        },
+        "regenerate" => match (try queue.request_regenerate(id, ovl_id(host), options)) {
+            .Ok(sent) => next = sent.clone(),
+            .Err(_) => row.rejected = true,
+        },
+        "now" => next = queue.send_queued_message_now(id ?? "", ovl_id(host))?,
+        "stop" | "dispose" => queue.stop(),
+        "clear" => queue.state.clear_error(),
+        "answer" | "output" => {
+            let found = uic_answer(mut queue.state, action)
+            next = queue.after_tool(found, ovl_id(host), options)?
+        },
+        _ => fail .InvalidInput("kind"),
+    }
+    ovl_stopped(queue, mut row, live)
+    ovl_sent(mut host, mut row, next)
+    ovl_aborted(mut queue, host, asked)
+    ovl_next(mut queue, mut host, mut row)
+}
+
+priv fn ovl_sent(mut host: OvlHost, mut row: OvlRow, next: Option<genai.ChatDispatch>) {
+    let .Some(sent) = next else { return }
+    host.serial += 1
+    host.replies.push(sent.generation)
+    let request = sent.request
+    let out = std.json.object()
+    out.push("messages", .List(request.messages.items.clone()))
+    out.push("trigger", .Str(request.trigger.clone()))
+    if request.message_id is .Some(id) { out.push("messageId", .Str(id.clone())) }
+    out.push("metadata", request.metadata ?? .Null)
+    row.requests.push(out.finish())
+}
+
+priv fn ovl_file(input: std.json.Value) -> std.json.Value {
+    let bytes: Vec<u8> = []
+    let values = input.get("bytes") ?? .Null
+    for i in 0..values.len() { bytes.push(((values.at(i) ?? .Null).as_u64() ?? 0).to_u8()) }
+    genai.ChatFile { name: uig_text(input, "name"), media_type: uig_text(input, "type"), bytes }.ui_part()
+}
+
+priv fn ovl_flag(input: std.json.Value, name: str) -> bool { (input.get(name) ?? .Null).as_bool() == .Some(true) }
+
+priv fn test_ui_overlap(input: std.json.Value) -> str fails { genai.Error } {
+    let state = genai.ChatState.new("chat")
+    state.trust_messages = true
+    let history = input.get("messages") ?? .Null
+    for i in 0..history.len() { state.messages.push(history.at(i) ?? .Null) }
+    let queue = genai.ChatQueue.new(move state)
+    queue.concurrent = !ovl_flag(input, "queue")
+    match uig_text(input, "auto") {
+        "approval" => queue.send_automatically_when = .Some(genai.complete_with_approval_responses),
+        "tool" => queue.send_automatically_when = .Some(genai.complete_with_tool_calls),
+        _ => {},
+    }
+    let host = OvlHost { stubborn: ovl_flag(input, "stubborn"), replay: ovl_flag(input, "replay"), callbacks: ovl_flag(input, "callbacks") }
+    let calls = std.sync.Channel.new<str>(4096)
+    let rows = try ovl_rows(mut queue, mut host, input.get("actions") ?? .Null, calls)
+    std.sync.Channel.release(move calls)
+    std.json.Value.List(rows?.items).encode()
+}
+
+priv fn ovl_rows(mut queue: genai.ChatQueue, mut host: OvlHost, actions: std.json.Value, calls: std.sync.Channel<str>)
+    -> Vec<std.json.Value> fails { genai.Error }
+{
+    let rows: Vec<std.json.Value> = []
+    provide { OvlCallbacks(calls) } {
+        for i in 0..actions.len() {
+            let row = OvlRow {}
+            ovl_step(mut queue, mut host, mut row, actions.at(i) ?? .Null)?
+            let out = std.json.object()
+            out.push("requests", .List(row.requests.items))
+            out.push("asks", .List(row.asks.items))
+            out.push("calls", .List(uim_drain(calls).items))
+            out.push("errors", .List(row.errors.items))
+            out.push("events", .List(row.events.items))
+            out.push("rejected", .Bool(row.rejected))
+            out.push("status", .Str(uic_status(queue.state.status)))
+            out.push("failed", .Bool(queue.state.error.is_some()))
+            out.push("messages", .List(queue.state.messages.clone().items))
+            out.push("queued", .List(queue.queued_messages().items))
+            rows.push(out.finish())
+        }
+    }
+    rows
+}

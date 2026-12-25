@@ -37,3 +37,130 @@ test "queued messages wait for tool results and retain their original options" {
     assert next.request.message_id.is_none()
     assert queue.state.messages.len() == 3
 }
+
+priv fn queued_chunk(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+test "concurrent replies write to the same history and stop ends the newest" {
+    let queue = ChatQueue.new(ChatState.new("chat"))
+    queue.concurrent = true
+    let .Some(first) = queue.submit(queued_user("a")?, "r1")? else { fail Error.InvalidOutput }
+    let .Some(second) = queue.submit(queued_user("b")?, "r2")? else { fail Error.InvalidOutput }
+    assert queue.is_current(first.generation) && queue.is_current(second.generation)
+    assert queue.push(second.generation, queued_chunk(r#"{"type":"text-start","id":"t"}"#)?)?
+    assert queue.push(first.generation, queued_chunk(r#"{"type":"text-start","id":"t"}"#)?)?
+    assert json_text(queue.state.messages[2], "id") == "r2" && json_text(queue.state.messages[3], "id") == "r1"
+    queue.stop()
+    assert !queue.is_current(second.generation) && queue.is_current(first.generation)
+    assert queue.finish(first.generation, "r3")?.is_none()
+    assert !queue.active() && queue.state.status == .Ready
+}
+
+test "a new resume replaces the earlier one and a lost reply can continue" {
+    let queue = ChatQueue.new(ChatState.new("chat"))
+    let .Some(first) = queue.submit(queued_user("a")?, "r1")? else { fail Error.InvalidOutput }
+    assert queue.push(first.generation, queued_chunk(r#"{"type":"text-start","id":"t"}"#)?)?
+    assert !queue.can_resume()
+    queue.failed(first.generation, .StreamFailed, true)?
+    assert queue.can_resume()
+    let old = queue.start_resume()
+    let next = queue.start_resume()
+    assert !queue.resume_found(old, "x")? && queue.resume_found(next, "x", false)?
+    assert queue.push(next, queued_chunk(r#"{"type":"text-delta","id":"t","delta":"Hi"}"#)?)?
+    assert queue.state.messages.len() == 2 && json_text(queue.state.messages[1], "id") == "r1"
+    assert queue.finish(next, "r2")?.is_none() && !queue.can_resume()
+    let last = queue.start_resume()
+    queue.resume_failed(last, .Timeout)
+    assert queue.state.status == .Error
+    queue.resume_missing(queue.start_resume())
+    // The transport of a stopped question decides when the chat is ready.
+    queue.state.status = .Error
+    let slow = queue.start_resume()
+    queue.stop()
+    assert !queue.is_current(slow) && queue.state.status == .Error
+    assert !queue.resume_found(slow, "x")? && queue.state.status == .Ready
+}
+
+priv layer QueueCallbacks(calls: view std.sync.Atomic<u64>): ChatCallbacks {
+    fn on_tool_call(call: std.json.Value) fails { SDKError } { queue_tool_call(calls, call)? }
+    fn on_data(part: std.json.Value) fails { SDKError } { queue_data(part)? }
+}
+
+priv fn queue_tool_call(calls: std.sync.Atomic<u64>, call: std.json.Value) fails { SDKError } {
+    let _ = calls.fetch_add(1, .AcqRel)
+    if json_text(call, "toolCallId") == "lost" { fail SDKError { name: "TypeError", message: "Failed to fetch" } }
+}
+
+priv fn queue_data(part: std.json.Value) fails { SDKError } {
+    if json_text(part, "type") == "data-x" { fail SDKError { name: "AbortError", message: "gone" } }
+}
+
+test "tool call and data callbacks run in the reply and their errors end it" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    provide { QueueCallbacks(calls) } {
+        let queue = ChatQueue.new(ChatState.new("chat"))
+        let .Some(first) = queue.submit(queued_user("a")?, "r1")? else { fail Error.InvalidOutput }
+        let server = queued_chunk(r#"{"type":"tool-input-available","toolCallId":"s","toolName":"run","input":{},"providerExecuted":true}"#)?
+        assert queue.push_calling(first.generation, server)?
+        assert calls.load(.Acquire) == 0
+        let lost = queued_chunk(r#"{"type":"tool-input-available","toolCallId":"lost","toolName":"run","input":{}}"#)?
+        assert (try queue.push_calling(first.generation, lost)).is_err()
+        assert calls.load(.Acquire) == 1 && queue.can_resume() && queue.state.status == .Error
+        let next = queue.regenerate(.None, "r2")?
+        assert (try queue.push_calling(next.generation, queued_chunk(r#"{"type":"data-x","data":1}"#)?)).err() == .Some(Error.Cancelled)
+        assert queue.state.status == .Ready && queue.state.messages.len() == 1
+    }
+}
+
+test "a draft puts its files first and other roles need trust_messages" {
+    let file = ChatFile { name: "a.txt", bytes: [72, 105] }
+    let draft = ChatDraft { text: .Some("Look"), files: [file.ui_part()] }
+    let message = draft.message("u")
+    assert message.encode() == r#"{"id":"u","role":"user","parts":[{"type":"file","mediaType":"","filename":"a.txt","url":"data:application/octet-stream;base64,SGk="},{"type":"text","text":"Look"}]}"#
+    let state = ChatState.new("chat")
+    let _ = state.submit(message, false, "r1")?
+    state.stop()
+    let edited = state.submit(ChatDraft { text: .Some("New") }.edit("u"), true, "r2")?
+    assert edited.message_id == .Some("u")
+    assert state.messages[0].encode() == r#"{"id":"u","role":"user","parts":[{"type":"text","text":"New"}]}"#
+    state.stop()
+    let system = with_field(queued_user("s")?, "role", .Str("system"))
+    assert (try state.submit(system, false, "r3")).is_err()
+    state.trust_messages = true
+    assert state.submit(system, false, "r3")?.messages.len() == 2
+}
+
+// A live reply r1 with an open resume question beside it.
+priv fn queued_question(mut queue: ChatQueue) -> u64 fails { std.json.Bad, Error } {
+    let .Some(first) = queue.submit(queued_user("a")?, "r1")? else { fail Error.InvalidOutput }
+    let _ = queue.push(first.generation, queued_chunk(r#"{"type":"text-start","id":"t"}"#)?)?
+    queue.start_resume()
+}
+
+test "a request that stops an open resume question waits for its answer" {
+    let queue = ChatQueue.new(ChatState.new("chat"))
+    let asked = queued_question(mut queue)?
+    assert (try queue.regenerate(.None, "r2")).err() == .Some(Error.InvalidInput("open resume question"))
+    assert queue.is_current(asked)
+    assert queue.request_regenerate(.None, "r2")?.is_none() && !queue.is_current(asked)
+    assert queue.next_request("r2")?.is_none()
+    assert !queue.resume_found(asked, "x")?
+    let .Some(sent) = queue.next_request("r2")? else { fail Error.InvalidOutput }
+    assert sent.request.trigger == "regenerate-message" && sent.request.messages.len() == 1
+}
+
+test "an edit that waited reports its own failure and a later stop cancels a queued message" {
+    let queue = ChatQueue.new(ChatState.new("chat"))
+    let asked = queued_question(mut queue)?
+    assert queue.submit(queued_user("missing")?, "r2", ChatRequestOptions {}, true)?.is_none()
+    queue.resume_missing(asked)
+    assert (try queue.next_request("r2")).err() == .Some(Error.InvalidInput("messageId"))
+    assert queue.next_request("r2")?.is_none()
+
+    let other = ChatQueue.new(ChatState.new("chat"))
+    let open = queued_question(mut other)?
+    assert other.submit(queued_user("b")?, "r2")?.is_none()
+    assert other.send_queued_message_now("b", "r2")?.is_none()
+    other.stop()
+    other.resume_failed(open, .Timeout)
+    assert other.next_request("r2")?.is_none() && other.queued_messages().len() == 1
+}

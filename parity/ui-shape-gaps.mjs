@@ -97,6 +97,13 @@ function parseCases() {
     if (key === 'metadata') change.metadata = value; else change.parts[0][key] = value;
     add([json(change)],{strict:true,optional:true});
   }
+  // Fields that belong to other states: the schema refuses some and drops others.
+  const extras = {output:1,errorText:'e',approval:grant,rawInput:'r',inputEncoding:'text',preliminary:true,resultProviderMetadata:meta,more:1};
+  for (const state of [...tools,...tools.map(dynamic)]) {
+    for (const [key,value] of Object.entries(extras)) if (!(key in state)) for (const given of [value,null]) add([message({...state,[key]:given})]);
+    if (state.approval) for (const [key,value] of Object.entries({approved:true,reason:'r',more:1})) for (const given of [value,null])
+      add([message({...state,approval:{...state.approval,[key]:given}})]);
+  }
   const raws = [undefined,null,input,{name:'x'},{name:1},{}], inputs = [undefined,null,input,{name:'n!'},{},[]];
   for (const state of tools) for (const raw of raws) for (const value of inputs) for (const refine of [undefined,...Object.keys(refines)]) {
     const part = {...state,input:value};
@@ -164,6 +171,10 @@ function convertCases() {
       add([{role:'assistant',parts:[text,change]},{role:'user',parts:[text]}],true,true);
       if (!String(change.type).includes('tool')) for (const role of ['user','system']) add([{role,parts:[change,text]}],true);
     }
+  }
+  // A role that the SDK does not know: the error holds the message.
+  for (const role of ['tool','data','developer','','User',null]) for (const parts of [[text],[]]) {
+    cases.push({what:'convert',messages:[{role,id:'x',parts}]},{what:'convert',messages:[{role:'user',parts:[text]},{role,parts,metadata:{a:1}}],ignore:true});
   }
   return cases;
 }

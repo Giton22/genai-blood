@@ -101,6 +101,39 @@ test "a structured retry resets the array cursor and parsing state before a new 
     }
 }
 
+priv layer LongArrayTape: StreamTransport needs { Observer } {
+    fn send(request: Request, mut stream: Stream) fails { Error } {
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"elements\\\":[\\\"first\\\",\\\"second\\\"]}\"}}]}\n\n")?
+        if request.attempt == 0 { stream.feed("data: {\"error\":{\"message\":\"retry\",\"code\":400}}\n\n")? }
+        else { stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")? }
+    }
+}
+
+priv layer LongArrayEvents: Observer needs { OutputAudit } {
+    fn on_event(_event: Event) {}
+    fn on_element(value: std.json.Value) {
+        assert value.as_str() == .Some("first") && OutputAudit.count() == 0
+        OutputAudit.delivered()
+    }
+    fn on_element_error(_error: SDKError) {
+        assert OutputAudit.count() == 1
+        OutputAudit.delivered()
+    }
+}
+
+test "an array that passed its limit has no elements after a retry" {
+    let opts = Options.sdk()
+    opts.stream_retries = .Some(1)
+    let spec = Output.array(Shape.scalar("string"))
+    spec.checked_bounds(.Null, .Number(std.json.Number { text: "1" }))?
+    opts.output = .Some(move spec)
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)),LongArrayEvents,LongArrayTape } {
+        let run = stream_text_low_memory(Model { provider: .OpenAI, id: "demo", api_key: "test" },history(),opts)?
+        assert run.output_error.is_some()
+        assert OutputAudit.count() == 2
+    }
+}
+
 test "checked output errors retain the model response and usage" {    let model = Model { provider: .OpenAI, id: "gpt-test", api_key: "test-key" }
     let opts = Options.sdk()
     opts.output = .Some(Output.choice(["ok"]))
@@ -156,7 +189,7 @@ test "shapes describe, bound and fix their values" {
     assert pair.parse(std.json.Value.parse(r#"["a","b"]"#)?)?.len() == 2
     let version = Shape.constant(std.json.Value.parse("4")?)?
     assert version.parse(std.json.Value.parse("4")?)?.as_u64() == .Some(4) && (try version.parse(.Null)).is_err()
-    let refused: Option<Shape> = try Shape.scalar("string").bounded(.Some(1.0),.None)
+    let refused: Option<Shape> = try Shape.scalar("boolean").bounded(.Some(1.0),.None)
     assert refused.is_none()
     let half: Option<Shape> = try Shape.array(Shape.scalar("string")).bounded(.Some(0.5),.None)
     assert half.is_none()

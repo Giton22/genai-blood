@@ -11,13 +11,14 @@ pub struct GatewayWebhook {
     pub max_body_bytes: u64 = 65536,
 }
 
-@derive(Eq, Show)
 pub struct GatewayWebhookError {
     pub status: u64 = 401,
     pub message: str,
     pub name: str = "GatewayWebhookVerificationError",
     pub error_type: str = "webhook_verification_error",
     pub is_retryable: bool = false,
+    /// Why the body is not text or not JSON.
+    pub cause: ErrorCause = .Absent,
 }
 
 priv fn invalid_header() -> GatewayWebhookError {
@@ -87,7 +88,10 @@ priv fn safe_payload(value: std.json.Value) -> bool {
     if value is .Object { keys, values } {
         for i in 0..keys.len() {
             if keys[i] == "__proto__" { return false }
-            if keys[i] == "constructor" && values[i].get_view("prototype").is_some() { return false }
+            // JavaScript keeps the last value of a repeated name.
+            let last = keys[i] == "constructor"
+            for j in i + 1..keys.len() { if keys[j] == "constructor" { last = false } }
+            if last && values[i].get_view("prototype").is_some() { return false }
             if !safe_payload(values[i]) { return false }
         }
     }
@@ -101,7 +105,7 @@ pub fn verify_gateway_webhook(request: GatewayWebhook, secret: str) -> std.json.
     needs { std.sys.Clock } fails { GatewayWebhookError }
 {
     if request.max_body_bytes == 0 {
-        fail GatewayWebhookError { status: 400, message: "maxBodyBytes must be a positive finite number." }
+        fail GatewayWebhookError { name: "AI_InvalidArgumentError", status: 400, message: "maxBodyBytes must be a positive finite number." }
     }
     if secret.is_empty() {
         fail GatewayWebhookError { message: "Webhook signing secret must be a non-empty string." }
@@ -131,11 +135,12 @@ pub fn verify_gateway_webhook(request: GatewayWebhook, secret: str) -> std.json.
         fail GatewayWebhookError { message: "Webhook signature timestamp is outside the allowed tolerance." }
     }
     let text = std.text.from_utf8(request.body) catch {
-        std.Malformed { .. } => fail GatewayWebhookError { status: 400, message: "Webhook request body is not valid UTF-8." },
+        std.Malformed { .. } => fail GatewayWebhookError { status: 400, message: "Webhook request body is not valid UTF-8.",
+            cause: .Custom { name: "TypeError", message: "The encoded data was not valid for encoding utf-8",
+                fields: with_field(.Null, "code", .Str("ERR_ENCODING_INVALID_ENCODED_DATA")) } },
     }
     let start: u64 = if request.body.len() >= 3 && request.body[0] == 239 && request.body[1] == 187 && request.body[2] == 191 { 3 } else { 0 }
-    let malformed = GatewayWebhookError { status: 400, message: "Webhook request body is not valid JSON." }
-    let payload = std.json.Value.parse(text[start..text.len()]) catch { std.json.Bad { .. } => fail malformed }
-    if !safe_payload(payload) { fail malformed }
-    payload
+    parse_json(text[start..text.len()]) catch {
+        issue => fail GatewayWebhookError { status: 400, message: "Webhook request body is not valid JSON.", cause: .Sdk(issue) },
+    }
 }

@@ -1,0 +1,204 @@
+namespace genai
+
+/// Reads the results of a finished batch of OpenAI, Anthropic, Google or xAI.
+/// The status and the first page of results are retried, as in the SDK. A failure after that ends the
+/// results, and the rows before it stay usable. Images with a URL need read_batch_results_with_files.
+pub fn read_batch_results(service: BatchService, batch: std.json.Value, options: BatchResultOptions = BatchResultOptions {})
+    -> BatchResults needs { Transport } fails { Error, SDKError }
+{
+    provide { NoBatchFiles } { provider_results(service, batch, options)? }
+}
+
+/// Like read_batch_results, and fetches the images that a provider returned as URLs.
+/// The DownloadHost authorizes each destination and redirect.
+pub fn read_batch_results_with_files(service: BatchService, batch: std.json.Value, options: BatchResultOptions = BatchResultOptions {},
+    download: Download = Download {}) -> BatchResults needs { Transport, DownloadHost } fails { Error, SDKError }
+{
+    provide { HostBatchFiles(download) } { provider_results(service, batch, options)? }
+}
+
+/// What a finished batch says about its results: rows in the reply, one body with lines, or files to read.
+priv struct BatchSource {
+    rows: std.json.Value = .Null,
+    body: str = "",
+    url: str = "",
+    files: Vec<str> = [],
+}
+
+priv fn provider_results(service: BatchService, batch: std.json.Value, options: BatchResultOptions)
+    -> BatchResults needs { Transport, BatchFiles } fails { Error, SDKError }
+{
+    let url = batch_address(service, batch)?
+    let id = json_text(batch, "id")
+    let base = batch_base(service)?
+    let headers = batch_headers(service)?
+    let retry = RetryState.new(service.max_retries)
+    let attempt: u64 = 0
+    let source = BatchSource {}
+    loop {
+        match move (try batch_source(service.host, url, base, headers, id, options, attempt)) {
+            .Ok(found) => { source = move found; break },
+            .Err(issue) => job_retry(mut retry, issue)?,
+        }
+        attempt += 1
+    }
+    let out = BatchResults {}
+    let serial: u64 = 0
+    // The SDK reads the rows as a stream, which an abort ends at once.
+    if Transport.cancelled() { return BatchResults { failure: .Some(realtime_abort()) } }
+    let read = try { match service.host {
+        .OpenAI => for file in source.files {
+            let address = "$base/files/"
+            push_component(mut address, file)
+            address.push("/content")
+            read_batch_lines(service.host, batch_fetch(service.host, address, headers, 0)?.body, address, options, mut out, mut serial)?
+        },
+        .XAI => read_xai_pages(url, headers, options, mut out, mut serial)?,
+        _ => {
+            for i in 0..source.rows.len() {
+                let row = source.rows.at(i) ?? .Null
+                let key = json_text(row.get("metadata") ?? .Null, "key")
+                out.rows.push(finished_item(google_item(key, row, mut serial)?, options)?)
+            }
+            read_batch_lines(service.host, source.body, source.url, options, mut out, mut serial)?
+        },
+    } }
+    if read is .Err(issue) { out.failure = .Some(read_failure(issue)) }
+    out
+}
+
+priv fn batch_fetch(host: BatchVendor, url: str, headers: Vec<str>, attempt: u64) -> Response needs { Transport } fails { SDKError } {
+    let request = Request { url: url.clone(), headers: headers.clone(), body: "", capture_headers: true, attempt }
+    if Transport.cancelled() { fail realtime_abort() }
+    let reply = job_reply(request, try Transport.get(request))?
+    accept_reply(host, request, reply)?
+    if Transport.cancelled() { fail realtime_abort() }
+    reply
+}
+
+priv fn batch_fetch_json(host: BatchVendor, url: str, headers: Vec<str>, attempt: u64, nodes: std.json.Value) -> std.json.Value
+    needs { Transport } fails { SDKError }
+{
+    let reply = batch_fetch(host, url, headers, attempt)?
+    let request = Request { url: url.clone(), headers: headers.clone(), body: "", capture_headers: true, attempt }
+    projected_wire(nodes, nodes.len() - 1, checked_reply(request, reply, nodes)?)
+}
+
+priv fn unfinished_batch(message: str) -> SDKError {
+    SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError", message: message.clone(), details: with_field(.Null, "argument", .Str("batchId")) }
+}
+
+priv fn batch_vendor_name(host: BatchVendor) -> str { match host { .OpenAI => "OpenAI", .Anthropic => "Anthropic", .Google => "Google", .XAI => "xAI" } }
+
+/// The status of the batch, and for one body with lines also the request for it.
+priv fn batch_source(host: BatchVendor, url: str, base: str, headers: Vec<str>, id: str, options: BatchResultOptions, attempt: u64)
+    -> BatchSource needs { Transport } fails { SDKError }
+{
+    let batch = batch_fetch_json(host, url, headers, attempt, batch_nodes(host, false))?
+    let state = batch_state(host, batch) catch { _ => fail batch_damage(batch) }
+    let status = json_text(state, "status")
+    let name = "${batch_vendor_name(host)} batch \"$id\""
+    if status == "pending" { fail unfinished_batch("$name is not complete.") }
+    let missing = SDKError.invalid_response_data(batch, .Some("$name completed without batch output."))
+    match host {
+        .XAI => return BatchSource {},
+        .OpenAI => {
+            let files: Vec<str> = []
+            for field in ["output_file_id", "error_file_id"] { if (batch.get(field) ?? .Null).as_str() is .Some(file) { files.push(file) } }
+            if files.contains(".") || files.contains("..") { fail SDKError.invalid_response_data(batch, .Some("OpenAI returned an invalid file ID.")) }
+            if status == "completed" && files.is_empty() { fail missing }
+            if !files.is_empty() { check_line_limit(options)? }
+            return BatchSource { files }
+        },
+        .Anthropic => {
+            if !(batch.get("archived_at") ?? .Null).is_null() { fail unfinished_batch("$name results are no longer available.") }
+            let .Some(address) = (batch.get("results_url") ?? .Null).as_str() else { fail missing }
+            // The key goes only to the origin that the host chose.
+            if !same_origin(address, base) || !is_visible(address) {
+                fail SDKError.invalid_response_data(batch, .Some("The results URL of Anthropic is not on the origin of base_url."))
+            }
+            return batch_body(host, address, headers, attempt, options)?
+        },
+        .Google => {
+            let output = (batch.get("metadata") ?? .Null).get("output") ?? .Null
+            let response = batch.get("response") ?? .Null
+            for place in [output.clone(), response.clone()] {
+                let rows = (place.get("inlinedResponses") ?? .Null).get("inlinedResponses") ?? .Null
+                if !rows.is_null() { return BatchSource { rows } }
+            }
+            for place in [output, response] {
+                let .Some(file) = (place.get("responsesFile") ?? .Null).as_str() else { continue }
+                let address = "${google_batch_origin(base)}/download/v1beta"
+                for part in file.split("/") {
+                    if part == "." || part == ".." { fail SDKError.invalid_response_data(batch, .Some("Google returned an invalid file name.")) }
+                    address.push("/")
+                    push_component(mut address, part)
+                }
+                return batch_body(host, "$address:download?alt=media", headers, attempt, options)?
+            }
+            if status == "completed" { fail missing }
+            return BatchSource {}
+        },
+    }
+}
+
+priv fn check_line_limit(options: BatchResultOptions) fails { SDKError } {
+    if options.max_line_bytes > 0 && options.max_line_bytes <= 9007199254740991 { return }
+    fail SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError", message: "maxLineBytes must be a positive safe integer.",
+        details: with_field(.Null, "argument", .Str("maxLineBytes")) }
+}
+
+priv fn batch_body(host: BatchVendor, url: str, headers: Vec<str>, attempt: u64, options: BatchResultOptions) -> BatchSource
+    needs { Transport } fails { SDKError }
+{
+    check_line_limit(options)?
+    BatchSource { body: batch_fetch(host, url, headers, attempt)?.body, url: url.clone() }
+}
+
+priv fn result_line_nodes(host: BatchVendor) -> std.json.Value {
+    wire_nodes(match host {
+        .OpenAI => r#"["string"],["number"],["any"],["nullable",0],["optional",3],["object",{"status_code":1,"request_id":0,"body":2}],["nullable",5],["optional",6],["object",{"code":0,"message":0}],["nullable",8],["optional",9],["object",{"custom_id":0,"response":7,"error":10}]"#,
+        .Anthropic => r#"["string"],["any"],["object",{"custom_id":0,"result":1}]"#,
+        _ => r#"["string"],["number"],["any"],["nullable",0],["optional",3],["union",[1,0]],["nullable",5],["optional",6],["object",{"code":7,"message":4,"status":4}],["nullable",8],["optional",9],["object",{"key":0,"response":2,"error":10}]"#,
+    })
+}
+
+priv fn read_batch_lines(host: BatchVendor, body: str, url: str, options: BatchResultOptions, mut out: BatchResults, mut serial: u64)
+    needs { Transport, BatchFiles } fails { SDKError }
+{
+    let nodes = result_line_nodes(host)
+    for raw in body.split("\n") {
+        if raw.len() > options.max_line_bytes {
+            fail SDKError.download(url, .None, .None, .Some("JSON Lines response exceeded maximum line size of ${options.max_line_bytes} bytes."))
+        }
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.trim().is_empty() { continue }
+        let row = batch_line(line, nodes)?
+        let item = match host {
+            .OpenAI => openai_item(row)?,
+            .Anthropic => anthropic_item(row, mut serial)?,
+            _ => google_item(json_text(row, "key"), row, mut serial)?,
+        }
+        out.rows.push(finished_item(item, options)?)
+    }
+}
+
+priv fn read_xai_pages(url: str, headers: Vec<str>, options: BatchResultOptions, mut out: BatchResults, mut serial: u64)
+    needs { Transport, BatchFiles } fails { SDKError }
+{
+    let nodes = wire_nodes(r#"["string"],["number"],["any"],["nullable",0],["optional",3],["union",[0,1]],["nullable",5],["optional",6],["object",{"code":7,"message":4}],["nullable",8],["optional",9],["object",{"chat_get_completion":2,"image_generation":2}],["nullable",11],["optional",12],["object",{"response":13,"error":10}],["nullable",14],["optional",15],["object",{"batch_request_id":0,"batch_result":16,"error_message":4}],["array",17],["object",{"results":18,"pagination_token":4}]"#)
+    let next: Option<str> = .None
+    loop {
+        let address = "$url/results?limit=1000"
+        if next is .Some(token) {
+            address.push("&pagination_token=")
+            std.enc.push_percent(mut address, token, .Form)
+        }
+        let page = batch_fetch_json(.XAI, address, headers, 0, nodes)?
+        let rows = page.get("results") ?? .Null
+        for i in 0..rows.len() { out.rows.push(finished_item(xai_batch_item(rows.at(i) ?? .Null)?, options)?) }
+        serial += rows.len()
+        next = (page.get("pagination_token") ?? .Null).as_str()
+        if next.is_none() { return }
+    }
+}

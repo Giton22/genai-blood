@@ -4,6 +4,8 @@ namespace genai
 pub struct BatchResultOptions {
     /// SDK tool catalog, as from tool_catalog. Calls to its tools are checked against their input schema.
     pub tools: std.json.Value = .Null,
+    /// Adds output, or outputError if the text does not follow the format, to each succeeded item.
+    pub output: Option<Output> = .None,
     pub max_line_bytes: u64 = 67108864,
 }
 
@@ -29,10 +31,12 @@ priv layer HostBatchFiles(download: Download): BatchFiles needs { DownloadHost }
 }
 
 /// Reads the results of a Gateway batch. The request is retried, a damaged line is not.
+/// A batch of another provider is a failure without rows.
 /// A file with a URL ends the results. See gateway_batch_results_with_files.
 pub fn gateway_batch_results(settings: GatewaySettings, endpoint: Endpoint, key: str, batch: std.json.Value,
-    options: BatchResultOptions = BatchResultOptions {}) -> BatchResults needs { Transport } fails { Error, GatewayError }
+    options: BatchResultOptions = BatchResultOptions {}) -> BatchResults needs { Transport } fails { Error, GatewayError, SDKError }
 {
+    if foreign_batch(batch, "gateway.batch") is .Some(issue) { return BatchResults { failure: .Some(issue) } }
     let body = gateway_batch_body(settings, endpoint, key, batch)?
     let url = "${gateway_base_url(settings)?}/batch/results"
     provide { NoBatchFiles } { batch_rows(body, options, url) }
@@ -42,21 +46,21 @@ pub fn gateway_batch_results(settings: GatewaySettings, endpoint: Endpoint, key:
 /// The DownloadHost authorizes each destination and redirect.
 pub fn gateway_batch_results_with_files(settings: GatewaySettings, endpoint: Endpoint, key: str, batch: std.json.Value,
     options: BatchResultOptions = BatchResultOptions {}, download: Download = Download {})
-    -> BatchResults needs { Transport, DownloadHost } fails { Error, GatewayError }
+    -> BatchResults needs { Transport, DownloadHost } fails { Error, GatewayError, SDKError }
 {
+    if foreign_batch(batch, "gateway.batch") is .Some(issue) { return BatchResults { failure: .Some(issue) } }
     let body = gateway_batch_body(settings, endpoint, key, batch)?
     let url = "${gateway_base_url(settings)?}/batch/results"
     provide { HostBatchFiles(download) } { batch_rows(body, options, url) }
 }
 
 priv fn gateway_batch_body(settings: GatewaySettings, endpoint: Endpoint, key: str, batch: std.json.Value)
-    -> str needs { Transport } fails { Error, GatewayError }
+    -> str needs { Transport } fails { Error, GatewayError, SDKError }
 {
-    if key.is_empty() || !is_visible(key) { fail .InvalidInput("api_key") }
     let input = with_field(.Null, "batch", batch)
-    let body = gateway_batch_request(settings, endpoint, key, "batch-results", input)?
+    let body = gateway_batch_sent(settings, endpoint, key, "batch-results", input)?
     // The SDK reads the rows as a stream, which an abort ends at once.
-    if Transport.cancelled() { fail Error.Cancelled }
+    if Transport.cancelled() { fail realtime_abort() }
     body
 }
 
@@ -70,15 +74,18 @@ priv fn batch_line(text: str, nodes: std.json.Value) -> std.json.Value fails { S
     row
 }
 
+/// The text of a reply without a byte order mark, which a text decoder leaves out.
+priv fn plain_text(body: str) -> str { if body.starts_with("\u{FEFF}") { body["\u{FEFF}".len()..body.len()].clone() } else { body.clone() } }
+
 priv fn batch_rows(body: str, options: BatchResultOptions, url: str) -> BatchResults needs { BatchFiles } {
     let nodes = batch_line_nodes()
     let out = BatchResults {}
-    for raw in body.split("\n") {
+    for raw in plain_text(body).split("\n") {
         let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
         let outcome: Result<Option<std.json.Value>, SDKError> = if raw.len() > options.max_line_bytes {
             .Err(SDKError.download(url, .None, .None,
                 .Some("JSON Lines response exceeded maximum line size of ${options.max_line_bytes} bytes.")))
-        } else if line.trim().is_empty() { .Ok(.None) } else { try batch_item(line, nodes, options.tools) }
+        } else if line.trim().is_empty() { .Ok(.None) } else { try batch_item(line, nodes, options) }
         match move outcome {
             .Ok(.Some(row)) => out.rows.push(move row),
             .Ok(.None) => {},
@@ -91,32 +98,38 @@ priv fn batch_rows(body: str, options: BatchResultOptions, url: str) -> BatchRes
     out
 }
 
-priv fn batch_item(line: str, nodes: std.json.Value, tools: std.json.Value) -> Option<std.json.Value>
+priv fn batch_item(line: str, nodes: std.json.Value, options: BatchResultOptions) -> Option<std.json.Value>
     needs { BatchFiles } fails { SDKError }
 {
-    let row = batch_line(line, nodes)?
+    .Some(finished_item(batch_line(line, nodes)?, options)?)
+}
+
+/// The result of one request as the SDK returns it. The row has the content of the model.
+priv fn finished_item(row: std.json.Value, options: BatchResultOptions) -> std.json.Value needs { BatchFiles } fails { SDKError } {
     let status = json_text(row, "status")
-    let out = with_field(with_field(.Null, "type", .Str("text")), "id", .Str(json_text(row, "id")))
+    // The images of a provider are complete.
+    if status == "succeeded" && json_text(row, "type") == "image" { return row.clone() }
+    let out = with_field(with_field(.Null, "type", .Str(json_text(row, "type"))), "id", .Str(json_text(row, "id")))
     out = with_field(out, "status", .Str(status.clone()))
     if status != "succeeded" {
         for name in ["error", "providerMetadata"] { copy_json_field(mut out, row, name) }
-        return .Some(out)
+        return out
     }
     let result = row.get("result") ?? .Null
     let content = result.get("content") ?? .Null
     if !content.is_array() { fail batch_damage(row) }
     let text = ""
-    let parts = batch_content(content, tools)?
+    let parts = batch_content(content, options.tools)?
     for i in 0..content.len() {
         let part = content.at(i) ?? .Null
         if json_text(part, "type") != "text" { continue }
-        if part.get_view("text") is .Some(value) && !value.is_null() { text.push(js_string(value)) }
+        if part.get_view("text") is .Some(value) && !value.is_null() { text.push(ui_js_string(value)) }
     }
     out = with_field(with_field(out, "content", parts), "text", .Str(text))
     let finish = result.get("finishReason") ?? .Null
     if finish.get_view("unified") is .Some(value) { out = with_field(out, "finishReason", value) }
     if finish.get_view("raw") is .Some(value) { out = with_field(out, "rawFinishReason", value) }
-    out = with_field(out, "usage", batch_usage(result.get("usage") ?? .Null) catch { _ => fail batch_damage(row) })
+    out = with_field(out, "usage", batch_usage(result.get("usage") ?? .Null))
     if result.get_view("response") is .Some(response) && response.is_object() {
         let info = std.json.object().finish()
         copy_json_field(mut info, response, "id")
@@ -129,7 +142,24 @@ priv fn batch_item(line: str, nodes: std.json.Value, tools: std.json.Value) -> O
         out = with_field(out, "response", info)
     }
     copy_json_field(mut out, result, "providerMetadata")
-    .Some(out)
+    if options.output is .Some(spec) {
+        match move (try batch_output(result, json_text(out, "text"), spec)) {
+            .Ok(value) => out = with_field(out, "output", value),
+            .Err(issue) => {
+                let reason = with_field(.Null, "message", .Str(issue.message.clone()))
+                out = with_field(out, "outputError", with_field(reason, "type", .Str(issue.name.clone())))
+            },
+        }
+    }
+    out
+}
+
+priv fn batch_output(result: std.json.Value, text: str, spec: Output) -> std.json.Value fails { SDKError } {
+    let finish = json_text(result.get("finishReason") ?? .Null, "unified")
+    if finish != "stop" && (finish == "tool-calls" || text.is_empty()) { fail SDKError.no_output_generated() }
+    let structured = result.get("structuredOutputText") ?? .Null
+    let source = if spec.mode_name() != "text" && !structured.is_null() { ui_js_string(structured) } else { text.clone() }
+    spec.parse_complete(source)?
 }
 
 /// The SDK fails with a TypeError or RangeError on these items.
@@ -140,7 +170,7 @@ priv fn batch_damage(row: std.json.Value) -> SDKError {
 priv fn batch_call_input(raw: str, tool: std.json.Value) -> std.json.Value fails { SDKError } {
     let value = if raw.trim().is_empty() { std.json.object().finish() } else { parse_json(raw)? }
     if tool.get_view("inputSchema") is .Some(schema) && !schema.is_null() {
-        if !supported_schema(schema, 0) {
+        if !supported_schema(schema) {
             fail SDKError.type_validation(value, .Exception { name: "Error", message: "The tool schema cannot be checked." })
         }
         if !matches_schema(schema, value) {
@@ -152,10 +182,13 @@ priv fn batch_call_input(raw: str, tool: std.json.Value) -> std.json.Value fails
 
 /// Converts one call the way the SDK's parseToolCall does, without repair.
 /// Without a catalog only the provider's own dynamic calls are valid.
-priv fn batch_call(part: std.json.Value, tools: std.json.Value) -> std.json.Value {
+priv fn batch_call(part: std.json.Value, tools: std.json.Value) -> std.json.Value { checked_batch_call(part, tools).0.clone() }
+
+/// The call, and the reason when it is not valid.
+priv fn checked_batch_call(part: std.json.Value, tools: std.json.Value) -> (std.json.Value, Option<SDKError>) {
     let name = json_text(part, "toolName")
     let input = part.get("input") ?? .Null
-    let raw = if part.get_view("input").is_none() { "undefined" } else { js_string(input) }
+    let raw = if part.get_view("input").is_none() { "undefined" } else { ui_js_string(input) }
     let tool = tools.get(name) ?? .Null
     let call = with_field(.Null, "type", .Str("tool-call"))
     for key in ["toolCallId","toolName"] { copy_json_field(mut call, part, key) }
@@ -179,7 +212,7 @@ priv fn batch_call(part: std.json.Value, tools: std.json.Value) -> std.json.Valu
                     if json_text(tool, "type") == "dynamic" { call = with_field(call, "dynamic", .Bool(true)) }
                 } else { call = with_field(with_field(call, "providerExecuted", .Bool(true)), "dynamic", .Bool(true)) }
                 copy_json_field(mut call, part, "providerMetadata")
-                return call
+                return (call, .None)
             },
             .Err(cause) => error = SDKError.invalid_tool_input(name, raw, .Sdk(cause)),
         }
@@ -191,7 +224,7 @@ priv fn batch_call(part: std.json.Value, tools: std.json.Value) -> std.json.Valu
     copy_json_field(mut call, tool, "title")
     mapped_field(mut call, tool, "metadata", "toolMetadata")
     for key in ["providerExecuted","providerMetadata"] { copy_json_field(mut call, part, key) }
-    call
+    (call, .Some(error))
 }
 
 priv fn batch_file(part: std.json.Value, kind: str) -> std.json.Value needs { BatchFiles } fails { SDKError } {
@@ -255,7 +288,7 @@ priv fn batch_content(content: std.json.Value, tools: std.json.Value) -> std.jso
                 if kind == "tool-approval-request" { fail SDKError.tool_call_not_found_for_approval(json_text(part, "approvalId"), id) }
                 let tool = tools.get(json_text(part, "toolName")) ?? .Null
                 if json_text(tool, "type") != "provider" || !json_flag(tool, "supportsDeferredResults") {
-                    let label = if part.get_view("toolCallId") is .Some(value) { js_string(value) } else { "undefined" }
+                    let label = if part.get_view("toolCallId") is .Some(value) { ui_js_string(value) } else { "undefined" }
                     fail SDKError { name: "Error", message: "Tool call $label not found." }
                 }
                 // The call was in an earlier response, so its input is unknown.

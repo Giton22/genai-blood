@@ -131,6 +131,8 @@ priv enum ObjectMark {
     Waiting,
 }
 
+priv fn release_late_errors(move late: std.sync.Mutex<Vec<SDKError>>) { let _ = std.sync.Mutex.into_inner(move late) }
+
 priv fn release_object_error(move first: std.sync.Mutex<Option<SDKError>>) { let _ = std.sync.Mutex.into_inner(move first) }
 
 priv service ObjectCall {
@@ -142,6 +144,8 @@ priv service ObjectCall {
     fn sent(at: i64)
     /// The first error decides the result.
     fn note(issue: SDKError)
+    fn hold(issues: Vec<SDKError>)
+    fn held() -> Vec<SDKError>
     fn first_error() -> Option<SDKError>
 }
 
@@ -149,6 +153,10 @@ priv layer ObjectCallState(started: Option<u64>, move marks: std.sync.Atomic<u64
     let first: std.sync.Mutex<Option<SDKError>> = std.sync.Mutex.new<Option<SDKError>>(.None)
     defer release_object_error(move first)
     fn note(issue: SDKError) { first.with { mut state => if state.is_none() { state = .Some(issue.clone()) } } }
+    let late: std.sync.Mutex<Vec<SDKError>> = std.sync.Mutex.new<Vec<SDKError>>([])
+    defer release_late_errors(move late)
+    fn hold(issues: Vec<SDKError>) { late.with { mut state => state = issues.clone() } }
+    fn held() -> Vec<SDKError> { late.with { mut state => std.mem.take(mut state) } }
     fn first_error() -> Option<SDKError> { first.with { state => state.clone() } }
     fn sent_ms() -> i64 { clock.load(.Acquire) }
     fn sent(at: i64) { clock.store(at,.Release) }
@@ -172,14 +180,21 @@ priv fn partial_claude(claude: bool, generation: Generation) -> bool needs { Obj
 }
 
 // The SDK passes the error of a compatible provider on as it was sent.
-priv fn sent_object_error(model: Model, issue: SDKError) -> SDKError {
+priv fn sent_object_error(provider: Provider, issue: SDKError) -> SDKError {
     let raw = issue.details.get("data") ?? .Null
-    if !(model.provider is .Compatible { .. }) || issue.kind != .Some(.StreamProvider) || !raw.is_object() { return issue.clone() }
+    if !(provider is .Compatible { .. }) || issue.kind != .Some(.StreamProvider) || !raw.is_object() { return issue.clone() }
     SDKError { kind: issue.kind, name: issue.name.clone(), message: issue.message.clone(), details: raw }
 }
 
+priv fn report_open_error(mut stream: Stream, issue: SDKError) needs { Observer } fails { Error } {
+    if !stream.output_progress.object_api { return Observer.on_stream_error(issue)? }
+    if stream.stopped is .Some(stop) && stop.failed && !stop.broken { return stream.output_progress.late.push(issue.clone()) }
+    let provider = stream.event_provider.clone() ?? .OpenAI
+    Observer.on_stream_error(sent_object_error(provider,issue))?
+}
+
 priv fn tell_object_error(model: Model, error: SDKError) needs { ObjectHooks, ObjectCall } {
-    let issue = sent_object_error(model,error)
+    let issue = sent_object_error(model.provider,error)
     ObjectCall.note(issue)
     object_notice("onError",with_field(.Null,"error",issue.object_stream_fields()))
 }
@@ -201,6 +216,7 @@ priv layer ObjectView(claude: bool, move model: Model, move config: Options, mov
         if ObjectCall.marked(.Late) { whole = finish_endpoint("anthropic",move whole) }
         else if ObjectCall.first_error().is_some() { fail_object(mut whole) }
         Observer.on_event(.Finish(move whole))?
+        for issue in ObjectCall.held() { Observer.on_stream_error(issue)? }
     }
     fn on_element(element: std.json.Value) fails { Error } { Observer.on_element(element)? }
     fn on_element_error(issue: SDKError) fails { Error } { Observer.on_element_error(issue)? }
@@ -247,6 +263,7 @@ priv layer ObjectSender(claude: bool, move model: Model): StreamTransport needs 
         if chunk && stream.result.ms_to_first_chunk.is_none() && ObjectCall.started_ms() is .Some(before) {
             if Observer.object_clock_ms() is .Some(after) && after >= before { stream.result.ms_to_first_chunk = .Some(after - before) }
         }
+        ObjectCall.hold(stream.output_progress.late)
         ObjectCall.mark(.Late,stream.stopped is .Some(stop) && stop.failed && !stop.broken)
         // The transport reports these errors to its own observer as it reads them.
         if stream.invalid_frame && !stream.replayable {

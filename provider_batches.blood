@@ -1,0 +1,348 @@
+namespace genai
+
+@derive(Copy, Eq)
+pub enum BatchVendor { OpenAI, Anthropic, Google, XAI }
+
+/// The batch API of a provider. The requests carry the API key to base_url.
+pub struct BatchService {
+    pub host: BatchVendor,
+    pub api_key: str,
+    /// HTTPS, or HTTP on localhost. None is the address of the provider.
+    pub base_url: Option<str> = .None,
+    /// "Name: value" lines for every call.
+    pub headers: Vec<str> = [],
+    /// Lines for one call. They follow the headers above.
+    pub call_headers: Vec<str> = [],
+    /// Used to list batches and to read a status. A cancellation is sent once.
+    pub max_retries: u64 = 2,
+}
+
+/// One page of batches. Give nextCursor as the cursor of the next page.
+pub fn list_batches(service: BatchService, limit: Option<u64> = .None, cursor: Option<str> = .None) -> std.json.Value
+    needs { Transport } fails { Error, SDKError }
+{
+    let names = match service.host {
+        .OpenAI => ("limit", "after"), .Anthropic => ("limit", "after_id"),
+        .Google => ("pageSize", "pageToken"), .XAI => ("limit", "pagination_token"),
+    }
+    let url = "${batch_base(service)?}${batch_path(service.host)}"
+    let mark = "?"
+    if limit is .Some(count) { url.push("?${names.0}=$count"); mark = "&" }
+    if cursor is .Some(text) {
+        url.push("$mark${names.1}=")
+        std.enc.push_percent(mut url, text, .Form)
+    }
+    let page = batch_get(service, url, true)?
+    let rows = page.get(match service.host { .Google => "operations", .XAI => "batches", _ => "data" }) ?? .Null
+    let batches: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? .Null
+        let head = with_field(.Null, "version", .Number(std.json.Number { text: "2" }))
+        head = with_field(head, "id", row.get(match service.host { .Google => "name", .XAI => "batch_id", _ => "id" }) ?? .Null)
+        head = with_field(head, "provider", .Str(batch_provider(service.host)))
+        batches.push(overlay(head, batch_state(service.host, row)?))
+    }
+    let out = with_field(.Null, "batches", .List(batches.items))
+    let more = service.host == .Google || service.host == .XAI || json_flag(page, "has_more")
+    let next = page.get(match service.host { .Google => "nextPageToken", .XAI => "pagination_token", _ => "last_id" }) ?? .Null
+    if next.is_null() || !more { out } else { with_field(out, "nextCursor", next) }
+}
+
+/// The current status of a batch that this provider started.
+pub fn batch_status(service: BatchService, batch: std.json.Value) -> std.json.Value needs { Transport } fails { Error, SDKError } {
+    let url = batch_address(service, batch)?
+    batch_state(service.host, batch_get(service, url, false)?)?
+}
+
+/// Ask the provider to cancel a batch. Read its status to see the end of the batch.
+pub fn cancel_batch(service: BatchService, batch: std.json.Value) -> std.json.Value needs { Transport } fails { Error, SDKError } {
+    let url = batch_address(service, batch)?
+    url.push(match service.host { .Google | .XAI => ":cancel", _ => "/cancel" })
+    let headers = gateway_merge_headers(["Content-Type: application/json"], batch_headers(service)?)?
+    let request = Request { url, headers, body: "{}", capture_headers: true }
+    let nodes = if service.host == .Google { wire_nodes(r#"["loose",{}]"#) } else { batch_nodes(service.host, false) }
+    if Transport.cancelled() { fail realtime_abort() }
+    let _ = batch_reply_json(service.host, request, job_reply(request, try Transport.post(request))?, nodes)?
+    std.json.object().finish()
+}
+
+priv fn batch_provider(host: BatchVendor) -> str {
+    match host { .OpenAI => "openai.batch", .Anthropic => "anthropic.batch", .Google => "google.batch", .XAI => "xai.batch" }
+}
+
+priv fn batch_path(host: BatchVendor) -> str { if host == .Anthropic { "/messages/batches" } else { "/batches" } }
+
+priv fn batch_base(service: BatchService) -> str fails { Error } {
+    let base = match service.host {
+        .OpenAI => "https://api.openai.com/v1", .Anthropic => "https://api.anthropic.com/v1",
+        .Google => "https://generativelanguage.googleapis.com/v1beta", .XAI => "https://api.x.ai/v1",
+    }
+    if service.base_url is .Some(url) { base = url.clone() }
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    compatible_url(base)?
+    base.clone()
+}
+
+priv fn batch_headers(service: BatchService) -> Vec<str> fails { Error } {
+    if service.api_key.is_empty() || !is_visible(service.api_key) { fail .InvalidInput("api_key") }
+    let own: Vec<str> = match service.host {
+        .Anthropic => ["anthropic-version: 2023-06-01", "x-api-key: ${service.api_key}"],
+        .Google => ["x-goog-api-key: ${service.api_key}"],
+        _ => ["Authorization: Bearer ${service.api_key}"],
+    }
+    gateway_merge_headers(gateway_merge_headers(own, service.headers)?, service.call_headers)?
+}
+
+priv fn batch_address(service: BatchService, batch: std.json.Value) -> str fails { Error, SDKError } {
+    let provider = batch_provider(service.host)
+    if foreign_batch(batch, provider) is .Some(issue) { fail issue }
+    let id = batch_id(batch_input(batch), provider)?
+    let url = batch_base(service)?
+    if service.host == .Google {
+        // The ID is a path below the base URL, so it must stay one.
+        if !id.starts_with("batches/") || !is_visible(id) { fail .InvalidInput("batch") }
+        for part in ["..", "//", "?", "#", "\\", "%"] { if id.contains(part) { fail .InvalidInput("batch") } }
+        return "$url/$id"
+    }
+    if id == "." || id == ".." { fail .InvalidInput("batch") }
+    url.push("${batch_path(service.host)}/")
+    push_component(mut url, id)
+    url
+}
+
+priv fn batch_input(batch: std.json.Value) -> std.json.Value { with_field(.Null, "batch", batch) }
+
+priv fn batch_get(service: BatchService, url: str, page: bool) -> std.json.Value needs { Transport } fails { Error, SDKError } {
+    let request = Request { url: url.clone(), headers: batch_headers(service)?, body: "", capture_headers: true }
+    let nodes = batch_nodes(service.host, page)
+    let retry = RetryState.new(service.max_retries)
+    loop {
+        if Transport.cancelled() { fail realtime_abort() }
+        let sent = try Transport.get(request)
+        match move (try { batch_reply_json(service.host, request, job_reply(request, move sent)?, nodes)? }) {
+            .Ok(value) => return value,
+            .Err(issue) => job_retry(mut retry, issue)?,
+        }
+        request.attempt += 1
+    }
+}
+
+/// Waits before the next attempt, or fails with the final error of a job request.
+priv fn job_retry(mut retry: RetryState, issue: SDKError) needs { Transport } fails { SDKError } {
+    let delay = retry.failed_at(read_failure(issue), Transport.wall_ms(), Transport.offset_seconds())?
+    if Transport.cancelled() { fail SDKError.abort("Delay was aborted") }
+    // The reference Node timer clamps overlarge delays to a millisecond.
+    Transport.pause(if delay > 2147483647.0 { 1 } else { delay.to_u64() })
+}
+
+/// A GET has no body, for which the SDK reports empty values.
+priv fn read_failure(issue: SDKError) -> SDKError {
+    let known = issue.clone()
+    if known.name == "AI_APICallError" && known.details.get_view("requestBodyValues").is_none() {
+        known.details = with_field(known.details, "requestBodyValues", std.json.object().finish())
+    }
+    known
+}
+
+priv fn job_reply(request: Request, move result: Result<Response,Error>) -> Response fails { SDKError } {
+    match move result {
+        .Ok(reply) => { reply.body = plain_text(reply.body); move reply },
+        .Err(err) => fail job_failure(request, err),
+    }
+}
+
+priv fn job_failure(request: Request, err: Error) -> SDKError {
+    let reason = match err {
+        .Cancelled => return realtime_abort(),
+        .TransportFailed(_) => "transport failed",
+        .Timeout => "Request timed out",
+        // A host that refuses a reply, for example for its size, refuses it again.
+        _ => return SDKError { name: "Error", message: "The host refused the request or its reply." },
+    }
+    SDKError.api_call("Cannot connect to API: $reason", with_field(request_fields(request), "isRetryable", .Bool(true)),
+        .Exception { name: "Error", message: reason })
+}
+
+priv fn batch_reply_json(host: BatchVendor, request: Request, reply: Response, nodes: std.json.Value) -> std.json.Value fails { SDKError } {
+    accept_reply(host, request, reply)?
+    checked_reply(request, reply, nodes)?
+}
+
+/// Fails with the error of the provider if the status is not a success.
+priv fn accept_reply(host: BatchVendor, request: Request, reply: Response) fails { SDKError } {
+    if reply.status >= 200 && reply.status < 300 { return }
+    match host {
+        .OpenAI => fail http_failure(.OpenAI, request, reply),
+        .Anthropic => fail http_failure(.Anthropic, request, reply),
+        .Google => fail http_failure(.Gemini, request, reply),
+        .XAI => fail xai_failure(request, reply),
+    }
+}
+
+/// A successful reply that follows the wire schema.
+priv fn checked_reply(request: Request, reply: Response, nodes: std.json.Value) -> std.json.Value fails { SDKError } {
+    let value = parse_json(reply.body) catch {
+        issue => fail SDKError.api_call("Invalid JSON response", response_fields(request, reply), .Sdk(issue)),
+    }
+    if invalid_wire(nodes, value) is .Some(issue) {
+        fail SDKError.api_call("Invalid JSON response", response_fields(request, reply), .Sdk(issue))
+    }
+    value
+}
+
+priv fn xai_failure(request: Request, reply: Response) -> SDKError {
+    let data = parse_json(reply.body) catch { SDKError { .. } => return http_failure(.OpenAI, request, reply) }
+    let .Some(error) = (data.get("error") ?? .Null).as_str() else { return http_failure(.OpenAI, request, reply) }
+    let code = (data.get("code") ?? .Null).as_str()
+    let kept = if code.is_some() { project_fields(data, ["code", "error"]) } else { project_fields(data, ["error"]) }
+    let message = if code is .Some(text) { "$text: $error" } else { error.clone() }
+    SDKError.api_call(message, with_field(response_fields(request, reply), "data", kept))
+}
+
+priv fn wire_nodes(text: str) -> std.json.Value { std.json.Value.parse("[$text]") ?? .Null }
+
+// 0 string, 1 number, 2 boolean, then 4, 6 and 8 with null or absent.
+priv fn batch_nodes(host: BatchVendor, page: bool) -> std.json.Value {
+    let text = r#"["string"],["number"],["boolean"],["nullable",0],["optional",3],["nullable",1],["optional",5],["nullable",2],["optional",7],"#
+    text.push(match host {
+        .OpenAI => r#"["object",{"total":6,"completed":6,"failed":6}],["nullable",9],["optional",10],["object",{"code":4,"message":4}],["array",12],["nullable",13],["optional",14],["object",{"data":15}],["nullable",16],["optional",17],["object",{"id":0,"status":0,"output_file_id":4,"error_file_id":4,"created_at":6,"expires_at":6,"request_counts":11,"errors":18}]"#,
+        .Anthropic => r#"["object",{"processing":1,"succeeded":1,"errored":1,"canceled":1,"expired":1}],["values",["message_batch"]],["object",{"id":0,"type":10,"processing_status":0,"request_counts":9,"created_at":0,"expires_at":0,"archived_at":4,"cancel_initiated_at":4,"ended_at":4,"results_url":4}]"#,
+        .Google => r#"["union",[1,0]],["nullable",9],["optional",10],["object",{"code":11,"message":4,"status":4}],["nullable",12],["optional",13],["union",[0,1]],["nullable",15],["optional",16],["object",{"requestCount":17,"successfulRequestCount":17,"failedRequestCount":17,"pendingRequestCount":17}],["nullable",18],["optional",19],["object",{"key":0}],["loose",{"metadata":21,"error":14}],["array",22],["object",{"inlinedResponses":23}],["nullable",24],["optional",25],["object",{"responsesFile":4,"inlinedResponses":26}],["nullable",27],["optional",28],["object",{"state":4,"createTime":4,"batchStats":20,"output":29}],["nullable",30],["optional",31],["object",{"name":0,"metadata":32,"done":8,"error":14,"response":29}]"#,
+        .XAI => r#"["object",{"num_requests":6,"num_pending":6,"num_success":6,"num_error":6,"num_cancelled":6}],["nullable",9],["optional",10],["object",{"batch_id":0,"name":4,"create_time":4,"expire_time":4,"cancel_time":4,"cancel_by_xai_message":4,"state":11}]"#,
+    })
+    if page {
+        text.push(match host {
+            .OpenAI => r#",["array",19],["object",{"data":20,"has_more":2,"last_id":4}]"#,
+            .Anthropic => r#",["array",11],["object",{"data":12,"has_more":2,"last_id":4}]"#,
+            .Google => r#",["array",33],["nullable",34],["optional",35],["object",{"operations":36,"nextPageToken":4}]"#,
+            .XAI => r#",["array",12],["object",{"batches":13,"pagination_token":4}]"#,
+        })
+    }
+    wire_nodes(text)
+}
+
+priv fn batch_state(host: BatchVendor, row: std.json.Value) -> std.json.Value needs { Transport } fails { Error } {
+    match host {
+        .OpenAI => {
+            let w = std.json.Writer.new()
+            write_openai_batch(mut w, row, false)?
+            std.json.Value.parse(w.finish()) ?? .Null
+        },
+        .Anthropic => anthropic_batch_state(row),
+        .Google => google_batch_state(row),
+        .XAI => xai_batch_state(row, Transport.wall_ms()),
+    }
+}
+
+// Only counts that are whole and add up are reported.
+priv fn request_counts(total: Option<f64>, pending: Option<f64>, completed: Option<f64>, failed: Option<f64>) -> Option<std.json.Value> {
+    let out = std.json.object()
+    let sum: f64 = 0.0
+    let names = ["total", "pending", "completed", "failed"]
+    let values = [total, pending, completed, failed]
+    for i in 0..4 {
+        let .Some(n) = values[i] else { return .None }
+        if n < 0.0 || n > 9007199254740991.0 || n.floor() != n { return .None }
+        if i > 0 { sum += n }
+        out.push(names[i], .Number(std.json.Number { text: "${n.to_u64()}" }))
+    }
+    if total == .Some(sum) { .Some(out.finish()) } else { .None }
+}
+
+priv fn count_field(row: std.json.Value, name: str) -> Option<f64> { json_number_f64(row.get(name) ?? .Null) }
+
+priv fn anthropic_batch_state(row: std.json.Value) -> std.json.Value {
+    let counts = row.get("request_counts") ?? .Null
+    let pending = count_field(counts, "processing") ?? 0.0
+    let completed = count_field(counts, "succeeded") ?? 0.0
+    let errored = count_field(counts, "errored") ?? 0.0
+    let canceled = count_field(counts, "canceled") ?? 0.0
+    let expired = count_field(counts, "expired") ?? 0.0
+    let raw = json_text(row, "processing_status")
+    let out = std.json.object()
+    out.push("status", .Str(if raw == "ended" { "completed" } else { "pending" }))
+    out.push("rawStatus", .Str(raw))
+    if request_counts(.Some(pending + completed + errored + canceled + expired), .Some(pending), .Some(completed),
+        .Some(errored + canceled + expired)) is .Some(found) { out.push("requestCounts", found) }
+    out.push("createdAt", row.get("created_at") ?? .Null)
+    out.push("expiresAt", row.get("expires_at") ?? .Null)
+    let details = std.json.object()
+    details.push("archivedAt", row.get("archived_at") ?? .Null)
+    details.push("cancelInitiatedAt", row.get("cancel_initiated_at") ?? .Null)
+    details.push("endedAt", row.get("ended_at") ?? .Null)
+    details.push("requestCounts", project_fields(counts, ["processing", "succeeded", "errored", "canceled", "expired"]))
+    details.push("resultsUrl", row.get("results_url") ?? .Null)
+    out.push("providerMetadata", with_field(.Null, "anthropic", details.finish()))
+    out.finish()
+}
+
+priv fn google_count(stats: std.json.Value, name: str, fallback: Option<f64>) -> Option<f64> {
+    let value = stats.get(name) ?? .Null
+    if value.is_null() { return fallback }
+    let .Some(text) = value.as_str() else { return json_number_f64(value) }
+    if text.is_empty() { return .None }
+    for ch in text.chars() { if ch < '0' || ch > '9' { return .None } }
+    (try std.num.parse_f64(text)).ok()
+}
+
+priv fn google_batch_state(row: std.json.Value) -> std.json.Value {
+    let meta = row.get("metadata") ?? .Null
+    let stats = meta.get("batchStats") ?? .Null
+    let raw = (meta.get("state") ?? .Null).as_str()
+    let issue = row.get("error") ?? .Null
+    let status = if raw is .Some(name) { google_batch_status(name) } else if json_flag(row, "done") { "completed" } else { "pending" }
+    let out = std.json.object()
+    out.push("status", .Str(if issue.is_null() { status } else { "failed" }))
+    if raw is .Some(name) { out.push("rawStatus", .Str(name.clone())) }
+    if request_counts(google_count(stats, "requestCount", .None), google_count(stats, "pendingRequestCount", .Some(0.0)),
+        google_count(stats, "successfulRequestCount", .Some(0.0)), google_count(stats, "failedRequestCount", .Some(0.0))) is .Some(found) {
+        out.push("requestCounts", found)
+    }
+    if !issue.is_null() {
+        let error = with_field(.Null, "message", .Str((issue.get("message") ?? .Null).as_str() ?? "Google batch failed."))
+        if (issue.get("status") ?? .Null).as_str() is .Some(kind) { error = with_field(error, "type", .Str(kind)) }
+        let code = issue.get("code") ?? .Null
+        if !code.is_null() { error = with_field(error, "code", .Str(ui_js_string(code))) }
+        out.push("error", error)
+    }
+    let created = meta.get("createTime") ?? .Null
+    if !created.is_null() { out.push("createdAt", created) }
+    out.finish()
+}
+
+priv fn google_batch_status(raw: str) -> str {
+    let name = raw.clone()
+    for prefix in ["BATCH_STATE_", "JOB_STATE_"] {
+        if raw.starts_with(prefix) { name = raw[prefix.len()..raw.len()].clone() }
+    }
+    match name { "SUCCEEDED" => "completed", "FAILED" | "CANCELLED" | "EXPIRED" => "failed", _ => "pending" }
+}
+
+priv fn xai_batch_state(row: std.json.Value, now_ms: i64) -> std.json.Value {
+    let state = row.get("state") ?? .Null
+    let failed: Option<f64> = .None
+    if count_field(state, "num_error") is .Some(errors) && count_field(state, "num_cancelled") is .Some(cancelled) {
+        failed = .Some(errors + cancelled)
+    }
+    let counts = request_counts(count_field(state, "num_requests"), count_field(state, "num_pending"),
+        count_field(state, "num_success"), failed)
+    let reason = row.get("cancel_by_xai_message") ?? .Null
+    let cancelled = !reason.is_null() || !(row.get("cancel_time") ?? .Null).is_null()
+    let expiry = row.get("expire_time") ?? .Null
+    let expired = false
+    if expiry is .Str(text) { if (try std.time.parse_rfc3339(text)) is .Ok(stamp) { expired = stamp.ns / 1000000 <= now_ms } }
+    let done = if counts is .Some(found) { count_field(found, "total") != .Some(0.0) && count_field(found, "pending") == .Some(0.0) } else { false }
+    let out = std.json.object()
+    out.push("status", .Str(if cancelled || expired { "failed" } else if done { "completed" } else { "pending" }))
+    if counts is .Some(found) { out.push("requestCounts", found) }
+    if cancelled || expired {
+        let end = if cancelled { "was cancelled" } else { "expired" }
+        let message = if cancelled && !reason.is_null() { reason.clone() } else { std.json.Value.Str("xAI batch \"${json_text(row, "batch_id")}\" $end.") }
+        let error = with_field(.Null, "message", message)
+        out.push("error", with_field(error, "code", .Str(if cancelled { "batch_cancelled" } else { "batch_expired" })))
+    }
+    let created = row.get("create_time") ?? .Null
+    if !created.is_null() { out.push("createdAt", created) }
+    if !expiry.is_null() { out.push("expiresAt", expiry) }
+    out.finish()
+}

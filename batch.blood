@@ -1,24 +1,5 @@
 namespace genai
 
-priv fn js_string(value: std.json.Value) -> str {
-    match value {
-        .Str(text) => text.clone(),
-        .Number { .. } => value.encode(),
-        .Bool(flag) => if flag { "true" } else { "false" },
-        .List(_) => {
-            let .List(items) = value else { return "" }
-            let parts: Vec<str> = []
-            for i in 0..items.len() {
-                let item = items.get(i)
-                parts.push(if item.is_null() { "" } else { js_string(item) })
-            }
-            std.text.join(parts, ",")
-        },
-        .Object { .. } => "[object Object]",
-        .Null => "null",
-    }
-}
-
 priv fn batch_id(input: std.json.Value, provider: str) -> str fails { Error } {
     let batch = input.get("batch") ?? .Null
     if json_text(batch, "provider") != provider { fail .InvalidInput("provider") }
@@ -40,72 +21,6 @@ priv fn copy_present(mut w: std.json.Writer, source: std.json.Value, source_key:
     if source.is_object() {
         if source.get_view(source_key) is .Some(value) { w.field(target_key, value) }
     }
-}
-
-priv fn batch_requests(mut w: std.json.Writer, input: std.json.Value) -> str fails { Error } {
-    let .Some(rows) = input.get_view("requests") else { fail .InvalidInput("requests") }
-    if !rows.is_array() || rows.len() == 0 { fail .InvalidInput("requests") }
-    let model = ""
-    let ids: Set<str> = Set.new()
-    let definitions = std.json.object().finish()
-    w.key("requests")
-    w.begin_array()
-    for i in 0..rows.len() {
-        let .Some(row) = rows.at_view(i) else { fail .InvalidInput("requests") }
-        let id = json_text(row, "id")
-        let name = json_text(row, "model")
-        if id.trim().is_empty() || !ids.insert(id.clone()) { fail .InvalidInput("id") }
-        if name.is_empty() || !is_visible(name) || (i > 0 && name != model) { fail .InvalidInput("model") }
-        model = name.clone()
-        if json_text(row, "type") != "text" || !string_fields(row, ["prompt"]) { fail .Unsupported("batch request") }
-        let tools = batch_tools(row)?
-        for tool in tools {
-            let known = json_text(tool, "name")
-            // One batch has one definition for each tool name.
-            if definitions.get_view(known) is .Some(other) {
-                if !is_deep_equal_data(other, tool) { fail .InvalidInput("tools") }
-            } else { definitions = with_field(definitions, known, tool) }
-        }
-        if row.get_view("maxOutputTokens") is .Some(limit) && !limit.is_null() {
-            let valid = is_js_integer(limit) && (limit.as_f64() ?? 0.0) >= 1.0
-            if !valid { fail .InvalidInput("maxOutputTokens") }
-        }
-        if row.get_view("seed") is .Some(seed) && !seed.is_null() {
-            if !is_js_integer(seed) { fail .InvalidInput("seed") }
-        }
-        w.begin_object()
-        w.field_str("type", "text")
-        w.field_str("id", id)
-        w.field_str("modelId", model)
-        w.key("options")
-        w.begin_object()
-        for field in ["maxOutputTokens","temperature","topP","topK","presencePenalty","frequencyPenalty","stopSequences","seed","reasoning","providerOptions"] {
-            copy_present(mut w, row, field, field)
-        }
-        if !tools.is_empty() { w.field("tools", std.json.Value.List(tools.items)) }
-        w.field("toolChoice", batch_tool_choice(row)?)
-        w.key("prompt")
-        w.begin_array()
-        if row.get_view("system") is .Some(system) && !system.is_null() {
-            let .Some(text) = system.as_str() else { fail .Unsupported("system") }
-            write_message(mut w, "system", text)
-        }
-        w.begin_object()
-        w.field_str("role", "user")
-        w.key("content")
-        w.begin_array()
-        w.begin_object()
-        w.field_str("type", "text")
-        w.field_str("text", json_text(row, "prompt"))
-        w.end_object()
-        w.end_array()
-        w.end_object()
-        w.end_array()
-        w.end_object()
-        w.end_object()
-    }
-    w.end_array()
-    model
 }
 
 priv fn batch_counts(counts: std.json.Value) -> bool {
@@ -207,43 +122,46 @@ priv fn gateway_batch(e: Endpoint, key: str, op: str, input: std.json.Value) -> 
     if op == "batch-results" { batch_results(body)? } else { body }
 }
 
-/// Status and results are retried. A start or a cancellation is sent once, as in the SDK.
 priv fn gateway_batch_request(settings: GatewaySettings, e: Endpoint, key: str, op: str, input: std.json.Value)
     -> str needs { Transport } fails { Error, GatewayError }
 {
-    let path = match op {
-        "batch-start" => "start", "batch-status" => "status", "batch-results" => "results", "batch-cancel" => "cancel",
-        "batch-list" => fail .Unsupported("batch listing"),
-        _ => fail .Unsupported(op.clone()),
-    }
-    let defaults: Vec<str> = [
-        "Content-Type: application/json", "Authorization: Bearer $key",
-        "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
-    ]
-    let headers = gateway_merge_headers(defaults, settings.headers)?
-    let auth_method = gateway_auth_method(headers)
-    let options = gateway_batch_options(e.provider_options)?
-    let writer = std.json.Writer.new()
-    writer.begin_object()
     if op == "batch-start" {
-        let model = batch_requests(mut writer, input)?
-        headers = gateway_merge_headers(headers, ["ai-model-id: $model"])?
-        headers = gateway_observed(headers, settings.observability)?
-        if options.idempotency_key is .Some(value) {
-            headers = gateway_merge_headers(headers, ["idempotency-key: $value"])?
+        let plan = plan_batch(input.get("requests") ?? .Null, BatchStartOptions {}) catch {
+            SDKError { kind: .Some(.UnsupportedFunctionality), details, .. } => fail .Unsupported(json_text(details, "functionality")),
+            // Only the check for one model has an argument in place of a parameter.
+            SDKError { details, .. } => fail .InvalidInput((details.get("parameter") ?? .Null).as_str() ?? "model"),
+            _ => ?,
         }
-        if input.get_view("webhookUrl") is .Some(value) && !value.is_null() {
-            writer.field("callbackUrl", value)
-        }
-        if options.value.len() > 0 { writer.field("providerOptions", options.value) }
-    } else {
-        headers = gateway_observed(headers, settings.observability)?
-        writer.field_str("batchId", batch_id(input, "gateway.batch")?)
+        return gateway_send_start(settings, e, key, plan, input.get("webhookUrl") ?? .Null)?
     }
-    writer.end_object()
-    let request = Request { url: "${gateway_base_url(settings)?}/batch/$path", headers, body: writer.finish() }
+    if op == "batch-list" { fail .Unsupported("batch listing") }
+    if op != "batch-status" && op != "batch-results" && op != "batch-cancel" { fail .Unsupported(op.clone()) }
+    let body = with_field(.Null, "batchId", .Str(batch_id(input, "gateway.batch")?))
+    gateway_batch_post(settings, key, op, body, [], [])?
+}
+
+/// Like gateway_batch_request, and an abort has the text of the SDK.
+priv fn gateway_batch_sent(settings: GatewaySettings, e: Endpoint, key: str, op: str, input: std.json.Value)
+    -> str needs { Transport } fails { Error, GatewayError, SDKError }
+{
+    let settled = std.sync.Atomic.new<bool>(false)
+    provide { JobRequests(8640000000000000, settled) } { gateway_batch_request(settings, e, key, op, input)? } catch {
+        Error.Cancelled => fail job_abort(settled),
+        _ => ?,
+    }
+}
+
+/// Status and results are retried. A start or a cancellation is sent once, as in the SDK.
+priv fn gateway_batch_post(settings: GatewaySettings, key: str, op: str, body: std.json.Value, own: Vec<str>, last: Vec<str>)
+    -> str needs { Transport } fails { Error, GatewayError }
+{
+    let resolved = gateway_login(settings, key)?
+    let headers = gateway_merge_headers(gateway_merge_headers(resolved, settings.call_headers)?, own)?
+    headers = gateway_merge_headers(gateway_observed(headers, settings.observability)?, last)?
+    let path = op["batch-".len()..op.len()]
+    let request = Request { url: "${gateway_base_url(settings)?}/batch/$path", headers, body: body.encode() }
     let retries = if op == "batch-status" || op == "batch-results" { settings.max_retries } else { 0 }
-    gateway_attempts(request, auth_method, retries, op, .Null, .None)?
+    gateway_attempts(request, gateway_auth_method(resolved), retries, op, .Null, .None)?.body
 }
 
 priv fn batch_reply(body: str, op: str) -> str fails { Error } {
@@ -276,17 +194,15 @@ priv fn batch_reply(body: str, op: str) -> str fails { Error } {
     w.finish()
 }
 
-priv fn batch_usage(usage: std.json.Value) -> std.json.Value fails { Error } {
+priv fn batch_usage(usage: std.json.Value) -> std.json.Value {
     let input = usage.get("inputTokens") ?? .Null
     let output = usage.get("outputTokens") ?? .Null
-    let x = (input.get("total") ?? .Null).as_u64()
-    let y = (output.get("total") ?? .Null).as_u64()
+    let x = count_field(input, "total")
+    let y = count_field(output, "total")
     let out = std.json.object()
     if input.get_view("total") is .Some(value) { out.push("inputTokens", value) }
     if output.get_view("total") is .Some(value) { out.push("outputTokens", value) }
-    if x.is_some() || y.is_some() {
-        out.push("totalTokens", .Number(std.json.Number { text: "${token_sum(x ?? 0, y ?? 0)?}" }))
-    }
+    if x.is_some() || y.is_some() { out.push("totalTokens", json_number((x ?? 0.0) + (y ?? 0.0))) }
     let details = std.json.object().finish()
     copy_named(mut details, input, "noCache", "noCacheTokens")
     copy_named(mut details, input, "cacheRead", "cacheReadTokens")

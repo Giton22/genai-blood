@@ -1,0 +1,328 @@
+namespace genai
+
+/// Start a batch with SDK requests: id, type, model, prompt or messages, instructions, tools, toolOrder,
+/// toolChoice, call settings and providerOptions. Google and xAI also take requests of type "image".
+/// provider_options are those of the batch, by provider name. Nothing here is sent twice.
+pub fn start_batch(service: BatchService, requests: std.json.Value, options: BatchStartOptions = BatchStartOptions {},
+    provider_options: std.json.Value = .Null) -> std.json.Value needs { Transport } fails { Error, SDKError }
+{
+    let provider = batch_provider(service.host)
+    let rows = plan_batch_rows(requests, options, provider[0..provider.len() - 6])?
+    if Transport.cancelled() { fail realtime_abort() }
+    let started = match service.host {
+        .OpenAI => start_openai_batch(service, rows, options, provider_options)?,
+        .Anthropic => start_anthropic_batch(service, rows, options, provider_options)?,
+        .Google => start_google_batch(service, rows, options)?,
+        .XAI => start_xai_batch(service, rows, options, provider_options)?,
+    }
+    let out = with_field(.Null, "version", .Number(std.json.Number { text: "2" }))
+    out = with_field(out, "id", started.row.get(match service.host { .Google => "name", .XAI => "batch_id", _ => "id" }) ?? .Null)
+    out = overlay(with_field(out, "provider", .Str(provider.clone())), batch_state(service.host, started.row)?)
+    if !started.metadata.is_null() {
+        out = with_field(out, "providerMetadata", with_field(.Null, provider[0..provider.len() - 6], started.metadata))
+    } else if service.host == .OpenAI { out = without_fields(out, ["providerMetadata"]) }
+    with_field(out, "warnings", .List(started.warnings.items))
+}
+
+priv struct StartedBatch { row: std.json.Value, warnings: Vec<std.json.Value>, metadata: std.json.Value = .Null }
+
+priv fn batch_warning(id: str, warning: std.json.Value) -> std.json.Value {
+    with_field(with_field(.Null, "requestId", .Str(id.clone())), "warning", warning)
+}
+
+priv fn webhook_warning(options: BatchStartOptions, details: str) -> Vec<std.json.Value> {
+    if options.webhook_url.is_none() { return [] }
+    [with_field(.Null, "warning", xai_unsupported("webhookUrl", details))]
+}
+
+/// A batch of these providers has requests of one model.
+priv fn one_batch_model(rows: Vec<std.json.Value>) -> Option<(str, str)> {
+    let model = ui_property_string(rows[0], "modelId")
+    for row in rows {
+        let other = ui_property_string(row, "modelId")
+        if other != model { return .Some((model, other)) }
+    }
+    .None
+}
+
+priv fn text_batch_only(rows: Vec<std.json.Value>, api: str) fails { SDKError } {
+    for row in rows {
+        let kind = json_text(row, "type")
+        if kind == "text" { continue }
+        fail SDKError.unsupported_functionality("batch request type: $kind",
+            .Some("The $api does not support batch requests with type \"$kind\"."))
+    }
+}
+
+/// The start of a batch and the create call that follows an upload.
+priv fn batch_post(service: BatchService, url: str, headers: Vec<str>, body: str) -> std.json.Value needs { Transport } fails { Error, SDKError } {
+    if Transport.cancelled() { fail realtime_abort() }
+    let request = Request { url: url.clone(), headers: gateway_merge_headers(["Content-Type: application/json"], headers)?, body: body.clone(), capture_headers: true }
+    batch_reply_json(service.host, request, job_reply(request, try Transport.post(request))?, batch_nodes(service.host, false))?
+}
+
+/// Sends the lines as batch.jsonl. The fields of the form come before or after the file.
+priv fn upload_batch(service: BatchService, lines: str, before: Vec<(str, str)>, after: Vec<(str, str)>, size: bool)
+    -> std.json.Value needs { Transport } fails { Error, SDKError }
+{
+    let digest = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(lines).view_of()), .UrlNoPad)
+    let form = Multipart { boundary: "----genai-$digest", body: std.bytes.Bytes.new() }
+    for (name, value) in before { multipart_field(mut form, name, value) }
+    let file = std.json.object()
+    if size {
+        file.push("name", .Str("batch.jsonl"))
+        file.push("type", .Str("application/jsonl"))
+        file.push("size", .Number(std.json.Number { text: "${lines.len()}" }))
+    }
+    form.body.push_str("--${form.boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"batch.jsonl\"\r\nContent-Type: application/jsonl\r\n\r\n$lines\r\n")
+    for (name, value) in after { multipart_field(mut form, name, value) }
+    form.values = with_field(form.values, "file", file.finish())
+    form.body.push_str("--${form.boundary}--\r\n")
+    if Transport.cancelled() { fail realtime_abort() }
+    let url = "${batch_base(service)?}/files"
+    let headers = gateway_merge_headers(batch_headers(service)?, ["Content-Type: multipart/form-data; boundary=${form.boundary}"])?
+    let sent = Request { url: url.clone(), headers: [], body: form.values.encode() }
+    let reply = job_reply(sent, try Transport.post_bytes(Request { url, headers, body: "", capture_headers: true }, form.body.view_of()))?
+    batch_reply_json(service.host, sent, reply, batch_file_nodes())?
+}
+
+priv fn batch_file_nodes() -> std.json.Value {
+    wire_nodes(r#"["string"],["number"],["nullable",0],["optional",2],["nullable",1],["optional",4],["loose",{"id":0,"object":3,"bytes":5,"created_at":5,"filename":3,"purpose":3,"status":3,"expires_at":5}]"#)
+}
+
+priv fn uploaded_metadata(file: std.json.Value) -> std.json.Value {
+    let out = with_field(.Null, "inputFileId", file.get("id") ?? .Null)
+    if json_number_f64(file.get("expires_at") ?? .Null) is .Some(expiry) {
+        if unix_timestamp_iso(expiry) is .Some(iso) { out = with_field(out, "inputFileExpiresAt", .Str(iso)) }
+    }
+    out
+}
+
+priv fn batch_line_text(row: std.json.Value, url: str, body: str) -> str {
+    "{\"custom_id\":${(row.get("id") ?? .Null).encode()},\"method\":\"POST\",\"url\":\"$url\",\"body\":$body}\n"
+}
+
+priv fn start_openai_batch(service: BatchService, rows: Vec<std.json.Value>, options: BatchStartOptions, root: std.json.Value)
+    -> StartedBatch needs { Transport } fails { Error, SDKError }
+{
+    text_batch_only(rows, "OpenAI Batch API")?
+    if one_batch_model(rows) is .Some((first, other)) {
+        fail batch_model_error("The OpenAI Batch API requires all requests in a batch to use the same model. Found \"$first\" and \"$other\".")
+    }
+    let warnings = webhook_warning(options, "The OpenAI Batch API does not support per-batch webhook URLs.")
+    // A file stays between an hour and 30 days. The input file goes after two days by default.
+    let settings = vendor_settings(root, "openai", r#"{"obj":{"inputFileExpiresAfter?":{"whole":[3600,2592000]},"outputFileExpiresAfter?":{"whole":[3600,2592000]}}}"#)?
+    let expiry = if settings.get_view("inputFileExpiresAfter") is .Some(own) { ui_js_string(own) } else { "172800" }
+    let known: Vec<str> = ["openai.code_interpreter", "openai.custom", "openai.file_search", "openai.web_search", "openai.web_search_preview"]
+    let lines = ""
+    for row in rows {
+        let request = batch_text_request(.OpenAI, service.api_key, row, options.output)?
+        lines.push(batch_line_text(row, "/v1/responses", request.body))
+        let id = json_text(row, "id")
+        for warning in request.sdk_warnings { warnings.push(batch_warning(id, warning)) }
+        let tools = (row.get("options") ?? .Null).get("tools") ?? .Null
+        for i in 0..tools.len() {
+            let tool = tools.at(i) ?? .Null
+            if json_text(tool, "type") != "provider" || known.contains(json_text(tool, "id")) { continue }
+            warnings.push(batch_warning(id, xai_unsupported("batch result conversion for tool \"${json_text(tool, "name")}\"",
+                "OpenAI may return output for this tool that AI SDK text batches cannot currently convert.")))
+        }
+    }
+    let file = upload_batch(service, lines, [], [("purpose", "batch"), ("expires_after[anchor]", "created_at"), ("expires_after[seconds]", expiry)], true)?
+    let body = with_field(with_field(.Null, "input_file_id", file.get("id") ?? .Null), "endpoint", .Str("/v1/responses"))
+    body = with_field(body, "completion_window", .Str("24h"))
+    if (try settings.get("outputFileExpiresAfter")) is .Ok(seconds) {
+        let limit = with_field(with_field(.Null, "anchor", .Str("created_at")), "seconds", seconds)
+        body = with_field(body, "output_expires_after", limit)
+    }
+    let row = batch_post(service, "${batch_base(service)?}/batches", batch_headers(service)?, body.encode())?
+    StartedBatch { row, warnings, metadata: uploaded_metadata(file) }
+}
+
+priv fn start_xai_batch(service: BatchService, rows: Vec<std.json.Value>, options: BatchStartOptions, root: std.json.Value)
+    -> StartedBatch needs { Transport } fails { Error, SDKError }
+{
+    let warnings = webhook_warning(options, "The xAI Batch API does not support per-batch webhook URLs.")
+    let settings = vendor_settings(root, "xai", r#"{"obj":{"inputFileExpiresAfter?":{"whole":[3600,2592000]}}}"#)?
+    let lines = ""
+    for row in rows {
+        let call = row.get("options") ?? .Null
+        let model = ui_property_string(row, "modelId")
+        let image = json_text(row, "type") == "image"
+        let request = if image { xai_image_request(model, call)? } else { xai_request(model, call)? }
+        let path = if !image { "/v1/responses" } else if (call.get("files") ?? .Null).len() > 0 { "/v1/images/edits" } else { "/v1/images/generations" }
+        lines.push(batch_line_text(row, path, request.body.encode()))
+        for warning in request.warnings { warnings.push(batch_warning(json_text(row, "id"), warning)) }
+    }
+    // xAI refuses a file whose expiry comes after it.
+    let before: Vec<(str, str)> = if settings.get_view("inputFileExpiresAfter") is .Some(own) { [("expires_after", ui_js_string(own))] } else { [] }
+    let file = upload_batch(service, lines, before, [], false)?
+    let body = with_field(with_field(.Null, "name", .Str("ai-sdk-text-batch")), "input_file_id", file.get("id") ?? .Null)
+    let row = batch_post(service, "${batch_base(service)?}/batches", batch_headers(service)?, body.encode())?
+    StartedBatch { row, warnings, metadata: uploaded_metadata(file) }
+}
+
+priv fn claude_batch_betas(root: std.json.Value) -> Vec<str> fails { SDKError } {
+    let options = vendor_settings(root, "anthropic", r#"{"obj":{"anthropicBeta?":{"list":"str"}}}"#)?
+    let out: Vec<str> = []
+    let given = options.get("anthropicBeta") ?? .Null
+    for i in 0..given.len() {
+        let beta = (given.at(i) ?? .Null).as_str() ?? ""
+        if !out.contains(beta) { out.push(beta) }
+    }
+    out
+}
+
+priv fn claude_batch_refusal(functionality: str, message: str) -> SDKError { SDKError.unsupported_functionality(functionality, .Some(message.clone())) }
+
+priv fn start_anthropic_batch(service: BatchService, rows: Vec<std.json.Value>, options: BatchStartOptions, root: std.json.Value)
+    -> StartedBatch needs { Transport } fails { Error, SDKError }
+{
+    text_batch_only(rows, "Anthropic Message Batches API")?
+    for row in rows {
+        let id = json_text(row, "id")
+        let valid = id.len() <= 64
+        for c in id.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { valid = false } }
+        if !valid { fail batch_model_error("Anthropic batch request ID \"$id\" must match ^[A-Za-z0-9_-]{1,64}$$.") }
+    }
+    let warnings = webhook_warning(options, "The Anthropic Message Batches API does not support completion webhooks.")
+    let given = claude_batch_betas(root)?
+    let betas = given.clone()
+    let items = ""
+    for row in rows {
+        let id = json_text(row, "id")
+        let call = row.get("options") ?? .Null
+        if !claude_batch_betas(call.get("providerOptions") ?? .Null)?.is_empty() {
+            fail claude_batch_refusal("per-request providerOptions.anthropic.anthropicBeta", "Anthropic Message Batches do not support per-request betas (request \"$id\"). Set providerOptions.anthropic.anthropicBeta on startBatch instead.")
+        }
+        let request = batch_text_request(.Anthropic, service.api_key, row, options.output, given)?
+        let body = std.json.Value.parse(request.body) ?? .Null
+        check_claude_batch(id, body, request, call)?
+        if !items.is_empty() { items.push(",") }
+        items.push("{\"custom_id\":\"$id\",\"params\":${request.body}}")
+        for beta in header_betas(gateway_line(request.headers, "anthropic-beta") ?? "") {
+            if !betas.any({ known => known.lower() == beta }) { betas.push(beta.clone()) }
+        }
+        for warning in request.sdk_warnings { warnings.push(batch_warning(id, warning)) }
+    }
+    // The betas of the batch replace a header of the caller.
+    let headers = batch_headers(service)?
+    headers.retain { line => header_name(line) != "anthropic-beta" }
+    if !betas.is_empty() { headers.push("anthropic-beta: ${std.text.join(betas, ",")}") }
+    let row = batch_post(service, "${batch_base(service)?}/messages/batches", headers, "{\"requests\":[$items]}")?
+    StartedBatch { row, warnings }
+}
+
+/// What a Claude batch cannot do, or could not read back without the start call.
+priv fn check_claude_batch(id: str, body: std.json.Value, request: Request, call: std.json.Value) fails { SDKError } {
+    if !(body.get("thread") ?? .Null).is_null() {
+        fail claude_batch_refusal("message threads in batches", "Anthropic Message Batches do not support message threads (request \"$id\").")
+    }
+    if request.output_tool.is_some() {
+        fail claude_batch_refusal("batch responseFormat JSON-tool fallback", "Anthropic Message Batches cannot decode the JSON-tool structured-output fallback (request \"$id\") because batch results are retrieved independently of the start call. Use a model that supports native output_format structured outputs.")
+    }
+    let tools = call.get("tools") ?? .Null
+    let declared: Vec<Tool> = []
+    for i in 0..tools.len() { declared.push(batch_tool(tools.at(i) ?? .Null)) }
+    for tool in declared {
+        if tool.provider_tool.is_none() || hosted_name(declared, tool.name, "anthropic") == tool.name { continue }
+        fail claude_batch_refusal("aliased provider tool names in batches", "Anthropic Message Batches cannot restore the custom provider-tool name \"${tool.name}\" when results are retrieved independently of the start call (request \"$id\"). Use the provider's canonical tool name.")
+    }
+    if !(body.get("speed") ?? .Null).is_null() {
+        fail claude_batch_refusal("providerOptions.anthropic.speed", "Anthropic Message Batches do not support speed (request \"$id\").")
+    }
+    let fallbacks = body.get("fallbacks") ?? .Null
+    if !fallbacks.is_array() { return }
+    for i in 0..fallbacks.len() {
+        if ((fallbacks.at(i) ?? .Null).get("speed") ?? .Null).is_null() { continue }
+        fail claude_batch_refusal("providerOptions.anthropic.fallbacks[].speed", "Anthropic Message Batches do not support fallback speed (request \"$id\").")
+    }
+}
+
+priv fn start_google_batch(service: BatchService, rows: Vec<std.json.Value>, options: BatchStartOptions)
+    -> StartedBatch needs { Transport } fails { Error, SDKError }
+{
+    if one_batch_model(rows).is_some() {
+        fail batch_model_error("Google batches require every request to use the same model because the model is part of the batch endpoint.")
+    }
+    let warnings: Vec<std.json.Value> = []
+    let bodies: Vec<str> = []
+    let model = ui_property_string(rows[0], "modelId")
+    let content = ""
+    for row in rows {
+        let id = json_text(row, "id")
+        let request = if json_text(row, "type") == "image" { google_image_request(service.api_key, row)? }
+            else { batch_text_request(.Google, service.api_key, row, options.output)? }
+        let shape = ((std.json.Value.parse(request.body) ?? .Null).get("generationConfig") ?? .Null).get("responseJsonSchema") ?? .Null
+        if json_text(row, "type") != "image" && !shape.is_null() {
+            fail SDKError.unsupported_functionality("structured output schemas in Google batches", .Some("The Google Batch API does not reliably enforce JSON schemas (request \"$id\"). Remove the output schema, use `Output.json()` without a schema, or set `providerOptions.google.structuredOutputs` to `false` to not send the schema and validate the results with `getBatchResults({ output })` instead."))
+        }
+        for warning in request.sdk_warnings { warnings.push(batch_warning(id, warning)) }
+        content.push(request.body)
+        bodies.push(request.body.clone())
+    }
+    // The name is for people. A host without tokens gets one that follows from the requests.
+    let name = Transport.new_idempotency_key(content) ?? std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(content).view_of()), .UrlNoPad)[0..16].clone()
+    let head = with_field(.Null, "displayName", .Str("ai-sdk-batch-$name"))
+    if options.webhook_url is .Some(hook) {
+        let hooks: Vec<std.json.Value> = [.Str(hook.clone())]
+        head = with_field(head, "webhookConfig", with_field(.Null, "uris", .List(hooks.items)))
+    }
+    let prefix = head.encode()
+    let inline = "{\"batch\":${prefix[0..prefix.len() - 1]},\"inputConfig\":{\"requests\":{\"requests\":["
+    let size = inline.len() + 5
+    let entries: Vec<str> = []
+    for i in 0..rows.len() {
+        entries.push("{\"request\":${bodies[i]},\"metadata\":{\"key\":${(rows[i].get("id") ?? .Null).encode()}}}")
+        size += entries[i].len() + (if i > 0 { 1 } else { 0 })
+    }
+    let base = batch_base(service)?
+    let path = if model.contains("/") { model.clone() } else { "models/$model" }
+    let url = "$base/$path:batchGenerateContent"
+    let headers = batch_headers(service)?
+    if size < 20000000 {
+        let row = batch_post(service, url, headers, "$inline${std.text.join(entries, ",")}]}}}}")?
+        return StartedBatch { row, warnings }
+    }
+    let lines = ""
+    for i in 0..rows.len() { lines.push("{\"key\":${(rows[i].get("id") ?? .Null).encode()},\"request\":${bodies[i]}}\n") }
+    let file = google_batch_file(service, "ai-sdk-batch-$name-input", lines, options.google_file_bytes)?
+    let body = with_field(.Null, "batch", with_field(head, "inputConfig", with_field(.Null, "fileName", file.get("name") ?? .Null)))
+    let row = batch_post(service, url, headers, body.encode())?
+    let metadata = with_field(.Null, "inputFileId", file.get("name") ?? .Null)
+    mapped_field(mut metadata, file, "expirationTime", "inputFileExpiresAt")
+    StartedBatch { row, warnings, metadata }
+}
+
+/// Uploads the lines in one part to the address that Google gives, which must be on the origin of base_url.
+priv fn google_batch_file(service: BatchService, name: str, lines: str, limit: u64) -> std.json.Value needs { Transport } fails { Error, SDKError } {
+    if lines.len() > std.num.min(limit, google_batch_file_limit()) { fail batch_model_error("Google batch input files must not exceed 2 GB.") }
+    let base = batch_base(service)?
+    let size = "${lines.len()}"
+    let headers = gateway_merge_headers(gateway_merge_headers(["Content-Type: application/json"], batch_headers(service)?)?,
+        ["X-Goog-Upload-Protocol: resumable", "X-Goog-Upload-Command: start", "X-Goog-Upload-Header-Content-Length: $size",
+        "X-Goog-Upload-Header-Content-Type: application/jsonl"])?
+    let body = with_field(.Null, "file", with_field(.Null, "display_name", .Str(name.clone()))).encode()
+    let begin = Request { url: "${google_batch_origin(base)}/upload/v1beta/files", headers, body, capture_headers: true }
+    if Transport.cancelled() { fail realtime_abort() }
+    let opened = job_reply(begin, try Transport.post(begin))?
+    if opened.status < 200 || opened.status >= 300 { fail http_failure(.Gemini, begin, opened) }
+    let url = json_text(opened.headers, "x-goog-upload-url")
+    if url.is_empty() {
+        let issue = SDKError.invalid_response_data(std.json.object().finish(), .Some("Google did not return a resumable upload URL."))
+        fail SDKError.api_call("Failed to process successful response", without_fields(response_fields(begin, opened), ["responseBody"]), .Sdk(issue))
+    }
+    if !same_origin(url, base) || !is_visible(url) {
+        fail SDKError.invalid_response_data(std.json.object().finish(), .Some("The upload URL of Google is not on the origin of base_url."))
+    }
+    if Transport.cancelled() { fail realtime_abort() }
+    let values = "{\"byteLength\":$size,\"mediaType\":\"application/jsonl\"}"
+    let send = Request { url: url.clone(), headers: ["X-Goog-Upload-Offset: 0", "X-Goog-Upload-Command: upload, finalize", "Content-Type: application/jsonl"], body: "", capture_headers: true }
+    let sent = Request { url, headers: [], body: values }
+    let nodes = wire_nodes(r#"["string"],["nullable",0],["optional",1],["loose",{"name":0,"expirationTime":2}],["loose",{"file":3}]"#)
+    let reply = job_reply(sent, try Transport.post_bytes(send, std.bytes.of_str(lines).view_of()))?
+    batch_reply_json(.Google, sent, reply, nodes)?.get("file") ?? .Null
+}
+
+/// The uploads and downloads of Google are next to the version path of the API.
+priv fn google_batch_origin(base: str) -> str { if base.ends_with("/v1beta") { base[0..base.len() - 7].clone() } else { base.clone() } }

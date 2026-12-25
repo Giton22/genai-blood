@@ -295,7 +295,7 @@ provide { SocketSink(), ChatHooks(), genai.UIMessages(options), genai.UIMessageO
 }
 ```
 
-`SocketSink`, `ChatHooks`, `ProviderTransport` and `AppTools` are your own layers. Invalid history fails before the first write. Later errors reach the client as an error chunk, followed by the end event. If the provider call refuses the history, `run.start_error` holds that error.
+`SocketSink`, `ChatHooks`, `ProviderTransport` and `AppTools` are your own layers. Invalid history fails before the first write. Later errors reach the client as an error chunk, followed by the end event. Set `direct.call` to an [AgentCall](../ui_call.blood) for the SDK's call options, `prepareCall` and `timeout`. The time limits follow the SDK's rule if your hooks implement `UIMessageHooks.clock_ns`. Without a clock they are stricter and count every byte from the request. If the provider call refuses the history, `run.start_error` holds that error.
 
 `convert_ui_messages_for_tools(messages, tools, conversion)?` converts history for a request that has these tools. A saved result keeps its output if its tool is registered again.
 
@@ -316,7 +316,23 @@ let reply = genai.generate_text_checked(model,"List three cities along the Danub
 let cities = reply.checked_output()?
 ```
 
-`Shape.describe` adds a description, `Shape.constant` allows one value and `Shape.bounded` limits a number or the length of an array.
+A `Shape` describes a value as a Zod schema does for the SDK. It produces the same JSON Schema and accepts, projects and fills in the same values.
+
+| Zod | Blood |
+| --- | --- |
+| `z.string()`, `z.number()`, `z.int()`, `z.boolean()`, `z.null()`, `z.any()` | `Shape.scalar("string")` and the other type names, `Shape.any()` |
+| `.min(2).max(9)` for numbers, strings and arrays; `.length(4)` | `bounded(.Some(2.0),.Some(9.0))`, `sized(4)`. Strings count UTF-16 units |
+| `.gt(0)`, `.lt(9)`, `.multipleOf(5)` | `above(0.0)`, `below(9.0)`, `multiple_of(5.0)` |
+| `.regex(/^a/i)`, `.startsWith()`, `.endsWith()`, `.includes()`, `.trim()` | `pattern("^a","i")`, `starting`, `ending`, `containing`, `trimmed` |
+| `z.email()`, `z.uuid()`, `z.iso.datetime()` and other formats | `Shape.format("email")`, `Shape.format("datetime",options)` |
+| `z.enum()`, `z.literal()`, `z.tuple()`, `z.record()` | `choices`, `constant`, `constants`, `tuple`, `record` |
+| `z.union()`, `z.xor()`, `z.discriminatedUnion()`, `z.intersection()` | `union`, `one_of`, `tagged`, `both` |
+| `z.object()`, `.strict()`, `.loose()`, `.catchall()` | `object` with `field` and `optional_field`, `strict`, `loose`, `catchall` |
+| `.nullable()`, `.default()`, `.prefault()`, `.catch()`, `.readonly()` | `nullable`, `default_value`, `prefault`, `fallback`, `read_only` |
+| `.describe()`, `.meta()` | `describe`, `meta` |
+| A getter or `z.lazy()` that refers to its own schema | `Shape.recursive("Node",node)` with `Shape.reference("Node")` inside |
+
+Give a shape an `id` with `meta` to send it once and refer to it with `$ref`. Custom refinements and transforms are functions of the application: run them after `parse`. Blood reports that a value does not fit, without Zod's issue list. A pattern that needs more than ten million steps fails instead of blocking the program. `Pattern` offers the same regular expressions for other uses.
 
 | Specification | What the application receives |
 | --- | --- |
@@ -382,13 +398,13 @@ let output = reply.output
 
 Provide the same transport as for ordinary chat. On a final text turn, `Generation.output` contains the validated JSON value. A tool-only turn can defer the final output. Use `genai.validate_json(schema, text)?` for standalone validation. Use `.Partial(json)` and `partial_json(prefix)` only for display. A preview may contain just the complete top-level members of an unfinished object or array. UI streams send previews as `data-partial` chunks, which the SDK does not have. Return `false` from `UISink.send_partial_output()` to leave them out.
 
-The [validator](../schema.blood) accepts typed schemas and `anyOf` branches. It supports `const`, `$schema`, `properties`, `required`, boolean `additionalProperties`, `items`, item and string length bounds, `minimum`, `maximum`, `enum`, `title` and `description`. Unsupported keywords and nesting deeper than 32 levels fail validation. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
+The [validator](../schema.blood) checks the JSON Schema keywords of draft-07 and 2020-12: types and lists of types, `const`, `enum`, limits for numbers, strings, arrays and objects, `pattern`, `multipleOf`, `properties`, `patternProperties`, `additionalProperties`, `propertyNames`, `required`, `dependentRequired`, `dependentSchemas`, `items`, `prefixItems`, `contains`, `uniqueItems`, `anyOf`, `oneOf`, `allOf`, `not`, `if` with `then` and `else`, and `$ref` to a place in the same schema. String length counts characters. `format` is a note and is not checked. A schema with any other keyword, a reference to another document or more than 32 nested levels fails with `InvalidInput("schema")` before a request. Numeric bounds use floating-point comparisons. Model-specific schema restrictions can still apply.
 
 ## Tools and agents
 
 Run `blood run tool_demo.main` from the repository root for a complete [calculator example](../examples/tools/main.blood). The `Calculator` layer implements the tool. The `Offline` layer simulates the model and checks the result on its next turn. To use a hosted model, replace `Offline` in the `provide` block with `genai.Curl` and supply a tool-capable model ID and API key as in the [chat example](../examples/chat/main.blood). Hosted requests can incur charges.
 
-Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. As in the pinned SDK, `.None` sends the declarations with a choice that forbids calls. To keep declarations private, omit them from `tools` or set `active_tools: .Some([])`. Set `Tool.strict` to `.Some(true)` to request provider schema enforcement. Local validation still applies.
+Define tools with an object schema and choose `.Auto`, `.None`, `.Required` or `.Named("lookup")` in `Options.tool_choice`. Tool calls expose an ID, name and argument JSON. To accept input as the SDK does with a Zod schema, register `Tool.shaped(name,description,shape)`: the tool receives the parsed value, without unknown fields and with defaults, and an approval keeps the original input. To send a schema that the validator does not know, such as one from an MCP server, register `Tool.unchecked(name,description,schema)`. Its calls are not checked, as with the SDK's `jsonSchema`, so check them in `Tools.refine_input` or in the tool. As in the pinned SDK, `.None` sends the declarations with a choice that forbids calls. To keep declarations private, omit them from `tools` or set `active_tools: .Some([])`. Set `Tool.strict` to `.Some(true)` to request provider schema enforcement. Local validation still applies.
 
 By default `.Named("lookup")` rejects a batch containing another tool. With `Options.sdk_tool_choice: true`, a named choice requires at least one matching call, and the same batch can run additional active tools. Use `active_tools: .Some(["lookup"])` to allow only that tool. An answer that breaks the choice fails with `AI_ToolChoiceViolationError` in prompt calls and buffered text runs. A streamed step reports the error, runs none of its tools and finishes with `error`. For raw V4 model content, [ToolChoice.check](../tool_errors.blood) reports a typed SDK error with the provider, model ID, finish reason and original content. Interrupted responses may omit required calls.
 
@@ -908,7 +924,7 @@ provide { std.sys.Host, genai.SDK("bridge/worker.mjs") } {
 }
 ```
 
-The [backend](../backend.blood) launches one worker per invocation and exchanges JSON over stdin and stdout. Each embedding batch is a separate invocation. The Blood input payload limit is 32 MiB and the process deadline is 180 seconds. For operations outside the native provider matrix, you can implement your own `genai.Backend.invoke(endpoint, operation, payload)` returning JSON. See [offline examples](../families_tests.blood).
+The [backend](../backend.blood) launches one worker per invocation and exchanges JSON over stdin and stdout. Each embedding batch is a separate invocation. The payload limit of the worker is 32 MiB and the process deadline is 180 seconds. For operations outside the native provider matrix, you can implement your own `genai.Backend.invoke(endpoint, operation, payload)` returning JSON. See [offline examples](../families_tests.blood).
 
 - Use `endpoint.capabilities()?` to probe local factories. Check the [factory matrix](../bridge/catalog.json) and select a suitable model for each operation. Set `Endpoint.provider_options` to serialized SDK provider options.
 - For Gateway text, set `AI_GATEWAY_API_KEY`, select `provider: "gateway"` and pass a provider-qualified model ID to `Endpoint`. Call `genai.sdk_text(endpoint, prompt)?`. For typed Gateway errors, retries, a base URL or extra headers, use `gateway_request`, `gateway_embed` or `gateway_rerank` with `GatewaySettings`. The `GatewayEmbedding(settings, key)` and `GatewayReranking(settings, key)` layers let the checked embedding and reranking calls use the Gateway, with parallel requests and usage. `GatewaySettings.observability` sends the Vercel deployment that you name; Blood does not read the environment. The base URL receives your API key and must use HTTPS, except on localhost. The `compatible` adapter requires `COMPATIBLE_BASE_URL` and accepts `COMPATIBLE_API_KEY`.
@@ -929,6 +945,8 @@ Pass an endpoint, a [Preview variant](../preview.blood) and a JSON object string
 | `.BatchStatus`, `.BatchResults`, `.BatchCancel` | `batch` reference. Results buffer up to 10,000 rows. |
 | `.VideoStart`, `.VideoStatus` | `prompt` and optional `duration` for start, `operation` for status |
 | `.Realtime` | `events` to send and terminal event type `until`, optional `sessionConfig` and `intent`. The exchange closes after the terminal event or fails after 1,024 events. |
+
+`gateway_start_batch` accepts `messages` and output formats besides prompts. [gateway_account.blood](../gateway_account.blood) lists models, credits, spend and generation details, and creates client secrets. For OpenAI, Anthropic, Google and xAI, `start_batch`, `list_batches`, `batch_status`, `read_batch_results` and `cancel_batch` call the provider directly. `google_start_video` and `google_video_status` do the same for Google video. For Gateway videos, use `gateway_generate_video` to poll, `gateway_generate_video_once` for one open request, or `gateway_generate_video_with_webhook` with a `VideoWebhook` layer. `generated_video(result)?` returns the first video.
 
 For Gateway batches, `gateway_batch_results(settings, endpoint, key, batch, options)?` returns `rows` and an optional `failure`, so the rows before a damaged line stay usable. Set `BatchResultOptions.tools` to check calls against their schemas. Files with a provider URL end the results. To fetch them, call `gateway_batch_results_with_files` with a `DownloadHost` that authorizes each destination.
 

@@ -1,7 +1,7 @@
 // Audit of the UI helper exports: inputs that the other suites leave out.
 import assert from 'node:assert/strict';
 import * as ai from 'ai';
-import {sdkWriter} from './ui-gaps.mjs';
+import {sdkWriter,warningCall} from './ui-gaps.mjs';
 
 const plain = value => JSON.parse(JSON.stringify(value,(key,item)=>item instanceof Error ? {...item,name:item.name,message:item.message} : item) ?? 'null');
 // The same sequence on every run (mulberry32).
@@ -46,7 +46,8 @@ const parts = [
   {type:'file',file:{mediaType:'a/b',base64:'QQ=='}},{type:'reasoning-file',file:{mediaType:'a/b',base64:'QQ=='}},{type:'custom',kind:'a.b'},
   {type:'source',sourceType:'url',id:'s',url:'u',title:'t'},{type:'source',sourceType:'document',id:'s',mediaType:'a/b',title:'t'},
   {type:'steering-message',id:'n',message:{role:'user',content:'go'}},{type:'steering-message',id:'n',message:{role:'user',content:[{type:'file',data:'QQ==',mediaType:'a/b'}]}},
-  {type:'error',error:'one'},{type:'error',error:{name:'Two',message:'two'}},{type:'raw',rawValue:1},{type:'ping'},{type:'future'},
+  {type:'error',error:'one'},{type:'error',error:{name:'Two',message:'two'}},{type:'raw',rawValue:1},{type:'ping'},
+  {type:'tool-error',...call,providerExecuted:true,error:null},{type:'tool-error',...call,providerExecuted:true,error:{code:null,list:[1.5,'é']}},{type:'future'},
 ];
 const metadataValues = [null,null,0,'',false,'text',{},{a:1},{a:{b:1}},{a:{c:[1]}},{a:null},[1],[]];
 const histories = [undefined,undefined,[],[{id:'u',role:'user',parts:[]}],
@@ -57,7 +58,7 @@ const histories = [undefined,undefined,[],[{id:'u',role:'user',parts:[]}],
 // Short runs that are valid on their own. Random mixes reach the later parts.
 const runs = [
   [parts[1]],[parts[2]],[parts[3]],[parts[4]],[parts[5]],[parts[10],parts[12],parts[14]],[parts[11],parts[13],parts[15]],[parts[16],parts[17],parts[18]],
-  [parts[19],parts[22],parts[23],parts[27]],[parts[20],parts[24],parts[28]],[parts[21],parts[25],parts[32]],[parts[27],parts[33]],[parts[27],parts[34],parts[33]],
+  [parts[19],parts[22],parts[23],parts[27]],[parts[20],parts[24],parts[28]],[parts[21],parts[25],parts[32]],[parts[27],parts[33]],[parts[27],parts[34],parts[33]],[parts[29],parts.at(-3)],[parts[29],parts.at(-2)],
   [parts[28],parts[35]],[parts[29],parts[36]],[parts[30],parts[37]],[parts[31],parts[38]],[parts[27],parts[38]],[parts[29],parts[39]],[parts[28],parts[40]],
   [parts[27],parts[41],parts[43],parts[33]],[parts[28],parts[42],parts[44]],[parts[27],parts[41],{...parts[43],approved:false},parts[45]],
   ...parts.slice(46,55).map(part=>[part]),
@@ -99,8 +100,8 @@ async function sdkStream(input) {
     if (responseMessageId !== undefined) options.generateMessageId = () => responseMessageId;
     if (input.metas.length) options.messageMetadata = () => input.metas[at++];
     if (track) {
-      options.onStepEnd = event => { result.steps.push(plain(event)); };
-      options.onEnd = event => { result.end = plain(event); };
+      if (input.only !== 'end') options.onStepEnd = event => { result.steps.push(plain(event)); };
+      if (input.only !== 'step') options.onEnd = event => { result.end = plain(event); };
     }
     let sent = 0;
     const stream = new ReadableStream({pull(controller) {
@@ -121,7 +122,7 @@ async function sdkStream(input) {
       if (error instanceof TypeError || error instanceof RangeError) throw error;
       result.ok = false;
     }
-    result.warning = warnings.some(text=>text.includes('error text sent to the UI'));
+    result.warning = warningCall(warnings);
     return result;
   });
 }
@@ -194,7 +195,7 @@ function writerCases() {
   const start = {type:'tool-input-start',toolCallId:'c',toolName:'run'}, ready = {type:'tool-input-available',toolCallId:'c',toolName:'run',input:{a:1}};
   const groups = [
     [{type:'start'}],[{type:'start',messageId:'n',messageMetadata:{a:{b:1}}}],[{type:'start-step'}],[{type:'finish-step'}],[{type:'reset-step'}],[{type:'start-step'},{type:'finish-step'}],
-    [{type:'finish'}],[{type:'finish',finishReason:'length',messageMetadata:{a:{c:2}}}],[{type:'abort',reason:'r'}],[{type:'error',errorText:'e'}],[{type:'message-metadata',messageMetadata:{k:[1]}}],
+    [{type:'finish'}],[{type:'finish',finishReason:'length',messageMetadata:{a:{c:2}}}],[{type:'abort',reason:'r'}],[{type:'error',errorText:'e'}],[{type:'error',errorText:'lost'}],[{type:'message-metadata',messageMetadata:{k:[1]}}],
     [{type:'text-start',id:'t'},{type:'text-delta',id:'t',delta:'Hi'},{type:'text-end',id:'t',providerMetadata:meta}],[{type:'text-start',id:'t',providerMetadata:meta},{type:'text-delta',id:'t',delta:'é🌍'}],
     [{type:'reasoning-start',id:'t'},{type:'reasoning-delta',id:'t',delta:'why'},{type:'reasoning-end',id:'t'}],[{type:'data-x',id:'d',data:1}],[{type:'data-x',id:'d',data:{n:2}}],[{type:'data-x',data:3,transient:true}],
     [start,{type:'tool-input-delta',toolCallId:'c',inputTextDelta:'{"a":'},{type:'tool-input-delta',toolCallId:'c',inputTextDelta:'[1,'}],[{...start,dynamic:true,title:'T'}],[{...start,toolCallId:'d',inputEncoding:'text'},{type:'tool-input-delta',toolCallId:'d',inputTextDelta:'raw'}],
@@ -204,7 +205,7 @@ function writerCases() {
     [{type:'steering-message',id:'n',parts:[{type:'text',text:'go'}]}],[{type:'finish-step',runningToolResults:[{type:'tool-result',toolCallId:'c',toolName:'run',output:{type:'text',value:'busy'}}]}],
   ];
   const cases = [];
-  for (let n=0;n<1500;n++) {
+  for (let n=0;n<3000;n++) {
     const actions = [], open = [], waiting = [[]];
     for (let k=1+Math.floor(next()*6);k>0;k--) pick(waiting).push(...pick(groups));
     if (chance(0.5)) waiting.push([...pick(groups),...pick(groups)]);
@@ -218,12 +219,13 @@ function writerCases() {
       actions.push(at ? {op:'push',id:'m'+at,chunk} : {op:'write',chunk});
       if (chance(0.04)) actions.push({op:'outcome',outcome:pick([{status:'completed'},{status:'aborted'},{status:'failed',error:'x'}])});
       if (at && chance(0.05)) { actions.push({op:'fail',id:'m'+at,error:pick(['lost',{code:1}])}); open.splice(open.indexOf('m'+at),1); }
-      if (!returned && open.length && chance(0.08)) { actions.push(pick([{op:'return'},{op:'throw',error:'broke'}])); returned = true; }
+      if (!returned && open.length && chance(0.08)) { actions.push(pick([{op:'return'},{op:'throw',error:pick(['broke','lost'])}])); returned = true; }
       if (chance(0.01)) break;
     }
     if (chance(0.1)) actions.push({op:'cancel'});
     else { for (const id of open) actions.push({op:'close',id}); if (!returned) actions.push({op:'return'}); }
-    cases.push({what:'writer',track:chance(0.85),custom:chance(0.5),...(histories[n%histories.length] ? {originalMessages:histories[n%histories.length]} : {}),actions});
+    cases.push({what:'writer',track:chance(0.85),...(chance(0.4) ? {checked:true} : {custom:chance(0.5)}),...(chance(0.15) ? {stepError:pick(['step','step lost'])} : {}),...(chance(0.2) ? {ask:pick(['a','lost',{code:2}])} : {}),
+      ...(chance(0.3) ? {generate:pick([{alphabet:'z',size:4},{alphabet:'y',size:0},{alphabet:'z',size:2,prefix:'p'}])} : {}),...(histories[n%histories.length] ? {originalMessages:histories[n%histories.length]} : {}),actions});
   }
   return cases;
 }
@@ -270,12 +272,24 @@ export async function testUIAudit(compare,compareAsync) {
   const texts = partialCases(), parsed = new Map();
   for (const text of texts) { const {state,value} = await ai.parsePartialJson(text); parsed.set(text,value === undefined ? {state} : {state,value}); }
   compare('partial',texts,text=>parsed.get(text));
+  const {state} = await ai.parsePartialJson(undefined);
+  compare('partial',[null],()=>({state}));
   await compareAsync('equal-raw',equalTexts.flatMap(a=>equalTexts.map(b=>[a,b])),([a,b])=>ai.isDeepEqualData(JSON.parse(a),JSON.parse(b)));
   await compareAsync('ui-gaps',schemaCases.map(chunk=>({what:'chunk',chunk})),sdkSchema);
   await compareAsync('ui-gaps',chunkCases(),sdkChunk);
   await compareAsync('ui-gaps',responseCases(),sdkResponse);
-  await compareAsync('ui-gaps',writerCases(),sdkWriter);
+  const writers = writerCases();
+  await compareAsync('ui-gaps',writers,sdkWriter);
+  // One callback without the other, and work that goes on after the client left.
+  await compareAsync('ui-gaps',writers.filter(item=>item.track).slice(0,600).map((item,n)=>({...item,only:n%2 ? 'end' : 'step'})),sdkWriter);
+  await compareAsync('ui-gaps',writers.filter(item=>item.actions.at(-1).op === 'cancel').map(item=>({...item,actions:[...item.actions,{op:'write',chunk:{type:'start-step'}},{op:'merge',id:'z'},{op:'push',id:'z',chunk:{type:'start'}},
+    {op:'outcome',outcome:{status:'completed'}},{op:'close',id:'z'},{op:'return'}]})),sdkWriter);
+  // The default ID is random. Both sides name it once, so its form and every use of it count.
+  const named = value => { const text = JSON.stringify(value), id = /"messageId\\":\\"([0-9A-Za-z]{16})\\"/.exec(text)?.[1]; return JSON.parse(id ? text.replaceAll(id,'<id>') : text); };
+  await compareAsync('ui-gaps',[undefined,[],[{id:'u',role:'user',parts:[{type:'text',text:'Hi'}]}],[{id:'r',role:'assistant',parts:[]}]].flatMap(originalMessages=>[true,false].map(track=>({what:'writer',generate:'default',track,
+    ...(originalMessages ? {originalMessages} : {}),actions:[{op:'write',chunk:{type:'start'}},{op:'write',chunk:{type:'finish-step'}},{op:'return'}]}))),sdkWriter,named);
   // The SDK crashes when it merges metadata with items into a number, string or boolean.
-  const cases = await usable(streamCases(),sdkStream,/^Cannot use 'in' operator to search for /,256);
+  const cases = await usable(streamCases(),sdkStream,/^Cannot use 'in' operator to search for /,271);
   for (let at=0;at<cases.length;at+=2000) await compareAsync('ui-gaps',cases.slice(at,at+2000),sdkStream);
+  await compareAsync('ui-gaps',cases.filter(item=>item.settings.track).slice(0,800).map((item,n)=>({...item,only:n%2 ? 'end' : 'step'})),sdkStream);
 }

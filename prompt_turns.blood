@@ -57,6 +57,7 @@ priv fn prompt_turn(model: Model, item: std.json.Value, last: bool, config: Opti
     while claude && end > 0 && blank_text(content.at(end-1) ?? .Null) { end -= 1 }
     let message = Message { role: if role == "assistant" { .Assistant } else { .User }, no_content: content.len() == 0 }
     let options = item.get("providerOptions") ?? .Null
+    if role == "assistant" { message.prompt_tools = prompt_tools(content) }
     let pieces: u64 = 0
     for i in 0..content.len() {
         let part = content.at(i) ?? .Null
@@ -107,6 +108,26 @@ priv fn prompt_turn(model: Model, item: std.json.Value, last: bool, config: Opti
     message
 }
 
+// Empty without provider-executed parts. Then the calls of the message tell the same.
+priv fn prompt_tools(content: std.json.Value) -> Vec<PromptTool> {
+    let list: Vec<PromptTool> = []
+    let settled = false
+    for i in 0..content.len() {
+        let part = content.at(i) ?? .Null
+        let kind = json_text(part,"type")
+        if kind == "tool-result" || json_flag(part,"providerExecuted") { settled = true }
+        if kind != "tool-call" && kind != "tool-result" { continue }
+        list.push(PromptTool { id: json_text(part,"toolCallId"), name: json_text(part,"toolName"),
+            output: if kind == "tool-result" { .Some(part.get("output") ?? .Null) } else { .None } })
+    }
+    if settled { list } else { [] }
+}
+
+priv fn earlier_tools(message: Message) -> Vec<PromptTool> {
+    if !message.prompt_tools.is_empty() { return message.prompt_tools.clone() }
+    message.calls.map { call => PromptTool { id: call.id.clone(), name: call.name.clone() } }
+}
+
 // V4 messages retain the original turn boundaries for hooks. Only the
 // provider request groups adjacent assistant turns for Anthropic.
 priv fn native_prompt(model: Model, items: Vec<std.json.Value>, mut config: Options) -> Vec<Message> fails { Error, SDKError } {
@@ -141,6 +162,10 @@ priv fn native_prompt(model: Model, items: Vec<std.json.Value>, mut config: Opti
         if model.provider is .Anthropic && turn.role == .Assistant && !messages.is_empty() {
             let index = messages.len()-1
             if messages[index].role == .Assistant {
+                if !turn.prompt_tools.is_empty() || !messages[index].prompt_tools.is_empty() {
+                    messages[index].prompt_tools = earlier_tools(messages[index])
+                    for entry in earlier_tools(turn) { messages[index].prompt_tools.push(entry.clone()) }
+                }
                 messages[index].text.push(turn.text)
                 let offset = messages[index].calls.len()
                 let pieces = messages[index].response_text.len() + offset

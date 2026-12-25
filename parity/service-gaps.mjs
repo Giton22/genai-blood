@@ -5,9 +5,13 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogle } from '@ai-sdk/google';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createGateway, GatewayError } from '@ai-sdk/gateway';
-import { MockEmbeddingModelV4, MockRerankingModelV4, MockSpeechModelV4, MockTranscriptionModelV4 } from 'ai/test';
+import { Experimental_DecisionMockModelV4, Experimental_ExtractionMockModelV4, MockEmbeddingModelV4, MockRerankingModelV4, MockSpeechModelV4, MockTranscriptionModelV4 } from 'ai/test';
 import { tracingChannel } from 'node:diagnostics_channel';
 import { withRetryClock } from './retry.mjs';
+import { accountCases, accountReference, projectWebhook, webhookCases, webhookClockCases, webhookClockReference, webhookReference } from './account-jobs.mjs';
+import { providerResultsCases, providerResultsReference } from './batch-results.mjs';
+import { providerStartCases, providerStartReference } from './provider-batches.mjs';
+import { gatewayLogin, numberTexts, oidcToken, withOidc, batchJobCases, batchJobReference, projectJob, videoJobCases, videoJobReference } from './provider-jobs.mjs';
 
 const opt = value => value ?? null;
 
@@ -80,6 +84,12 @@ async function spanReference(input) {
     transcribe: () => ai.transcribe({ ...common, audio: new Uint8Array([1, 2, 3]), model: new MockTranscriptionModelV4({ ...ids,
       doGenerate: async () => attempt({ text: input.empty ? '' : 'hi', segments: [], language: 'en', durationInSeconds: 1,
         warnings: [], response: { timestamp: new Date(0), modelId: 'demo', headers: {} } }) }) }),
+    ...Object.fromEntries(['decide', 'evaluate'].map(name => [`experimental_${name}`, () => ai[`experimental_${name}`]({ ...common, state: 's',
+      questions: { q: { type: 'boolean', instructions: 'i' } }, model: new Experimental_DecisionMockModelV4({ ...ids,
+        doDecide: async () => attempt({ answers: input.empty ? {} : { q: { type: 'boolean', probability: 1 } }, warnings: [] }) }) })])),
+    experimental_extract: () => ai.experimental_extract({ ...common, state: 's', fields: { q: { type: 'text' } },
+      model: new Experimental_ExtractionMockModelV4({ ...ids,
+        doExtract: async () => attempt({ answers: input.empty ? {} : { q: { type: 'text', value: 'a' } }, warnings: [] }) }) }),
   };
   let value;
   await withRetryClock(0, async () => { value = await recordSpans(run[input.operation]); });
@@ -98,7 +108,7 @@ function spanCases() {
     }
   }
   // The Backend host retries by itself. The span surrounds the complete operation.
-  for (const operation of ['generateSpeech', 'transcribe']) {
+  for (const operation of ['generateSpeech', 'transcribe', 'experimental_decide', 'experimental_evaluate', 'experimental_extract']) {
     for (const failures of [0, 1]) {
       for (const empty of [false, true]) cases.push({ kind: 'span', operation, failures, maxRetries: 0, empty, values: [] });
     }
@@ -281,6 +291,8 @@ const headerLines = lines => Object.fromEntries(lines.map(line => {
   return [line.slice(0, at).trim().toLowerCase(), line.slice(at + 1).trim()];
 }));
 
+// The text of every number in a JSON body, which JSON.parse would hide: 3.0 is not what the SDK sends for 3.
+
 // Header lines and serialized bodies become objects. Every value stays as sent.
 // As in the reference, the user agent (it names the runtime) and the clock time of a response are left out.
 const projectBloodGateway = value => {
@@ -288,10 +300,24 @@ const projectBloodGateway = value => {
   const trace = value.trace.map(entry => {
     if (!Array.isArray(entry.headers)) return entry;
     const { 'user-agent': _agent, ...headers } = headerLines(entry.headers);
-    return { ...entry, headers, body: JSON.parse(entry.body) };
+    const body = JSON.parse(entry.body);
+    if (body.headers) delete body.headers['user-agent'];
+    return { ...entry, headers, body, numbers: numberTexts(entry.body) };
   });
+  // The cause of an error is compared by its own units.
+  if (value.error?.response) {
+    const { cause: _cause, ...error } = value.error;
+    return { ...value, trace, error: { ...error, response: { modelId: error.response.modelId } } };
+  }
+  // As in the reference, the clock times of image responses are left out.
+  for (const field of ['result', 'error']) if (value[field]?.calls) {
+    const untimed = ({ timestamp, ...response }) => { assert.ok(timestamp === undefined || !Number.isNaN(Date.parse(timestamp))); return response; };
+    return { ...value, trace, [field]: { ...value[field], responses: value[field].responses.map(untimed), calls: value[field].calls.map(call => ({ ...call, response: untimed(call.response) })) } };
+  }
   if (value.result?.response?.timestamp === undefined) return { ...value, trace };
   const { timestamp, ...response } = value.result.response;
+  // The ID of a Gateway text response is new for each call.
+  if (value.result.finishReason !== undefined) { assert.match(response.id, /./); delete response.id; }
   assert.ok(!Number.isNaN(Date.parse(timestamp)));
   return { ...value, trace, result: { ...value.result, response } };
 };
@@ -301,6 +327,7 @@ const gatewayFailure = error => {
     return { name: error.name, message: error.message, reason: error.reason,
       lastError: gatewayFailure(error.lastError), errors: error.errors.map(gatewayFailure) };
   }
+  if (ai.InvalidResponseDataError.isInstance(error)) return { name: error.name, message: error.message, data: error.data };
   if (error.name === 'RetryableNoImageResultError') return { name: error.name, message: error.message };
   if (!GatewayError.isInstance(error)) {
     return { kind: error.name === 'AbortError' ? 'Cancelled' : ai.NoImageGeneratedError.isInstance(error) ? 'NoImage' : error.message };
@@ -311,35 +338,56 @@ const gatewayFailure = error => {
 };
 
 // JSON schemas come without a validator. This one checks what the fixtures use.
-const batchToolSet = tools => tools && Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, {
+export const batchToolSet = tools => tools && Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, {
   ...tool, ...(tool.inputSchema && { inputSchema: ai.jsonSchema(tool.inputSchema, { validate: value =>
     value !== null && typeof value === 'object' && !Array.isArray(value) && (tool.inputSchema.required ?? []).every(key => key in value)
       ? { success: true, value } : { success: false, error: new Error('Input does not match the tool schema.') } }) }) }]));
 
+// As output_fixture in the runner. A schema without a validator accepts every value.
+export const batchOutput = ({ kind, schema, options, minItems, maxItems, name, description }) => {
+  const base = { ...(name !== undefined && { name }), ...(description !== undefined && { description }) };
+  if (kind === 'text') return ai.Output.text();
+  if (kind === 'json') return ai.Output.json(base);
+  if (kind === 'choice') return ai.Output.choice({ options, ...base });
+  return kind === 'object' ? ai.Output.object({ schema: ai.jsonSchema(schema), ...base })
+    : ai.Output.array({ element: ai.jsonSchema(schema), minItems, maxItems, ...base });
+};
+
+// A replaced authentication failure and the errors of the requests, with every field. The value is the provider or the requests.
+const batchError = (error, requests) => {
+  assert(ai.AISDKError.isInstance(error) || error.name === 'GatewayAuthenticationError', error);
+  assert(error.cause === undefined, error);
+  const { value } = error;
+  return { ...error, name: error.name, message: error.message,
+    ...(value !== undefined && { value: error.parameter === 'provider' ? value.provider : Array.isArray(value) ? requests : value }) };
+};
+
 const failureText = error => ({ name: error.name, message: error.message });
 
 async function batchCall(input, api, settings) {
-  const { batch, requests, tools, webhookUrl, limit, cursor } = input.payload;
+  const { batch, requests, tools, webhookUrl, limit, cursor, trusted } = input.payload;
+  const output = input.payload.output && batchOutput(input.payload.output);
   const base = { ...settings, provider: api, ...(input.providerOptions && { providerOptions: input.providerOptions }) };
   const plain = value => JSON.parse(JSON.stringify(value));
   try {
     if (input.operation === 'batch-start') {
-      return { result: plain(await ai.experimental_startBatch({ ...base, webhookUrl,
-        requests: requests.map(({ tools: set, ...request }) => ({ ...request, ...(set !== undefined && { tools: batchToolSet(set) }) })) })) };
+      return { result: plain(await ai.experimental_startBatch({ ...base, webhookUrl, output, requests: requests.map(({ tools: set, ...request }) =>
+        ({ ...request, ...(trusted && { allowSystemInMessages: true }), ...(set !== undefined && { tools: batchToolSet(set) }) })) })) };
     }
     if (input.operation === 'batch-status') return { result: plain(await ai.experimental_getBatchStatus({ ...base, batch })) };
     if (input.operation === 'batch-cancel') return { result: plain(await ai.experimental_cancelBatch({ ...base, batch })) };
     if (input.operation === 'batch-list') return { result: plain(await ai.experimental_listBatches({ ...base, limit, cursor })) };
   } catch (error) {
-    // These name the input that Blood refuses with its own error type.
-    if (ai.InvalidArgumentError.isInstance(error)) return { error: { kind: 'InvalidInput' } };
-    if (ai.UnsupportedFunctionalityError.isInstance(error)) return { error: { kind: 'Unsupported' } };
-    throw error;
+    if (GatewayError.isInstance(error) || ai.RetryError.isInstance(error) || error.name === 'AbortError') throw error;
+    // Blood has no function that lists the batches of the Gateway.
+    if (input.operation === 'batch-list') return { error: { kind: error.name === 'AI_UnsupportedFunctionalityError' ? 'Unsupported' : error.message, feature: error.functionality } };
+    return { error: batchError(error, requests) };
   }
   const rows = [];
   try {
-    for await (const row of ai.experimental_getBatchResults({ ...base, batch, tools: batchToolSet(tools) })) rows.push(plain(row));
+    for await (const row of ai.experimental_getBatchResults({ ...base, batch, output, tools: batchToolSet(tools) })) rows.push(plain(row));
   } catch (error) {
+    if (error.name.startsWith('Gateway') && !GatewayError.isInstance(error)) return { error: batchError(error) };
     if (rows.length === 0 && (GatewayError.isInstance(error) || ai.RetryError.isInstance(error) || error.name === 'AbortError')) throw error;
     // A TypeError or RangeError is a crash of the reference and not an expected failure.
     assert(!(error instanceof TypeError || error instanceof RangeError), error);
@@ -361,6 +409,11 @@ function gatewayBatchCases() {
   const text = id => JSON.stringify({ type: 'text', id, status: 'succeeded', result: { content: [{ type: 'text', text: id }],
     finishReason: { unified: 'stop', raw: 'stop' }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 2 } } } });
 
+  // The largest line of the results, in bytes, with and without a line end and with wide characters.
+  for (const lines of [[text('a')], [text('é😀')], [text('a'), text('bb'), text('c')]]) for (const end of ['', '\n', '\r\n']) {
+    const size = Math.max(...lines.map(line => Buffer.byteLength(line)));
+    for (const maxLineBytes of [1, size - 1, size, size + 1, size + 2]) add('results', { batch }, [lines.join(end || '\n') + end], { maxLineBytes });
+  }
   // Failures, retries, delays and aborts of every operation.
   const calls = { start: [{ requests: [row] }, started], status: [{ batch }, pending], cancel: [{ batch }, pending], results: [{ batch }, text('a')], list: [{}, pending] };
   for (const [operation, [payload, good]] of Object.entries(calls)) {
@@ -399,6 +452,94 @@ function gatewayBatchCases() {
   start({ tools: { t: plain } }, { tools: { t: { inputSchema: { required: ['a'], properties: schema.properties, type: 'object' } } } });
   start({ tools: { t: plain } }, { tools: { t: { inputSchema: { ...schema, required: [] } } } });
 
+  // Prompts of every form, the instructions and the messages that need trust.
+  const user = content => ({ role: 'user', content });
+  const call = { type: 'tool-call', toolCallId: 'c', toolName: 't', input: { a: 1 } };
+  const answered = { type: 'tool-result', toolCallId: 'c', toolName: 't', output: { type: 'json', value: { b: 2 } } };
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const prompts = [{ prompt: '' }, { prompt: 'a', system: 'S' }, { prompt: 'a', instructions: 'I' }, { prompt: 'a', instructions: 'I', system: 'S' },
+    { prompt: 'a', instructions: null, system: 'S' }, { prompt: 'a', instructions: '' }, { prompt: null, messages: [user('b')] },
+    { prompt: 'a', messages: [user('b')] }, { prompt: [user('p'), { role: 'assistant', content: 'q' }, user('r')] }, { prompt: [] }, { messages: [] },
+    { prompt: 'a', instructions: { role: 'system', content: 'x', providerOptions: { openai: { y: 1 } } } },
+    { prompt: 'a', instructions: [{ role: 'system', content: 'x' }, { role: 'system', content: 'y' }] }, { prompt: 'a', instructions: [] },
+    { messages: [{ role: 'system', content: 'sys' }, user('b')] }, { messages: [user('b'), { role: 'system', content: 'sys', providerOptions: { p: { z: 1 } } }], instructions: 'I' },
+    { messages: [{ role: 'robot', content: 'b' }] }, { messages: [{ ...user('b'), providerOptions: { p: { z: 1 } } }] },
+    ...[[{ type: 'text', text: 'x', providerOptions: { p: { z: 1 } } }], [], [{ type: 'text', text: '' }], [{ type: 'image', image: png }],
+      [{ type: 'image', image: `data:image/png;base64,${png}` }], [{ type: 'image', image: 'https://files.example.test/a.png' }],
+      [{ type: 'image', image: 'https://files.example.test/a.png', mediaType: 'image/webp' }], [{ type: 'file', data: 'aGk=', mediaType: 'application/pdf', filename: 'a.pdf' }],
+      [{ type: 'file', data: 'https://files.example.test/a.pdf', mediaType: 'application/pdf' }], [{ type: 'file', data: { type: 'url', url: 'http://files.example.test/a' }, mediaType: 'audio/wav' }],
+      [{ type: 'file', data: { type: 'data', data: 'aGk=' }, mediaType: 'text/plain' }], [{ type: 'file', data: { type: 'text', text: 'hi' }, mediaType: 'text/plain' }],
+      [{ type: 'file', data: { type: 'reference', reference: { gateway: 'f1' } }, mediaType: 'text/plain' }]].map(content => ({ messages: [user(content)] })),
+    { messages: [user('a'), { role: 'assistant', content: [{ type: 'reasoning', text: 'r', providerOptions: { p: { s: 1 } } }, { type: 'text', text: '' }, { type: 'text', text: 'b' }, call] },
+      { role: 'tool', content: [answered] }, user('c')] },
+    { messages: [user('a'), { role: 'assistant', content: [call, { ...call, toolCallId: 'd' }] }, { role: 'tool', content: [answered] }, { role: 'tool', content: [{ ...answered, toolCallId: 'd' }] }] },
+    { messages: [user('a'), { role: 'assistant', content: [call] }] }, { messages: [user('a'), { role: 'assistant', content: [call] }, user('b')] },
+    { messages: [user('a'), { role: 'assistant', content: [call] }, { role: 'tool', content: [{ ...answered, output: { type: 'content', value: [{ type: 'text', text: 'x' },
+      { type: 'file-data', data: 'aGk=', mediaType: 'image/png' }, { type: 'image-data', data: png, mediaType: 'image/png' },
+        { type: 'image-url', url: 'https://files.example.test/a.png' }, { type: 'file-url', url: 'https://files.example.test/a.pdf' }, { type: 'file-id', fileId: 'f1' }] } }] }] },
+    { messages: [user('a'), { role: 'assistant', content: [{ ...call, providerExecuted: true }, { ...answered, output: { type: 'text', value: 'x' } }, { type: 'text', text: 'done' }] }] }];
+  const { prompt: _prompt, ...bare } = row;
+  for (const fields of prompts) for (const trusted of [false, true]) add('start', { requests: [{ ...bare, ...fields }], trusted }, [started]);
+  add('start', { requests: [row, { ...bare, id: 's', messages: [user('b')] }, { ...bare, id: 't', prompt: [] }] }, [started]);
+
+  // Every call setting, its checks and their order.
+  for (const fields of [{ maxOutputTokens: 5, temperature: 0.5, topP: 0.9, topK: 3, presencePenalty: 0.1, frequencyPenalty: -0.1, seed: -4, stopSequences: ['x'], reasoning: 'high',
+    providerOptions: { openai: { x: 1 } } }, { maxOutputTokens: null, temperature: null, seed: null, stopSequences: null, reasoning: null }, { maxOutputTokens: 0 }, { maxOutputTokens: -1 },
+    { maxOutputTokens: 1.5 }, { maxOutputTokens: '5' }, { seed: 1.5 }, { seed: 'x' }, { seed: 1.5, maxOutputTokens: 0 }, { seed: 1.5, messages: [], prompt: undefined },
+    { temperature: 'warm', topK: 1.5 }, { headers: { a: 'b' }, maxRetries: 4 }]) start(fields);
+  start({ maxOutputTokens: 0, tools: { t: plain } }, { tools: { t: rich } });
+  start({}, { maxOutputTokens: 0 });
+  start({}, { maxOutputTokens: 0, type: 'image' });
+
+  // Refused lists of requests.
+  add('start', { requests: [] }, [started]);
+  for (const ids of [[''], [' '], ['a', 'a'], ['a', '', 'a'], ['a', 'b', 'a "q"', 'a "q"']]) start(...ids.map(id => ({ id })));
+  start({ model: undefined });
+  start({ model: null });
+  start({ model: 'm/one' }, { model: 'm/two' }, { model: 'm/three' });
+  start({ model: 'm/one' }, { model: undefined });
+  for (const type of ['image', 'audio', undefined, null, 5]) {
+    start({ type });
+    start({}, { type });
+    start({ type, model: 'm/two' }, {});
+    start({ type }, { seed: 0.5 });
+  }
+
+  // Output formats of the start request.
+  const formats = [{ kind: 'text' }, { kind: 'json' }, { kind: 'json', name: 'N', description: 'D' }, { kind: 'object', schema }, { kind: 'object', schema, name: 'N', description: '' },
+    { kind: 'array', schema }, { kind: 'array', schema, minItems: 1, maxItems: 2, name: 'N' }, { kind: 'choice', options: ['x', 'y'] }];
+  for (const output of formats) add('start', { requests: [row, { ...row, id: 's' }], output }, [started]);
+
+  // The parsed output of each item, or the reason why there is none.
+  const answer = (content, fields) => JSON.stringify({ type: 'text', id: 'x', status: 'succeeded', result: { content: content.map(text => ({ type: 'text', text })),
+    finishReason: { unified: 'stop' }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } }, ...fields } });
+  const texts = ['', '{', 'plain', 'null', '5', '{"a":1}', '{"b":1}', '[1]', '{"elements":[]}', '{"elements":[{"a":1}]}', '{"elements":[{"a":1},{"a":2},{"a":3}]}', '{"elements":5}',
+    '{"result":"x"}', '{"result":"z"}', '{"result":5}', '{"__proto__":{"a":1}}'];
+  for (const output of formats) {
+    for (const value of texts) add('results', { batch, output }, [answer([value])]);
+    for (const unified of ['length', 'tool-calls', 'content-filter', 'error', 'other']) {
+      for (const content of [[], [''], ['{"a":1}']]) add('results', { batch, output }, [answer(content, { finishReason: { unified } })]);
+    }
+    for (const structuredOutputText of ['{"a":2}', '', null]) add('results', { batch, output }, [answer(['{"a":1}'], { structuredOutputText })]);
+    add('results', { batch, output }, [[answer(['{"a"', ':1}']), JSON.stringify({ type: 'text', id: 'f', status: 'failed', error: { message: 'no' } }), text('z')].join('\n')]);
+  }
+
+  // A batch of another provider, and headers of one call.
+  for (const operation of ['status', 'cancel', 'results']) {
+    for (const provider of ['openai.batch', '', undefined, null]) add(operation, { batch: { ...batch, provider } }, [pending]);
+  }
+  for (const [operation, [payload, good]] of Object.entries(calls)) {
+    if (operation === 'list') continue;
+    for (const callHeaders of [['X-Demo: a'], ['AI-Model-Id: other', 'ai-o11y-region: other'], ['authorization: Bearer other', 'Idempotency-Key: h'], ['Content-Type: text/plain']]) {
+      add(operation, payload, [good], { callHeaders, headers: ['x-demo: provider', 'x-team: t'], observability: { region: 'iad1' } });
+    }
+    for (const callHeaders of [['ai-gateway-auth-method: oidc'], ['Authorization: Bearer other']]) add(operation, payload, [failure(401, 'authentication_error')], { callHeaders, maxRetries: 0 });
+    for (const production of [false, true]) for (const type of ['authentication_error', 'forbidden', 'future_type']) add(operation, payload, [failure(401, type)], { production });
+    add(operation, payload, [failure(401, 'authentication_error'), good], { maxRetries: 1 });
+    add(operation, payload, [busy, failure(401, 'authentication_error')], { maxRetries: 1 });
+  }
+  for (const gateway of [{ idempotencyKey: 'k1' }, {}]) add('start', { requests: [row] }, [started], { providerOptions: { gateway }, callHeaders: ['idempotency-key: other'] });
+
   // A damaged line keeps the rows before it.
   const results = (lines, payload = {}) => add('results', { batch, ...payload }, [lines.join('\n')], { maxRetries: 0 });
   for (const damage of ['{', '{"type":"text"', 'null', '5', '[]', '"x"', '{}', '{"type":"image","id":"a","status":"succeeded"}', '{"type":"text","id":5,"status":"later"}',
@@ -432,12 +573,6 @@ function gatewayBatchCases() {
   return cases;
 }
 
-const projectBatchCall = value => {
-  const kind = value.error?.kind;
-  if (kind === 'InvalidInput' || kind === 'Unsupported') return { ...projectBloodGateway(value), error: { kind } };
-  return projectBloodGateway(value);
-};
-
 // Vercel describes the deployment in the environment and the request in a global.
 const requestContext = Symbol.for('@vercel/request-context');
 function withDeployment(about, run) {
@@ -455,7 +590,13 @@ function withDeployment(about, run) {
   });
 }
 
-const gatewayReference = input => withDeployment(input.observability, () => gatewayCall(input));
+const gatewayReference = input => withDeployment(input.observability, async () => {
+  const before = process.env.NODE_ENV;
+  if (input.production) process.env.NODE_ENV = 'production';
+  try { return await withOidc(input.oidc, () => gatewayCall(input)); } finally {
+    if (before === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = before;
+  }
+});
 
 async function gatewayCall(input) {
   const trace = [];
@@ -473,7 +614,9 @@ async function gatewayCall(input) {
         headers['idempotency-key'] = 'aisdk_vid_token';
       }
     }
-    trace.push({ url: String(url), headers, body: JSON.parse(init.body) });
+    const body = JSON.parse(init.body);
+    if (input.operation === 'text') delete body.headers['user-agent'];
+    trace.push({ url: String(url), headers, body, numbers: numberTexts(init.body) });
     const reply = input.replies[index++];
     if (input.abort === 'request') abort.abort();
     if (reply.status === 0) {
@@ -486,12 +629,14 @@ async function gatewayCall(input) {
     const push = timers.push;
     timers.push = ms => { trace.push({ wait: ms }); return push.call(timers, ms); };
     try {
-      const api = createGateway({ apiKey: 'synthetic', fetch, baseURL: input.baseURL,
+      const api = createGateway({ ...gatewayLogin(input), fetch, baseURL: input.baseURL,
+        ...(input.maxLineBytes !== undefined && { batchResultDownloads: { maxLineBytes: input.maxLineBytes } }),
         headers: input.headers && Object.fromEntries(input.headers.map(line => {
           const at = line.indexOf(':');
           return [line.slice(0, at).trim(), line.slice(at + 1).trim()];
         })) });
-      const settings = { maxRetries: input.maxRetries, abortSignal: abort.signal };
+      const settings = { maxRetries: input.maxRetries, abortSignal: abort.signal, ...(input.callHeaders && {
+        headers: Object.fromEntries(input.callHeaders.map(line => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()])) }) };
       if (input.operation === 'embed') {
         const result = await ai.embedMany({ ...settings,
           model: api.embeddingModel('openai/demo'), values: ['one', 'two'], ...input.payload });
@@ -499,17 +644,69 @@ async function gatewayCall(input) {
         const { values, embeddings, usage, warnings, providerMetadata, responses } = result;
         return { trace, result: { values, embeddings, usage, warnings, providerMetadata, responses } };
       }
+      if (input.operation === 'image' && input.model) {
+        const untimed = ({ timestamp, ...response }) => { assert.ok(timestamp instanceof Date); return response; };
+        let result;
+        try { result = await ai.generateImage({ ...settings, model: api.image('openai/demo'), ...input.payload }); } catch (error) {
+          if (!ai.NoImageGeneratedError.isInstance(error)) throw error;
+          return { trace, error: JSON.parse(JSON.stringify({ name: error.name, message: error.message, responses: error.responses.map(untimed), calls: error.calls.map(call => ({ ...call, response: untimed(call.response) })) })) };
+        }
+        const file = ({ base64, mediaType, providerMetadata }) => ({ base64, mediaType, providerMetadata });
+        return { trace, result: JSON.parse(JSON.stringify({ images: result.images.map(file), warnings: result.warnings, usage: result.usage, providerMetadata: result.providerMetadata,
+          responses: result.responses.map(untimed), calls: result.calls.map(call => ({ ...call, images: call.images.map(file), response: untimed(call.response) })) })) };
+      }
       if (input.operation === 'image') {
         const { image } = await ai.generateImage({ ...settings, model: api.image('openai/demo'), prompt: 'Hi' });
         return { trace, result: { data: image.base64, mediaType: image.mediaType } };
       }
+      const plain = value => JSON.parse(JSON.stringify(value));
+      if (input.operation === 'text') {
+        const { tools, output, trusted, ...request } = input.payload;
+        const spec = output && batchOutput(output);
+        let result;
+        try {
+          result = await ai.generateText({ ...settings, ...request, model: api('openai/demo'), output: spec,
+            ...(trusted && { allowSystemInMessages: true }), ...(tools && { tools: batchToolSet(tools) }), ...(input.providerOptions && { providerOptions: input.providerOptions }) });
+        } catch (error) {
+          if (GatewayError.isInstance(error) || ai.RetryError.isInstance(error) || error.name === 'AbortError') throw error;
+          // The setup help of the SDK is a plain error with a Gateway name.
+          assert(ai.AISDKError.isInstance(error) || ['GatewayAuthenticationError', 'GatewayError'].includes(error.name), error);
+          const { cause: _cause, response, ...fields } = error;
+          return { trace, error: plain({ ...fields, name: error.name, message: error.message, ...(response && { response: { modelId: response.modelId } }) }) };
+        }
+        const { content, text, finishReason, rawFinishReason, usage, response: { id, timestamp, modelId }, providerMetadata, warnings } = result;
+        let parsed;
+        // As in the batch results, a refused output is a field of the result.
+        if (spec) try { parsed = { output: result.output }; } catch (error) { parsed = { outputError: { type: error.name, message: error.message } }; }
+        return { trace, result: plain({ content, text, finishReason, rawFinishReason, usage, response: { id, timestamp, modelId }, providerMetadata, warnings, ...parsed }) };
+      }
+      if (input.operation === 'speech') {
+        const { audio } = await ai.generateSpeech({ ...settings, model: api.speech('openai/demo'), ...input.payload });
+        return { trace, result: { data: audio.base64, mediaType: audio.mediaType } };
+      }
+      if (input.operation === 'transcribe') {
+        const { text } = await ai.transcribe({ ...settings, model: api.transcription('openai/demo'), audio: input.payload.data });
+        return { trace, result: text };
+      }
+      if (['decision', 'evaluation', 'extraction'].includes(input.operation)) {
+        const { answers, usage, warnings, providerMetadata } = input.operation === 'extraction'
+          ? await ai.experimental_extract({ ...settings, model: api.extraction('openai/demo'), ...input.payload })
+          : input.operation === 'decision' ? await ai.experimental_decide({ ...settings, model: api.decision('openai/demo'), ...input.payload })
+            : await ai.experimental_evaluate({ ...settings, model: api.evaluation('openai/demo'), ...input.payload });
+        return { trace, result: plain({ answers, usage, warnings, providerMetadata }) };
+      }
       if (input.operation.startsWith('batch-')) return { trace, ...(await batchCall(input, api, settings)) };
       if (input.operation.startsWith('video')) {
         const model = api.video('openai/demo');
-        const { response, ...result } = input.operation === 'video-status'
+        const result = input.operation === 'video-status'
           ? await ai.experimental_getVideoStatus(model, { ...settings, ...input.payload })
-          : input.operation === 'video-start' ? await ai.experimental_startVideo({ ...settings, model, generateAudio: false, ...input.payload })
-          : await ai.experimental_generateVideo({ ...settings, model, generateAudio: false, ...input.payload });
+          : input.operation === 'video-start' ? await ai.experimental_startVideo({ ...settings, model, ...input.payload })
+          : await ai.experimental_generateVideo({ ...settings, model, ...input.payload });
+        if (input.operation !== 'video') {
+          assert.ok(result.response.timestamp instanceof Date);
+          // videoJobCases compare the time.
+          result.response.timestamp = '2026-01-01T00:00:00.000Z';
+        }
         return { trace, result: input.operation !== 'video' ? JSON.parse(JSON.stringify(result))
           : { data: result.video.base64, mediaType: result.video.mediaType } };
       }
@@ -521,6 +718,8 @@ async function gatewayCall(input) {
       }
       return { trace, result: ranking.map(entry => ({ index: entry.originalIndex, score: entry.score })) };
     } catch (error) {
+      // The functions for batches, started videos and texts also report the text of an abort.
+      if (error.name === 'AbortError' && /^(?:batch-|video-|text$)/.test(input.operation)) return { trace, error: { name: error.name, message: error.message } };
       return { trace, error: gatewayFailure(error) };
     }
   });
@@ -697,6 +896,62 @@ function gatewayCases() {
 
 const gatewayAbout = { deploymentId: 'dpl_1', environment: 'preview', region: 'fra1', requestId: 'fra1::demo-1', projectId: 'prj_1' };
 
+// One generateText call through the Gateway.
+function gatewayTextCases() {
+  const cases = [];
+  const response = { id: 'resp_1', timestamp: '2026-01-02T03:04:05.000Z', modelId: 'demo-1' };
+  const answer = (content, fields = {}) => JSON.stringify({ content, finishReason: { unified: 'stop', raw: 'end' },
+    usage: { inputTokens: { total: 3, noCache: 2, cacheRead: 1 }, outputTokens: { total: 5, text: 4, reasoning: 1 } }, response, warnings: [], ...fields });
+  const hi = answer([{ type: 'text', text: 'Hi' }]);
+  const add = (payload, replies = [hi], fields = {}) => cases.push({ kind: 'gateway', operation: 'text', payload,
+    replies: replies.map(reply => typeof reply === 'string' ? { status: 200, body: reply } : reply), ...fields });
+  const ask = { prompt: 'Hello' };
+  const failure = (status, type, extra) => ({ status, body: JSON.stringify({ error: { message: type, type }, generationId: 'gen-1' }), ...extra });
+  const busy = failure(503, 'internal_server_error');
+  for (const settings of [{}, { maxOutputTokens: 5, temperature: 0.5, topP: 0.9, topK: 4, presencePenalty: 0.1, frequencyPenalty: 0.2, stopSequences: ['a', 'b'], seed: 7 },
+    { temperature: 0 }, { stopSequences: [] }, { maxOutputTokens: 0 }, { maxOutputTokens: 1.5 }, { seed: 0.5 }, { reasoning: 'high' }, { reasoning: 'none' }, { instructions: 'Be brief' }]) add({ ...ask, ...settings });
+  for (const messages of [[{ role: 'user', content: 'a' }], [{ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'file', data: 'aGk=', mediaType: 'image/png' }, { type: 'file', data: new URL('https://example.invalid/a.png'), mediaType: 'image/png' }] }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }],
+    [{ role: 'user', content: 'a' }, { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'c', toolName: 't', input: { a: 1 } }] }, { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c', toolName: 't', output: { type: 'text', value: 'r' } }] }],
+    [{ role: 'system', content: 's' }, { role: 'user', content: 'a' }], []]) for (const trusted of [undefined, true]) add({ messages, trusted });
+  const schema = { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] };
+  const tools = { t: { description: 'T', inputSchema: schema }, u: { inputSchema: { type: 'object' }, strict: true } };
+  for (const toolChoice of [undefined, 'auto', 'none', 'required', { type: 'tool', toolName: 't' }]) add({ ...ask, tools, toolChoice });
+  for (const id of ['perplexity_search', 'exa_search', 'parallel_search', 'browserbase_fetch', 'browserbase_search', 'deepseek_fetch', 'deepseek_search', 'tako_contents', 'tako_search']) {
+    for (const args of [{}, { maxResults: 3 }]) add({ ...ask, tools: { search: { type: 'provider', id: `gateway.${id}`, args, isProviderExecuted: true, inputSchema: { type: 'object' } } } });
+  }
+  const call = (fields = {}) => ({ type: 'tool-call', toolCallId: 'c', toolName: 't', input: '{"a":1}', ...fields });
+  const calls = { finishReason: { unified: 'tool-calls', raw: 'tool_calls' } };
+  add({ ...ask, tools }, [answer([call()], calls)]);
+  add({ ...ask, tools }, [answer([{ type: 'text', text: 'x' }, call(), call({ toolCallId: 'd', toolName: 'u', input: '' })], calls)]);
+  for (const wrong of [{ input: '{bad' }, { input: '{}' }, { toolName: 'other' }]) add({ ...ask, tools }, [answer([call(wrong)], calls)]);
+  add({ ...ask }, [answer([call()], calls)]);
+  add({ ...ask, tools }, [answer([call({ input: '{bad' }), { type: 'text', text: 'x' }, call({ toolCallId: 'd', toolName: 'u', input: '{}' })], calls)]);
+  for (const toolChoice of ['none', 'required', { type: 'tool', toolName: 'u' }]) for (const unified of ['tool-calls', 'interrupted', 'stop']) add({ ...ask, tools, toolChoice }, [answer([call()], { finishReason: { unified, raw: 'x' } })]);
+  const hosted = { search: { type: 'provider', id: 'gateway.exa_search', args: {}, isProviderExecuted: true, inputSchema: { type: 'object' } } };
+  for (const isError of [undefined, true]) add({ ...ask, tools: hosted }, [answer([call({ toolName: 'search', input: '{}', providerExecuted: true }), { type: 'tool-result', toolCallId: 'c', toolName: 'search', result: { ok: 1 }, isError }, { type: 'text', text: 'x' }])]);
+  for (const content of [[], [{ type: 'reasoning', text: 'r', providerMetadata: { p: { a: 1 } } }, { type: 'text', text: 'a' }, { type: 'text', text: 'b' }], [{ type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'aGk=' } }],
+    [{ type: 'source', sourceType: 'url', id: 's', url: 'https://example.invalid', title: 't' }]]) add(ask, [answer(content)]);
+  for (const unified of ['stop', 'length', 'content-filter', 'tool-calls', 'error', 'other']) add(ask, [answer([{ type: 'text', text: 'a' }], { finishReason: { unified, raw: unified } })]);
+  for (const fields of [{ providerMetadata: { gateway: { cost: '1' } } }, { warnings: [{ type: 'other', message: 'w' }] }, { usage: { inputTokens: { total: 1 }, outputTokens: {} } }, { usage: { inputTokens: {}, outputTokens: {} } }]) add(ask, [answer([{ type: 'text', text: 'a' }], fields)]);
+  const formats = [{ kind: 'text' }, { kind: 'json' }, { kind: 'object', schema, name: 'n', description: 'd' }, { kind: 'array', schema: { type: 'number' } }, { kind: 'choice', options: ['x', 'y'] }];
+  for (const output of formats) for (const text of ['Hi', '{"a":1}', '{"elements":[1,2]}', '{"result":"x"}', '']) {
+    add({ ...ask, output }, [answer([{ type: 'text', text }])]);
+    add({ ...ask, output }, [answer([{ type: 'text', text }], { finishReason: { unified: 'length', raw: 'l' } })]);
+  }
+  for (const maxRetries of [undefined, 0, 1]) add(ask, [busy, busy, hi], { maxRetries });
+  add(ask, [{ ...busy, headers: { 'retry-after': '3' } }, hi]);
+  add(ask, [busy, failure(400, 'invalid_request_error')]);
+  for (const type of ['authentication_error', 'forbidden', 'model_not_found', 'rate_limit_exceeded', 'future_type']) for (const production of [undefined, true]) add(ask, [failure(type === 'authentication_error' ? 401 : 400, type)], { maxRetries: 0, production });
+  for (const network of ['refused', 'timeout']) add(ask, [{ status: 0 }, { status: 0 }, hi], { network });
+  for (const reply of [hi, busy]) add(ask, [reply, hi], { abort: 'request' });
+  for (const body of ['', '{']) add(ask, [body], { maxRetries: 0 });
+  for (const login of [{ key: '' }, { key: '', oidc: oidcToken }, { oidc: oidcToken, team: 'team_1' }, { oidc: oidcToken, baseURL: 'https://gateway.example.test/v1/' }]) add(ask, [hi], login);
+  add(ask, [hi], { headers: ['X-Team: demo', 'ai-language-model-id: other'], callHeaders: ['X-Call: 1', 'x-team: call'], observability: { deploymentId: 'd', environment: 'e', region: 'r', requestId: 'q', projectId: 'p' } });
+  add(ask, [hi], { providerOptions: { gateway: { order: ['a'] } } });
+  for (const providerOptions of [{ openai: { user: 'u' } }, {}]) add({ ...ask, providerOptions });
+  return cases;
+}
+
 function gatewayModelCases() {
   const cases = [];
   const reply = (body, headers) => ({ status: 200, body: JSON.stringify(body), ...(headers && { headers }) });
@@ -719,6 +974,12 @@ function gatewayModelCases() {
     both('embed', { values: texts(total), maxParallelCalls: 1 }, [replies[0], failure(400, 'invalid_request_error')]);
   }
   both('embed', { values: [] }, []);
+
+  // Messages show an index as JavaScript prints the number, not as the reply writes it.
+  // Left out: -0.0, which succeeds and which JSON.stringify writes as 0.
+  for (const index of ['1e21', '1E+2', '2.50', '1e-7', '-1', '123456789012345678901234', '1.0', '1e400', '[2.0,null]', '"1e21"', 'null', 'true', '{}']) {
+    add('rerank', { query: 'q', documents: ['one', 'two'] }, [{ status: 200, body: `{"ranking":[{"index":${index},"relevanceScore":1}],"warnings":[]}` }], { model: true });
+  }
 
   const article = { title: 'one', text: 'first', nested: { a: [1, null] } };
   const ranking = (...rows) => ({ ranking: rows.map(([index, relevanceScore]) => ({ index, relevanceScore })), warnings: [] });
@@ -764,17 +1025,61 @@ function gatewayModelCases() {
     for (const bad of ['', 'oops', '[]', 'null']) model([{ status: 200, body: bad }], { maxRetries: 0 });
   }
 
+  // The image layer: every request field, several images, files with a mask, usage and metadata.
+  const png = 'iVBORw0KGgo=';
+  const picture = (payload, body = { images: [png] }, fields = {}) => add('image', { prompt: 'Hi', ...payload }, [reply(body)], { model: true, maxRetries: 0, ...fields });
+  for (const payload of [{}, { n: 1 }, { n: 3 }, { n: 20 }, { n: 5, maxImagesPerCall: 5 }, { size: '1024x1024' }, { aspectRatio: '16:9' }, { size: '', aspectRatio: '' }, { seed: 0 }, { seed: -7 }, { size: '1x1', aspectRatio: '1:1', seed: 5, n: 2 },
+    { prompt: { text: 'Hi', images: [png] } }, { prompt: { text: 'Hi', images: [png, 'https://example.invalid/a.png'], mask: png } }, { prompt: { images: [`data:image/png;base64,${png}`] } },
+    ...[{}, { gateway: { order: ['a'] } }, { gateway: { experimental_streamingImageDecoding: false } }, { gateway: { experimental_streamingImageDecoding: null, order: ['a'] }, openai: { quality: 'low' } }].map(providerOptions => ({ providerOptions })),
+    ...[{ 'X-Demo': 'a' }, { authorization: 'Bearer other' }, { 'ai-model-id': 'other' }].map(headers => ({ headers }))]) picture(payload);
+  for (const extra of [{ images: [png, png] }, { images: ['AAEC'] }, { mediaTypes: ['image/webp'] }, { mediaTypes: [null] }, { mediaTypes: [''] }, { mediaTypes: [] }, { mediaTypes: ['application/octet-stream'] }, { images: [png, 'AAEC'], mediaTypes: [null, 'image/avif'] },
+    { warnings }, { usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 } }, { usage: { inputTokens: 3, outputTokens: null } }, { usage: {} }, { providerMetadata: { gateway: { cost: '0.1', images: [{ a: 1 }, null] }, openai: { images: [] } } },
+    { isRetryable: true }, { extra: 1 }, { images: [], isRetryable: false }]) picture({ n: 2 }, { images: [png], ...extra });
+  for (const bad of [{}, { images: 'x' }, { images: [5] }, { images: [png], mediaTypes: 'x' }, { images: [png], mediaTypes: [5] }, { images: [png], warnings: null }, { images: [png], warnings: [{ type: 'future' }] }, { images: [png], usage: null },
+    { images: [png], usage: { inputTokens: 'x' } }, { images: [png], isRetryable: 'x' }, { images: [png], providerMetadata: { a: 5 } }, { images: [png], providerMetadata: { a: { images: 5 } } }]) picture({}, bad);
+  for (const type of ['authentication_error', 'invalid_request_error', 'forbidden']) add('image', { prompt: 'Hi' }, [failure(type === 'authentication_error' ? 401 : 400, type)], { model: true });
+  for (const bad of ['', 'oops', '[]', 'null']) add('image', { prompt: 'Hi' }, [{ status: 200, body: bad }], { model: true, maxRetries: 0 });
+  // Metadata of a provider without its images list makes generateImage fail with a TypeError, so it is left out.
+  const drawn = reply({ images: [png] }), down = failure(503, 'internal_server_error');
+  for (const replies of [[down, drawn], [{ ...down, headers: { 'retry-after': '3' } }, drawn], [{ ...failure(429, 'rate_limit_exceeded'), headers: { 'retry-after-ms': '1500' } }, drawn],
+    [failure(500, 'internal_server_error'), down, drawn], [down, down, down], [down, failure(400, 'invalid_request_error')], [down, reply({ images: [] }), drawn], [reply({ images: [] }), down, drawn]]) {
+    for (const maxRetries of [undefined, 0, 1]) add('image', { prompt: 'Hi' }, replies, { model: true, maxRetries });
+    add('image', { prompt: 'Hi', n: 2 }, replies, { model: true });
+  }
+  // A reply without images is asked for again.
+  add('image', { prompt: 'Hi', n: 2 }, [reply({ images: [] }), reply({ images: [png], usage: { totalTokens: 2 } })], { model: true });
+  picture({}, { images: [png] }, { observability: gatewayAbout, headers: ['X-Host: h'], callHeaders: ['X-Call: c'], team: 't' });
+
   // Each operation sends the headers of its deployment.
   const abouts = [gatewayAbout, { region: 'fra1' }, { requestId: 'r' }, { deploymentId: '', environment: 'production' }];
   const ready = [
     ['embed', undefined, two], ['rerank', undefined, ranking([1, 0.75])],
-    ['video-start', { prompt: 'Hi' }, { operation: { id: 'v' } }], ['video-status', { operation: { id: 'v' } }, { status: 'pending' }],
-    ['batch-status', { batch: { version: 1, provider: 'gateway.batch', id: 'b' } }, { status: 'pending' }],
+    ['video-start', { prompt: 'Hi' }, { operation: { id: 'v' } }], ...[true, false, null].map(generateAudio => ['video-start', { prompt: 'Hi', generateAudio }, { operation: { id: 'v' } }]), ['video-status', { operation: { id: 'v' } }, { status: 'pending' }],
+    ...['batch-status', 'batch-cancel', 'batch-results'].map(name => [name, { batch: { version: 1, provider: 'gateway.batch', id: 'b' } }, { status: 'pending' }]),
+    ['batch-start', { requests: [{ type: 'text', id: 'r', model: 'openai/demo', prompt: 'Hi' }] }, { batchId: 'b', status: 'pending' }],
+    ['image', { prompt: 'Hi' }, { images: ['iVBORw0KGgo='] }], ['speech', { text: 'Hi' }, { audio: 'SUQzBAAAAAAAAA==' }],
+    ['transcribe', { data: 'SUQzBAAAAAAAAA==' }, { text: 'Hi' }],
+    ...['decision', 'evaluation'].map(name => [name, { state: 'Ada', questions: { q: { type: 'boolean', instructions: 'Is it?' } } },
+      { answers: { q: { type: 'boolean', probability: 1 } }, usage: { inputTokens: 3, outputTokens: 2 } }]),
+    ['video', { prompt: 'Hi' }, `data: ${JSON.stringify({ type: 'result', videos: [{ type: 'base64', data: 'AAAAIGZ0eXBpc29t', mediaType: 'video/mp4' }], warnings: [] })}\n\n`],
+    ['extraction', { state: 'Ada', fields: { q: { type: 'text', description: 'Name' } } }, { answers: { q: { type: 'text', candidates: [{ value: 'Ada', confidence: 1 }] } } }],
   ];
-  for (const observability of abouts) {
+  const oneCall = [undefined, ['X-Demo: call', 'ai-o11y-region: call', 'AI-Model-Id: call', 'ai-image-model-specification-version: 1', 'Authorization: Bearer call'],
+    ['ai-gateway-auth-method: oidc', 'content-type: text/plain']];
+  // Each operation uses the same credentials.
+  for (const login of [{ key: '' }, { key: '', oidc: oidcToken }, { oidc: oidcToken, team: 'team_1' }, { team: 'my-team', headers: ['X-Vercel-Ai-Gateway-Team: other'] }, { key: '', oidc: oidcToken, team: 't', baseURL: 'https://gateway.example.test/v1' }]) {
     for (const [operation, payload, body] of ready) {
-      add(operation, payload, [reply(body)], { observability });
-      add(operation, payload, [reply(body)], { observability, headers: ['ai-o11y-region: host', 'X-Demo: a'] });
+      add(operation, payload, [typeof body === 'string' ? { status: 200, headers: { 'content-type': 'text/event-stream' }, body } : reply(body)], login);
+      if (login.key !== '' || login.oidc) add(operation, payload, [{ status: 401, body: '{"error":{"message":"m","type":"authentication_error"}}' }], login);
+    }
+    for (const [operation, payload, body] of [['embed', { values: ['a', 'b'] }, two], ['rerank', { query: 'q', documents: ['a', 'b'] }, ranking([1, 0.75])]]) add(operation, payload, [reply(body)], { model: true, ...login });
+  }
+  for (const observability of abouts) {
+    for (const callHeaders of oneCall) for (const [operation, payload, body] of ready) {
+      const once = operation.startsWith('video') || operation.startsWith('batch') ? {} : { maxRetries: 0 };
+      add(operation, payload, [typeof body === 'string' ? { status: 200, headers: { 'content-type': 'text/event-stream' }, body } : reply(body)], { observability, callHeaders });
+      add(operation, payload, [typeof body === 'string' ? { status: 200, headers: { 'content-type': 'text/event-stream' }, body } : reply(body)], { observability, callHeaders, headers: ['ai-o11y-region: host', 'X-Demo: a'] });
+      add(operation, payload, [{ status: 401, body: '{"error":{"message":"m","type":"authentication_error"}}' }], { observability, callHeaders, ...once });
     }
   }
   // Numbers of the reply in the text of an error, as String(number) writes them.
@@ -1275,6 +1580,14 @@ function connectCases() {
       add([ready, say, delta], { sessionConfig, transcription });
     }
   }
+  // Each setting that a transcription session refuses, also as null, in the first and in later events.
+  for (const [key, value] of Object.entries({ instructions: '', voice: 'alloy', outputModalities: [], outputAudioFormat: { type: 'audio/pcm', rate: 24000 },
+    outputAudioTranscription: {}, tools: [], toolChoice: 'auto', turnDetection: { type: 'disabled' } })) {
+    for (const sessionConfig of [{ [key]: value }, { [key]: null }, { [key]: value, tools: [], voice: 'b' }]) {
+      add([ready, say], { sessionConfig, transcription: true });
+      add([ready, { send: { type: 'session-update', config: sessionConfig } }, say], { transcription: true });
+    }
+  }
   const ends = [{ code: 1000 }, { code: 1005 }, { code: 1001 }, { code: 1006 }, { code: 1006, reason: 'lost' }, { code: 1011, reason: 'server: failed' },
     { code: 1008, reason: '' }, { code: 3000, reason: 'expired é' }, { code: 4001 }, {}, { reason: 'no code' }];
   for (const open of ['error', 'abort', 'aborted']) add([], { open });
@@ -1306,8 +1619,16 @@ export async function testServiceGaps(compare, compareAsync) {
     await compareAsync('service-gap', telemetryCases(), telemetryReference, projectTelemetry);
     await compareAsync('service-gap', spanCases(), spanReference);
     await compareAsync('service-gap', gatewayCases(), gatewayReference, projectBloodGateway);
+    await compareAsync('service-gap', gatewayTextCases(), gatewayReference, projectBloodGateway);
     await compareAsync('service-gap', gatewayModelCases(), gatewayReference, projectBloodGateway);
-    await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBatchCall);
+    await compareAsync('service-gap', gatewayBatchCases(), gatewayReference, projectBloodGateway);
+    await compareAsync('service-gap', batchJobCases(), batchJobReference, projectJob);
+    await compareAsync('service-gap', providerStartCases(), providerStartReference, projectJob);
+    await compareAsync('service-gap', providerResultsCases(), providerResultsReference, projectJob);
+    await compareAsync('webhook-full', webhookCases(), webhookReference, projectWebhook);
+    await compareAsync('service-gap', webhookClockCases(), webhookClockReference);
+    await compareAsync('service-gap', accountCases(), accountReference, projectJob);
+    await compareAsync('service-gap', videoJobCases(), videoJobReference, projectJob);
     await compareAsync('service-gap', steeringCases(), steeringReference);
     await compareAsync('service-gap', heldCases(), heldReference, projectHeld);
     await compareAsync('service-gap', realtimeCases(), realtimeReference, projectRealtime);

@@ -6,7 +6,7 @@ test "Gateway rejects mismatched providers, duplicate IDs and mixed models befor
         let wrong = r#"{"batch":{"id":"b","provider":"other.batch"}}"#
         assert (try preview(endpoint, .BatchCancel, wrong)).err() == .Some(Error.InvalidInput("provider"))
         let duplicate = r#"{"requests":[{"type":"text","model":"a","prompt":"a","id":"a"},{"type":"text","model":"a","prompt":"b","id":"a"}]}"#
-        assert (try preview(endpoint, .BatchStart, duplicate)).err() == .Some(Error.InvalidInput("id"))
+        assert (try preview(endpoint, .BatchStart, duplicate)).err() == .Some(Error.InvalidInput("requests"))
         let mixed = r#"{"requests":[{"type":"text","model":"a","prompt":"a","id":"a"},{"type":"text","model":"b","prompt":"b","id":"b"}]}"#
         assert (try preview(endpoint, .BatchStart, mixed)).err() == .Some(Error.InvalidInput("model"))
     }
@@ -201,7 +201,112 @@ test "a batch start is sent once and refuses two definitions of one tool" {
         assert (try refused_batch(endpoint, "{\"requests\":[$one]}")).err() == .Some(Error.Http(503))
         assert posts.load(.Acquire) == 1
         let other = row.replace("ID", "b").replace("TYPE", "array")
-        assert (try refused_batch(endpoint, "{\"requests\":[$one,$other]}")).err() == .Some(Error.InvalidInput("tools"))
+        assert (try refused_batch(endpoint, "{\"requests\":[$one,$other]}")).err() == .Some(Error.InvalidInput("requests"))
         assert posts.load(.Acquire) == 1
+    }
+}
+
+priv layer BatchPrompts: Transport {
+    fn post(request: Request) -> Response {
+        assert request.url.ends_with("/batch/start")
+        assert request.headers.contains("X-Demo: call") && !request.headers.contains("x-demo: provider")
+        let body = std.json.Value.parse(request.body) ?? .Null
+        let options = ((body.get("requests") ?? .Null).at(0) ?? .Null).get("options") ?? .Null
+        let prompt = options.get("prompt") ?? .Null
+        assert prompt.len() == 3 && json_text(prompt.at(0) ?? .Null, "content") == "Be short"
+        assert json_text(options.get("responseFormat") ?? .Null, "type") == "json"
+        assert json_text(body, "callbackUrl") == "https://example.invalid/hook"
+        Response { status: 200, body: r#"{"batchId":"b","status":"pending"}"# }
+    }
+}
+
+priv fn start_error(requests: str, options: BatchStartOptions = BatchStartOptions {})
+    -> str needs { Transport } fails { Error, GatewayError }
+{
+    gateway_start_batch(GatewaySettings {}, Endpoint { provider: "gateway", model: "" }, "k", std.json.Value.parse(requests) ?? .Null, options) catch {
+        SDKError { message, .. } => return message.clone(),
+        _ => ?,
+    }
+    "started"
+}
+
+test "a batch start sends messages, instructions and an output format, and names each refused request" {
+    let settings = GatewaySettings { headers: ["x-demo: provider"], call_headers: ["X-Demo: call"] }
+    let options = BatchStartOptions { webhook_url: .Some("https://example.invalid/hook"), output: .Some(Output.json()) }
+    let endpoint = Endpoint { provider: "gateway", model: "" }
+    let requests = std.json.Value.parse(r#"[{"type":"text","id":"a","model":"m","instructions":"Be short","messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Yes?"}]}]"#)?
+    provide { BatchPrompts } {
+        let batch = gateway_start_batch(settings, endpoint, "k", requests, options)?
+        assert json_text(batch, "id") == "b" && json_text(batch, "provider") == "gateway.batch"
+    }
+    provide { MockTransport(Response { status: 200, body: r#"{"batchId":"b","status":"pending"}"# }) } {
+        let system = r#"[{"type":"text","id":"a","model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"Hi"}]}]"#
+        assert start_error(system)?.contains("System messages are not allowed")
+        assert start_error(system, BatchStartOptions { allow_system_in_messages: true })? == "started"
+        assert start_error("[]")? == "Invalid argument for parameter requests: requests must not be empty"
+        assert start_error(r#"[{"type":"image","id":"a","model":"m","prompt":"x"}]"#)? == "The AI Gateway Batch API does not support batch requests with type \"image\"."
+        assert start_error(r#"[{"type":"text","id":"a","model":"m","prompt":"a","seed":1.5}]"#)? == "Invalid argument for parameter seed: seed must be an integer"
+    }
+}
+
+test "batch results carry the parsed output or the reason why there is none" {
+    let line = r#"{"type":"text","id":"ID","status":"succeeded","result":{"content":[{"type":"text","text":TEXT}],"finishReason":{"unified":"END"},"usage":{"inputTokens":{},"outputTokens":{}}}}"#
+    let good = line.replace("ID", "a").replace("TEXT", r#""{\"a\":1}""#).replace("END", "stop")
+    let bad = line.replace("ID", "b").replace("TEXT", r#""no""#).replace("END", "stop")
+    let calls = line.replace("ID", "c").replace("TEXT", r#""5""#).replace("END", "tool-calls")
+    let batch = std.json.Value.parse(r#"{"id":"b","provider":"gateway.batch"}"#)?
+    let endpoint = Endpoint { provider: "gateway", model: "" }
+    provide { MockTransport(Response { status: 200, body: "$good\n$bad\n$calls" }) } {
+        let results = gateway_batch_results(GatewaySettings {}, endpoint, "k", batch, BatchResultOptions { output: .Some(Output.json()) })?
+        assert results.rows.len() == 3 && results.failure is .None
+        assert (results.rows[0].get("output") ?? .Null).encode() == r#"{"a":1}"#
+        assert json_text(results.rows[1].get("outputError") ?? .Null, "type") == "AI_NoObjectGeneratedError"
+        assert json_text(results.rows[2].get("outputError") ?? .Null, "type") == "AI_NoOutputGeneratedError"
+        let other = std.json.Value.parse(r#"{"id":"b","provider":"openai.batch"}"#)?
+        let foreign = gateway_batch_results(GatewaySettings {}, endpoint, "k", other)?
+        assert foreign.rows.is_empty() && foreign.failure is .Some(issue) && issue.message.contains("not compatible with batch provider openai.batch")
+    }
+}
+
+test "the setup help replaces only one failed authentication" {
+    let batch = std.json.Value.parse(r#"{"id":"b","provider":"gateway.batch"}"#)?
+    let reply = r#"{"error":{"message":"m","type":"TYPE"}}"#
+    for kind in ["authentication_error", "forbidden"] {
+        provide { MockTransport(Response { status: 401, body: reply.replace("TYPE", kind) }) } {
+            gateway_batch_status(GatewaySettings {}, "k", batch) catch {
+                GatewayError { name, error_type, status, is_retryable, message, .. } => {
+                    let issue = GatewayError { name, error_type, status, is_retryable, message }
+                    if kind == "forbidden" { assert issue.setup_help().is_none(); continue }
+                    assert issue.setup_help(true) is .Some(help) && help.name == "GatewayError" && help.message.starts_with("Unauthenticated.")
+                    assert issue.setup_help() is .Some(colored) && colored.name == "GatewayAuthenticationError"
+                    continue
+                },
+                _ => ?,
+            }
+            assert false
+        }
+    }
+}
+
+priv layer AbortedCall(move count: std.sync.Atomic<u64>): Transport {
+    fn post(_request: Request) -> Response fails { Error } {
+        let _ = count.fetch_add(1, .Release)
+        Response { status: 503, body: r#"{"error":{"message":"busy","type":"internal_server_error"}}"# }
+    }
+    fn cancelled() -> bool { count.load(.Acquire) > 0 }
+}
+
+test "an aborted Gateway batch call has the text of the SDK" {
+    let batch = std.json.Value.parse(r#"{"id":"b","provider":"gateway.batch"}"#)?
+    // The abort comes before the request, and then while the call waits to send it again.
+    let cases: Vec<(u64, str)> = [(1, "This operation was aborted"), (0, "Delay was aborted")]
+    for (sent, text) in cases {
+        provide { AbortedCall(std.sync.Atomic.new<u64>(sent)) } {
+            gateway_batch_status(GatewaySettings {}, "k", batch) catch {
+                SDKError { name, message, .. } => { assert name == "AbortError" && message == text; continue },
+                _ => ?,
+            }
+            assert false
+        }
     }
 }

@@ -266,6 +266,14 @@ function modelCallCases() {
       put([block({ type: 'server_tool_use', id: 'ws', name: 'web_search', input: {} }, { type: 'input_json_delta', partial_json: '{"query":"x"}' }), found, say], { web_search: web });
       put([code, say], { web_search: { ...web, id: 'anthropic.web_search_20260209' } });
       put([block({ type: 'text', text: '' }), say]);
+      put([words('')]);
+      put([words('', 'a', '', 'b', ''), local, words('')]);
+      put([think, words('', '')]);
+      for (const late of [{ type: 'text_delta', text: '' }, { type: 'text_delta', text: 'late' }, { type: 'thinking_delta', thinking: 'late' }]) for (const list of [[say], [think, say], [say, local]])
+        add('anthropic', [start, ...numbered(list), { type: 'content_block_delta', index: 0, delta: late }, ...end], { choice });
+      add('anthropic', [start, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+        ...['', 'b', ''].flatMap(text => [1, 0].map(index => ({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } }))),
+        { type: 'content_block_stop', index: 1 }, { type: 'content_block_stop', index: 0 }, ...end], { choice });
       // The start of a block gives its place, also when a later block has text first.
       add('anthropic', [start, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
         { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'second' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'first' } },
@@ -500,7 +508,7 @@ async function objectCall(input, partials) {
         }
         if (part.type === 'text-delta') trace.push(['text-delta', part.textDelta]);
         if (part.type === 'finish') trace.push(['finish', { ...part, type: undefined }]);
-        if (part.type === 'error') trace.push(input.apart ? ['error-part', part.error.message] : ['stream-error', failure(part.error)]);
+        if (part.type === 'error') trace.push(['stream-error', failure(part.error)]);
       }
       const row = {};
       for (const key of ['object', 'finishReason', 'request', 'response', 'usage', 'warnings', 'providerMetadata']) row[key] = await settled(result[key]);
@@ -522,8 +530,7 @@ const plainBytes = value => value instanceof Uint8Array ? Buffer.from(value).toS
 
 // The parts reader and the callbacks run independently, so only the order within each is fixed.
 const objectParts = ['object', 'text-delta', 'finish', 'stream-error'];
-const splitObjectTrace = trace => [trace.filter(([name]) => objectParts.includes(name)), trace.filter(([name]) => ![...objectParts, 'error-part'].includes(name)),
-  trace.filter(([name]) => name === 'error-part')];
+const splitObjectTrace = trace => [trace.filter(([name]) => objectParts.includes(name)), trace.filter(([name]) => !objectParts.includes(name))];
 
 const objectModels = [['chat', 'gpt-4.1-mini'], ['responses', 'gpt-4.1-mini'], ['anthropic', 'claude-sonnet-4-5'],
   ['compatible', 'demo'], ['google', 'gemini-2.5-flash']];
@@ -579,7 +586,7 @@ function objectCallCases() {
         responses: [rows[0], { type: 'response.output_item.added', output_index: 9, item: { type: 'reasoning', id: 'rs' } },
           { type: 'response.reasoning_summary_text.delta', item_id: 'rs', summary_index: 0, delta: 'plan' },
           { type: 'response.output_item.done', output_index: 9, item: { type: 'reasoning', id: 'rs', summary: [{ type: 'summary_text', text: 'plan' }] } }, ...rows.slice(1)] }[key]).body }]);
-      if (key === 'google') for (const ids of [['g1', 'g1', 'g1'], ['g1'], [undefined, 'g2']])
+      if (key === 'google') for (const ids of [['g1', 'g1', 'g1'], ['g1'], [undefined, 'g2'], ['g1', 'g2', 'g3']])
         add([{ ...ok, body: events(rows.map((row, i) => ({ ...row, responseId: ids[i] }))).body }]);
       if (key === 'chat' || key === 'compatible') for (const gone of [['id'], ['model'], ['id', 'model', 'created']])
         add([{ ...ok, body: events(rows.map(row => Object.fromEntries(Object.entries(row).filter(([name]) => !gone.includes(name))))).body }]);
@@ -598,12 +605,9 @@ function objectCallCases() {
       const wrong = { chat: message => ({ error: { message, code: 400 } }), compatible: message => ({ error: { message, code: 400 } }),
         anthropic: message => ({ type: 'error', error: { type: 'overloaded_error', message } }),
         responses: message => ({ type: 'error', sequence_number: 1, code: 'x', message, param: null }), google: message => ({ candidates: message }) }[key];
-      // Blood adds a status to the error part of a compatible provider, and gives an error after Claude's finish before that finish.
-      // The callbacks and the result still have the whole error.
-      const apart = key === 'compatible';
       for (const at of [0, head, rows.length - 1, rows.length]) for (const list of [[wrong('first')], [wrong('first'), wrong('second')]])
-        for (const repair of [undefined, good]) add([{ ...ok, body: events([...rows.slice(0, at), ...list, ...rows.slice(at)]).body }, ok], { repair, apart: apart || (key === 'anthropic' && at === rows.length) });
-      add([{ ...ok, body: events([rows[0], wrong('first'), ...rows.slice(1, -1), wrong('second'), ...rows.slice(-1)]).body }, ok], { apart });
+        for (const repair of [undefined, good]) add([{ ...ok, body: events([...rows.slice(0, at), ...list, ...rows.slice(at)]).body }, ok], { repair });
+      add([{ ...ok, body: events([rows[0], wrong('first'), ...rows.slice(1, -1), wrong('second'), ...rows.slice(-1)]).body }, ok]);
     }
     for (const repair of [undefined, good]) {
       add([answer(key, stream, '')], { repair });

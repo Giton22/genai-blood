@@ -10,8 +10,8 @@ const seen = error => 'seen ' + (typeof error === 'string' ? error : JSON.string
 // interleave in the listed order. Frames compare as JSON text.
 export async function sdkWriter(input) {
   const result = {frames:[],steps:[],end:null,failure:null};
-  const returned = Promise.withResolvers(), sources = {}, cancelled = new Set();
-  let writer;
+  const returned = Promise.withResolvers(), sources = {}, cancelled = new Set(), late = new Set();
+  let writer, ended = false;
   const act = action => {
     // A producer stops when its merged stream is cancelled.
     if (cancelled.has(action.id) && ['push','close','fail'].includes(action.op)) return;
@@ -25,7 +25,7 @@ export async function sdkWriter(input) {
     else if (action.op === 'throw') returned.reject(action.error);
     else throw Error('unknown action ' + action.op);
   };
-  const options = {generateId:()=>input.id ?? 'reply',execute:w=>{
+  const options = {...(input.generate === 'default' ? {} : {generateId:input.generate ? ai.createIdGenerator(input.generate) : ()=>input.id ?? 'reply'}),execute:w=>{
     writer = w.writer;
     if (!input.sync) return returned.promise;
     for (const action of input.actions) {
@@ -36,27 +36,42 @@ export async function sdkWriter(input) {
   }};
   if ('originalMessages' in input) options.originalMessages = structuredClone(input.originalMessages);
   if (input.custom) options.onError = seen;
+  if (input.checked) options.onError = error => {
+    const text = seen(plain(error));
+    if (text.includes('lost')) throw new Error('handler failed');
+    return text;
+  };
   if (input.track) {
-    options[input.legacy ? 'onStepFinish' : 'onStepEnd'] = event => { result.steps.push(plain(event)); };
-    options[input.legacy ? 'onFinish' : 'onEnd'] = event => { result.end = plain(event); };
+    if (input.only !== 'end') options[input.legacy ? 'onStepFinish' : 'onStepEnd'] = event => { result.steps.push(plain(event)); if (input.stepError) throw input.stepError; };
+    if (input.only !== 'step') options[input.legacy ? 'onFinish' : 'onEnd'] = event => { result.end = plain(event); };
   }
   const reader = ai.createUIMessageStream(options).getReader();
   const reading = (async()=>{
     try {
       while (true) {
         const {done,value} = await reader.read();
-        if (done) break;
+        if (done) { ended = true; break; }
         result.frames.push(JSON.stringify(value));
       }
     } catch (error) { result.failure = plain(error); }
   })();
   await settle();
+  let gone = false;
   for (const action of input.sync ? [] : input.actions) {
+    if (gone && action.op === 'merge') late.add(action.id);
+    // A stream that failed or ended has nothing to cancel.
+    gone ||= action.op === 'cancel' && !ended && !result.failure;
     // Cancelling a failed stream repeats its error.
     if (action.op !== 'cancel') act(action); else if (!result.failure) await reader.cancel('gone');
     await settle();
   }
   await reading;
+  // Streams merged after the client left: the SDK cancels them at once.
+  if (late.size) result.refused = [...late].filter(id=>cancelled.has(id));
+  // The writer hands out the handler, for streams that the application merges.
+  if (input.ask !== undefined) {
+    try { result.asked = writer.onError(input.ask); } catch (error) { result.asked = plain(error); }
+  }
   return result;
 }
 
@@ -70,12 +85,15 @@ async function sdkReadChunks(input) {
 }
 import assert from 'node:assert/strict';
 
+// The tool call that the SDK's warning about changed error texts names.
+export const warningCall = messages => messages.map(text=>/^The error text sent to the UI for tool call "([^]*?)" differs from/.exec(text)?.[1]).find(id=>id !== undefined) ?? null;
+
 async function sdkToStream(input) {
   const settings = input.settings ?? {};
-  const result = {ok:true,chunks:[],steps:[],warning:false,end:null};
+  const result = {ok:true,chunks:[],steps:[],warning:null,end:null};
   const previous = globalThis.AI_SDK_LOG_WARNINGS;
   globalThis.AI_SDK_LOG_WARNINGS = ({warnings}) => {
-    if (warnings.some(w => w.message?.includes('error text sent to the UI'))) result.warning = true;
+    result.warning ??= warningCall(warnings.map(w => String(w.message)));
   };
   try {
     const options = {
@@ -216,6 +234,14 @@ async function sdkChatSession(input) {
   return rows;
 }
 
+// The cause of a refused frame is Zod's error, whose text belongs to Zod. The
+// cause of refused messages is the validation error with its value.
+export function socketRequestResult({success,data,error}) {
+  if (success) return {valid:true,data};
+  const {name,message,value,parameter} = error.cause;
+  return {valid:false,error:{name:error.name,message:error.message},cause:name === '$ZodError' ? {name} : {name,message:message.split('\nError message: ')[0],value,parameter}};
+}
+
 // WebSocketChatTransport over a scripted socket. Each request uses its own
 // chat ID, which replaces the random request ID in frames and messages.
 // With a list, keep only the steps that a real socket and reader allow at that point.
@@ -224,7 +250,7 @@ export async function sdkSocket(input,kept) {
   let socket;
   class ScriptedSocket {
     readyState = 0;
-    constructor(url){ socket = this; actions.push(['connect',String(url)]); }
+    constructor(url,protocols=[]){ socket = this; actions.push(['connect',String(url),[protocols].flat()]); }
     send(text){
       const frame = JSON.parse(text);
       if (frame.type !== 'abort') ids['r-'+frame.id] = frame.requestId;
@@ -508,7 +534,7 @@ function readerCases() {
   for (const chunks of nullChunks({p:{a:1}})) for (const start of [[],[{type:'start',messageId:null}],[{type:'start',messageId:'other'}]])
     cases.push({what:'read',message:start.length ? message : undefined,chunks:[...start,...chunks]});
   for (const chunk of [{type:'future'},{type:'tool-future',toolCallId:'c'},{type:'error',errorText:'e'},{type:'abort'},{type:'text-delta',id:'z',delta:'x'},
-    {type:'tool-output-denied',toolCallId:'z'},{type:'data-',data:1},{type:'data'},{type:'tool'}])
+    {type:'tool-output-denied',toolCallId:'z'},{type:'data-',data:1},{type:'data'},{type:'tool'},{type:'steering-message',id:'s',parts:[{type:'text',text:'go'}]},{type:'steering-message',id:'s',parts:[]}])
     cases.push({what:'read',chunks:[{type:'start',messageId:'m'},chunk,{type:'text-start',id:'t'}]});
   return cases;
 }
@@ -810,7 +836,7 @@ export async function testUIGaps(compare, compareAsync) {
     wsValid.push({...baseFrame,type,...change});
   await compareAsync('ui-gaps',wsValid.map(value=>({what:'ws-validate',value})),async input=>{
     const result = await ai.safeValidateWebSocketChatTransportRequest({value:input.value});
-    return result.success ? {valid:true,data:result.data} : {valid:false,error:plain({name:result.error.name,message:result.error.message})};
+    return socketRequestResult(result);
   });
 
   await (await import('./ui-shape-gaps.mjs')).testUIShapes(compareAsync);

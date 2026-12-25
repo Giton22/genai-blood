@@ -1,0 +1,195 @@
+namespace genai
+
+/// How gateway_start_batch prepares the requests.
+pub struct BatchStartOptions {
+    pub webhook_url: Option<str> = .None,
+    /// The answers of all requests follow this format. BatchResultOptions.output reads them.
+    pub output: Option<Output> = .None,
+    /// Accept system messages in prompt and messages. Set it only if you trust the requests.
+    pub allow_system_in_messages: bool = false,
+    /// The largest input file of a Google batch. Google accepts at most 2 GB, so a larger value has no effect.
+    pub google_file_bytes: u64 = google_batch_file_limit(),
+}
+
+priv fn google_batch_file_limit() -> u64 { 2147483648 }
+
+priv struct BatchPlan {
+    model: str,
+    requests: std.json.Value,
+}
+
+/// Start a Gateway batch with SDK text requests: id, type, model, prompt or messages,
+/// instructions, tools, toolOrder, toolChoice, call settings and providerOptions.
+/// The endpoint's provider options are those of the batch. The request is sent once.
+pub fn gateway_start_batch(settings: GatewaySettings, endpoint: Endpoint, key: str, requests: std.json.Value,
+    options: BatchStartOptions = BatchStartOptions {}) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError, SDKError }
+{
+    let plan = plan_batch(requests, options)?
+    let callback: std.json.Value = if options.webhook_url is .Some(url) { std.json.Value.Str(url.clone()) } else { .Null }
+    let body = gateway_send_start(settings, endpoint, key, plan, callback) catch {
+        Error.Cancelled => fail realtime_abort(),
+        _ => ?,
+    }
+    std.json.Value.parse(body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+}
+
+priv fn gateway_send_start(settings: GatewaySettings, e: Endpoint, key: str, plan: BatchPlan, callback: std.json.Value)
+    -> str needs { Transport } fails { Error, GatewayError }
+{
+    let options = gateway_batch_options(e.provider_options)?
+    let own: Vec<str> = ["ai-model-id: ${plan.model}"]
+    let last: Vec<str> = []
+    if options.idempotency_key is .Some(value) { last.push("idempotency-key: $value") }
+    let body = std.json.object()
+    if !callback.is_null() { body.push("callbackUrl", callback) }
+    body.push("requests", plan.requests)
+    if options.value.len() > 0 { body.push("providerOptions", options.value) }
+    gateway_batch_post(settings, key, "batch-start", body.finish(), own, last)?
+}
+
+priv fn batch_argument(reason: str, value: std.json.Value) -> SDKError { SDKError.invalid_argument("requests", value, reason) }
+
+// The Gateway provider has its own error class, whose text has no prefix.
+priv fn batch_model_error(message: str) -> SDKError {
+    SDKError { kind: .Some(.InvalidArgument), name: "AI_InvalidArgumentError", message: message.clone(),
+        details: with_field(.Null, "argument", .Str("requests")) }
+}
+
+priv fn plan_batch(requests: std.json.Value, options: BatchStartOptions) -> BatchPlan fails { Error, SDKError } {
+    let rows = plan_batch_rows(requests, options, "gateway")?
+    for row in rows {
+        if json_text(row, "type") != "text" {
+            fail SDKError.unsupported_functionality("batch request type: image",
+                .Some("The AI Gateway Batch API does not support batch requests with type \"image\"."))
+        }
+    }
+    BatchPlan { model: batch_model(requests)?, requests: .List(rows.items) }
+}
+
+/// Checks the SDK requests and converts each to {type, id, modelId, options} for a provider.
+priv fn plan_batch_rows(requests: std.json.Value, options: BatchStartOptions, provider: str) -> Vec<std.json.Value> fails { Error, SDKError } {
+    if !requests.is_array() { fail .InvalidInput("requests") }
+    if requests.len() == 0 { fail batch_argument("requests must not be empty", requests) }
+    let ids: Set<str> = Set.new()
+    for i in 0..requests.len() {
+        let id = json_text(requests.at(i) ?? .Null, "id")
+        if id.trim().is_empty() { fail batch_argument("request IDs must not be empty", requests) }
+        if !ids.insert(id.clone()) { fail batch_argument("request IDs must be unique; duplicate ID \"$id\"", requests) }
+    }
+    let format = if options.output is .Some(spec) { spec.response_format() } else { std.json.Value.Null }
+    let definitions = std.json.object().finish()
+    let rows: Vec<std.json.Value> = []
+    for i in 0..requests.len() {
+        let row = requests.at(i) ?? .Null
+        let kind = ui_property_string(row, "type")
+        if kind == "image" { rows.push(plan_image_row(row)?); continue }
+        if kind != "text" {
+            let issue = batch_argument("Unsupported batch request type \"$kind\".", row.get("type") ?? .Null)
+            if row.get_view("type").is_none() { issue.details = without_fields(issue.details, ["value"]) }
+            fail issue
+        }
+        rows.push(plan_batch_row(row, options, format, mut definitions, provider)?)
+    }
+    rows
+}
+
+priv fn plan_image_row(row: std.json.Value) -> std.json.Value fails { Error, SDKError } {
+    let content = image_prompt(row.get("prompt") ?? .Null)?
+    let call = project_fields(content, ["prompt"])
+    let count = row.get("n") ?? .Null
+    call = with_field(call, "n", if count.is_null() { std.json.Value.Number(std.json.Number { text: "1" }) } else { count })
+    for name in ["size", "aspectRatio", "seed"] { copy_json_field(mut call, row, name) }
+    for name in ["files", "mask"] { copy_json_field(mut call, content, name) }
+    let settings = row.get("providerOptions") ?? .Null
+    call = with_field(call, "providerOptions", if settings.is_null() { std.json.object().finish() } else { settings })
+    batch_row(row, "image", call)
+}
+
+priv fn batch_row(row: std.json.Value, kind: str, call: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", .Str(kind.clone()))
+    out.push("id", .Str(json_text(row, "id")))
+    out.push("modelId", row.get("model") ?? .Null)
+    out.push("options", call)
+    out.finish()
+}
+
+priv fn plan_batch_row(row: std.json.Value, options: BatchStartOptions, format: std.json.Value, mut definitions: std.json.Value,
+    provider: str) -> std.json.Value fails { Error, SDKError }
+{
+    let prompt = standardize_prompt(row, options.allow_system_in_messages)?
+    let id = json_text(row, "id")
+    let tools = batch_tools(row)?
+    for tool in tools {
+        let known = json_text(tool, "name")
+        // One batch has one definition for each tool name.
+        if definitions.get_view(known) is .Some(other) {
+            if !is_deep_equal_data(other, tool) {
+                fail batch_argument("tool \"$known\" must have the same definition in every batch request", .Str(id))
+            }
+        } else { definitions = with_field(definitions, known, tool) }
+    }
+    batch_integer(row, "maxOutputTokens", .Some(1.0))?
+    batch_integer(row, "seed", .None)?
+    let call = project_fields(row, ["maxOutputTokens","temperature","topP","topK","presencePenalty","frequencyPenalty",
+        "stopSequences","seed","reasoning","providerOptions"])
+    if !format.is_null() { call = with_field(call, "responseFormat", format) }
+    call = with_field(call, "prompt", .List(prompt.language_model_messages(.None, provider)?.items))
+    if !tools.is_empty() { call = with_field(call, "tools", .List(tools.items)) }
+    call = with_field(call, "toolChoice", batch_tool_choice(row)?)
+    batch_row(row, "text", call)
+}
+
+priv fn batch_integer(row: std.json.Value, name: str, least: Option<f64>) fails { SDKError } {
+    let value = row.get(name) ?? .Null
+    if value.is_null() { return }
+    if !is_js_integer(value) { fail SDKError.invalid_argument(name, value, "$name must be an integer") }
+    if least is .Some(low) && (value.as_f64() ?? low) < low { fail SDKError.invalid_argument(name, value, "$name must be >= 1") }
+}
+
+priv fn batch_model(requests: std.json.Value) -> str fails { Error, SDKError } {
+    let first = requests.at(0) ?? .Null
+    let named = first.get("model") ?? .Null
+    if named.is_null() { fail batch_model_error("The AI Gateway Batch API requires at least one request.") }
+    let model = ui_js_string(named)
+    for i in 1..requests.len() {
+        let other = ui_property_string(requests.at(i) ?? .Null, "model")
+        if other != model {
+            fail batch_model_error("The AI Gateway Batch API requires all requests in a batch to use the same model. Found \"$model\" and \"$other\".")
+        }
+    }
+    // The model is also a header.
+    if !named.is_str() || model.is_empty() || !is_visible(model) { fail .InvalidInput("model") }
+    model
+}
+
+/// The current status of a Gateway batch. The request is retried.
+pub fn gateway_batch_status(settings: GatewaySettings, key: str, batch: std.json.Value) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError, SDKError }
+{
+    gateway_batch_job(settings, key, "batch-status", batch)?
+}
+
+/// Ask the Gateway to cancel a batch. The request is sent once and does not wait for the end of the batch.
+pub fn gateway_cancel_batch(settings: GatewaySettings, key: str, batch: std.json.Value) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError, SDKError }
+{
+    gateway_batch_job(settings, key, "batch-cancel", batch)?
+}
+
+priv fn gateway_batch_job(settings: GatewaySettings, key: str, op: str, batch: std.json.Value) -> std.json.Value
+    needs { Transport } fails { Error, GatewayError, SDKError }
+{
+    if foreign_batch(batch, "gateway.batch") is .Some(issue) { fail issue }
+    let endpoint = Endpoint { provider: "gateway", model: "" }
+    let body = gateway_batch_sent(settings, endpoint, key, op, with_field(.Null, "batch", batch))?
+    std.json.Value.parse(body) catch { std.json.Bad { .. } => fail .InvalidResponse }
+}
+
+priv fn foreign_batch(batch: std.json.Value, provider: str) -> Option<SDKError> {
+    let named = ui_property_string(batch, "provider")
+    if named == provider { return .None }
+    .Some(SDKError.invalid_argument("provider", .Str(provider.clone()),
+        "provider $provider is not compatible with batch provider $named"))
+}

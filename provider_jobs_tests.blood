@@ -1,0 +1,166 @@
+namespace genai
+
+priv layer JobTape(count: view std.sync.Atomic<u64>, replies: view Vec<str>): Transport {
+    fn post(request: Request) -> Response fails { Error } { job_tape(count, replies, request)? }
+    fn get(request: Request) -> Response fails { Error } { job_tape(count, replies, request)? }
+    fn wall_ms() -> i64 { 1767225600000 + place_value(count) * 5000 }
+}
+
+priv fn place_value(count: std.sync.Atomic<u64>) -> i64 { count.load(.Acquire).to_i64() }
+
+priv fn job_tape(count: std.sync.Atomic<u64>, replies: Vec<str>, request: Request) -> Response fails { Error } {
+    let index = next_attempt(count)
+    if index >= replies.len() { fail .Unsupported(request.url.clone()) }
+    let parts = replies[index].split(" | ")
+    if !request.url.ends_with(parts[0]) { fail .Unsupported(request.url.clone()) }
+    Response { status: std.text.parse_u64(parts[1]) ?? 0, body: parts[2].clone() }
+}
+
+test "every provider lists its batches with a cursor for the next page" {
+    let google = r#"/batches?pageSize=2&pageToken=a+b | 200 | {"operations":[{"name":"batches/x","metadata":{"state":"BATCH_STATE_FAILED"}}],"nextPageToken":"n"}"#
+    let xai = r#"/batches?limit=2&pagination_token=a+b | 200 | {"batches":[{"batch_id":"x","cancel_time":"t"}],"pagination_token":"n"}"#
+    let anthropic = r#"/messages/batches?limit=2&after_id=a+b | 200 | {"data":[{"id":"x","type":"message_batch","processing_status":"canceling","created_at":"","expires_at":"","request_counts":{"processing":1,"succeeded":0,"errored":0,"canceled":0,"expired":0}}],"has_more":true,"last_id":"n"}"#
+    let openai = r#"/batches?limit=2&after=a+b | 200 | {"data":[{"id":"x","status":"expired"}],"has_more":true,"last_id":"n"}"#
+    let hosts: Vec<BatchVendor> = [.Google, .XAI, .Anthropic, .OpenAI]
+    let states = ["failed", "failed", "pending", "failed"]
+    let replies: Vec<str> = [google, xai, anthropic, openai]
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(count, replies) } {
+        for i in 0..4 {
+            let page = list_batches(BatchService { host: hosts[i], api_key: "k" }, .Some(2), .Some("a b"))?
+            let row = (page.get("batches") ?? .Null).at(0) ?? .Null
+            assert json_text(row, "status") == states[i] && json_text(row, "provider") == batch_provider(hosts[i])
+            assert json_text(page, "nextCursor") == "n"
+        }
+    }
+}
+
+test "a Google batch ID and a video operation stay below the base URL" {
+    let service = BatchService { host: .Google, api_key: "k" }
+    let video = GoogleVideo { api_key: "k", model: "veo" }
+    provide { MockTransport(Response { status: 200, body: "{}" }) } {
+        for id in ["files/a", "batches/../files/a", "batches/a?x", "batches/a#x", "batches/%2e%2e"] {
+            let batch = with_field(with_field(.Null, "id", .Str(id.clone())), "provider", .Str("google.batch"))
+            let read: Option<std.json.Value> = try batch_status(service, batch)
+            let ended: Option<std.json.Value> = try cancel_batch(service, batch)
+            assert read.is_none() && ended.is_none()
+        }
+        for name in ["", "/x", "a/../b", "a?b", "a#b", "a//b", "a%2fb", "a b"] {
+            let read: Option<std.json.Value> = try google_video_status(video, with_field(.Null, "operationName", .Str(name.clone())))
+            assert read.is_none()
+        }
+        let started: Option<std.json.Value> = try google_start_video(GoogleVideo { api_key: "k", model: "a/b" }, with_field(.Null, "prompt", .Str("p")))
+        let page: Option<std.json.Value> = try list_batches(BatchService { host: .XAI, api_key: "k", base_url: .Some("http://example.test") })
+        assert started.is_none() && page.is_none()
+    }
+}
+
+test "only a URL on the origin of the provider receives the API key" {
+    let base = "https://api.example.test/v1"
+    assert same_origin("https://API.example.test:443/file", base) && same_origin("https://api.example.test?x", base)
+    for url in ["http://api.example.test/", "https://api.example.test:8443/", "https://api.example.test.evil.test/", "https://api.example.test@evil.test/",
+        "https://evil.test/https://api.example.test", "https://api.example.test\\@evil.test/", "/v1", ""] { assert !same_origin(url, base) }
+}
+
+test "a Google video is started once, polled and downloaded" {
+    let begin = r#":predictLongRunning | 200 | {"name":"models/veo/operations/o"}"#
+    let wait = r#"/models/veo/operations/o | 200 | {"done":false}"#
+    let done = r#"/models/veo/operations/o | 200 | {"done":true,"response":{"generateVideoResponse":{"generatedSamples":[{"video":{"uri":"https://example.invalid/a"}}]}}}"#
+    let replies: Vec<str> = [begin, wait, done]
+    let input = with_field(.Null, "prompt", .Str("A cat"))
+    let service = GoogleVideo { api_key: "k", model: "veo", max_retries: 0 }
+    let count = std.sync.Atomic.new<u64>(0)
+    let files = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(count, replies), BatchHost(files) } {
+        let result = google_generate_video(service, input)?
+        assert (result.get("videos") ?? .Null).len() == 1 && files.load(.Acquire) == 1
+        assert ((result.get("providerMetadata") ?? .Null).get("google") ?? .Null).get_view("videos").is_some()
+    }
+    let again = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(again, replies), BatchHost(files) } {
+        google_generate_video(service, input, VideoPoll { timeout_ms: 5000 }) catch {
+            SDKError { message, .. } => { assert message == "Video generation timed out after 5000ms."; return },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+priv fn film_replies() -> Vec<str> {
+    let begin = r#"/video-model/start | 200 | {"operation":{"id":"v"},"warnings":[{"type":"other","message":"start"}]}"#
+    let done = r#"/video-model/status | 200 | {"status":"completed","videos":[{"type":"base64","data":"AQID","mediaType":""},{"type":"uploaded","mediaType":"video/mp4"}]}"#
+    [begin.clone(), begin, done.clone(), done]
+}
+
+test "a Gateway video of several calls keeps every video, warning and response" {
+    let input = std.json.Value.parse(r#"{"prompt":"A cat","n":3,"maxVideosPerCall":2}"#)?
+    let endpoint = Endpoint { provider: "gateway", model: "demo" }
+    let count = std.sync.Atomic.new<u64>(0)
+    let files = std.sync.Atomic.new<u64>(0)
+    let replies = film_replies()
+    provide { JobTape(count, replies), BatchHost(files) } {
+        let result = gateway_generate_video(GatewaySettings {}, endpoint, "k", input)?
+        assert (result.get("videos") ?? .Null).len() == 2 && (result.get("responses") ?? .Null).len() == 2
+        assert (result.get("warnings") ?? .Null).len() == 2 && files.load(.Acquire) == 0
+        assert (result.get("uploadedVideos") ?? .Null).as_u64() == .Some(2)
+        assert json_text(generated_video(result)?, "mediaType") == "video/mp4"
+    }
+}
+
+priv layer FilmHook(calls: bool): VideoWebhook {
+    fn url() -> str { "https://hooks.example.test/a" }
+    fn received(url: str, timeout_ms: u64) -> bool { calls && url.ends_with("/a") && timeout_ms > 0 }
+}
+
+test "a webhook replaces the poll of a Gateway video and has its own timeout" {
+    let input = with_field(.Null, "prompt", .Str("A cat"))
+    let endpoint = Endpoint { provider: "gateway", model: "demo" }
+    let all = film_replies()
+    let replies: Vec<str> = [all[0].clone(), all[2].clone()]
+    let files = std.sync.Atomic.new<u64>(0)
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(count, replies), BatchHost(files), FilmHook(true) } {
+        let result = gateway_generate_video_with_webhook(GatewaySettings {}, endpoint, "k", input)?
+        assert (result.get("videos") ?? .Null).len() == 1 && count.load(.Acquire) == 2
+    }
+    let again = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(again, replies), BatchHost(files), FilmHook(false) } {
+        gateway_generate_video_with_webhook(GatewaySettings {}, endpoint, "k", input, 7) catch {
+            SDKError { message, .. } => { assert message == "Video generation timed out after 7ms." && again.load(.Acquire) == 1; return },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "one open Gateway request returns its videos, and only its first event counts" {
+    let endpoint = Endpoint { provider: "gateway", model: "demo" }
+    let event = r#"/video-model | 200 | data: {"type":"result","videos":[{"type":"uploaded","mediaType":"video/mp4"}]}"#
+    let replies: Vec<str> = ["$event\n\ndata: {oops\n\n"]
+    let files = std.sync.Atomic.new<u64>(0)
+    let count = std.sync.Atomic.new<u64>(0)
+    provide { JobTape(count, replies), BatchHost(files) } {
+        let result = gateway_generate_video_once(GatewaySettings {}, endpoint, "k", with_field(.Null, "prompt", .Str("A cat")))?
+        assert (result.get("videos") ?? .Null).len() == 0
+        let video: Option<std.json.Value> = try generated_video(result)
+        assert video.is_none()
+        // No video needs no request, and a split into parts of nothing is refused.
+        for raw in [r#"{"prompt":"p","n":0}"#, r#"{"prompt":"p","maxVideosPerCall":0}"#, r#"{"prompt":"p","n":1.5}"#] {
+            let none: Option<std.json.Value> = try gateway_generate_video_once(GatewaySettings {}, endpoint, "k", std.json.Value.parse(raw)?)
+            assert none.is_none()
+        }
+        assert count.load(.Acquire) == 1
+    }
+}
+
+test "a start above the limit of videos is refused before a request" {
+    let endpoint = Endpoint { provider: "gateway", model: "demo" }
+    provide { MockTransport(Response { status: 200, body: "{}" }) } {
+        let input = std.json.Value.parse(r#"{"prompt":"p","n":3,"maxVideosPerCall":2}"#)?
+        gateway_start_video(GatewaySettings {}, endpoint, "k", input) catch {
+            SDKError { message, .. } => { assert message.contains("supports at most 2 video(s) per call, but 3 were requested"); return },
+            _ => ?,
+        }
+        assert false
+    }
+}

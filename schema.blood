@@ -1,6 +1,9 @@
 namespace genai
 
-/// A deliberately bounded JSON Schema subset. Unsupported assertions fail closed.
+/// Check a JSON text against a JSON Schema and return its value.
+/// The schema can use the draft-07 and 2020-12 keywords for types, limits,
+/// patterns, objects, arrays, combinations and local references. `format` is an
+/// annotation. A keyword that cannot be checked fails with InvalidInput.
 pub fn validate_json(schema: str, text: str) -> std.json.Value fails { Error } {
     let contract = parse_schema(schema)?
     let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .InvalidOutput }
@@ -10,153 +13,309 @@ pub fn validate_json(schema: str, text: str) -> std.json.Value fails { Error } {
 
 priv fn parse_schema(schema: str) -> std.json.Value fails { Error } {
     let root = std.json.Value.parse(schema) catch { std.json.Bad { .. } => fail .InvalidInput("schema") }
-    if !supported_schema(root, 0) { fail .InvalidInput("schema") }
+    if !supported_schema(root) { fail .InvalidInput("schema") }
     root
 }
 
-priv fn supported_schema(schema: std.json.Value, depth: u64) -> bool {
-    if depth > 32 { return false }
-    let .Object { keys, values } = schema else { return false }
-    if schema.get_view("anyOf") is .Some(choices) {
-        if !choices.is_array() || choices.len() == 0 { return false }
-        for i in 0..keys.len() {
-            if keys[i] != "anyOf" && keys[i] != r#"$schema"# && keys[i] != "description" && keys[i] != "title" { return false }
-        }
-        for i in 0..choices.len() {
-            let .Some(branch) = choices.at_view(i) else { return false }
-            if !supported_schema(branch, depth + 1) { return false }
-        }
-        return true
-    }
-    let .Some(kind) = schema.get_view("type") else { return false }
-    let .Some(name) = kind.as_str() else { return false }
-    if !(name == "object" || name == "array" || name == "string" || name == "boolean" ||
-         name == "integer" || name == "number" || name == "null") { return false }
-    let seen: Set<str> = Set.new()
-    for i in 0..keys.len() {
-        let key = keys.get(i)
-        if !seen.insert(key.clone()) { return false }
-        let v = values.get(i)
-        match key {
-            "const" => {},
-            r#"$schema"# | "type" | "description" | "title" => if !v.is_str() { return false },
-            // Annotations have no validation effect and may hold any JSON value.
-            "default" => {},
-            "additionalProperties" => if !v.is_bool() && !supported_schema(v, depth + 1) { return false },
-            "minimum" | "maximum" => if v.as_f64().is_none() { return false },
-            "minLength" | "maxLength" | "minItems" | "maxItems" => if v.as_u64().is_none() { return false },
-            "enum" => if !v.is_array() || v.len() == 0 { return false },
-            "items" => if !supported_schema(v, depth + 1) { return false },
-            "required" => {
-                if !v.is_array() { return false }
-                for j in 0..v.len() {
-                    let .Some(field) = v.at_view(j) else { return false }
-                    if !field.is_str() { return false }
-                }
-            },
-            "properties" => {
-                let .Object { keys: names, values: children } = v else { return false }
-                let unique: Set<str> = Set.new()
-                for j in 0..names.len() {
-                    if !unique.insert(names.get(j).clone()) || !supported_schema(children.get(j), depth + 1) { return false }
-                }
-            },
-            _ => return false,
-        }
-    }
-    true
+priv struct SchemaSurvey { references: Set<str> }
+
+priv fn supported_schema(schema: std.json.Value) -> bool {
+    let survey = SchemaSurvey { references: Set.new() }
+    supported_part(schema, schema, 0, mut survey)
 }
 
-priv fn size_matches(schema: std.json.Value, size: u64, min_key: str, max_key: str) -> bool {
-    if schema.get_view(min_key) is .Some(min) {
-        if size < (min.as_u64() ?? 0) { return false }
-    }
-    if schema.get_view(max_key) is .Some(max) {
-        if size > (max.as_u64() ?? 0) { return false }
-    }
-    true
-}
-
-priv fn matches_schema(schema: std.json.Value, value: std.json.Value) -> bool {
-    if schema.get_view("anyOf") is .Some(choices) {
-        for i in 0..choices.len() {
-            if choices.at_view(i) is .Some(branch) {
-                if matches_schema(branch, value) { return true }
-            }
-        }
-        return false
-    }
-    if schema.get_view("const") is .Some(expected) {
-        if !is_deep_equal_data(value, expected) { return false }
-    }
-    let .Some(kind) = schema.get_view("type") else { return false }
-    if schema.get_view("enum") is .Some(choices) {
-        let found = false
-        for i in 0..choices.len() {
-            if choices.at_view(i) is .Some(item) {
-                if is_deep_equal_data(item, value) { found = true }
-            }
-        }
-        if !found { return false }
-    }
-    match kind.as_str() ?? "" {
-        "null" => value.is_null(),
-        "boolean" => value.is_bool(),
-        "string" => {
-            let .Some(text) = value.as_str() else { return false }
-            let count: u64 = 0
-            for _ in text.chars() { count += 1 }
-            size_matches(schema, count, "minLength", "maxLength")
-        },
-        "integer" | "number" => {
-            let .Some(n) = value.as_f64() else { return false }
-            if !std.f64.is_finite(n) { return false }
-            if kind.as_str() == .Some("integer") && n != n.floor() { return false }
-            if schema.get_view("minimum") is .Some(min) {
-                if n < (min.as_f64() ?? 0.0) { return false }
-            }
-            if schema.get_view("maximum") is .Some(max) {
-                if n > (max.as_f64() ?? 0.0) { return false }
-            }
-            true
-        },
-        "array" => {
-            if !value.is_array() || !size_matches(schema, value.len(), "minItems", "maxItems") { return false }
-            if schema.get_view("items") is .Some(child) {
-                for i in 0..value.len() {
-                    let .Some(element) = value.at_view(i) else { return false }
-                    if !matches_schema(child, element) { return false }
-                }
-            }
-            true
-        },
-        "object" => matches_object(schema, value),
+priv fn schema_type_name(name: str) -> bool {
+    match name {
+        "object" | "array" | "string" | "boolean" | "integer" | "number" | "null" => true,
         _ => false,
     }
 }
 
-priv fn matches_object(schema: std.json.Value, value: std.json.Value) -> bool {
-    let .Object { keys, values } = value else { return false }
-    if schema.get_view("required") is .Some(fields) {
-        for i in 0..fields.len() {
-            let .Some(field) = fields.at_view(i) else { return false }
-            if value.get_view(field.as_str() ?? "").is_none() { return false }
-        }
+// Every key of an object must be unique.
+priv fn supported_entries(root: std.json.Value, entries: std.json.Value, depth: u64, mut survey: SchemaSurvey) -> bool {
+    let .Object { keys, values } = entries else { return false }
+    let unique: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if !unique.insert(keys[i].clone()) || !supported_part(root, values[i], depth + 1, mut survey) { return false }
     }
-    let extra = if schema.get_view("additionalProperties") is .Some(flag) { flag.as_bool() ?? true } else { true }
+    true
+}
+
+priv fn supported_list(root: std.json.Value, entries: std.json.Value, depth: u64, mut survey: SchemaSurvey) -> bool {
+    let .List(items) = entries else { return false }
+    for i in 0..items.len() { if !supported_part(root, items[i], depth + 1, mut survey) { return false } }
+    items.len() > 0
+}
+
+priv fn text_list(value: std.json.Value) -> bool {
+    let .List(items) = value else { return false }
+    for i in 0..items.len() { if !items[i].is_str() { return false } }
+    true
+}
+
+priv fn schema_pattern(source: str) -> Option<Pattern> {
+    if (try Pattern.new(source, "u")) is .Ok(pattern) { return .Some(pattern) }
+    (try Pattern.new(source)).ok()
+}
+
+/// Find the target of a reference inside the same document.
+priv fn schema_target(root: std.json.Value, reference: str) -> Option<std.json.Value> {
+    if reference == "#" { return .Some(root.clone()) }
+    if !reference.starts_with("#/") { return .None }
+    let target = root.clone()
+    for raw in reference[2..reference.len()].clone().split("/") {
+        if raw.contains("%") { return .None }
+        let name = raw.replace("~1", "/").replace("~0", "~")
+        let next: Option<std.json.Value> = .None
+        if target.is_array() {
+            let .Ok(number) = try std.json.Value.parse(name) else { return .None }
+            let .Some(index) = number.as_u64() else { return .None }
+            next = (try target.at(index)).ok()
+        } else { next = (try target.get(name)).ok() }
+        let .Some(found) = next else { return .None }
+        target = found.clone()
+    }
+    .Some(target)
+}
+
+priv fn supported_part(root: std.json.Value, schema: std.json.Value, depth: u64, mut survey: SchemaSurvey) -> bool {
+    if depth > 32 { return false }
+    if schema.is_bool() { return true }
+    let .Object { keys, values } = schema else { return false }
     let seen: Set<str> = Set.new()
     for i in 0..keys.len() {
-        let name = keys.get(i)
-        if !seen.insert(name.clone()) { return false }
-        if schema.get_view("properties") is .Some(properties) {
-            if properties.get_view(name) is .Some(child) {
-                if !matches_schema(child, values.get(i)) { return false }
-                continue
+        let key = keys[i]
+        if !seen.insert(key.clone()) { return false }
+        let v = values[i]
+        let known = match key {
+            "const" => true,
+            // Annotations have no validation effect.
+            "default" | "examples" | "example" | r#"$comment"# | "deprecated" | "readOnly" | "writeOnly" |
+                "contentEncoding" | "contentMediaType" => true,
+            r#"$schema"# | r#"$id"# | "description" | "title" | "format" => v.is_str(),
+            "type" => if v is .Str(name) { schema_type_name(name) } else { text_list(v) && v.len() > 0 && known_types(v) },
+            "enum" => v.is_array() && v.len() > 0,
+            "required" => text_list(v),
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => v.as_f64().is_some(),
+            "multipleOf" => (v.as_f64() ?? 0.0) > 0.0,
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" |
+                "minContains" | "maxContains" => v.as_u64().is_some(),
+            "uniqueItems" => v.is_bool(),
+            "pattern" => schema_pattern(v.as_str() ?? "(").is_some(),
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => supported_list(root, v, depth, mut survey),
+            "items" => if v.is_array() { v.len() == 0 || supported_list(root, v, depth, mut survey) } else { supported_part(root, v, depth + 1, mut survey) },
+            "additionalItems" | "contains" | "not" | "if" | "then" | "else" | "additionalProperties" | "propertyNames" =>
+                supported_part(root, v, depth + 1, mut survey),
+            "properties" | "definitions" | r#"$defs"# | "dependentSchemas" => supported_entries(root, v, depth, mut survey),
+            "patternProperties" => supported_entries(root, v, depth, mut survey) && known_patterns(v),
+            "dependentRequired" => known_dependencies(v),
+            r#"$ref"# => {
+                let name = v.as_str() ?? ""
+                let .Some(target) = schema_target(root, name) else { return false }
+                !survey.references.insert(name.clone()) || supported_part(root, target, 0, mut survey)
+            },
+            _ => false,
+        }
+        if !known { return false }
+    }
+    true
+}
+
+priv fn known_types(types: std.json.Value) -> bool {
+    let .List(items) = types else { return false }
+    for i in 0..items.len() { if !schema_type_name(items[i].as_str() ?? "") { return false } }
+    true
+}
+
+priv fn known_patterns(entries: std.json.Value) -> bool {
+    let .Object { keys, .. } = entries else { return false }
+    for i in 0..keys.len() { if schema_pattern(keys[i]).is_none() { return false } }
+    true
+}
+
+priv fn known_dependencies(entries: std.json.Value) -> bool {
+    let .Object { keys, values } = entries else { return false }
+    for i in 0..keys.len() { if !text_list(values[i]) { return false } }
+    true
+}
+
+// Work left for one check. References and nested choices can repeat work
+// without end, so a check that needs more fails.
+@derive(Copy)
+priv struct SchemaWork { left: u64 }
+
+priv fn matches_schema(schema: std.json.Value, value: std.json.Value) -> bool {
+    let work = SchemaWork { left: 1000000 }
+    (try schema_accepts(schema, schema, value, 0, mut work)).ok() ?? false
+}
+
+priv fn size_matches(schema: std.json.Value, size: u64, min_key: str, max_key: str) -> bool {
+    if schema.get_view(min_key) is .Some(min) && size < (min.as_u64() ?? 0) { return false }
+    if schema.get_view(max_key) is .Some(max) && size > (max.as_u64() ?? 0) { return false }
+    true
+}
+
+priv fn has_schema_type(name: str, value: std.json.Value) -> bool {
+    match name {
+        "null" => value.is_null(),
+        "boolean" => value.is_bool(),
+        "string" => value.is_str(),
+        "number" => std.f64.is_finite(value.as_f64() ?? std.f64.INFINITY),
+        "integer" => {
+            let n = value.as_f64() ?? std.f64.INFINITY
+            std.f64.is_finite(n) && n == n.floor()
+        },
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
+    }
+}
+
+priv fn schema_accepts(root: std.json.Value, schema: std.json.Value, value: std.json.Value, depth: u64, mut work: SchemaWork) -> bool fails { Error } {
+    if depth > 512 || work.left == 0 { fail .InvalidInput("schema") }
+    work.left -= 1
+    if schema.as_bool() is .Some(flag) { return flag }
+    let next = depth + 1
+    if schema.get_view(r#"$ref"#) is .Some(name) {
+        let .Some(target) = schema_target(root, name.as_str() ?? "") else { fail .InvalidInput("schema") }
+        if !schema_accepts(root, target, value, next, mut work)? { return false }
+    }
+    if schema.get_view("type") is .Some(kind) {
+        if kind is .List(names) {
+            let found = false
+            for i in 0..names.len() { if has_schema_type(names[i].as_str() ?? "", value) { found = true } }
+            if !found { return false }
+        } else if !has_schema_type(kind.as_str() ?? "", value) { return false }
+    }
+    if schema.get_view("const") is .Some(expected) && !is_deep_equal_data(value, expected) { return false }
+    if schema.get_view("enum") is .Some(choices) && choices is .List(items) {
+        let found = false
+        for i in 0..items.len() { if is_deep_equal_data(items[i], value) { found = true } }
+        if !found { return false }
+    }
+    if schema.get_view("allOf") is .Some(parts) && parts is .List(items) {
+        for i in 0..items.len() { if !schema_accepts(root, items[i], value, next, mut work)? { return false } }
+    }
+    if schema.get_view("anyOf") is .Some(parts) && accepted_count(root, parts, value, next, mut work)? == 0 { return false }
+    if schema.get_view("oneOf") is .Some(parts) && accepted_count(root, parts, value, next, mut work)? != 1 { return false }
+    if schema.get_view("not") is .Some(part) && schema_accepts(root, part, value, next, mut work)? { return false }
+    if schema.get_view("if") is .Some(part) {
+        let branch = if schema_accepts(root, part, value, next, mut work)? { "then" } else { "else" }
+        if schema.get_view(branch) is .Some(rule) && !schema_accepts(root, rule, value, next, mut work)? { return false }
+    }
+    if value is .Str(text) { return text_accepted(schema, text)? }
+    if value.as_f64() is .Some(n) { return number_accepted(schema, n) }
+    if value.is_array() { return list_accepted(root, schema, value, next, mut work)? }
+    if value.is_object() { return object_accepted(root, schema, value, next, mut work)? }
+    true
+}
+
+priv fn accepted_count(root: std.json.Value, choices: std.json.Value, value: std.json.Value, depth: u64, mut work: SchemaWork) -> u64 fails { Error } {
+    let count: u64 = 0
+    if choices is .List(items) {
+        for i in 0..items.len() { if schema_accepts(root, items[i], value, depth, mut work)? { count += 1 } }
+    }
+    count
+}
+
+priv fn text_accepted(schema: std.json.Value, text: str) -> bool fails { Error } {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    if !size_matches(schema, count, "minLength", "maxLength") { return false }
+    if schema.get_view("pattern") is .Some(source) {
+        let .Some(pattern) = schema_pattern(source.as_str() ?? "") else { fail .InvalidInput("schema") }
+        return pattern.test(text)?
+    }
+    true
+}
+
+priv fn number_accepted(schema: std.json.Value, n: f64) -> bool {
+    if schema.get_view("minimum") is .Some(min) && n < (min.as_f64() ?? 0.0) { return false }
+    if schema.get_view("maximum") is .Some(max) && n > (max.as_f64() ?? 0.0) { return false }
+    if schema.get_view("exclusiveMinimum") is .Some(min) && n <= (min.as_f64() ?? 0.0) { return false }
+    if schema.get_view("exclusiveMaximum") is .Some(max) && n >= (max.as_f64() ?? 0.0) { return false }
+    if schema.get_view("multipleOf") is .Some(step) && !number_passes(.Multiple(step.as_f64() ?? 1.0), n) { return false }
+    true
+}
+
+priv fn list_accepted(root: std.json.Value, schema: std.json.Value, value: std.json.Value, depth: u64, mut work: SchemaWork) -> bool fails { Error } {
+    let .List(items) = value else { return false }
+    if !size_matches(schema, items.len(), "minItems", "maxItems") { return false }
+    // A list in `items` or `prefixItems` gives each leading element its own schema.
+    let leading: std.json.Value = .Null
+    let rest: std.json.Value = .Null
+    if schema.get_view("prefixItems") is .Some(rows) {
+        leading = rows.to_owned()
+        if schema.get_view("items") is .Some(child) { rest = child.to_owned() }
+    } else if schema.get_view("items") is .Some(child) {
+        if child.is_array() {
+            leading = child.to_owned()
+            if schema.get_view("additionalItems") is .Some(more) { rest = more.to_owned() }
+        } else { rest = child.to_owned() }
+    }
+    for i in 0..items.len() {
+        if i < leading.len() {
+            if !schema_accepts(root, leading.at(i) ?? .Null, items[i], depth, mut work)? { return false }
+        } else if !rest.is_null() && !schema_accepts(root, rest, items[i], depth, mut work)? { return false }
+    }
+    if schema.get_view("uniqueItems") is .Some(flag) && flag.as_bool() == .Some(true) {
+        for i in 0..items.len() {
+            for j in 0..i {
+                if work.left == 0 { fail .InvalidInput("schema") }
+                work.left -= 1
+                if is_deep_equal_data(items[i], items[j]) { return false }
             }
         }
-        if !extra { return false }
-        if schema.get_view("additionalProperties") is .Some(child) && child.is_object() && !matches_schema(child, values.get(i)) { return false }
     }
+    if schema.get_view("contains") is .Some(child) {
+        let count: u64 = 0
+        for i in 0..items.len() { if schema_accepts(root, child, items[i], depth, mut work)? { count += 1 } }
+        let least: u64 = 1
+        if schema.get_view("minContains") is .Some(min) { least = min.as_u64() ?? 1 }
+        if count < least || !size_matches(schema, count, "minContains", "maxContains") { return false }
+    }
+    true
+}
+
+priv fn object_accepted(root: std.json.Value, schema: std.json.Value, value: std.json.Value, depth: u64, mut work: SchemaWork) -> bool fails { Error } {
+    let .Object { keys, values } = value else { return false }
+    if !size_matches(schema, keys.len(), "minProperties", "maxProperties") { return false }
+    if schema.get_view("required") is .Some(fields) && !has_members(value, fields) { return false }
+    let patterns: Vec<Pattern> = []
+    let ruled: Vec<std.json.Value> = []
+    if schema.get_view("patternProperties") is .Some(rules) && rules is .Object { keys: sources, values: children } {
+        for i in 0..sources.len() {
+            let .Some(pattern) = schema_pattern(sources[i]) else { fail .InvalidInput("schema") }
+            patterns.push(pattern)
+            ruled.push(children[i].clone())
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if !seen.insert(name.clone()) { return false }
+        let known = false
+        if schema.get_view("properties") is .Some(properties) && properties.get_view(name) is .Some(child) {
+            if !schema_accepts(root, child, values[i], depth, mut work)? { return false }
+            known = true
+        }
+        for j in 0..patterns.len() {
+            if !patterns[j].test(name)? { continue }
+            if !schema_accepts(root, ruled[j], values[i], depth, mut work)? { return false }
+            known = true
+        }
+        if !known && schema.get_view("additionalProperties") is .Some(child) && !schema_accepts(root, child, values[i], depth, mut work)? { return false }
+        if schema.get_view("propertyNames") is .Some(child) && !schema_accepts(root, child, .Str(name.clone()), depth, mut work)? { return false }
+        if schema.get_view("dependentRequired") is .Some(rules) && rules.get_view(name) is .Some(fields) && !has_members(value, fields) { return false }
+        if schema.get_view("dependentSchemas") is .Some(rules) && rules.get_view(name) is .Some(child) &&
+            !schema_accepts(root, child, value, depth, mut work)? { return false }
+    }
+    true
+}
+
+priv fn has_members(value: std.json.Value, fields: std.json.Value) -> bool {
+    let .List(names) = fields else { return true }
+    for i in 0..names.len() { if value.get_view(names[i].as_str() ?? "").is_none() { return false } }
     true
 }
 

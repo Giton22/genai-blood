@@ -64,11 +64,17 @@ async function pipe(input) {
       events.push(['copyEnd',null]);
     } catch (error) { events.push(['copyError',describe(error)]); }
   }
+  // After a failed write the SDK never clears its keep-alive timer, and each
+  // one starts the next. Clear them, so that this process can end.
+  const timer = globalThis.setTimeout;
+  const idle = [];
+  if (input.keepAliveMs === 60000) globalThis.setTimeout = (...args) => { const next = timer(...args); idle.push(next); return next; };
   const run = input.plain ? ai.pipeTextStreamToResponse : ai.pipeUIMessageStreamToResponse;
   try {
     await run({response,stream,status:input.status,statusText:input.statusText,headers:input.headers,
       keepAliveMs:input.keepAliveMs,consumeSseStream:input.copy ? ({stream})=>{copy=observeCopy(stream)} : undefined});
   } catch (error) { events.push(['failure',describe(error)]); }
+  finally { globalThis.setTimeout = timer; idle.forEach(clearTimeout); }
   await copy;
   await tick();
   assert.equal(response.listenerCount('close'),0);
@@ -99,6 +105,9 @@ export async function testPipe(compareAsync) {
           cases.push({pipe:true,plain,chunks,...init,copy:true,...mode});
         }
         for (const keepAliveMs of [0,2147483648,60000]) cases.push({pipe:true,plain,chunks,...init,keepAliveMs});
+        for (const copy of [false,true]) for (const mode of [{failure:'offline'},{failure:{code:'broken'}},{stall:true},{disconnect:0},{disconnect:1},{destroyed:true},{rejectWrite:true}]) {
+          cases.push({pipe:true,plain,chunks,...init,copy,keepAliveMs:60000,...mode});
+        }
       }
     }
   }

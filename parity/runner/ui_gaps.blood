@@ -109,7 +109,7 @@ priv fn uig_to_stream(input: std.json.Value) -> std.json.Value {
     }
     out.push("chunks", .List(chunks.items))
     out.push("steps", .List(steps.items))
-    out.push("warning", .Bool(stream.history_warning.is_some()))
+    out.push("warning", if stream.history_warning is .Some(id) { .Str(id.clone()) } else { .Null })
     if stream.finish((settings.get("cancel") ?? .Null).as_bool() ?? false) is .Some(event) {
         out.push("end", event)
     } else {
@@ -374,10 +374,31 @@ priv fn uig_ws_validate(input: std.json.Value) -> std.json.Value {
         },
         .Err(issue) => {
             out.push("valid", .Bool(genai.validate_websocket_chat_request(value)))
-            out.push("error", issue.json())
+            let plain = std.json.object()
+            plain.push("name", .Str(issue.name.clone()))
+            plain.push("message", .Str(issue.message.clone()))
+            out.push("error", plain.finish())
+            out.push("cause", uig_socket_cause(issue.details.get("cause") ?? .Null))
         },
     }
     out.finish()
+}
+
+priv fn uig_socket_cause(cause: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", .Str(uig_text(cause, "name")))
+    if uig_text(cause, "name") == r#"$ZodError"# { return out.finish() }
+    let text = uig_text(cause, "message")
+    if (try text.find("\nError message: ")).ok() is .Some(at) { text = text[0..at].clone() }
+    out.push("message", .Str(text))
+    for key in ["value", "parameter"] { if cause.get_view(key) is .Some(value) { out.push(key, value.to_owned()) } }
+    out.finish()
+}
+
+priv fn uig_names(names: Vec<str>) -> std.json.Value {
+    let list: Vec<std.json.Value> = []
+    for name in names { list.push(.Str(name.clone())) }
+    .List(list.items)
 }
 
 priv fn uig_row(name: str) -> Vec<std.json.Value> { [.Str(name.clone())] }
@@ -406,6 +427,10 @@ priv fn uig_socket(input: std.json.Value) -> str fails { genai.Error } {
     let config = input.get("client") ?? .Null
     let client = genai.WebSocketChatClient.new((config.get("url") ?? .Null).as_str() ?? "ws://chat.test/a")
     client.params = config.get("params") ?? .Null
+    let protocols = config.get("protocols") ?? .Null
+    // A single name offers the same protocol as a list with that name.
+    if protocols.as_str() is .Some(name) { client.protocols = [name.clone()] }
+    else { for i in 0..protocols.len() { client.protocols.push((protocols.at(i) ?? .Null).as_str() ?? "") } }
     client.headers = config.get("headers") ?? .Null
     client.body = config.get("body") ?? .Null
     let steps = input.get("steps") ?? .Null
@@ -456,7 +481,7 @@ priv fn uig_socket(input: std.json.Value) -> str fails { genai.Error } {
         uig_socket_events(mut names, mut logs, output, if op == "cancel" { id } else { "" })
         for action in output.actions {
             let row: Vec<std.json.Value> = match action {
-                .Connect(url) => [.Str("connect"), .Str(url.clone())],
+                .Connect(url) => [.Str("connect"), .Str(url.clone()), uig_names(client.protocols)],
                 .Send(text) => [.Str("send"), .Str(text.clone())],
                 .Close { code, reason } => [.Str("close"), std.json.Value.from_u64(code), .Str(reason.clone())],
             }
@@ -480,20 +505,40 @@ priv fn uig_sent(mut frames: Vec<str>, chunk: Option<std.json.Value>) {
     if chunk is .Some(value) { frames.push(value.encode()) }
 }
 
-priv fn uig_writer(input: std.json.Value) -> str fails { genai.Error } {
+priv fn uig_checked(error: std.json.Value) -> Result<str, genai.SDKError> {
+    let text = uig_seen(error)
+    if text.contains("lost") { return .Err(genai.SDKError { name: "Error", message: "handler failed" }) }
+    .Ok(text)
+}
+
+priv fn uig_writer(input: std.json.Value) -> str needs { std.sys.Random } fails { genai.Error } {
     let options = genai.UIWriterOptions {
         message_id: (input.get("id") ?? .Null).as_str() ?? "reply",
         original_messages: input.get("originalMessages") ?? .Null,
         track: (input.get("track") ?? .Null).as_bool() ?? false,
     }
     if (input.get("custom") ?? .Null).as_bool() ?? false { options.on_error = .Some(uig_seen) }
-    let writer = genai.UIMessageWriter.new(move options)?
+    if (input.get("checked") ?? .Null).as_bool() ?? false { options.checked_on_error = .Some(uig_checked) }
+    let generate = input.get("generate") ?? .Null
+    let writer = if generate.as_str() == .Some("default") { genai.UIMessageWriter.with_id(move options)? }
+        else if generate.is_object() {
+            let ids = genai.IdGenerator { alphabet: uig_text(generate, "alphabet"), size: (generate.get("size") ?? .Null).as_u64() ?? 16, prefix: (generate.get("prefix") ?? .Null).as_str() }
+            genai.UIMessageWriter.with_id(move options, ids)?
+        } else { genai.UIMessageWriter.new(move options)? }
+    let step_error = input.get("stepError") ?? .Null
     let frames: Vec<str> = []
     let steps: Vec<std.json.Value> = []
     let failure: std.json.Value = .Null
     let live: Vec<str> = []
+    let refused: Vec<std.json.Value> = []
+    let late = false
+    let gone = false
+    let end: std.json.Value = .Null
     let actions = input.get("actions") ?? .Null
-    let cancelled = for i in 0..actions.len() {
+    // An application can use one callback without the other.
+    let only = uig_text(input, "only")
+    if only == "end" { step_error = .Null }
+    for i in 0..actions.len() {
         let action = actions.at(i) ?? .Null
         let op = (action.get("op") ?? .Null).as_str() ?? ""
         let id = (action.get("id") ?? .Null).as_str() ?? ""
@@ -505,14 +550,18 @@ priv fn uig_writer(input: std.json.Value) -> str fails { genai.Error } {
                 match (try writer.write(chunk)) {
                     .Ok(sent) => {
                         if sent.is_some() && (chunk.get("type") ?? .Null).as_str() == .Some("finish-step") {
-                            if writer.snapshot() is .Some(step) { steps.push(step.clone()) }
+                            if writer.snapshot() is .Some(step) { if only != "end" { steps.push(step.clone()) } }
+                            if !step_error.is_null() && !writer.step_failed(step_error) { continue }
                         }
                         uig_sent(mut frames, sent)
                     },
-                    .Err(issue) => failure = issue.json(),
+                    .Err(_) => {},
                 }
             },
-            "merge" => if writer.merge() { live.push(id.clone()) },
+            "merge" => {
+                late = late || gone
+                if writer.merge() { live.push(id.clone()) } else { refused.push(.Str(id.clone())) }
+            },
             "close" | "return" => if op == "return" || live.contains(id) { writer.end_source() },
             "fail" | "throw" => if op == "throw" || live.contains(id) { uig_sent(mut frames, writer.fail_source(error)) },
             "outcome" => {
@@ -525,15 +574,29 @@ priv fn uig_writer(input: std.json.Value) -> str fails { genai.Error } {
                 }
                 writer.set_outcome(status, value.get("error") ?? .Null)
             },
-            "cancel" => break true,
+            "cancel" => {
+                // A stream that ended has nothing to cancel.
+                gone = writer.is_open()
+                end = writer.finish(true) ?? .Bool(false)
+                live.clear()
+            },
             _ => fail .InvalidInput("op"),
         }
-    } else { false }
+    }
+    if writer.failure() is .Some(issue) { failure = issue.json() }
     let out = std.json.object()
+    if input.get_view("ask") is .Some(error) {
+        match (try writer.error_text(error.to_owned())) {
+            .Ok(text) => out.push("asked", .Str(text.clone())),
+            .Err(issue) => out.push("asked", issue.json()),
+        }
+    }
     out.push("frames", std.json.Value.parse(std.json.encode(frames)) catch { _ => fail .InvalidOutput })
     out.push("steps", .List(steps.items))
-    out.push("end", writer.finish(cancelled) ?? .Null)
+    if end.is_null() { end = writer.finish(false) ?? .Null }
+    out.push("end", if only == "step" || end == .Bool(false) { .Null } else { move end })
     out.push("failure", failure)
+    if late { out.push("refused", .List(refused.items)) }
     out.finish().encode()
 }
 
@@ -559,12 +622,14 @@ priv fn uig_read(input: std.json.Value) -> str fails { genai.Error } {
 
 priv fn uig_failed(error: genai.Error) -> str { "{\"ok\":false,\"error\":\"${uig_error_tag(error)}\"}" }
 
-pub fn test_ui_gaps(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.Random } {
+pub fn test_ui_gaps(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     let what = (input.get("what") ?? .Null).as_str() ?? ""
     if what == "to-stream" { return uig_to_stream(input).encode() }
     if what == "convert-tools" { return uig_convert_tools(input) }
     if what == "audit-history" { return test_ui_history(input) }
     if what == "audit-session" { return test_ui_session(input) catch { err => uig_failed(err) } }
+    if what == "audit-file" { return ovl_file(input).encode() }
+    if what == "audit-overlap" { return test_ui_overlap(input) catch { err => uig_failed(err) } }
     if what.starts_with("audit-") { return test_ui_audit(what, input) }
     if what == "response-body" { return uig_response_body(input).encode() }
     if what == "writer" { return uig_writer(input) catch { err => uig_failed(err) } }

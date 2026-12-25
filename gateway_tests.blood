@@ -89,3 +89,33 @@ test "Gateway embed and rerank omit empty provider options" {
         assert endpoint.call("rerank", r#"{"documents":["one","two"],"query":"q","topN":1}"#)?.contains("0.8")
     }
 }
+
+priv layer GatewayTextReply(content: str): Transport {
+    fn post(request: Request) -> Response {
+        assert request.url == "https://ai-gateway.vercel.sh/v4/ai/language-model"
+        assert request.headers.contains("ai-language-model-id: openai/demo") && request.headers.contains("ai-language-model-streaming: false")
+        assert request.body.contains(r#""prompt":[{"role":"user","content":[{"type":"text","text":"Hi"}]}]"#)
+        Response { status: 200, body: "{\"content\":$content,\"finishReason\":{\"unified\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":1},\"outputTokens\":{\"total\":2}}}" }
+    }
+}
+
+test "one Gateway text call returns its text, refused calls and output" {
+    let endpoint = Endpoint { provider: "gateway", model: "openai/demo" }
+    let request = with_field(.Null, "prompt", .Str("Hi"))
+    provide { GatewayTextReply(r#"[{"type":"text","text":"{\"a\":1}"},{"type":"tool-call","toolCallId":"c","toolName":"t","input":"{}"}]"#) } {
+        let options = BatchStartOptions { output: .Some(Output.json()) }
+        let answer = gateway_generate_text(GatewaySettings {}, endpoint, "synthetic", request, options)?
+        assert (answer.get("output") ?? .Null).encode() == r#"{"a":1}"#
+        let refused = (answer.get("content") ?? .Null).at(2) ?? .Null
+        assert json_text(refused, "type") == "tool-error" && json_text(refused, "error").starts_with("AI_NoSuchToolError: ")
+        assert json_text(answer.get("response") ?? .Null, "modelId") == "openai/demo"
+    }
+    provide { GatewayTextReply(r#"[{"type":"text","text":"no"}]"#) } {
+        request = with_field(request, "toolChoice", .Str("required"))
+        let kind = try { let _ = gateway_generate_text(GatewaySettings {}, endpoint, "synthetic", request)?; "" } catch {
+            SDKError { name, .. } => name.clone(),
+            _ => ?,
+        }
+        assert kind == "AI_ToolChoiceViolationError"
+    }
+}

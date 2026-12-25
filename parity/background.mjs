@@ -8,11 +8,12 @@ const final=[{type:'text',text:'done'}];
 const message=(model,content=final,id='msg-1')=>({type:'message',role:'assistant',id,model,content,
   stop_reason:content.some(part=>part.type==='tool_use')?'tool_use':'end_turn',usage});
 
-function declarations(provider,input,execute) {
-  const work=tool({inputSchema:jsonSchema({type:'object'}),execute,
+function declarations(provider,input,execute,convert) {
+  const toModelOutput=input.mapped?convert:undefined;
+  const work=tool({inputSchema:jsonSchema({type:'object'}),execute,toModelOutput,
     providerOptions:input.async?{anthropic:{async:true}}:undefined});
   const tools=input.omit?{work}:{work,wait:provider.tools.wait_20261101({maxWaitSeconds:input.maxWaitSeconds})};
-  if(input.mixed) tools.local=tool({inputSchema:jsonSchema({type:'object'}),
+  if(input.mixed) tools.local=tool({inputSchema:jsonSchema({type:'object'}),toModelOutput,
     execute:input.iterable?async function*(){yield 'starting';yield 'quick'}:async()=>'quick'});
   return tools;
 }
@@ -54,6 +55,11 @@ export async function testBackground(compare) {
         cases.push({output,status,async,omit});
   await compare('wait-wire',cases,wire);
   await compare('background',agentCases(),run);
+  // The outputs of a step are converted when it ends: its own first, then those of earlier steps.
+  const mapped=agentCases().map(item=>({...item,mapped:true}));
+  await compare('background',mapped,run);
+  await compare('background',mapped.filter(item=>!item.mixed||item.limit===1).map(item=>({...item,stream:true})),run,
+    trace=>trace.filter(([kind])=>kind==='mapped'||kind==='body'));
   const streams=agentCases().map(item=>({...item,stream:true}));
   const concurrent=item=>item.mixed&&item.limit>1;
   await compare('background',streams.filter(x=>!concurrent(x)),run,project);
@@ -210,7 +216,7 @@ async function run(input){
     await gate;
     if(input.error) throw 'worker error';
     return input.value;
-  });
+  },({toolCallId,output})=>{events.push(['mapped',{toolCallId,output}]);return {type:'text',value:'for '+toolCallId}});
   const result=await (input.stream?streamText:generateText)({model:provider(model),tools,prompt:'Hi',maxOutputTokens:1024,maxRetries:0,
     experimental_steering:steering,
     prepareStep:({stepNumber})=>input.active&&stepNumber>=(input.changeAt??1)?{activeTools:input.active}:undefined,

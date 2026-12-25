@@ -6,7 +6,13 @@ pub struct GatewaySettings {
     pub base_url: str = "https://ai-gateway.vercel.sh/v4/ai",
     /// "Name: value" lines. They replace default headers, except the model ID and version.
     pub headers: Vec<str> = [],
+    /// Lines for one call. They follow the headers above and do not change how a failure explains the authentication.
+    pub call_headers: Vec<str> = [],
     pub max_retries: u64 = 2,
+    /// The Vercel team ID or slug that a request belongs to.
+    pub team: Option<str> = .None,
+    /// The OIDC token of the Vercel deployment. It authenticates when the API key is empty.
+    pub oidc_token: Option<str> = .None,
     pub observability: GatewayObservability = GatewayObservability {},
 }
 
@@ -29,6 +35,23 @@ pub struct GatewayError {
 }
 
 pub fn GatewayError.json(error: GatewayError) -> std.json.Value { error.sdk_error().json() }
+
+/// The setup help that SDK batch and text functions throw in place of a failed authentication, without its details.
+/// None for any other failure and for a failure of several attempts. Use it for a terminal. The production text has no colors.
+pub fn GatewayError.setup_help(error: GatewayError, production: bool = false) -> Option<SDKError> {
+    if error.retry.is_some() || error.name != "GatewayAuthenticationError" { return .None }
+    if production {
+        return .Some(SDKError { name: "GatewayError",
+            message: "Unauthenticated. Configure AI_GATEWAY_API_KEY or use a provider module. Learn more: https://ai-sdk.dev/unauthenticated-ai-gateway" })
+    }
+    let message = "\u{1b}[1m\u{1b}[31mUnauthenticated request to AI Gateway.\u{1b}[0m\n\nTo authenticate, set the \u{1b}[33mAI_GATEWAY_API_KEY\u{1b}[0m environment variable with your API key.\n\nAlternatively, you can use a provider module instead of the AI Gateway.\n\nLearn more: \u{1b}[34mhttps://ai-sdk.dev/unauthenticated-ai-gateway\u{1b}[0m\n\n"
+    .Some(SDKError { name: "GatewayAuthenticationError", message })
+}
+
+// The final error of a call: the RetryError when several attempts were made.
+priv fn gateway_final_error(issue: GatewayError) -> SDKError {
+    if issue.retry is .Some(wrapped) { wrapped.clone() } else { issue.sdk_error() }
+}
 
 priv fn GatewayError.sdk_error(error: GatewayError) -> SDKError {
     let out = std.json.object()
@@ -179,7 +202,7 @@ priv fn gateway_retry(move error: SDKError) -> SDKError {
 }
 
 priv fn gateway_attempts(move request: Request, auth_method: Option<str>, max_retries: u64, op: str,
-    input: std.json.Value, validation: Option<AnswerSchema>) -> str needs { Transport } fails { Error, GatewayError }
+    input: std.json.Value, validation: Option<AnswerSchema>) -> GatewayReply needs { Transport } fails { Error, GatewayError }
 {
     let retry = RetryState.new(max_retries)
     loop {
@@ -197,7 +220,7 @@ priv fn gateway_attempts(move request: Request, auth_method: Option<str>, max_re
             },
             .Ok(reply) => {
                 let cause: Option<Error> = .None
-                if reply.status >= 200 && reply.status < 300 && op == "video" {
+                if reply.status >= 200 && reply.status < 300 && (op == "video" || op == "video-result") {
                     // A video job reports a failure as an event in a successful response.
                     if gateway_video_failure(reply.body)? is .Some(event) {
                         reply.status = (event.get("statusCode") ?? .Null).as_u64() ?? 500
@@ -218,7 +241,7 @@ priv fn gateway_attempts(move request: Request, auth_method: Option<str>, max_re
                         },
                         _ => ?,
                     }
-                    if cause.is_none() && !empty { return result }
+                    if cause.is_none() && !empty { return GatewayReply { body: result, headers: reply.headers.clone() } }
                 }
                 reply_headers = reply.headers.clone()
                 let found = gateway_parse_http_error(reply.status, reply.body, auth_method)

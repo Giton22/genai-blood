@@ -104,8 +104,17 @@ const histories = [
   [user,assistant({type:'reasoning',text:'r'},{type:'reasoning-file'},call),outputs(result),
     assistant({...call,toolCallId:'b'}),outputs({...result,toolCallId:'b'})],
   [assistant({type:'reasoning',text:'r'},call,{type:'text',text:'hello'},{type:'reasoning',text:'r2'})],
+  [user,assistant({type:'text',text:'one'}),user,assistant(call),outputs(result),{role:'user',content:[{type:'text',text:'more'}]},
+    assistant({type:'text',text:'two'}),user,assistant({...call,toolCallId:'b'}),outputs({...result,toolCallId:'b'}),user,
+    assistant({type:'text',text:'end'})],
   [assistant(call,approval),outputs(response)], [user,assistant(),{role:'assistant',content:''}],
+  [{summary:false,role:'user',content:'later'},{content:[{output:{type:'text',value:'old'},type:'tool-result',...tool,
+    providerOptions:{test:{a:1}}}],role:'tool',providerOptions:{test:{b:2}}},answer],
+  [{content:[{type:'reasoning',text:'r'},{type:'text',text:'t'}],role:'assistant',providerOptions:{test:{}}},user],
 ];
+// The SDK copies messages with spreads, so replaced fields keep their place.
+const inOrder = value=>({...value,ordered:JSON.stringify([value.summary,value.messages,value.created,value.marked,
+  value.mapped,value.pruned,value.windows.map(w=>[w.system,w.custom,w.older,w.recent])])});
 compare('history',histories,messages=>{
   const mapped = ai.mapToolResults(messages,c=>({type:'text',
     value:[c.toolName,c.toolCallId,c.role,c.messageIndex,c.partIndex,c.exchangesFromEnd].join('/')}));
@@ -124,12 +133,14 @@ compare('history',histories,messages=>{
   return JSON.parse(JSON.stringify({...ai.extractSummary(messages),created:ai.createSummaryMessage('memo'),
     marked:messages.length?ai.markSummaryMessage(messages[0]):undefined,
     exchanges:ai.groupMessageExchanges(messages),windows,mapped,pruned}));
-});
+},inOrder);
 
 const initial = ai.tokenUsage();
 initial.record({inputTokens:2,outputTokens:4,inputTokenDetails:{cacheWriteTokens:1},
   outputTokenDetails:{reasoningTokens:3}},{stepNumber:0,label:'first'});
-compare('usage',[initial.toJSON(),{records:[]}],snapshot=>{
+const row = {inputTokens:7,outputTokens:9,totalTokens:20};
+compare('usage',[initial.toJSON(),{records:[]},{records:[{...row,cachedInputTokens:5,cacheWriteTokens:2,reasoningTokens:3,stepNumber:4,label:'all'}]},
+  {records:[row,{...row,cachedInputTokens:0},{...row,reasoningTokens:1},{...row,stepNumber:0},{...row,label:''}]}],snapshot=>{
   const ledger = ai.tokenUsage({snapshot});
   ledger.onStepEnd({usage:{inputTokens:8,inputTokenDetails:{cacheReadTokens:4}},stepNumber:1});
   const record = ledger.record({outputTokens:3,totalTokens:5},{label:'end'});
@@ -394,8 +405,7 @@ for(const messages of [...histories,...malformed]) {
   if(Array.isArray(messages)) validation.push([messages,true,false,[assistant(call)]]);
 }
 compare('validate',validation,([messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages])=>
-  ai.validateModelMessages({messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages})
-    .issues.map(({message,...issue})=>issue));
+  ai.validateModelMessages({messages,allowSystemMessages,allowTrailingPendingToolCalls,previousMessages}).issues);
 
 const delta = (text,id='a',type='text-delta')=>({type,id,text});
 const smoothInputs = [
@@ -623,13 +633,20 @@ await (await import('./experimental-gaps.mjs')).testExperimentalGaps(compare, co
 await (await import('./agent-ui-gaps.mjs')).testAgentUIGaps(compare, compareAsync);
 await (await import('./ui-gaps.mjs')).testUIGaps(compare, compareAsync);
 await (await import('./ui-stream-options.mjs')).testUIStreamOptions(compareAsync);
+await (await import('./ui-agent-call.mjs')).testUIAgentCall(compareAsync);
 await (await import('./ui-audit.mjs')).testUIAudit(compare, compareAsync);
 await (await import('./ui-history-audit.mjs')).testUIHistoryAudit(compareAsync);
 await (await import('./ui-chat-audit.mjs')).testUIChatAudit(compareAsync);
+await (await import('./ui-overlap-audit.mjs')).testUIOverlapAudit(compareAsync);
 await (await import('./ui-transport-audit.mjs')).testUITransportAudit(compareAsync);
 await (await import('./ui-socket-audit.mjs')).testUISocketAudit(compareAsync);
 await (await import('./structured-gaps.mjs')).testStructuredGaps(compare, compareAsync);
+await (await import('./schema-audit.mjs')).testSchemaAudit(compareAsync);
+await (await import('./tool-schemas.mjs')).testToolSchemas(compareAsync);
+(await import('./url-hosts.mjs')).testURLHosts(compare);
 await (await import('./gateway-gaps.mjs')).testGatewayGaps(compare, compareAsync);
 await (await import('./model-gaps.mjs')).testModelGaps(compare, compareAsync);
 await (await import('./wire-gaps.mjs')).testWireGaps(compareAsync);
 await (await import('./service-gaps.mjs')).testServiceGaps(compare, compareAsync);
+await (await import('./core-audit.mjs')).testCoreAudit(compare, compareAsync);
+await (await import('./core-audit.mjs')).testToolAborts(compareAsync);

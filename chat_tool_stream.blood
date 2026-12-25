@@ -43,6 +43,8 @@ priv struct ChatToolDelta {
     name: Option<str> = .None,
     arguments: Option<str> = .None,
     extra: std.json.Value = .Null,
+    order: f64 = 0.0,
+    number: u64 = 0,
 }
 
 priv struct ChatLabels {
@@ -54,6 +56,8 @@ priv struct ChatLabels {
 priv struct ChatTracker {
     provider: str = "",
     waiting: Map<str,ChatToolDelta> = Map.new(),
+    /// A delta that starts a call without a name. It breaks the stream off.
+    unnamed: Option<std.json.Value> = .None,
     by_index: Map<str,Vec<u64>> = Map.new(),
     by_id: Map<str,Vec<u64>> = Map.new(),
     labels: Vec<ChatLabels> = [],
@@ -165,11 +169,11 @@ priv fn chat_tool_delta(mut stream: Stream, call: std.json.Cursor, compatible: b
         key = if order == 0.0 { "0" } else { std.json.encode(order) }
         number = (try field.as_u64()).ok() ?? number
     }
-    let part = ChatToolDelta { id:call.opt_str("id")?, name:f.opt_str("name")?, arguments:f.opt_str("arguments")? }
+    let part = ChatToolDelta { id:call.opt_str("id")?, name:f.opt_str("name")?, arguments:f.opt_str("arguments")?, order, number }
     if compatible {
         if call.opt_field("extra_content")? is .Some(extra) { part.extra = std.json.Value.parse(std.text.from_utf8_lossy(extra.raw()?))? }
         if !key.is_empty() && !stream.chat_tools.by_index.contains(key) {
-            let held = stream.chat_tools.waiting.remove(key) ?? ChatToolDelta {}
+            let held = stream.chat_tools.waiting.shift_remove(key) ?? ChatToolDelta {}
             if held.id.is_some() { part.id = held.id.clone() }
             if !held.extra.is_null() { part.extra = held.extra.clone() }
             let prefix = held.arguments ?? ""
@@ -181,6 +185,13 @@ priv fn chat_tool_delta(mut stream: Stream, call: std.json.Cursor, compatible: b
             }
         }
     }
+    if !place_chat_delta(mut stream,key,part)? { return }
+    stream.chat_tools.unnamed = .Some(std.json.Value.parse(std.text.from_utf8_lossy(call.raw()?))?)
+    fail .InvalidResponse
+}
+
+// True means that the delta starts a call without a name.
+priv fn place_chat_delta(mut stream: Stream, key: str, part: ChatToolDelta) -> bool needs { Observer } fails { Error } {
     let id = part.id ?? ""
     let name = part.name ?? ""
     if id.trim().is_empty() { id = "" }
@@ -188,7 +199,7 @@ priv fn chat_tool_delta(mut stream: Stream, call: std.json.Cursor, compatible: b
     let args = part.arguments ?? ""
     let slot = stream.pending.len()
     match find_chat_call(stream,key,id,name,chat_prefix(args),args.trim().is_empty()) {
-        .Ambiguous => return,
+        .Ambiguous => return false,
         .Existing(i) => {
             slot = i
             if part.arguments.is_some() {
@@ -199,16 +210,15 @@ priv fn chat_tool_delta(mut stream: Stream, call: std.json.Cursor, compatible: b
         },
         .New => {
             if name.is_empty() {
-                if part.name.is_some() { return }
-                fail .InvalidResponse
+                return part.name.is_none()
             }
             let fresh = unique_chat_id(mut stream.chat_tools,id)?
             let signature = json_text(part.extra.get("google") ?? .Null,"thought_signature")
             let metadata = chat_signature(signature,stream.chat_tools.provider)
             let tool = ToolCall { id:fresh.clone(), generated_id:fresh != id, name:name.clone(), arguments:args.clone(),
                 provider_metadata:move metadata }
-            stream.fragments.push(Fragment { index:number, id:move fresh, name:name.clone(), delta:args.clone() })
-            stream.pending.push(PendingCall { index:number, call:move tool, chat_order:order, sequence:slot })
+            stream.fragments.push(Fragment { index:part.number, id:move fresh, name:name.clone(), delta:args.clone() })
+            stream.pending.push(PendingCall { index:part.number, call:move tool, chat_order:part.order, sequence:slot })
             stream.chat_tools.labels.push(ChatLabels {})
             if key.is_empty() { stream.chat_tools.indexed = false }
         },
@@ -220,6 +230,7 @@ priv fn chat_tool_delta(mut stream: Stream, call: std.json.Cursor, compatible: b
     if !id.is_empty() && stream.chat_tools.labels[slot].ids.insert(id.clone()) {
         link_chat_label(mut stream.chat_tools.by_id,id,slot)
     }
+    false
 }
 
 priv fn compare_chat_calls(a: PendingCall, b: PendingCall) -> std.Ordering {

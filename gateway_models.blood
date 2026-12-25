@@ -33,17 +33,14 @@ priv struct GatewayPost {
 }
 
 priv fn gateway_post(settings: GatewaySettings, key: str, endpoint: Endpoint, family: str, fields: std.json.Value,
-    body: std.json.Value, attempt: u64) -> GatewayPost fails { Error }
+    body: std.json.Value, attempt: u64) -> GatewayPost fails { Error, GatewayError }
 {
-    let defaults: Vec<str> = [
-        "Content-Type: application/json", "Authorization: Bearer $key",
-        "ai-gateway-auth-method: api-key", "ai-gateway-protocol-version: 0.0.1",
-    ]
-    let headers = gateway_merge_headers(defaults, settings.headers)?
+    let headers = gateway_login(settings, key)?
     let auth_method = gateway_auth_method(headers)
     let agent = json_text(fields, "user-agent")
     let named: Map<str,str> = Map.new()
     normalized_headers(mut named, with_field(fields, "user-agent", .Str("$agent ai-sdk-provider-utils/5.0.99 genai-blood/0.1.0")))?
+    headers = gateway_merge_headers(headers, settings.call_headers)?
     let extra: Vec<str> = []
     for name in named.keys_view() { extra.push("$name: ${named.lookup(name) ?? ""}") }
     headers = gateway_merge_headers(headers, extra)?
@@ -64,11 +61,12 @@ priv fn gateway_model_call(settings: GatewaySettings, key: str, endpoint: Endpoi
     body: std.json.Value, attempt: u64, valid: fn(std.json.Value) -> bool) -> GatewayAnswer needs { ParallelTransport } fails { SDKError }
 {
     if endpoint.provider != "gateway" { fail SDKError { name: "Error", message: "Unsupported Gateway provider." } }
-    if key.is_empty() || !is_visible(key) { fail SDKError.load_api_key("Missing or invalid API key.") }
     if endpoint.model.is_empty() || !is_visible(endpoint.model) {
         fail SDKError.invalid_argument("model", .Str(endpoint.model.clone()), "Missing or invalid model ID.")
     }
+    if missing_login(settings, key) is .Some(issue) { fail gateway_failure(issue, .Null) }
     let post = gateway_post(settings, key, endpoint, family, fields, body, attempt) catch {
+        Error.InvalidInput("api_key") => fail SDKError.load_api_key("Missing or invalid API key."),
         _ => fail SDKError.invalid_argument("settings", .Null, "Invalid Gateway URL or HTTP headers."),
     }
     let sent = try ParallelTransport.post(post.request)
@@ -83,7 +81,10 @@ priv fn gateway_model_call(settings: GatewaySettings, key: str, endpoint: Endpoi
     if reply.status >= 200 && reply.status < 300 {
         if (try gateway_model_reply(reply, valid)) is .Ok(answer) { return answer.clone() }
     }
-    fail gateway_failure(gateway_parse_http_error(reply.status, reply.body, post.auth_method), reply.headers)
+    let issue = gateway_parse_http_error(reply.status, reply.body, post.auth_method)
+    // Only the delay of another attempt needs the headers.
+    let kept: std.json.Value = if issue.is_retryable { reply.headers.clone() } else { .Null }
+    fail gateway_failure(issue, kept)
 }
 
 priv fn gateway_model_reply(reply: Response, valid: fn(std.json.Value) -> bool) -> GatewayAnswer fails { Error } {
@@ -163,6 +164,53 @@ pub layer GatewayReranking(move settings: GatewaySettings, move key: str): Reran
             provider_metadata: answer.body.get("providerMetadata") ?? .Null }
     }
 }
+
+/// The Gateway as the model of generate_image_checked, with files, a mask and several images in one request.
+pub layer GatewayImage(move settings: GatewaySettings, move key: str): ImageModel needs { ParallelTransport } {
+    // The Gateway splits large requests itself.
+    fn max_images_per_call(_endpoint: Endpoint) -> Option<u64> { .Some(9007199254740991) }
+    fn cancelled() -> bool { ParallelTransport.cancelled() }
+    fn pause(ms: u64) { ParallelTransport.pause(ms) }
+    fn wall_ms() -> i64 { ParallelTransport.wall_ms() }
+    fn offset_seconds() -> i64 { ParallelTransport.offset_seconds() }
+    fn do_generate(endpoint: Endpoint, call: ImageCall) -> std.json.Value fails { SDKError } {
+        let params = call.params
+        let body = project_fields(params, ["prompt"])
+        // The parameters hold a whole count as 3.0. JavaScript sends 3.
+        let count = params.get("n") ?? .Null
+        body = with_field(body, "n", if count.as_f64() is .Some(n) { .Number(std.json.Number { text: ui_js_number_string(n) }) } else { count })
+        for name in ["size", "aspectRatio"] {
+            if ui_json_truthy(params, name) { body = with_field(body, name, params.get(name) ?? .Null) }
+        }
+        let seed = params.get("seed") ?? .Null
+        if !seed.is_null() { body = with_field(body, "seed", seed) }
+        let options = params.get("providerOptions") ?? .Null
+        if !options.is_null() {
+            let sent = image_request_provider_options(options.encode()) catch {
+                _ => fail SDKError.invalid_argument("providerOptions", options, "Invalid provider options."),
+            }
+            if sent is .Some(value) { body = with_field(body, "providerOptions", value) }
+        }
+        body = overlay(body, project_fields(params, ["files", "mask"]))
+        let answer = gateway_model_call(settings, key, endpoint, "image", params.get("headers") ?? .Null, body, call.attempt, valid_gateway_image)?
+        let result = project_fields(answer.body, ["images", "mediaTypes", "isRetryable", "providerMetadata"])
+        result = with_field(result, "warnings", .List(answer.warnings.clone().items))
+        let response = with_field(.Null, "timestamp", .Str(format_utc_iso(ParallelTransport.wall_ms())))
+        response = with_field(response, "modelId", .Str(endpoint.model.clone()))
+        result = with_field(result, "response", with_field(response, "headers", answer.response.get("headers") ?? .Null))
+        if answer.body.get_view("usage") is .Some(usage) {
+            let counts = std.json.object().finish()
+            for name in ["inputTokens", "outputTokens", "totalTokens"] {
+                let count = usage.get(name) ?? .Null
+                if !count.is_null() { counts = with_field(counts, name, count) }
+            }
+            result = with_field(result, "usage", counts)
+        }
+        result
+    }
+}
+
+priv fn valid_gateway_image(body: std.json.Value) -> bool { (try validate_image_response(body)).is_ok() }
 
 priv fn is_gateway_failure(issue: SDKError) -> bool {
     issue.kind.is_none() && issue.name.starts_with("Gateway") && issue.details.get_view("statusCode").is_some()

@@ -13,13 +13,12 @@ priv struct AgentInput {
     priv original: Option<std.json.Value> = .None,
 }
 
-priv fn refine_agent_call(call: ToolCall, input: std.json.Value) -> AgentInput needs { Tools } fails { SDKError } {
+// Keep the parsed text of the call if the schema or the refinement changed it.
+priv fn refine_agent_call(call: ToolCall, input: std.json.Value, raw: std.json.Value) -> AgentInput needs { Tools } fails { SDKError } {
     let checked = call.clone()
-    let original: Option<std.json.Value> = .None
-    if Tools.refine_input(call.name, input)? is .Some(output) {
-        if !is_deep_equal_data(input, output) { original = .Some(input.clone()) }
-        checked.arguments = output.encode()
-    }
+    let output = Tools.refine_input(call.name, input)? ?? input
+    checked.arguments = output.encode()
+    let original: Option<std.json.Value> = if is_deep_equal_data(raw, output) { .None } else { .Some(raw.clone()) }
     AgentInput { call: move checked, original }
 }
 
@@ -27,28 +26,23 @@ priv fn validated_agent_call(tools: Vec<Tool>, call: ToolCall) -> AgentInput nee
     for tool in tools {
         if tool.name != call.name { continue }
         let args = if call.arguments.trim().is_empty() { "{}" } else { call.arguments.clone() }
-        let input = parse_json(args) catch { err => fail SDKError.invalid_tool_input(call.name, call.arguments, .Sdk(err)) }
-        if tool.provider_tool.is_some() {
-            input = last_fields(input)
-            args = input.encode()
-        }
-        if (try validate_json(tool.schema, args)).is_err() {
-            let cause = tool_validation_cause(tool,call,input)
-            let issue = SDKError.wrap_validation(input, cause)
-            fail SDKError.invalid_tool_input(call.name, call.arguments, .Sdk(issue))
+        let raw = js_ordered(parse_json(args) catch { err => fail SDKError.invalid_tool_input(call.name, call.arguments, .Sdk(err)) })
+        let input = tool_value(tool, raw) catch {
+            _ => {
+                let issue = SDKError.wrap_validation(raw, tool_validation_cause(tool,call,raw))
+                fail SDKError.invalid_tool_input(call.name, call.arguments, .Sdk(issue))
+            },
         }
         if tool.provider_tool.is_some() && (try parse_schema(tool.schema)) is .Ok(schema) { input = known_input(input, schema) }
         let checked = decorated_call(call, tool)
-        checked.arguments = input.encode()
-        return refine_agent_call(checked, input)?
+        return refine_agent_call(checked, input, raw)?
     }
     if call.provider_executed && call.dynamic {
         // The provider runs a tool that the application never declared.
         let args = if call.arguments.trim().is_empty() { "{}" } else { call.arguments.clone() }
         let input = parse_json(args) catch { err => fail SDKError.invalid_tool_input(call.name, call.arguments, .Sdk(err)) }
         let checked = call.clone()
-        checked.arguments = input.encode()
-        return refine_agent_call(checked, input)?
+        return refine_agent_call(checked, input, input)?
     }
     let names = tools.map { tool => tool.name.clone() }
     fail SDKError.no_such_tool(call.name, .Some(names))
@@ -97,7 +91,8 @@ priv fn recover_agent_call(tools: Vec<Tool>, call: ToolCall, history: Vec<Messag
 
 priv fn tool_input(call: ToolCall) -> std.json.Value fails { Error } {
     if call.input_error.is_some() {
-        return (try parse_json(call.arguments)).ok() ?? .Str(call.arguments.clone())
+        if (try parse_json(call.arguments)) is .Ok(value) { return js_ordered(value) }
+        return .Str(call.arguments.clone())
     }
     std.json.Value.parse(call.arguments) catch { _ => fail .InvalidTool(call.name.clone()) }
 }
@@ -108,6 +103,7 @@ priv fn history_call(call: ToolCall) -> ToolCall {
     let saved = call.clone()
     if call.input_error.is_some() {
         let input = (try parse_json(call.arguments)).ok() ?? std.json.object().finish()
+        input = js_ordered(input)
         saved.arguments = if input.is_object() || input.is_array() || input.is_null() { input.encode() } else { "{}" }
     }
     saved
