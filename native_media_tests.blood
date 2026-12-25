@@ -1,0 +1,80 @@
+namespace genai
+
+priv layer MediaTape(move status: u64, move body: str): Transport needs { OutputAudit } {
+    fn post(req: Request) -> Response {
+        OutputAudit.delivered()
+        assert req.url == "https://ai-gateway.vercel.sh/v4/ai/speech-model" || req.url == "https://ai-gateway.vercel.sh/v4/ai/transcription-model"
+        Response { status, body: body.clone(), headers: with_field(.Null,"retry-after-ms",.Str("17")) }
+    }
+    fn post_bytes(req: Request, _bytes: [u8]) -> Response {
+        OutputAudit.delivered()
+        assert req.url.starts_with("https://api.anthropic.com/v1/")
+        Response { status, body: body.clone() }
+    }
+    fn pause(ms: u64) { assert ms == 17; OutputAudit.open() }
+}
+
+priv fn native_speech(model: str, text: str = "Hi", retries: u64 = 1) -> Result<SpeechResult,SDKError> needs { Transport } fails { Error } {
+    provide { NativeGatewayMedia("key",GatewaySettings {}) } {
+        let result = generate_speech_checked(Endpoint { provider: "gateway", model: model.clone() },text,SpeechOptions { max_retries: retries }) catch {
+            SDKError { name, kind, message, details } => return .Err(SDKError { name, kind, message, details }),
+            _ => ?,
+        }
+        .Ok(result)
+    }
+}
+
+test "the Gateway layer keeps known reply fields and reads a bad reply as an error" {
+    let ok = r#"{"audio":"//uQ","warnings":[{"type":"other","message":"m","extra":1}]}"#
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), MediaTape(200,ok) } {
+        let .Ok(result) = native_speech("m")? else { fail Error.InvalidOutput }
+        assert result.audio.media_type == "audio/mpeg" && result.format == "mp3"
+        assert result.warnings[0].encode() == r#"{"type":"other","message":"m"}"#
+    }
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), MediaTape(200,r#"{"audio":1}"#) } {
+        let .Err(issue) = native_speech("m")? else { fail Error.InvalidOutput }
+        assert issue.name == "GatewayResponseError" && OutputAudit.count() == 1
+        assert (issue.details.get("response") ?? .Null).encode() == r#"{"audio":1}"#
+        assert issue.details.get_view("responseHeaders").is_none()
+    }
+}
+
+test "the Gateway layer retries a busy server with its delay" {
+    let busy = r#"{"error":{"message":"busy","type":"rate_limit_exceeded"}}"#
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), MediaTape(429,busy) } {
+        let .Err(issue) = native_speech("m")? else { fail Error.InvalidOutput }
+        assert issue.name == "AI_RetryError" && OutputAudit.count() == 2 && OutputAudit.live() == 1
+        // Credentials never reach an error.
+        assert !issue.json().encode().contains("Bearer")
+    }
+}
+
+test "audio that is no base64 fails as in the SDK" {
+    for sample in [("x","The string to be decoded is not correctly encoded."),("AQI==","Invalid character")] {
+        let (audio,reason) = sample
+        provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), MediaTape(200,with_field(.Null,"audio",.Str(audio.clone())).encode()) } {
+            let .Err(issue) = native_speech("m")? else { fail Error.InvalidOutput }
+            assert issue.name == "InvalidCharacterError" && issue.message == reason
+        }
+    }
+}
+
+test "a media layer sends nothing to a provider that is not its own" {
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), MediaTape(200,"{}"), NativeUploads("anthropic","key") } {
+        for provider in ["openai","gateway"] {
+            let sent: Option<std.json.Value> = try upload_file_checked(Endpoint { provider: provider.clone(), model: "files" },Media { media_type: "text/plain", bytes: [104,105] })
+            assert sent.is_none()
+        }
+        let spoken: Option<SpeechResult> = try generate_speech_checked(Endpoint { provider: "anthropic", model: "m" },"Hi")
+        assert spoken.is_none()
+        assert OutputAudit.count() == 0
+    }
+}
+
+test "the upload layer returns the provider's file" {
+    let reply = r#"{"id":"f","type":"file","filename":"s.txt","mime_type":"text/plain","size_bytes":2,"created_at":"2024-01-02T03:04:05Z"}"#
+    provide { OutputCounters(std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<u64>(0)), MediaTape(200,reply), NativeUploads("anthropic","key") } {
+        let file = upload_file_checked(Endpoint { provider: "anthropic", model: "files" },Media { media_type: "", bytes: [104,105] })?
+        assert (file.get("providerReference") ?? .Null).encode() == r#"{"anthropic":"f"}"# && OutputAudit.count() == 1
+    }
+}

@@ -27,10 +27,9 @@ priv fn sound_reply(input: std.json.Value, halted: std.sync.Atomic<bool>, call: 
     reply
 }
 
-priv fn sound_result(input: std.json.Value, options: std.json.Value) -> std.json.Value
+priv fn sound_result(model: genai.Endpoint, input: std.json.Value, options: std.json.Value) -> std.json.Value
     needs { genai.MediaModel } fails { genai.Error, genai.SDKError }
 {
-    let model = genai.Endpoint { provider: "mock", model: "m" }
     let retries = (options.get("maxRetries") ?? .Null).as_u64() ?? 2
     let headers = options.get("headers") ?? .Null
     let provider_options = options.get("providerOptions") ?? .Null
@@ -48,7 +47,7 @@ priv fn sound_result(input: std.json.Value, options: std.json.Value) -> std.json
         if options.get_view("timestampGranularities") is .Some(wanted) {
             settings.timestamp_granularities = .Some(std.json.decode<Vec<str>>(wanted.encode()) ?? [])
         }
-        let audio = genai.Media { media_type: gap_text(input,"contentType"), bytes: gap_base64(gap_text(input,"audio"))? }
+        let audio = genai.Media { media_type: gap_text(input,"contentType"), bytes: if input.get_view("bytes").is_some() { gap_bytes(input)? } else { gap_base64(gap_text(input,"audio"))? } }
         return genai.transcribe_checked(model,audio,settings)?.json()
     }
     let files: Vec<genai.SkillFile> = []
@@ -64,7 +63,7 @@ priv fn gap_sound_call(input: std.json.Value) needs { std.sys.Stdio } fails { ge
     std.sys.Stdio.write_out("[\"sound\"")?
     provide { SoundReplies(input.clone(),std.sync.Atomic.new<bool>(gap_text(input,"abort") == "before")) } {
         let failed: Option<genai.SDKError> = .None
-        let value = sound_result(input,input.get("options") ?? .Null) catch {
+        let value = sound_result(genai.Endpoint { provider: "mock", model: "m" },input,input.get("options") ?? .Null) catch {
             genai.SDKError { name, kind, message, details } => {
                 failed = .Some(genai.SDKError { name, kind, message, details })
                 .Null
@@ -96,4 +95,114 @@ priv fn gap_skill_reply(input: std.json.Value) needs { std.sys.Stdio } fails { g
         }
         print_line("$result]")?
     }
+}
+
+/// Traces what reaches the server, and answers from `replies`.
+priv layer MediaWire(move input: std.json.Value, move sent: std.sync.Atomic<u64>, move halted: std.sync.Atomic<bool>): genai.Transport needs { std.sys.Stdio } {
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } { media_wire(input,sent,halted,request,std.json.Value.parse(request.body) ?? .Null)? }
+    fn get(request: genai.Request) -> genai.Response fails { genai.Error } { media_wire(input,sent,halted,request,.Null)? }
+    fn post_bytes(request: genai.Request, bytes: [u8]) -> genai.Response fails { genai.Error } { media_wire(input,sent,halted,request,form_parts(request,bytes))? }
+    fn cancelled() -> bool { halted.load(.Acquire) }
+    fn pause(ms: u64) {
+        completion_event("wait",.Number(std.json.Number { text: "$ms" }))
+        if gap_text(input,"abort") == "waiting" { halted.store(true,.Release) }
+    }
+    fn wall_ms() -> i64 { 1234 }
+}
+
+priv fn media_wire(input: std.json.Value, sent: std.sync.Atomic<u64>, halted: std.sync.Atomic<bool>, request: genai.Request, body: std.json.Value) -> genai.Response
+    needs { std.sys.Stdio } fails { genai.Error }
+{
+    let index = sent.fetch_add(1,.AcqRel)
+    let headers: Map<str,str> = Map.new()
+    for line in request.headers {
+        let parts = line.split(":")
+        let name = parts[0].trim().lower()
+        let value = line[parts[0].len() + 1..].trim()
+        headers.insert(name,if value.starts_with("multipart/") { "multipart/form-data" } else { value })
+    }
+    let fields = std.json.object()
+    for name in headers.keys_view() { fields.push(name,.Str(headers.get(name) ?? "")) }
+    let row = std.json.object()
+    row.push("url",.Str(request.url.clone()))
+    row.push("headers",fields.finish())
+    row.push("body",body)
+    completion_event("request",row.finish())
+    if gap_text(input,"abort") == "during-${index + 1}" {
+        halted.store(true,.Release)
+        fail .Cancelled
+    }
+    let reply = (input.get("replies") ?? .Null).at(index) ?? .Null
+    let given = std.json.object()
+    given.push("content-type",.Str("application/json"))
+    if reply.get_view("headers") is .Some(extra) && extra is .Object { keys, values } {
+        given = std.json.object()
+        if (try extra.get("content-type")).is_err() { given.push("content-type",.Str("application/json")) }
+        for i in 0..keys.len() { given.push(keys.get(i).lower(),values.get(i).clone()) }
+    }
+    genai.Response { status: (reply.get("status") ?? .Null).as_u64() ?? 200, status_text: gap_text(reply,"statusText"), headers: given.finish(), body: gap_text(reply,"body") }
+}
+
+priv fn form_parts(request: genai.Request, bytes: [u8]) -> std.json.Value {
+    let boundary = ""
+    for line in request.headers {
+        let pieces = line.split("boundary=")
+        if pieces.len() == 2 { boundary = pieces[1].clone() }
+    }
+    let raw = std.bytes.of_str("--$boundary")
+    let mark = raw.view_of()
+    let parts: Vec<std.json.Value> = []
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at + mark.len <= bytes.len {
+        if bytes[at..at + mark.len] != mark { at += 1; continue }
+        if start is .Some(from) { parts.push(.Str(std.enc.base64_str(bytes[from..at],.Standard))) }
+        at += mark.len
+        start = .Some(at)
+    }
+    .List(parts.items)
+}
+
+priv fn native_media_result(input: std.json.Value) -> std.json.Value needs { genai.MediaModel } fails { genai.Error, genai.SDKError } {
+    let family = gap_text(input,"family")
+    let options = input.get("options") ?? .Null
+    let endpoint = genai.Endpoint { provider: gap_text(input,"provider"), model: if family == "file" || family == "skill" { "files" } else { gap_text(input,"model") } }
+    if family == "file" {
+        let settings = genai.UploadOptions { filename: (options.get("filename") ?? .Null).as_str(), headers: options.get("headers") ?? .Null, provider_options: options.get("providerOptions") ?? .Null }
+        return genai.upload_file_checked(endpoint,genai.Media { media_type: gap_text(options,"mediaType"), bytes: gap_bytes(input)? },settings)?
+    }
+    sound_result(endpoint,input,options)?
+}
+
+priv fn gap_bytes(input: std.json.Value) -> Vec<u8> fails { genai.Error } {
+    std.json.decode<Vec<u8>>((input.get("bytes") ?? .Null).encode()) catch { _ => fail genai.Error.InvalidInput("bytes") }
+}
+
+priv fn gap_native_media(input: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("[\"native-media\"")?
+    let settings = genai.GatewaySettings {}
+    let given = input.get("settings") ?? .Null
+    if given.get_view("baseURL") is .Some(url) { settings.base_url = url.as_str() ?? "" }
+    if (given.get("headers") ?? .Null) is .Object { keys, values } {
+        for i in 0..keys.len() { settings.headers.push("${keys.get(i)}: ${values.get(i).as_str() ?? ""}") }
+    }
+    let provider = gap_text(input,"provider")
+    provide { MediaWire(input.clone(),std.sync.Atomic.new<u64>(0),std.sync.Atomic.new<bool>(false)) } {
+        let outcome = if provider == "gateway" { provide { genai.NativeGatewayMedia("synthetic",settings) } { native_media_outcome(input) } }
+            else { provide { genai.NativeUploads(provider,"synthetic") } { native_media_outcome(input) } }
+        match outcome {
+            .Ok(value) => completion_event("result",value),
+            .Err(issue) => completion_event("error",issue.json()),
+        }
+    }
+    print_line("]")?
+}
+
+priv fn native_media_outcome(input: std.json.Value) -> Result<std.json.Value,genai.SDKError> needs { genai.MediaModel } {
+    let value = native_media_result(input) catch {
+        genai.SDKError { name, kind, message, details } => return .Err(genai.SDKError { name, kind, message, details }),
+        // Blood's own error never matches an SDK error.
+        err => return .Err(genai.SDKError { name: "blood", message: "$err" }),
+    }
+    .Ok(value)
 }

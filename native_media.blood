@@ -1,0 +1,218 @@
+namespace genai
+
+/// Speech and transcription through the AI Gateway. The key is only sent to the settings' base URL.
+/// max_retries of the settings is not used: the call's own options set the retries.
+pub layer NativeGatewayMedia(move key: str, move settings: GatewaySettings): MediaModel needs { Transport } {
+    fn do_speech(endpoint: Endpoint, call: MediaCall) -> std.json.Value fails { SDKError } { gateway_media(endpoint,key,settings,call,"speech")? }
+    fn do_transcribe(endpoint: Endpoint, call: MediaCall) -> std.json.Value fails { SDKError } { gateway_media(endpoint,key,settings,call,"transcription")? }
+    fn cancelled() -> bool { Transport.cancelled() }
+    fn pause(ms: u64) { Transport.pause(ms) }
+    fn wall_ms() -> i64 { Transport.wall_ms() }
+    fn offset_seconds() -> i64 { Transport.offset_seconds() }
+}
+
+/// File uploads of OpenAI, Anthropic and xAI, and skill uploads of OpenAI and Anthropic.
+/// The credential belongs to one provider. Another provider's Endpoint never sends a request.
+pub layer NativeUploads(move provider: str, move key: str): MediaModel needs { Transport } {
+    fn upload_skill(endpoint: Endpoint, params: std.json.Value) -> std.json.Value fails { SDKError } { native_media_upload(endpoint,provider,key,"skill",params)? }
+    fn upload_file(endpoint: Endpoint, params: std.json.Value) -> std.json.Value fails { SDKError } { native_media_upload(endpoint,provider,key,"file",params)? }
+    fn cancelled() -> bool { Transport.cancelled() }
+}
+
+priv fn check_media_target(endpoint: Endpoint, provider: str, key: str) fails { SDKError } {
+    if endpoint.provider != provider { fail missing_media(endpoint,"media") }
+    if key.is_empty() || !is_visible(key) { fail SDKError.load_api_key("Missing or invalid API key.") }
+    if !is_visible(endpoint.model) { fail SDKError.invalid_argument("model",.Str(endpoint.model.clone()),"Missing or invalid model ID.") }
+}
+
+priv fn header_lines(fields: std.json.Value) -> Vec<str> fails { SDKError } {
+    let headers: Map<str,str> = Map.new()
+    normalized_headers(mut headers,fields) catch { _ => fail SDKError.invalid_argument("headers",.Null,"Invalid HTTP headers.") }
+    let lines: Vec<str> = []
+    for name in headers.keys_view() { lines.push("$name: ${headers.get(name) ?? ""}") }
+    lines
+}
+
+priv fn sent_media(request: Request, bytes: Option<std.bytes.Bytes> = .None) -> Response needs { Transport } fails { Error, SDKError } {
+    if Transport.cancelled() { fail SDKError.abort() }
+    let response = try { if bytes is .Some(body) { Transport.post_bytes(request,body.view_of())? } else { Transport.post(request)? } } catch {
+        Error.Cancelled => fail SDKError.abort(),
+        err => fail err,
+    }
+    if Transport.cancelled() { fail SDKError.abort() }
+    response
+}
+
+priv fn gateway_media_body(params: std.json.Value, family: str) -> str {
+    let body = std.json.object()
+    if family == "speech" {
+        body.push("text",params.get("text") ?? .Null)
+        for name in ["voice","outputFormat","instructions","language"] {
+            if ui_json_truthy(params,name) { body.push(name,params.get(name) ?? .Null) }
+        }
+        if params.get_view("speed") is .Some(speed) { body.push("speed",speed) }
+    } else {
+        body.push("audio",params.get("audio") ?? .Null)
+        body.push("mediaType",params.get("mediaType") ?? .Null)
+    }
+    if params.get_view("providerOptions") is .Some(options) { body.push("providerOptions",options) }
+    body.finish().encode()
+}
+
+priv fn check_gateway_media(reply: std.json.Value, family: str) fails { Error } {
+    if family == "transcription" { return validate_transcription_response(reply)? }
+    if !string_fields(reply,["audio"]) || !gateway_usage_valid(reply) { fail .InvalidResponse }
+    gateway_response_warnings(reply,false)?
+    gateway_provider_metadata(reply,false)?
+}
+
+priv fn gateway_issue(error: GatewayError) -> SDKError {
+    let fields = error.json()
+    SDKError { name: error.name.clone(), message: error.message.clone(), details: without_fields(fields,["name","message"]) }
+}
+
+// The Gateway's adapter accepts every JSON value as an error body.
+priv fn gateway_refusal(request: Request, response: Response) -> SDKError {
+    let fields = response_fields(request,response)
+    let .Ok(data) = try parse_json(response.body) else { return SDKError.api_call(response.status_text,fields) }
+    let message = if data.is_null() { "unknown error" } else { data.as_str() ?? data.encode() }
+    if !data.is_null() { fields = with_field(fields,"data",data) }
+    SDKError.api_call(message,fields)
+}
+
+priv fn gateway_media(endpoint: Endpoint, key: str, settings: GatewaySettings, call: MediaCall, family: str) -> std.json.Value
+    needs { Transport } fails { SDKError }
+{
+    check_media_target(endpoint,"gateway",key)?
+    let auth_method: Option<str> = .None
+    let request = try {
+        let resolved = gateway_merge_headers(["Content-Type: application/json","Authorization: Bearer $key","ai-gateway-auth-method: api-key",
+            "ai-gateway-protocol-version: 0.0.1"],settings.headers)?
+        auth_method = gateway_auth_method(resolved)
+        let own = gateway_merge_headers(resolved,header_lines(call.params.get("headers") ?? .Null)?)?
+        let headers = gateway_merge_headers(own,["ai-model-id: ${endpoint.model}","ai-$family-model-specification-version: 4"])?
+        Request { url: "${gateway_base_url(settings)?}/$family-model", headers, body: gateway_media_body(call.params,family),
+            capture_headers: true, attempt: call.attempt }
+    } catch {
+        SDKError { name, message, kind, details } => fail SDKError { name, message, kind, details },
+        issue => fail SDKError { name: "Error", message: "Invalid Gateway settings: $issue" },
+    }
+    let response = sent_media(request) catch {
+        SDKError { name, message, kind, details } => fail SDKError { name, message, kind, details },
+        issue => {
+            if gateway_transport_error(issue) is .Some(found) {
+                let failed = gateway_issue(found)
+                failed.details = with_field(failed.details,"cause",SDKError.api_call("Cannot connect to API: transport failed",with_field(request_fields(request),"isRetryable",.Bool(true))).json())
+                fail failed
+            }
+            fail SDKError { name: "Error", message: "$issue" }
+        },
+    }
+    let body = std.json.Value.parse(response.body) ?? .Null
+    let valid = response.status >= 200 && response.status < 300 && safe_payload(body) && (try check_gateway_media(body,family)).is_ok()
+    if !valid {
+        // The SDK reads a reply that it cannot use as an error body.
+        let issue = gateway_issue(gateway_parse_http_error(response.status,response.body,auth_method))
+        let cause = if response.status >= 200 && response.status < 300 { invalid_http_json(request,response) } else { gateway_refusal(request,response) }
+        issue.details = with_field(with_field(issue.details,"cause",cause.json()),"responseHeaders",response.headers)
+        if issue.name == "GatewayResponseError" {
+            // The value that is no Gateway error either: the text itself if it is no JSON.
+            let refused = parse_json(response.body) catch { SDKError { .. } => .Str(response.body.clone()) }
+            let reason = SDKError.type_validation(refused,.Exception { name: "Error", message: "Invalid Gateway error" })
+            issue.details = with_field(with_field(issue.details,"response",refused),"validationError",reason.json())
+        }
+        fail issue
+    }
+    gateway_media_result(endpoint,call.params,body,response,family)
+}
+
+priv fn gateway_media_result(endpoint: Endpoint, params: std.json.Value, body: std.json.Value, response: Response, family: str) -> std.json.Value
+    needs { Transport }
+{
+    let result = std.json.object()
+    let warnings = json_items((try gateway_response_warnings(body,true)).ok() ?? empty_json_list())
+    if family == "speech" { result.push("audio",body.get("audio") ?? .Null) }
+    else {
+        for name in ["text","language","durationInSeconds"] {
+            if body.get_view(name) is .Some(value) && !value.is_null() { result.push(name,value) }
+        }
+        if body.get_view("words") is .Some(words) && !words.is_null() { result.push("words",timed_parts(words)) }
+        result.push("segments",timed_parts(body.get("segments") ?? .Null))
+        if (params.get("timestampGranularities") ?? .Null).len() > 0 {
+            warnings.push(unsupported_media("timestampGranularities","The AI Gateway adapter does not forward the shared timestampGranularities option."))
+        }
+        let options = params.get("providerOptions") ?? .Null
+        let asked = json_flag(options.get("xai") ?? .Null,"diarize") || json_flag(options.get("spacexai") ?? .Null,"diarize")
+        if asked && (endpoint.model.starts_with("xai/") || endpoint.model.starts_with("spacexai/")) && !names_speaker(body) {
+            warnings.push(unsupported_media("providerOptions.xai.diarize","AI Gateway does not currently expose xAI speaker diarization metadata."))
+        }
+    }
+    result.push("warnings",.List(warnings.items))
+    for name in ["usage","providerMetadata"] {
+        if body.get_view(name) is .Some(value) { result.push(name,value) }
+    }
+    let details = std.json.object()
+    details.push("timestamp",.Str(image_response_date(Transport.wall_ms())))
+    details.push("modelId",.Str(endpoint.model.clone()))
+    details.push("headers",if response.headers.is_null() { std.json.object().finish() } else { response.headers.clone() })
+    details.push("body",body)
+    result.push("response",details.finish())
+    result.finish()
+}
+
+priv fn timed_parts(parts: std.json.Value) -> std.json.Value {
+    let rows = json_items(parts).map { part => project_fields(part,["text","startSecond","endSecond"]) }
+    .List(rows.items)
+}
+
+priv fn unsupported_media(feature: str, details: str) -> std.json.Value {
+    let warning = std.json.object()
+    warning.push("type",.Str("unsupported"))
+    warning.push("feature",.Str(feature.clone()))
+    warning.push("details",.Str(details.clone()))
+    warning.finish()
+}
+
+priv fn names_speaker(value: std.json.Value) -> bool {
+    match value {
+        .List(items) => {
+            for i in 0..items.len() { if names_speaker(items.get(i)) { return true } }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if (keys.get(i) == "speaker" && !values.get(i).is_null()) || names_speaker(values.get(i)) { return true }
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn native_media_upload(endpoint: Endpoint, provider: str, key: str, op: str, params: std.json.Value) -> std.json.Value
+    needs { Transport } fails { SDKError }
+{
+    check_media_target(endpoint,provider,key)?
+    let supported = provider == "openai" || provider == "anthropic" || (provider == "xai" && op == "file")
+    if !supported { fail missing_media(endpoint,op) }
+    let settings = (params.get("providerOptions") ?? .Null).get(provider) ?? .Null
+    let input = params.clone()
+    if op == "file" { input = with_field(input,"data",(params.get("data") ?? .Null).get("data") ?? .Null) }
+    else {
+        let files = json_items(params.get("files") ?? .Null).map { file => with_field(file,"data",(file.get("data") ?? .Null).get("data") ?? .Null) }
+        input = with_field(input,"files",.List(files.items))
+        settings = .Null
+    }
+    upload_reply(provider,key,op,input,if settings.is_null() { std.json.object().finish() } else { settings },
+        header_lines(params.get("headers") ?? .Null)?) catch {
+        SDKError { name, message, kind, details } => fail SDKError { name, message, kind, details },
+        Error.Cancelled => fail SDKError.abort(),
+        Error.InvalidInput(field) => fail SDKError.invalid_argument(field,.Null,"Invalid upload input."),
+        Error.TransportFailed(code) => {
+            let retry = retryable(Error.TransportFailed(code))
+            let fields = with_field(with_field(.Null,"url",.Str(upload_url(provider,op))),"isRetryable",.Bool(retry))
+            fail SDKError.api_call("Cannot connect to API: transport failed",fields)
+        },
+        Error.Timeout => fail SDKError { name: "TimeoutError", message: "The operation timed out." },
+        issue => fail SDKError { name: "Error", message: "$issue" },
+    }
+}

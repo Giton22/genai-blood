@@ -1,6 +1,8 @@
 import * as ai from 'ai';
 import { createAnthropic } from '@ai-sdk/anthropic';
+import { createGateway } from '@ai-sdk/gateway';
 import { createOpenAI } from '@ai-sdk/openai';
+import { createXai } from '../bridge/node_modules/@ai-sdk/xai/dist/index.js';
 import { diagnostic, withRetryClock } from './retry.mjs';
 
 const failure = error => ({ name: error.name, ...diagnostic(error) });
@@ -283,6 +285,159 @@ function soundCallCases() {
   return cases;
 }
 
+// Zod and V8 word the reason why a reply is refused, so only its kind and its value count.
+function refusedReply(value) {
+  if (Array.isArray(value)) return value.map(refusedReply);
+  if (value === null || typeof value !== 'object') return value;
+  if (value.name === 'AI_TypeValidationError') return { name: value.name, value: value.value };
+  if (value.name === 'AI_JSONParseError') return { name: value.name, text: value.text };
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, refusedReply(item)]));
+}
+
+// JSON leaves out the message of an error, also of the errors that caused it.
+function chain(error) {
+  const view = failure(error);
+  if (error.name === 'InvalidCharacterError') view.code = error.code;
+  if (error.cause instanceof Error) view.cause = chain(error.cause);
+  for (const [i, item] of (error.errors ?? []).entries()) view.errors[i] = chain(item);
+  if (error.lastError) view.lastError = chain(error.lastError);
+  return view;
+}
+
+// The provider's own suffix names the JS runtime, so it is cut.
+function mediaHeaders(url, init) {
+  // fetch itself gives a form its content type.
+  const { headers } = init.body instanceof FormData ? new Request(url, { method: init.method, headers: init.headers, body: init.body }) : init;
+  const fields = Object.fromEntries(new Headers(headers));
+  fields['user-agent'] = (fields['user-agent'] ?? '').replace(/ ?ai-sdk[-/].*$/, '');
+  if (!fields['user-agent']) delete fields['user-agent'];
+  if (fields['content-type']?.startsWith('multipart/')) fields['content-type'] = 'multipart/form-data';
+  return fields;
+}
+
+async function sentBody(url, init) {
+  if (!(init.body instanceof FormData)) return init.body === undefined ? null : JSON.parse(init.body);
+  // The form as it is sent, so that names and types are what the server reads.
+  const request = new Request(url, init);
+  const boundary = /boundary=(.*)$/.exec(request.headers.get('content-type'))[1];
+  return Buffer.from(await request.arrayBuffer()).toString('latin1').split(`--${boundary}`).slice(1, -1).map(part => Buffer.from(part, 'latin1').toString('base64'));
+}
+
+/** generateSpeech and transcribe through the Gateway, and uploads through the providers' own endpoints. It traces requests, delays and the result. */
+async function nativeMedia(input) {
+  const { family } = input;
+  const trace = ['native-media'];
+  const stop = new AbortController();
+  const abort = () => stop.abort(new DOMException('The operation was aborted.', 'AbortError'));
+  let sent = 0;
+  const fetch = async (url, init) => {
+    init.signal?.throwIfAborted();
+    const reply = input.replies[sent++];
+    trace.push(['request', { url: String(url), headers: mediaHeaders(url, init), body: await sentBody(url, init) }]);
+    if (input.abort === `during-${sent}`) { abort(); init.signal.throwIfAborted(); }
+    return new Response(reply.body, { status: reply.status ?? 200, statusText: reply.statusText ?? '', headers: { 'content-type': 'application/json', ...reply.headers } });
+  };
+  const RealDate = globalThis.Date;
+  globalThis.Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : [1234])); } };
+  try {
+    return await withRetryClock(1234, async waits => {
+      const push = waits.push.bind(waits);
+      waits.push = ms => {
+        trace.push(['wait', ms]);
+        if (input.abort === 'waiting') queueMicrotask(abort);
+        return push(ms);
+      };
+      try {
+        const make = { gateway: createGateway, openai: createOpenAI, anthropic: createAnthropic, xai: createXai }[input.provider];
+        const api = make({ apiKey: 'synthetic', fetch, ...input.settings });
+        if (family === 'speech') {
+          const { audio, ...result } = await ai.generateSpeech({ model: api.speech(input.model), abortSignal: stop.signal, ...input.options });
+          trace.push(['result', plain({ audio: { base64: audio.base64, mediaType: audio.mediaType, format: audio.format }, ...result })]);
+        } else if (family === 'transcription') {
+          trace.push(['result', plain(await ai.transcribe({ model: api.transcription(input.model), abortSignal: stop.signal, audio: Uint8Array.from(input.bytes), ...input.options }))]);
+        } else if (family === 'file') {
+          trace.push(['result', plain(await ai.uploadFile({ api, data: Uint8Array.from(input.bytes), abortSignal: stop.signal, ...input.options }))]);
+        } else {
+          trace.push(['result', plain(await ai.uploadSkill({ api, ...input.options }))]);
+        }
+      } catch (error) {
+        trace.push(['error', plain(chain(error))]);
+      }
+      return trace;
+    });
+  } finally {
+    globalThis.Date = RealDate;
+  }
+}
+
+function nativeMediaCases() {
+  const cases = [];
+  const json = (body, extra) => ({ body: JSON.stringify(body), ...extra });
+  const base64 = bytes => Buffer.from(bytes).toString('base64');
+  const values = [undefined, null, '', 'x', 0, 1.5, true, [], {}, ['x'], [{}], { mock: null }, { mock: {} }, { mock: { id: 1 } }];
+  const warnings = [{ type: 'unsupported', feature: 'f' }, { type: 'unsupported', feature: 'f', details: 'd', extra: 1 }, { type: 'compatibility', feature: 'f', details: 'd' }, { type: 'deprecated', setting: 's', message: 'm' },
+    { type: 'other', message: 'm' }, { type: 'other' }, { type: 'unsupported', feature: 'f', details: null }, { type: 'new', message: 'm' }, null, 'x'];
+  const refusals = [...[400, 401, 403, 404, 408, 409, 424, 429, 500, 503].map(status => json({ error: { message: 'no', type: 'invalid_request_error', code: null, param: null } }, { status, statusText: 'No' })),
+    ...['authentication_error', 'invalid_request_error', 'rate_limit_exceeded', 'model_not_found', 'not_found', 'failed_dependency', 'forbidden', 'internal_server_error', 'other', null].map(type =>
+      json({ type: 'error', error: { message: 'no', type, code: 'c', param: { modelId: 'm' } }, generationId: 'gen_1' }, { status: 418, statusText: 'Teapot' })),
+    json({ error: 'plain' }, { status: 400, statusText: 'Bad' }), json({ code: 'c1', error: 'coded' }, { status: 400 }), { body: 'oops', status: 502, statusText: 'Bad Gateway' }, { body: '', status: 500 }, { body: 'oops' }, { body: '' }, json(null), json([])];
+  const busy = json({ error: { message: 'busy', type: 'rate_limit_exceeded' } }, { status: 429, headers: { 'retry-after-ms': '17' } });
+
+  const spoken = { audio: base64([1, 2, 3]) }, heard = { text: 'hi' };
+  for (const audio of ['AQ', 'AQI', 'AQI==', 'A Q I =', '-_8=', 'é', '//uQ', '//uQ\n', '////=', 'T2dnUw', 'A'.repeat(4001)]) cases.push({ op: 'native-media', provider: 'gateway', model: 'm', family: 'speech', options: { text: 'Hi', maxRetries: 0 }, replies: [json({ audio })] });
+  const part = { text: 'hi', startSecond: 0, endSecond: 1.5 };
+  for (const [family, ok, base] of [['speech', spoken, { text: 'Hi' }], ['transcription', heard, {}]]) {
+    const add = (reply, options = {}, extra = {}) => cases.push({ op: 'native-media', provider: 'gateway', model: 'openai/m-1', family, bytes: [1, 2], options: { maxRetries: 0, ...base, ...options }, replies: [reply].flat(), ...extra });
+    for (const key of family === 'speech' ? ['audio', 'usage', 'providerMetadata', 'warnings'] : ['text', 'segments', 'words', 'language', 'durationInSeconds', 'usage', 'providerMetadata', 'warnings']) {
+      for (const value of values) add(json({ ...ok, [key]: value }));
+    }
+    for (const warning of warnings) add(json({ ...ok, warnings: [warning] }));
+    for (const reply of refusals) add(reply);
+    add(json({ ...ok, extra: 1, response: { x: 1 } }, { headers: { 'X-Reply': '1', 'content-type': 'audio/ogg' } }));
+    for (const headers of [undefined, {}, { 'X-One': '1', 'user-agent': 'mine' }, { authorization: 'Bearer own', 'ai-model-id': 'other', 'ai-gateway-auth-method': 'oidc' }]) {
+      for (const settings of [undefined, { headers: { 'x-one': 'set', 'x-two': '2' } }, { baseURL: 'https://gateway.example/v4/ai/' }]) {
+        add(json(ok), { headers }, { settings });
+        add(refusals[1], { headers }, { settings });
+      }
+    }
+    for (const providerOptions of [{}, { openai: { a: [1, null, 'é'] } }, { gateway: { order: ['a'] } }]) add(json(ok), { providerOptions });
+    for (const model of ['m', 'xai/grok', 'spacexai/grok']) add(json(ok), {}, { model });
+    for (const abort of [undefined, 'during-1', 'during-2', 'waiting']) for (const maxRetries of [0, 1, 2]) for (const start of [[busy], [busy, busy, busy], [busy, refusals[0]], [{ body: 'oops' }]]) add([...start, json(ok)], { maxRetries }, { abort });
+  }
+  const speech = (options, reply = json(spoken)) => cases.push({ op: 'native-media', provider: 'gateway', model: 'm', family: 'speech', options: { text: 'Hi', maxRetries: 0, ...options }, replies: [reply] });
+  for (const key of ['voice', 'outputFormat', 'instructions', 'language']) for (const value of ['', 'x', 'é "q"']) speech({ [key]: value });
+  for (const speed of [0, 1, 1.25, -1]) speech({ speed });
+  speech({ text: '' });
+  const transcription = (options, reply, extra) => cases.push({ op: 'native-media', provider: 'gateway', model: 'xai/grok', family: 'transcription', bytes: [1, 2], options: { maxRetries: 0, ...options }, replies: [json(reply)], ...extra });
+  for (const segments of [[part], [{ ...part, extra: 1 }], [{ ...part, startSecond: '0' }], [{ text: 'x' }]]) for (const key of ['segments', 'words']) transcription({}, { ...heard, [key]: segments });
+  for (const timestampGranularities of [[], ['word']]) transcription({ timestampGranularities }, { ...heard, warnings: [warnings[0]] });
+  for (const model of ['xai/grok', 'spacexai/grok', 'openai/m', 'xai']) for (const name of ['xai', 'spacexai', 'openai']) for (const diarize of [true, false, 'yes']) {
+    for (const body of [heard, { ...heard, extra: [{ words: [{ speaker: 0 }] }] }, { ...heard, extra: { speaker: null } }]) transcription({ providerOptions: { [name]: { diarize } } }, body, { model });
+  }
+  for (const bytes of [[], [255, 251, 1], ascii('OggS')]) transcription({}, heard, { bytes });
+
+  // Uploads go to the provider's own endpoint, once.
+  const stored = { openai: { id: 'f', bytes: 2, created_at: 1700000000, filename: 's.txt', purpose: 'assistants' },
+    xai: { id: 'f', bytes: 2, created_at: 1700000000, expires_at: 1700086400, filename: 's.txt', purpose: '' },
+    anthropic: { id: 'f', type: 'file', filename: 's.txt', mime_type: 'text/plain', size_bytes: 2, created_at: '2024-01-02T03:04:05Z', downloadable: false } };
+  for (const provider of ['openai', 'anthropic', 'xai']) {
+    const add = (options, reply = json(stored[provider]), extra = {}) => cases.push({ op: 'native-media', provider, family: 'file', bytes: [104, 105], options, replies: [reply], ...extra });
+    for (const mediaType of [undefined, 'text/plain', 'Application/PDF', 'x']) for (const filename of [undefined, 'a.txt', 'b "c".txt']) add({ mediaType, filename });
+    for (const headers of [{}, { 'X-One': '1', 'user-agent': 'mine' }, { authorization: 'Bearer own', 'anthropic-beta': 'own' }]) for (const reply of [undefined, refusals[0]]) add({ filename: 'a.txt', headers }, reply);
+    for (const reply of refusals) add({ filename: 'a.txt', providerOptions: { openai: { purpose: 'batch', expiresAfter: 3600 }, xai: { expiresAfter: 3600, teamId: 't' } } }, reply);
+    for (const key of Object.keys(stored[provider])) for (const value of values.slice(0, 9)) add({ filename: 'a.txt' }, json({ ...stored[provider], [key]: value }));
+    for (const options of [{}, { purpose: 'vision' }, { purpose: '' }, { expiresAfter: 3600 }, { teamId: 't' }, { extra: 1 }]) add({ filename: 'a.txt', providerOptions: { [provider]: options } });
+    add({ filename: 'a.txt' }, json(stored[provider]), { abort: 'during-1' });
+    if (provider === 'xai') continue;
+    const skill = provider === 'openai' ? { id: 's', name: 'n', created_at: 1700000000 } : { id: 's', source: 'custom', created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06Z' };
+    const files = [{ path: 'SKILL.md', data: { type: 'data', data: base64(ascii('hello')) } }, { path: 'ref/é.txt', data: { type: 'data', data: base64([0, 255]) } }];
+    const upload = (options, ...replies) => cases.push({ op: 'native-media', provider, family: 'skill', options: { files, ...options }, replies });
+    for (const displayTitle of [undefined, 'T', '']) for (const reply of [json(skill), ...refusals]) upload({ displayTitle }, reply);
+    if (provider === 'anthropic') for (const version of [json({ type: 'v', skill_id: 's', name: 'vn' }), json({ type: 'v' }), ...refusals]) upload({ displayTitle: 'T' }, json({ ...skill, latest_version: 'v 1' }), version);
+  }
+  return cases;
+}
+
 /** uploadSkill or uploadFile through a provider whose reply lacks fields or has the wrong types. A rejected reply has no result. */
 async function skillReply(input) {
   const fetch = async (url, init) => new Response(JSON.stringify(init?.body ? input.reply : input.version), { headers: { 'content-type': 'application/json' } });
@@ -324,6 +479,8 @@ export async function testMediaGaps(compareAsync) {
     const sounds = soundCallCases();
     for (let i = 0; i < sounds.length; i += 80) await compareAsync('model-gaps', sounds.slice(i, i + 80), soundCall);
     await compareAsync('model-gaps', skillReplyCases(), skillReply);
+    const native = nativeMediaCases();
+    for (let i = 0; i < native.length; i += 80) await compareAsync('model-gaps', native.slice(i, i + 80), nativeMedia, refusedReply);
     await compareAsync('model-gaps', ['openai', 'anthropic'].flatMap(provider => signatures.flatMap(bytes =>
       [undefined, null].map(mediaType => ({ op: 'upload-type', provider, bytes, mediaType })))), uploadType);
     const image = (bytes, format, outputFormat) => ({ op: 'image-type', outputFormat,

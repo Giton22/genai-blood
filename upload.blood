@@ -3,9 +3,11 @@ namespace genai
 priv struct Multipart {
     boundary: str,
     body: std.bytes.Bytes,
+    values: std.json.Value = .Null,
 }
 
 priv fn multipart_field(mut form: Multipart, key: str, value: str) {
+    form.values = with_field(form.values, key, .Str(value.clone()))
     form.body.push_str("--${form.boundary}\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n")
 }
 
@@ -17,6 +19,7 @@ priv fn multipart_file(mut form: Multipart, key: str, path: str, mime: str, data
     for ch in mime.chars() { if ch < 32 || ch > 126 { fail .InvalidInput("mediaType") } }
     if !string_fields(data, ["data"]) { fail .InvalidInput("data") }
     let bytes = decode_base64(json_text(data, "data"))?
+    form.values = with_field(form.values, key, std.json.object().finish())
     let filename = path.replace("\"", "%22")
     let kind = if mime.is_empty() { "application/octet-stream" } else { mime.lower() }
     form.body.push_str("--${form.boundary}\r\nContent-Disposition: form-data; name=\"$key\"; filename=\"$filename\"\r\nContent-Type: $kind\r\n\r\n")
@@ -88,6 +91,45 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
         let typed = with_field(input, "mediaType", .Str(uploaded_type(json_text(input, "data"))?))
         return native_upload(provider, key, op, typed, settings)?
     }
+    let reply = upload_reply(provider, key, op, input, settings, []) catch {
+        SDKError { name, details, .. } => fail generation_error_code(name, details),
+        _ => ?,
+    }
+    reply.encode()
+}
+
+priv fn upload_url(provider: str, op: str) -> str {
+    let base = match provider {
+        "openai" => "https://api.openai.com/v1",
+        "xai" => "https://api.x.ai/v1",
+        _ => "https://api.anthropic.com/v1",
+    }
+    "$base/${op}s"
+}
+
+// xAI also reports errors as plain text.
+priv fn upload_failure(provider: str, request: Request, response: Response) -> SDKError {
+    if provider == "xai" {
+        let value = std.json.Value.parse(response.body) ?? .Null
+        if (value.get("error") ?? .Null).as_str() is .Some(text) {
+            let code = (value.get("code") ?? .Null).as_str()
+            let data = if code.is_some() { project_fields(value, ["code","error"]) } else { project_fields(value, ["error"]) }
+            return SDKError.api_call(if code is .Some(name) { "$name: $text" } else { text },
+                with_field(response_fields(request, response), "data", data))
+        }
+    }
+    http_failure(if provider == "anthropic" { .Anthropic } else { .OpenAI }, request, response)
+}
+
+priv fn upload_json(provider: str, request: Request, response: Response) -> std.json.Value fails { SDKError } {
+    if response.status < 200 || response.status >= 300 { fail upload_failure(provider, request, response) }
+    parse_json(response.body) catch { _ => fail invalid_http_json(request, response) }
+}
+
+/// The SDK's result of an upload. The caller's header lines replace the provider's own.
+priv fn upload_reply(provider: str, key: str, op: str, input: std.json.Value, settings: std.json.Value, extra: Vec<str>)
+    -> std.json.Value needs { Transport } fails { Error, SDKError }
+{
     // Derive a boundary from every caller-controlled part, including optional fields.
     let raw = std.bytes.of_str("${input.encode()}${settings.encode()}")
     let digest = std.enc.base64_str(std.crypto.sha256(raw.view_of()), .UrlNoPad)
@@ -95,27 +137,26 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
     if op == "file" { prepare_file(mut form, provider, input, settings)? }
     else { prepare_skill(mut form, provider, input)? }
     form.body.push_str("--${form.boundary}--\r\n")
-    let base = match provider {
-        "openai" => "https://api.openai.com/v1",
-        "anthropic" => "https://api.anthropic.com/v1",
-        "xai" => "https://api.x.ai/v1",
-        _ => fail .Unsupported(op.clone()),
-    }
-    let url = "$base/${op}s"
+    if provider != "openai" && provider != "anthropic" && provider != "xai" { fail .Unsupported(op.clone()) }
+    let url = upload_url(provider, op)
     let headers: Vec<str> = []
     if provider == "anthropic" {
         headers.push("x-api-key: $key")
         headers.push("anthropic-version: 2023-06-01")
         headers.push(if op == "file" { "anthropic-beta: files-api-2025-04-14" } else { "anthropic-beta: skills-2025-10-02" })
     } else { headers.push("Authorization: Bearer $key") }
+    headers = gateway_merge_headers(headers, extra)?
     let post = headers.clone()
     post.push("Content-Type: multipart/form-data; boundary=${form.boundary}")
     let response = Transport.post_bytes(Request { url: url.clone(), headers: post, body: "" }, form.body.view_of())?
-    check_status(response.status)?
-    let reply = std.json.Value.parse(response.body) catch { _ => fail .InvalidResponse }
-    if !string_fields(reply, ["id"]) { fail .InvalidResponse }
+    // Failures name the form's fields. A file has no JSON form.
+    let sent = Request { url: url.clone(), headers: [], body: form.values.encode() }
+    let reply = upload_json(provider, sent, response)?
+    let checked = if !string_fields(reply, ["id"]) { false }
+        else if op == "skill" { (try check_skill_reply(provider, reply)).is_ok() }
+        else { (try check_file_reply(provider, reply)).is_ok() }
+    if !checked { fail invalid_http_json(sent, response) }
     let id = json_text(reply, "id")
-    if op == "skill" { check_skill_reply(provider, reply)? } else { check_file_reply(provider, reply)? }
     let reference = std.json.object()
     reference.push(provider, .Str(id.clone()))
     let result = with_field(std.json.object().finish(), "providerReference", reference.finish())
@@ -164,7 +205,7 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
         }
         let warnings: Vec<std.json.Value> = []
         result = with_field(result, "providerMetadata", with_field(std.json.object().finish(), provider, metadata))
-        return with_field(result, "warnings", .List(warnings.items)).encode()
+        return with_field(result, "warnings", .List(warnings.items))
     }
     mapped_field(mut metadata, reply, "created_at", "createdAt")
     mapped_field(mut metadata, reply, "updated_at", "updatedAt")
@@ -190,17 +231,17 @@ priv fn native_upload(provider: str, key: str, op: str, input: std.json.Value, s
             std.enc.push_percent(mut url, id, .Component)
             url.push("/versions/")
             std.enc.push_percent(mut url, version, .Component)
+            let asked = Request { url: url.clone(), headers: [], body: "{}" }
             let details = Transport.get(Request { url, headers, body: "" })?
-            check_status(details.status)?
-            let info = std.json.Value.parse(details.body) catch { _ => fail .InvalidResponse }
-            if !string_fields(info, ["type","skill_id"]) || !nullable_strings(info, ["name","description"]) { fail .InvalidResponse }
+            let info = upload_json(provider, asked, details)?
+            if !string_fields(info, ["type","skill_id"]) || !nullable_strings(info, ["name","description"]) { fail invalid_http_json(asked, details) }
             mapped_field(mut result, info, "name", "name")
             mapped_field(mut result, info, "description", "description")
         }
     }
     let nested = with_field(std.json.object().finish(), provider, metadata)
     result = with_field(result, "providerMetadata", nested)
-    with_field(result, "warnings", .List(warnings.items)).encode()
+    with_field(result, "warnings", .List(warnings.items))
 }
 
 priv fn nullable_strings(value: std.json.Value, keys: Vec<str>) -> bool {
@@ -217,7 +258,7 @@ priv fn check_file_reply(provider: str, reply: std.json.Value) fails { Error } {
         let downloadable = reply.get("downloadable") ?? .Null
         valid = valid && (kind.is_null() || kind.as_str() == .Some("file")) && (downloadable.is_null() || downloadable.as_bool().is_some()) &&
             nullable_strings(reply, ["mime_type","created_at","expires_at"]) && optional_nullable_number(reply, "size_bytes")
-    } else if provider == "openai" {
+    } else {
         valid = valid && nullable_strings(reply, ["object","purpose","status"]) && optional_nullable_number(reply, "bytes") &&
             optional_nullable_number(reply, "created_at") && optional_nullable_number(reply, "expires_at")
     }
