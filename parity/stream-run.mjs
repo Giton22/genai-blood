@@ -38,7 +38,8 @@ const shown = part => part;
 const promised = ['text', 'reasoningText', 'reasoning', 'content', 'finishReason', 'rawFinishReason', 'usage', 'totalUsage', 'responseMessages', 'sources', 'files', 'toolCalls', 'staticToolCalls',
   'dynamicToolCalls', 'toolResults', 'staticToolResults', 'dynamicToolResults', 'warnings', 'request', 'response', 'providerMetadata', 'stoppedBy', 'steps', 'finalStep'];
 
-export async function streamRun(text) {
+/** `transforms` makes the experimental_transform of a run from the data in its input. */
+export async function streamRun(text, transforms) {
   const input = JSON.parse(text), trace = ['run'], note = (kind, value) => trace.push([kind, plain(value)]);
   const checked = schema => ai.jsonSchema(schema, { validate: value => (schema.required ?? []).every(key => Object.hasOwn(value, key))
     ? { success: true, value } : { success: false, error: new Error('Input does not match the tool schema.') } });
@@ -72,9 +73,14 @@ export async function streamRun(text) {
         ...(input.stopWhen.length && { stopWhen: stops.length === 1 ? stops[0] : stops }), toolCallConcurrency: 1, ...callbacks,
         onChunk: ({ chunk }) => note('chunk', shown(chunk)), onError: ({ error }) => { trace.push(['onError', plain(problem(error))]); if (input.recover) return { retry: true }; },
         ...(input.edits && { prepareStep: ({ stepNumber }) => { const { model: name, ...edit } = input.edits[stepNumber] ?? {}; return { ...edit, ...(name && { model: model(name) }) }; } }),
+        ...(transforms && { experimental_transform: transforms(input.transforms, note) }),
         _internal: { generateId: () => `made-${ids++}`, generateCallId: () => 'run-1', now: () => 0 } });
       for await (const part of run.fullStream) note('part', shown(part));
       waits();
+      if (input.partials) {
+        for await (const value of run.partialOutputStream) note('partial', value);
+        if (input.partials === 'elements') try { for await (const value of run.elementStream) note('element', value); } catch (error) { note('element', problem(error)); }
+      }
       const result = {};
       for (const name of promised) {
         try { result[name] = plain(await run[name]); } catch (error) { result[name] = { rejected: plain(problem(error)) }; }
@@ -106,6 +112,7 @@ export function streamView(trace) {
   const made = new Map();
   const numbered = value => Array.isArray(value) ? value.map(numbered) : value && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, numbered(value[key])]))
+    : typeof value === 'string' && / part made-\d+ not found$/.test(value) ? value.replace(/made-\d+/, numbered)
     : typeof value === 'string' && /^(made-\d+|approval-c\d+|aitxt-[A-Za-z0-9]{24}|[A-Za-z0-9]{16}|call_?[A-Za-z0-9]{24})$/.test(value) ? made.get(value) ?? (made.set(value, `made-${made.size}`), made.get(value)) : value;
   return numbered(groups);
 }

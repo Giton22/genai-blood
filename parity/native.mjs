@@ -660,3 +660,4 @@ await (await import('./agent-loop.mjs')).testAgentCalls(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentLimits(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentTimeouts(compareAsync);
 await (await import('./stream-run.mjs')).testStreamRuns(compareAsync);
+await (await import('./stream-transform.mjs')).testStreamTransforms(compareAsync);

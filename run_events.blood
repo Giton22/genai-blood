@@ -299,7 +299,14 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         let family = object_provider(model,options).split(".")[0]
         let converted = try {
             current_tool_files(checked_prompt_messages(sent,options.prompt_assets,mut review)?,family,options.prompt_assets)?
-        } catch { SDKError { .. } => fail .InvalidInput("prompt"), _ => ? }
+        } catch {
+            // A step whose messages no request can carry does not start.
+            SDKError { .. } => {
+                if RunRecord.streamed() && !known.1.is_empty() { return AgentDriver.generate(model,history,options,mut ids,steering,mut previews)? }
+                fail .InvalidInput("prompt")
+            },
+            _ => ?,
+        }
         start.push("promptMessages",.List(converted.items))
         let call = call_start(model,options,sent)?
         if call.get_view("tools") is .Some(tools) { start.push("stepTools",tools.to_owned()) }
@@ -348,16 +355,28 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         LateErrors.tell()?
     }
     fn unsettled_outputs() -> Vec<str> { AgentDriver.unsettled_outputs() }
+    fn halts() -> bool { AgentDriver.halts() }
+    fn halted() -> Option<HaltedRun> { AgentDriver.halted() }
     fn finish_tools(delivery: StepDelivery, mut step: Generation, mut history: Vec<Message>, start: u64, model: Model, options: Options, settings: AgentOptions) fails { Error } {
+        let given = step.sdk_warnings.clone()
         AgentDriver.finish_tools(delivery,mut step,mut history,start,model,options,settings)?
         if !on { return }
         let (number,steering,noted) = watch.with { state => (state.steps.len(),state.steering.clone(),state.prompt_warnings) }
-        let content = if RunRecord.streamed() { recorded_content(RunRecord.sent_parts()) } else { step_content(step)? }
+        let content = if RunRecord.streamed() { RunRecord.content() } else { step_content(step)? }
         let event = step_end(step,number,model,config.options,steering,content)?
         if config.call_id is .Some(id) { event = with_field(event,"callId",.Str(id.clone())) }
-        let warnings = step.sdk_warnings[noted..step.sdk_warnings.len()].to_vec()
+        // The start of the step reported these before.
+        let known = given[0..std.num.min(noted,given.len())].to_vec()
+        let kept = step.sdk_warnings.len() >= known.len() && is_deep_equal_data(.List(known.clone().items),.List(step.sdk_warnings[0..known.len()].to_vec().items))
+        let warnings = if kept { step.sdk_warnings[known.len()..step.sdk_warnings.len()].to_vec() } else { step.sdk_warnings.clone() }
         if !RunRecord.streamed() { send_warnings(warnings,object_provider(model,config.options),model.id) }
-        watch.with { mut state => state.steps.push(event.clone()); state.open = .Null }
+        // Steps without a start-step part between them share one content.
+        let from = RunRecord.content_from() ?? number
+        watch.with { mut state =>
+            if from < number { state.steps = with_late(state.steps,[LateContent { from, to: number, content: content.clone() }]) }
+            state.steps.push(event.clone())
+            state.open = .Null
+        }
         let _ = RunRecord.step_closed()
         send_callback(.StepEnd,event,.None)
         if RunRecord.streamed() { send_warnings(warnings,object_provider(model,config.options),model.id) }
@@ -368,15 +387,17 @@ priv layer RunWatcher(on: bool, config: view AgentOptions, prompt: view Standard
         LateErrors.tell()?
         if streamed { AgentDriver.finish_run(mut run,model)? }
         let failed = run.start_error.is_some()
-        if streamed && run.start_error is .Some(issue) { step_failed(issue.json()) }
+        // A step without an end failed, also after a transform stopped the stream.
+        if streamed { step_failed((run.start_error.clone() ?? no_step_output()).json()) }
         if !run.steps.is_empty() && (streamed || !failed) {
             let (steps,initial) = watch.with { state => (state.steps.clone(),state.initial.clone()) }
+            steps = with_late(steps,RunRecord.late_contents())
             let event = run_end(run,steps,initial,model) catch { SDKError { .. } => fail .InvalidOutput, _ => ? }
             if streamed {
                 if failed {
                     event = with_field(with_field(event,"usage",no_usage()),"totalUsage",no_usage())
                 }
-                run.report = run_report(event,failed)
+                run.report = run_report(event,failed,run.changed_finish)
                 if run.steps[run.steps.len()-1].output is .Some(value) { event = with_field(event,"output",value) }
             }
             send_callback(.End,event,config.call_id)
