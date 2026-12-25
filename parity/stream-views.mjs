@@ -2,7 +2,7 @@
 import { EventEmitter } from 'node:events';
 import * as ai from 'ai';
 import { changeCases, made, mixedCases } from './stream-transform.mjs';
-import { plain, streamRows, streamRun, streamView } from './stream-run.mjs';
+import { plain, retryRows, streamRows, streamRun, streamView } from './stream-run.mjs';
 
 const problem = error => ({ name: error.name, message: error.message });
 const all = async stream => { const items = []; for await (const item of stream) items.push(item); return items; };
@@ -85,10 +85,10 @@ function answered(body, text) {
   return JSON.stringify(answer);
 }
 
-export function viewRows(count, seed) {
+export function viewRows(count, seed, made = streamRows) {
   let state = seed;
   const random = () => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648, pick = list => list[Math.floor(random() * list.length)], chance = share => random() < share;
-  return streamRows(count, seed, row => {
+  return made(count, seed, row => {
     if (row.output === undefined && chance(0.7)) row.output = pick(kinds);
     if (row.output && !answers[row.output.kind]) return;
     // A JavaScript stream drops the elements that nobody has read yet when it fails, so each element gets its own piece.
@@ -105,13 +105,14 @@ export function viewRows(count, seed) {
 }
 
 export async function testStreamViews(compare, count = 1000, seed = 211) {
-  const rows = viewRows(count, seed);
+  // The second half repeats attempts that fail.
+  const rows = [...viewRows(count, seed), ...viewRows(count, seed + 1, retryRows)];
   for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
 }
 
 /** Low memory: one reader for each run, the callbacks of the run, and what the result keeps. */
 export async function testLowMemory(compare, count = 1200, seed = 307) {
-  const names = Object.keys(views), rows = viewRows(count, seed).map((text, at) => {
+  const names = Object.keys(views), rows = [...viewRows(count, seed), ...viewRows(count, seed + 1, retryRows)].map((text, at) => {
     const { views: _, ...row } = JSON.parse(text);
     // Without callbacks, tools and an output the SDK collects no content.
     return JSON.stringify({ ...row, low: names[at % names.length], ...(at % 3 === 0 && { silent: true, settings: { ...row.settings, toolChoice: undefined }, order: undefined, tools: undefined, output: undefined, edits: undefined, stopWhen: [] }) });

@@ -341,7 +341,13 @@ const broken = { chat: { error: { message: 'Overloaded', type: 'server_error' } 
  * Missing: an error of Claude after message_stop. The SDK then has already reported the end of the model call.
  */
 export async function testStreamRetries(compare, count = 1200, seed = 103) {
-  const { pick, chance } = randoms(seed), rows = streamRows(count, seed).map(text => {
+  const rows = retryRows(count, seed);
+  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
+}
+
+export function retryRows(count, seed, change) {
+  const { pick, chance } = randoms(seed);
+  return streamRows(count, seed, change).map(text => {
     const row = JSON.parse(text);
     row.replies = row.replies.flatMap(reply => {
       const family = reply.body.includes('"candidates"') ? 'google' : reply.body.includes('message_start') ? 'anthropic' : reply.body.includes('response.created') ? 'responses' : 'chat';
@@ -357,5 +363,4 @@ export async function testStreamRetries(compare, count = 1200, seed = 103) {
     row.quiet = true;
     return JSON.stringify(row);
   });
-  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
 }
