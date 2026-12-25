@@ -323,6 +323,15 @@ async function sentBody(url, init) {
   return Buffer.from(await request.arrayBuffer()).toString('latin1').split(`--${boundary}`).slice(1, -1).map(part => Buffer.from(part, 'latin1').toString('base64'));
 }
 
+// The same bytes in each form that uploadFile and uploadSkill accept.
+const uploadForms = {
+  bytes: bytes => Uint8Array.from(bytes),
+  base64: bytes => Buffer.from(bytes).toString('base64'),
+  data: bytes => ({ type: 'data', data: Uint8Array.from(bytes) }),
+  dataText: bytes => ({ type: 'data', data: Buffer.from(bytes).toString('base64') }),
+  text: bytes => ({ type: 'text', text: Buffer.from(bytes).toString() }),
+};
+
 /** generateSpeech and transcribe through the Gateway, and uploads through the providers' own endpoints. It traces requests, delays and the result. */
 async function nativeMedia(input) {
   const { family } = input;
@@ -356,9 +365,10 @@ async function nativeMedia(input) {
         } else if (family === 'transcription') {
           trace.push(['result', plain(await ai.transcribe({ model: api.transcription(input.model), abortSignal: stop.signal, audio: Uint8Array.from(input.bytes), ...input.options }))]);
         } else if (family === 'file') {
-          trace.push(['result', plain(await ai.uploadFile({ api, data: Uint8Array.from(input.bytes), abortSignal: stop.signal, ...input.options }))]);
+          trace.push(['result', plain(await ai.uploadFile({ api, data: uploadForms[input.form ?? 'bytes'](input.bytes), abortSignal: stop.signal, ...input.options }))]);
         } else {
-          trace.push(['result', plain(await ai.uploadSkill({ api, ...input.options }))]);
+          const files = input.options.files.map(file => input.form ? { ...file, data: uploadForms[input.form]([...Buffer.from(file.data.data, 'base64')]) } : file);
+          trace.push(['result', plain(await ai.uploadSkill({ api, ...input.options, files }))]);
         }
       } catch (error) {
         trace.push(['error', plain(chain(error))]);
@@ -428,11 +438,16 @@ function nativeMediaCases() {
     for (const key of Object.keys(stored[provider])) for (const value of values.slice(0, 9)) add({ filename: 'a.txt' }, json({ ...stored[provider], [key]: value }));
     for (const options of [{}, { purpose: 'vision' }, { purpose: '' }, { expiresAfter: 3600 }, { teamId: 't' }, { extra: 1 }]) add({ filename: 'a.txt', providerOptions: { [provider]: options } });
     add({ filename: 'a.txt' }, json(stored[provider]), { abort: 'during-1' });
+    for (const form of Object.keys(uploadForms)) for (const bytes of [[], ascii('hello'), ascii('%PDF-1.7'), [195, 169, 10], ascii('a\0b'), ...(form === 'text' ? [] : [[137, 80, 78, 71], [0, 255, 254]])]) {
+      for (const mediaType of [undefined, 'text/csv']) add({ mediaType, filename: 'a.txt', providerOptions: { [provider]: { expiresAfter: 3600 } } }, json(stored[provider]), { bytes, form });
+    }
     if (provider === 'xai') continue;
     const skill = provider === 'openai' ? { id: 's', name: 'n', created_at: 1700000000 } : { id: 's', source: 'custom', created_at: '2024-01-02T03:04:05Z', updated_at: '2024-01-03T04:05:06Z' };
     const files = [{ path: 'SKILL.md', data: { type: 'data', data: base64(ascii('hello')) } }, { path: 'ref/é.txt', data: { type: 'data', data: base64([0, 255]) } }];
     const upload = (options, ...replies) => cases.push({ op: 'native-media', provider, family: 'skill', options: { files, ...options }, replies });
     for (const displayTitle of [undefined, 'T', '']) for (const reply of [json(skill), ...refusals]) upload({ displayTitle }, reply);
+    const texts = [{ path: 'SKILL.md', data: { type: 'data', data: base64(ascii('---\nname: é\n---')) } }, { path: 'empty.txt', data: { type: 'data', data: '' } }];
+    for (const form of Object.keys(uploadForms)) cases.push({ op: 'native-media', provider, family: 'skill', form, options: { files: texts, displayTitle: 'T' }, replies: [json(skill)] });
     if (provider === 'anthropic') for (const version of [json({ type: 'v', skill_id: 's', name: 'vn' }), json({ type: 'v' }), ...refusals]) upload({ displayTitle: 'T' }, json({ ...skill, latest_version: 'v 1' }), version);
   }
   return cases;

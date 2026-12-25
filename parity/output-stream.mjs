@@ -1,4 +1,4 @@
-import {streamText} from 'ai';
+import {stepCountIs,streamText} from 'ai';
 import {outputModel} from './output-wire.mjs';
 import {outputFixture} from './output.mjs';
 import {specs,toolset} from './output-results.mjs';
@@ -42,7 +42,50 @@ async function capture(entry){
   return trace;
 }
 
+/** Elements of an array over several steps and replayed attempts, with a tool between the steps. */
+async function captureSteps(entry){
+  let sent=0;
+  const trace=['steps'];
+  const model=outputModel(entry,async()=>{trace.push(['sent',null]);return new Response(entry.replies[sent++],{headers:{'content-type':'text/event-stream'}})});
+  const work={...toolset.work,execute:async()=>({})};
+  const result=streamText({model,streamRetries:entry.retries,prompt:'hello',maxRetries:0,output:outputFixture(entry),tools:{work},stopWhen:stepCountIs(4),onError(){}});
+  await result.consumeStream({onError(){}});
+  for await(const value of result.partialOutputStream)trace.push(['partial',value]);
+  try{for await(const value of result.elementStream)trace.push(['element',value])}
+  catch(e){trace.push(['element-error',{...e,message:e.message}])}
+  return trace;
+}
+
+function stepCases(){
+  const say=(...chunks)=>chunks.map(content=>({choices:[{index:0,delta:{content},finish_reason:null}]}));
+  const end={choices:[{index:0,delta:{},finish_reason:'stop'}]};
+  const call=[{choices:[{index:0,delta:{tool_calls:[{index:0,id:'c1',function:{name:'work',arguments:'{}'}}]},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:'tool_calls'}]}];
+  const broken={error:{message:'busy',type:'server_error',code:null,param:null}};
+  const reply=(...rows)=>sse(rows.flat())+'data: [DONE]\n\n';
+  const lists=[['{"elements":["a"','," b"',']}'],['{"elements":["a","b","c"]}'],['{"elements":[]}'],['{"elements":["a"'],['plain'],[]];
+  const cases=[];
+  for(const [maxItems,chunks] of [[1,[',"b"',',"c"',']}']],[2,[',"b"',',"c"',']}']],[3,[',"b"',',"c"',',"d"]}']]]){
+    cases.push({key:'chat',id:'gpt-4.1-mini',kind:'array',maxItems,replies:[reply(say('{"elements":["a"',...chunks),end)]});
+  }
+  for(const maxItems of [undefined,1,2])for(const first of lists)for(const last of lists.slice(0,4)){
+    // One chunk that passes the limit after its second element: the SDK drops the queued elements unless a reader took them.
+    if(maxItems===2&&(first===lists[1]||last===lists[1]))continue;
+    const base={key:'chat',id:'gpt-4.1-mini',kind:'array',maxItems};
+    // The SDK element stream ends when the array passes its limit. Blood starts again with the next step or replay,
+    // so only the last reply may pass it here.
+    const passed=list=>maxItems!==undefined&&(list===lists[0]?2:list===lists[1]?3:list===lists[3]?1:0)>maxItems;
+    if(!passed(first))cases.push({...base,replies:[reply(say(...first),call),reply(say(...last),end)]});
+    for(const retries of passed(first)?[undefined]:[undefined,1])cases.push({...base,retries,replies:[reply(say(...first),broken),reply(say(...last),end)]});
+    if(!passed(first)&&!passed(last))cases.push({...base,retries:1,replies:[reply(say(...first),broken),reply(say(...last),call),reply(say('{"elements":["z","y"]}'),end)]});
+  }
+  return cases;
+}
+
 export async function testOutputStream(compare){
+  const byName=trace=>['partial','element','element-error','sent'].map(name=>trace.filter(part=>part[0]===name));
+  // Replays wait for seconds, so the SDK runs start together.
+  const steps=stepCases(),runs=new Map(steps.map(entry=>[entry,captureSteps(entry)]));
+  await compare('element-steps',steps,entry=>runs.get(entry),byName);
   const cases=[];
   for(const [spec,valid] of specs.slice(3))for(const text of [valid,'{}','{"result":"cat"}','{"elements":[]}']){
     for(const low of [false,true]){

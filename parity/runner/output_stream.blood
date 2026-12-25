@@ -44,3 +44,39 @@ priv fn output_stream_issue(issue: genai.SDKError) -> std.json.Value {
     }
     error.finish()
 }
+
+priv layer StepTape(move replies: std.json.Value, move sent: std.sync.Atomic<u64>): genai.StreamTransport needs { genai.Observer, std.sys.Stdio } {
+    fn send(_req: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let index = sent.fetch_add(1,.AcqRel)
+        completion_event("sent",.Null)
+        stream.feed((replies.at(index) ?? .Null).as_str() ?? "")?
+    }
+}
+
+priv layer StepEvents: genai.Observer needs { std.sys.Stdio } {
+    fn on_element(value: std.json.Value) { completion_event("element",value) }
+    fn on_element_error(issue: genai.SDKError) { completion_event("element-error",issue.json()) }
+    fn on_event(event: genai.Event) {
+        if event is .Partial(value) { completion_event("partial",std.json.Value.parse(value) ?? .Null) }
+    }
+}
+
+priv layer StepTools: genai.Tools {
+    fn execute(_call: genai.ToolCall) -> str { "{}" }
+}
+
+/// Elements of an array over several steps and replayed attempts.
+priv fn test_element_steps(input: std.json.Value) needs { std.sys.Stdio, std.tasks.Tasks } fails { genai.Error, std.sys.IoError } {
+    let options = genai.Options.sdk()
+    options.max_retries = 0
+    options.output = .Some(output_fixture(input) catch { _ => fail .InvalidInput("output") })
+    options.stream_retries = (input.get("retries") ?? .Null).as_u64()
+    options.tools = [genai.Tool { name: "work", description: "", schema: "{\"type\":\"object\"}" }]
+    let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "hello" }]
+    std.sys.Stdio.write_out("[\"steps\"")?
+    provide { StepEvents, StepTape(input.get("replies") ?? .Null, std.sync.Atomic.new<u64>(0)), StepTools, genai.DefaultMiddleware } {
+        let run = try genai.stream_agent(output_model(input), messages, genai.AgentOptions { options, max_steps: 4 })
+        if run is .Err(issue) { completion_event("failed", .Str("${issue}")) }
+    }
+    std.sys.Stdio.write_out("]\n")?
+}
