@@ -188,3 +188,5 @@ npm test --prefix parity
 npm ci --prefix bridge --ignore-scripts
 npm test --prefix bridge
 ```
+
+The first command builds five comparison programs one after another. [parity/programs.mjs](parity/programs.mjs) lists them and builds a single one: `node parity/programs.mjs runs`.

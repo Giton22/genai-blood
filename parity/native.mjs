@@ -8,14 +8,15 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ai from 'ai';
 import * as ui from 'ai/ui';
+import { pathOf, programOf } from './programs.mjs';
 
 const cwd = fileURLToPath(new URL('../',import.meta.url));
-const runner = process.platform === 'win32' ? 'parity/trace.exe' : 'parity/trace';
+const runner = pathOf('trace');
 const scratch = mkdtempSync(join(tmpdir(),'parity-'));
 process.on('exit',() => rmSync(scratch,{recursive:true,force:true}));
 let started = 0;
 function compare(operation, cases, reference, project = value => value) {
-  const output = execFileSync(runner,['native',operation],{
+  const output = execFileSync(programOf(operation),['native',operation],{
     cwd,encoding:'utf8',input:JSON.stringify(cases),timeout:15000,maxBuffer:8*1024*1024,
   });
   check(operation, cases, output, reference, project);
@@ -240,7 +241,7 @@ function start(op,body) {
   const name = join(scratch,String(started++)), files = [name+'.in',name+'.out',name+'.err'];
   writeFileSync(files[0],body);
   const stdio = files.map((file,i) => openSync(file,i ? 'w' : 'r'));
-  const child = spawn(runner,['native',op],{cwd,stdio,timeout:60000});
+  const child = spawn(programOf(op),['native',op],{cwd,stdio,timeout:60000});
   stdio.forEach(file => closeSync(file));
   return new Promise((resolve,reject) => {
     child.on('error',reject);
