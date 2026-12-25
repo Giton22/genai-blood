@@ -313,7 +313,8 @@ priv fn uim_upper_message(message: std.json.Value) -> std.json.Value {
 }
 
 // The history of the next request holds the transformed text too.
-priv layer UimHistory(active: bool): genai.Middleware {
+priv layer UimHistory(active: bool, told: view std.sync.Channel<str>): genai.Middleware {
+    fn delivery(outcome: genai.SteeringOutcome) { uim_note(told, outcome.json()) }
     fn prepare(step: u64, mut messages: Vec<genai.Message>, mut _options: genai.Options) { uim_upper_history(active && step > 0, mut messages) }
 }
 
@@ -353,6 +354,7 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.C
     let head = std.sync.Channel.new<str>(8)
     let copies = std.sync.Channel.new<str>(4096)
     let time = std.sync.Atomic.new<u64>(0)
+    let told = std.sync.Channel.new<str>(16)
     let outcomes: Vec<std.json.Value> = []
     let limit = (input.get("cancelAfter") ?? .Null).as_u64() ?? 0
     let replies = input.get("replies") ?? .Null
@@ -366,24 +368,25 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.C
             headers: http.get("headers") ?? .Null, keep_alive_ms: (http.get("keepAliveMs") ?? .Null).as_u64() }
         let pipe = genai.PipeOptions { copy_sse: uim_flag(http, "copy"), explicit_status_text: http.get_view("statusText").is_some() }
         provide { UimTime(time), UimHttp(frames, head, copies), genai.AgentUIResponse(response, pipe), UimHooks(events, ended, steps, metadata, exact, steps_too),
-            genai.UIMessages(options), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, genai.DefaultMiddleware } {
-            uim_drive(client, request, mut error, mut detail, mut outcomes)
+            genai.UIMessages(options), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, UimHistory(false, told) } {
+            uim_drive(client, request, mut error, mut detail, told, mut outcomes)
         }
     } else if transform == "word" || transform == "line" {
         let smooth = genai.SmoothStream.new(if transform == "word" { .Word } else { .Line })
         provide { UimTime(time), UimSink(frames, seen, ended, limit), UimHooks(events, ended, steps, metadata, exact, steps_too), genai.UIMessages(options),
-            genai.SmoothUIMessages(smooth, .None), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, genai.DefaultMiddleware } {
-            uim_drive(client, request, mut error, mut detail, mut outcomes)
+            genai.SmoothUIMessages(smooth, .None), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, UimHistory(false, told) } {
+            uim_drive(client, request, mut error, mut detail, told, mut outcomes)
         }
     } else {
         provide { UimTime(time), UimSink(frames, seen, ended, limit), UimHooks(events, ended, steps, metadata, exact, steps_too), genai.UIMessages(options),
-            UimUpper(transform == "upper"), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, UimHistory(transform == "upper") } {
-            uim_drive(client, request, mut error, mut detail, mut outcomes)
+            UimUpper(transform == "upper"), genai.UIMessageObserver, UimTape(replies, serial, bodies), UimTools, UimHistory(transform == "upper", told) } {
+            uim_drive(client, request, mut error, mut detail, told, mut outcomes)
         }
     }
     let heads = uim_drain(head)
     let copied = uim_drain(copies)
     std.sync.Channel.release(move head)
+    std.sync.Channel.release(move told)
     std.sync.Channel.release(move copies)
     let requests = serial.load(.Acquire)
     let list = uim_drain(frames)
@@ -409,20 +412,25 @@ priv fn uim_run(input: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.C
     out.finish().encode()
 }
 
-priv fn uim_drive(client: genai.DirectChatTransport, request: genai.ChatRequest, mut error: str, mut detail: str, mut outcomes: Vec<std.json.Value>)
+priv fn uim_drive(client: genai.DirectChatTransport, request: genai.ChatRequest, mut error: str, mut detail: str, deliveries: std.sync.Channel<str>, mut outcomes: Vec<std.json.Value>)
     needs { genai.StreamTransport, genai.Observer, genai.Tools, genai.Middleware, genai.UISink, genai.UIMessageStream, std.tasks.Tasks }
 {
-    let run = client.stream(request) catch {
+    let _ = client.stream(request) catch {
         genai.SDKError { name, message, .. } => { error = name.clone(); detail = message.clone(); fail_marker() },
         // The caller stopped its own run. The SDK reports no error for that.
         genai.Error.Cancelled => fail_marker(),
         err => { error = uig_error_tag(err); fail_marker() },
     }
+    let told = uim_drain(deliveries)
     // Like the promise of each steer or queue call: a repeated ID shares the first outcome.
     for message in client.agent.options.steering {
-        for outcome in run.deliveries {
-            if outcome.message.id == message.id { outcomes.push(std.json.Value.parse(outcome.json()) ?? .Null) }
+        let known = std.json.object()
+        known.push("type", .Str("pending"))
+        let first = known.finish()
+        for i in 0..told.len() {
+            if uig_text(told[i], "id") == message.id { first = told[i].clone(); break }
         }
+        outcomes.push(move first)
     }
 }
 
