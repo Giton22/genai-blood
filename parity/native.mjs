@@ -104,6 +104,9 @@ const histories = [
   [user,assistant({type:'reasoning',text:'r'},{type:'reasoning-file'},call),outputs(result),
     assistant({...call,toolCallId:'b'}),outputs({...result,toolCallId:'b'})],
   [assistant({type:'reasoning',text:'r'},call,{type:'text',text:'hello'},{type:'reasoning',text:'r2'})],
+  [user,assistant({type:'text',text:'one'}),user,assistant(call),outputs(result),{role:'user',content:[{type:'text',text:'more'}]},
+    assistant({type:'text',text:'two'}),user,assistant({...call,toolCallId:'b'}),outputs({...result,toolCallId:'b'}),user,
+    assistant({type:'text',text:'end'})],
   [assistant(call,approval),outputs(response)], [user,assistant(),{role:'assistant',content:''}],
   [{summary:false,role:'user',content:'later'},{content:[{output:{type:'text',value:'old'},type:'tool-result',...tool,
     providerOptions:{test:{a:1}}}],role:'tool',providerOptions:{test:{b:2}}},answer],
@@ -135,7 +138,9 @@ compare('history',histories,messages=>{
 const initial = ai.tokenUsage();
 initial.record({inputTokens:2,outputTokens:4,inputTokenDetails:{cacheWriteTokens:1},
   outputTokenDetails:{reasoningTokens:3}},{stepNumber:0,label:'first'});
-compare('usage',[initial.toJSON(),{records:[]}],snapshot=>{
+const row = {inputTokens:7,outputTokens:9,totalTokens:20};
+compare('usage',[initial.toJSON(),{records:[]},{records:[{...row,cachedInputTokens:5,cacheWriteTokens:2,reasoningTokens:3,stepNumber:4,label:'all'}]},
+  {records:[row,{...row,cachedInputTokens:0},{...row,reasoningTokens:1},{...row,stepNumber:0},{...row,label:''}]}],snapshot=>{
   const ledger = ai.tokenUsage({snapshot});
   ledger.onStepEnd({usage:{inputTokens:8,inputTokenDetails:{cacheReadTokens:4}},stepNumber:1});
   const record = ledger.record({outputTokens:3,totalTokens:5},{label:'end'});
