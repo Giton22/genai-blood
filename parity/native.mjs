@@ -674,4 +674,5 @@ await (await import('./agent-loop.mjs')).testAgentStreamLimits(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreamAborts(compareAsync);
 await (await import('./agent-loop.mjs')).testAgentStreamTimeouts(compareAsync);
 await (await import('./stream-transform.mjs')).testStreamTransforms(compareAsync);
+await (await import('./stream-transform.mjs')).testTransformAborts(compareAsync);
 await (await import('./claude-blocks.mjs')).testClaudeBlocks(compareAsync);

@@ -217,18 +217,24 @@ export async function testStreamRuns(compare, count = 1200, seed = 73) {
 const abortReasons = [{}, {}, {}, { reason: 'Closed' }, { reason: 'Left', name: 'Stop' }, { reason: 'gone', name: '' }, { reason: { code: 7 }, name: '' }, { reason: null, name: '' }];
 
 /** An abort before the run, in a callback, during a request, a reply, a delay or a tool. Each run reaches its abort. */
-export async function testStreamAborts(compare, count = 1200, seed = 89, runs = streamRows(count, seed)) {
+export async function testStreamAborts(compare, count = 1200, seed = 89, runs = streamRows(count, seed), run = streamRun, view = streamView) {
   const { pick, chance } = randoms(seed), rows = [];
   for (const text of runs) {
-    const row = JSON.parse(text), seen = {}, order = [];
+    const row = JSON.parse(text), seen = {}, order = [], lags = [];
     // The run without an abort shows which places it has.
-    for (const [kind] of (await streamRun(text)).slice(1)) { seen[kind] = (seen[kind] ?? 0) + 1; order.push(kind); }
+    let started = false;
+    for (const [kind, part] of (await run(text)).slice(1)) {
+      seen[kind] = (seen[kind] ?? 0) + 1; order.push(kind);
+      if (kind === 'post') started = false; else if (part?.type === 'start-step') started = true; else if (kind === 'onLanguageModelCallEnd') lags.push(!started);
+    }
     // Few runs answer saved approvals, which run their tools before the first step.
     const saved = order.includes('execute') && order.indexOf('execute') < order.indexOf('onStepStart') && chance(0.6);
     const at = saved ? pick(['execute', 'onStart']) : pick(['before', 'rows', 'rows', 'rows', 'execute', 'execute', 'wait', 'post', 'onStart', 'onStepStart', 'onLanguageModelCallStart', 'onLanguageModelCallEnd', 'onStepEnd', 'onStepEnd', 'onEnd']
       .filter(place => place === 'before' || place === 'rows' && seen.post && row.replies.slice(0, seen.post).some(({ status = 200 }) => status === 200) || seen[place]));
     const replies = row.replies.slice(0, seen.post).filter(({ status = 200 }) => status === 200);
     const turn = at === 'before' || saved ? 0 : pick([...Array(at === 'rows' ? replies.length : seen[at]).keys()]);
+    // Transforms keep the start of an answer without content in the SDK's queues until this callback returns, so an abort there has no fixed place.
+    if (run !== streamRun && at === 'onLanguageModelCallEnd' && lags[turn]) continue;
     // Only an abort that waits for the parts on their way has a fixed place among them.
     row.abort = { at, turn, late: at === 'onLanguageModelCallEnd' || chance(0.5), ...pick(abortReasons) };
     if (at === 'rows') {
@@ -241,7 +247,7 @@ export async function testStreamAborts(compare, count = 1200, seed = 89, runs = 
     }
     rows.push(JSON.stringify(row));
   }
-  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), streamRun, streamView);
+  for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), run, view);
 }
 
 /** A streamed run whose requests, rows, tools and callbacks take time. Each note has the time of its event. */
