@@ -1,7 +1,7 @@
 // experimental_transform of streamText runs: what the application reads, its callbacks, the steps, the results and the next requests.
 import assert from 'node:assert/strict';
 import * as ai from 'ai';
-import { streamRows, streamRun, streamView, streamed, sse } from './stream-run.mjs';
+import { streamRows, streamRun, streamView, streamed, sse, testStreamAborts } from './stream-run.mjs';
 import { answers } from './text-result.mjs';
 import { randoms } from './core-audit.mjs';
 
@@ -96,7 +96,7 @@ function retryCases() {
   return cases;
 }
 
-function stopCases() {
+export function stopCases() {
   const cases = [];
   // The SDK reads a little ahead, so a stop near the end of a reply can still report the end of its model call. More text follows here.
   const text = 'Many more words follow after the place where the run stops. '.repeat(4), long = provider => reply(provider, { id: 'r1', text, thought: 'Fine' }, 60);
@@ -138,4 +138,9 @@ export async function testStreamTransforms(compare, count = 800, seed = 91) {
     assert(rows.length);
     for (let i = 0; i < rows.length; i += 200) await compare('stream-run', rows.slice(i, i + 200), transformRun, transformView);
   }
+}
+
+/** An abort of a run with transforms. Its abort part goes through them, and then they end. */
+export async function testTransformAborts(compare, count = 800, seed = 113) {
+  await testStreamAborts(compare, count, seed, mixedCases(count, seed).map(entry => JSON.stringify(entry)), transformRun, transformView);
 }

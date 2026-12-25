@@ -1342,6 +1342,12 @@ function steeringCases() {
       add({ limit: 3, messages: [text, { id: 'q', text: 'later', queued: true }, { id: 'r', text: 'last', queued: true }],
         during: [...extra, { when, step, abort: true }], late: [{ id: 'l', text: 'late' }] }, 'chat', replies);
     }
+    // The answers of tools go on without the messages that an abort dropped.
+    for (const step of [0, 1]) for (const extra of [[], [{ when: 'end', step, ...cut }]]) {
+      const use = id => stream ? chatStream({ tool_calls: [{ index: 0, ...chatCall(id, 'lookup') }] }, 'tool_calls') : chatReply({ content: null, tool_calls: [chatCall(id, 'lookup')] });
+      add({ tool: 'run', limit: 4, messages: [text, { id: 'q', text: 'later', queued: true }], during: [...extra, { when: 'end', step, abort: true }],
+        late: [{ id: 'l', text: 'late' }] }, 'chat', [use('c1'), use('c2'), done('chat'), done('chat')]);
+    }
     // Messages wait for the results of the tools. A call without a result ends the run.
     for (const tool of ['run', 'none', 'approval']) for (const limit of [1, 2, 3, 5]) for (const during of [[], [{ when: 'end', step: 0, id: 'e', text: 'more' }], [{ when: 'end', step: 1, id: 'e', ...contents[3] }]]) {
       const use = id => stream ? chatStream({ tool_calls: [{ index: 0, ...chatCall(id, 'lookup') }] }, 'tool_calls') : chatReply({ content: null, tool_calls: [chatCall(id, 'lookup')] });

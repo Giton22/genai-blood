@@ -1,0 +1,167 @@
+namespace genai
+
+// With text middleware or structured output, the text and thinking of the other providers take the
+// path of Claude's blocks: each provider event becomes the parts that the
+// SDK's provider makes of it, and the middleware sees them on arrival.
+// See claude_blocks.blood for what follows.
+priv struct ProviderBlocks {
+    text: Option<str> = .None,
+    thought: Option<str> = .None,
+    /// The provider sent a part, even if the middleware keeps it.
+    heard: bool = false,
+}
+
+priv fn makes_blocks(stream: Stream) -> bool { !reads_parts(stream.format) && by_block(stream) }
+
+priv fn provider_part(mut stream: Stream, kind: str, id: str, text: str, metadata: std.json.Value) {
+    stream.blocks.heard = true
+    if !text.is_empty() {
+        stream.saw_output = true
+        if kind == "text-delta" { stream.saw_text = true }
+    }
+    let part = if kind.ends_with("-delta") { v4_delta(kind, id, text) } else { v4_boundary(kind, id) }
+    queue_block(mut stream, if metadata.is_null() { move part } else { with_field(part, "providerMetadata", metadata) })
+}
+
+priv fn end_provider_text(mut stream: Stream) {
+    let .Some(id) = stream.blocks.text.clone() else { return }
+    stream.blocks.text = .None
+    stream.blocks.heard = true
+    stream.text_id = move id
+    queue_block(mut stream, text_edge(stream, "text-end"))
+}
+
+priv fn end_provider_thought(mut stream: Stream, metadata: std.json.Value) {
+    let .Some(id) = stream.blocks.thought.clone() else { return }
+    stream.blocks.thought = .None
+    provider_part(mut stream, "reasoning-end", id, "", metadata)
+}
+
+priv fn start_provider_text(mut stream: Stream) {
+    stream.blocks.text = .Some(stream.provider_id.clone())
+    stream.blocks.heard = true
+    stream.text_id = stream.provider_id.clone()
+    queue_block(mut stream, text_edge(stream, "text-start"))
+}
+
+priv fn add_provider_text(mut stream: Stream, text: str) {
+    if stream.blocks.text.is_none() { start_provider_text(mut stream) }
+    let id = stream.blocks.text.clone() ?? ""
+    let metadata = if stream.format == .Gemini { stream.google.delta_metadata.clone() } else { std.json.Value.Null }
+    provider_part(mut stream, "text-delta", id, text, metadata)
+}
+
+priv fn start_provider_thought(mut stream: Stream, id: str, metadata: std.json.Value) {
+    stream.blocks.thought = .Some(id.clone())
+    provider_part(mut stream, "reasoning-start", id, "", metadata)
+}
+
+priv fn google_text_part(mut stream: Stream, text: str, signature: Option<str>, thought: bool) {
+    if text.is_empty() && stream.google.hidden { return }
+    stream.google.hidden = false
+    let metadata = google_signature_metadata(signature)
+    if text.is_empty() && metadata.is_null() { return }
+    stream.google.delta_metadata = metadata.clone()
+    if text.is_empty() && stream.blocks.text.is_none() {
+        // A signature without text has its own block.
+        end_provider_thought(mut stream, .Null)
+        let id = "${stream.google.next_text}"
+        stream.google.next_text += 1
+        let kind = if thought { "reasoning" } else { "text" }
+        provider_part(mut stream, "$kind-start", id, "", metadata)
+        provider_part(mut stream, "$kind-delta", id, "", metadata)
+        provider_part(mut stream, "$kind-end", id, "", .Null)
+        return
+    }
+    if thought && !text.is_empty() {
+        end_provider_text(mut stream)
+        if stream.blocks.thought.is_none() {
+            let id = "${stream.google.next_text}"
+            stream.google.next_text += 1
+            start_provider_thought(mut stream, id, metadata)
+        }
+        return provider_part(mut stream, "reasoning-delta", stream.blocks.thought.clone() ?? "", text, metadata)
+    }
+    end_provider_thought(mut stream, .Null)
+    if stream.blocks.text.is_none() {
+        stream.provider_id = "${stream.google.next_text}"
+        stream.google.next_text += 1
+    }
+    add_provider_text(mut stream, text)
+}
+
+/// Takes the text and thinking of a provider. False leaves the part to the queue.
+priv fn takes_part(mut stream: Stream, part: DeferredPart) -> bool {
+    if !makes_blocks(stream) { return false }
+    match part {
+        .ReasonStart { id, metadata } => start_provider_thought(mut stream, id, metadata),
+        .ReasonDelta { text, metadata } => {
+            if stream.blocks.thought.clone() is .Some(id) { provider_part(mut stream, "reasoning-delta", id, text, metadata) }
+        },
+        .ReasonEnd(metadata) => end_provider_thought(mut stream, metadata),
+        .ChatSegment { text, reasoning } => {
+            if reasoning {
+                end_provider_text(mut stream)
+                if stream.blocks.thought.is_none() { start_provider_thought(mut stream, "reasoning-0", .Null) }
+                provider_part(mut stream, "reasoning-delta", "reasoning-0", text, .Null)
+            } else {
+                end_provider_thought(mut stream, .Null)
+                if !text.is_empty() { add_provider_text(mut stream, text) }
+                else if stream.blocks.text.is_none() { start_provider_text(mut stream) }
+            }
+        },
+        .GoogleEnd => {
+            end_provider_text(mut stream)
+            end_provider_thought(mut stream, .Null)
+        },
+        .GoogleHidden { empty } => {
+            if stream.google.hidden { return true }
+            end_provider_thought(mut stream, .Null)
+            stream.google.next_text += 1
+            stream.google.hidden = !empty
+        },
+        .GoogleAnswer { text, metadata } => {
+            stream.google.delta_metadata = metadata.clone()
+            if !text.is_empty() { add_provider_text(mut stream, text) }
+        },
+        .GoogleText { text, signature, thought } => google_text_part(mut stream, text, signature, thought),
+        .Boundary { boundary, id, phase, annotations, metadata } => {
+            if boundary == .Start && stream.format == .Gemini { stream.google.delta_metadata = metadata.clone() }
+            stream.provider_id = id.clone()
+            stream.response_phase = phase.clone()
+            stream.end_annotations = annotations.clone()
+            if boundary == .Start { start_provider_text(mut stream) } else { end_provider_text(mut stream) }
+        },
+        .Text(delta) => add_provider_text(mut stream, delta),
+        .Custom(block) => {
+            if block.file.is_some() {
+                stream.google.hidden = false
+                end_provider_text(mut stream)
+                end_provider_thought(mut stream, .Null)
+            }
+            return false
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// The part of a reply that a finished text block becomes.
+priv fn block_item(format: Wire, side: SideBlock) -> ResponseText {
+    let item = ResponseText { after_calls: side.after, after_results: .Some(side.results), text: side.text.clone(), citations: side.citations.clone() }
+    if format == .Gemini {
+        item.thought_signature = google_text_field(side.metadata.get("google") ?? .Null, "thoughtSignature")
+        return item
+    }
+    item.provider_metadata = side.metadata.clone()
+    if format == .Responses {
+        let fields = side.metadata.get("openai") ?? .Null
+        item.item_id = json_text(fields, "itemId")
+        item.phase = (fields.get("phase") ?? .Null).as_str()
+    }
+    item
+}
+
+priv fn thought_provider(format: Wire) -> str {
+    match format { .Gemini => "google", .Anthropic => "anthropic", .Chat => "compatible", .Responses => "openai", .Gateway => "gateway" }
+}

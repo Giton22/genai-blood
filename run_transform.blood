@@ -117,6 +117,8 @@ priv service RunTransforms {
     fn pass(_part: std.json.Value) fails { Error } {}
     /// The stream ends here.
     fn finish() fails { Error } {}
+    /// The last part of a run that the caller aborted. What the transforms still hold comes too.
+    fn abort(_part: std.json.Value) fails { Error } {}
     /// The state goes with the stream while a transport reads it.
     fn lend() -> RouteState { RouteState {} }
     fn restore(_state: RouteState) {}
@@ -130,6 +132,8 @@ priv service RunTransforms {
     fn told_content() -> Vec<std.json.Value> { [] }
     fn content_from() -> u64 { 0 }
     fn end_steps(mut _steps: Vec<Generation>, _model: Model) -> Vec<LateContent> fails { Error } { [] }
+    /// The late content so far, for a run that ends here.
+    fn late() -> Vec<LateContent> { [] }
     fn failure() -> Option<SDKError> { .None }
     /// True between a stop and `halts`.
     fn cancelled() -> bool { false }
@@ -148,6 +152,7 @@ priv layer RunChanges(transforms: view Vec<StreamTransform>, output: view Option
     fn active() -> bool { !transforms.is_empty() }
     fn pass(part: std.json.Value) fails { Error } { pass_part(state, transforms, output, part)? }
     fn finish() fails { Error } { if !transforms.is_empty() { end_parts(state, transforms, output)? } }
+    fn abort(part: std.json.Value) fails { Error } { abort_route(state, transforms, output, part)? }
     fn lend() -> RouteState { state.with { mut held => std.mem.replace(mut held, RouteState {}) } }
     fn restore(next: RouteState) { state.with { mut held => held = next.clone() } }
     fn retried() { state.with { mut held => if held.accepted { held.renewed = true } } }
@@ -159,6 +164,7 @@ priv layer RunChanges(transforms: view Vec<StreamTransform>, output: view Option
     fn told_content() -> Vec<std.json.Value> { state.with { held => told_list(held.closed.told) } }
     fn content_from() -> u64 { state.with { held => held.first } }
     fn end_steps(mut steps: Vec<Generation>, model: Model) -> Vec<LateContent> fails { Error } { add_late_content(state, mut steps, model, output)? }
+    fn late() -> Vec<LateContent> { state.with { mut held => note_late(mut held); held.late.clone() } }
     fn failure() -> Option<SDKError> { state.with { held => held.failure.clone() } }
     fn cancelled() -> bool { state.with { held => held.stopped && !held.settling } }
     fn halts() -> bool { state.with { mut held => held.settling = held.stopped; held.stopped } }
@@ -183,7 +189,11 @@ priv fn add_late_content(state: std.sync.Mutex<RouteState>, mut steps: Vec<Gener
     for late in contents {
         for i in late.from..std.num.min(late.to, steps.len()) {
             retell_content(late.content, mut steps[i])
-            if output.is_some() { resolve_stream_output(mut steps[i], model, Options { output: output.clone() })? }
+            if output.is_some() {
+                steps[i].output = .None
+                steps[i].output_error = .None
+                resolve_stream_output(mut steps[i], model, Options { output: output.clone() })?
+            }
         }
     }
     contents
@@ -208,9 +218,10 @@ priv fn halted_state(state: RouteState) -> Option<HaltedRun> {
 
 priv fn pass_part(state: std.sync.Mutex<RouteState>, transforms: Vec<StreamTransform>, output: Option<Output>, part: std.json.Value) needs { Observer } fails { Error } {
     let items = state.with { mut held => route_part(mut held, transforms, output, part, held.accepted) }
-    deliver_items(items)?
-    // The end of a step still counts after a stop.
     let kind = json_text(part, "type")
+    // A run that the caller aborted before its first step still has this part.
+    if kind == "start" { for item in items { deliver_item(item)? } } else { deliver_items(items)? }
+    // The end of a step still counts after a stop.
     let (stopped, failed) = state.with { held => (held.stopped && !held.settling, held.failure.is_some()) }
     if failed { fail .StreamFailed }
     if stopped && kind != "finish-step" && kind != "finish" { fail .Cancelled }
@@ -232,18 +243,34 @@ priv fn settle_route(state: std.sync.Mutex<RouteState>, step: Generation) needs 
     deliver_items(items)?
 }
 
+// The caller cancelled the run, but the abort part still goes through the transforms.
+priv fn abort_route(state: std.sync.Mutex<RouteState>, transforms: Vec<StreamTransform>, output: Option<Output>, part: std.json.Value) needs { Observer } fails { Error } {
+    let items = state.with { mut held =>
+        let made = route_part(mut held, transforms, output, part, held.accepted)
+        for item in end_route(mut held, transforms, output) { made.push(item.clone()) }
+        let all = std.mem.take(mut held.waiting)
+        for item in made { all.push(item.clone()) }
+        all
+    }
+    for item in items { deliver_item(item)? }
+}
+
 priv fn deliver_items(items: Vec<RouteItem>) needs { Observer } fails { Error } {
     for item in items {
         if Observer.cancelled() { fail .Cancelled }
-        match item {
-            .Part(part) => Observer.on_model_part(part)?,
-            .Pause(ms) => Observer.smooth_pause(ms),
-            .Partial(json) => Observer.on_event(.Partial(json.clone()))?,
-            .Element(value) => Observer.on_element(value)?,
-            .ElementError(issue) => Observer.on_element_error(issue)?,
-            .Issue(issue) => Observer.on_stream_error(issue)?,
-            .Generated(step) => Observer.on_model_finish(step, true)?,
-        }
+        deliver_item(item)?
+    }
+}
+
+priv fn deliver_item(item: RouteItem) needs { Observer } fails { Error } {
+    match item {
+        .Part(part) => Observer.on_model_part(part)?,
+        .Pause(ms) => Observer.smooth_pause(ms),
+        .Partial(json) => Observer.on_event(.Partial(json.clone()))?,
+        .Element(value) => Observer.on_element(value)?,
+        .ElementError(issue) => Observer.on_element_error(issue)?,
+        .Issue(issue) => Observer.on_stream_error(issue)?,
+        .Generated(step) => Observer.on_model_finish(step, true)?,
     }
 }
 
