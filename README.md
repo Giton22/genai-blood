@@ -255,3 +255,7 @@ npm test --prefix bridge
 ```
 
 `npm test --prefix parity` first builds six comparison programs one after another. [parity/programs.mjs](parity/programs.mjs) lists them and builds a single one: `node parity/programs.mjs runs`.
+
+## Licence
+
+[MIT](LICENSE). The Unicode data in `unicode` has its own [licence](UNICODE-LICENSE.txt).
