@@ -1,0 +1,70 @@
+namespace genai
+
+priv fn told(schema: str, text: str) -> str { std.text.join((json_issues(schema, text) ?? [JsonIssue { path: "", message: "schema" }]).map { one => one.text() }, " | ") }
+
+test "issues name the place and what is wrong" {
+    let schema = r#"{"type":"object","properties":{"query":{"type":"string","minLength":2,"maxLength":4},"count":{"type":"integer","minimum":1,"maximum":50},"kind":{"enum":["a","b"]},"tags":{"type":"array","maxItems":2,"uniqueItems":true,"items":{"type":"string","pattern":"^x"}},"deep":{"type":"object","properties":{"a/b":{"type":"boolean"}},"required":["a/b"]}},"required":["query"],"additionalProperties":false}"#
+    assert told(schema, r#"{"query":"ab","count":50,"kind":"b","tags":["x","xy"],"deep":{"a/b":true}}"#) == ""
+    assert told(schema, r#"{"count":51}"#) == "/query: is missing | /count: must be at most 50"
+    assert told(schema, r#"{"query":"a","count":0}"#) == "/query: must have at least 2 characters, not 1 | /count: must be at least 1"
+    assert told(schema, r#"{"query":"abcde","count":1.5}"#) == "/query: must have at most 4 characters, not 5 | /count: must be a whole number"
+    assert told(schema, r#"{"query":7,"count":"3"}"#) == "/query: must be a string, not a number | /count: must be a whole number, not a string"
+    assert told(schema, r#"{"query":"ab","limit":3}"#) == "/limit: is not a known field. Known: query, count, kind, tags, deep"
+    assert told(schema, r#"{"query":"ab","kind":"c"}"#) == r#"/kind: must be "a" or "b""#
+    assert told(schema, r#"{"query":"ab","tags":["x","y"]}"#) == "/tags/1: must match the pattern ^x"
+    assert told(schema, r#"{"query":"ab","tags":["x","x"]}"#) == "/tags/1: is the same as item 0, but every item must be different"
+    assert told(schema, r#"{"query":"ab","tags":["x","x1","x2"]}"#) == "/tags: must have at most 2 items, not 3"
+    assert told(schema, r#"{"query":"ab","deep":{}}"#) == "/deep/a~1b: is missing"
+    assert told(schema, r#"{"query":"ab","query":"cd"}"#) == "/query: is there twice"
+    assert told(schema, "[]") == "The whole value must be an object, not a list"
+    assert told(schema, "{") == "The whole value is not valid JSON"
+}
+
+test "issues of a choice say what is allowed, or what is wrong with the one that is meant" {
+    let either = r#"{"type":"object","properties":{"id":{"type":["string","integer"]},"at":{"anyOf":[{"type":"string"},{"type":"number"}]},"note":{"anyOf":[{"type":"string","maxLength":3},{"type":"null"}]}}}"#
+    assert told(either, r#"{"id":true,"at":[]}"#) == "/id: must be a string or a whole number, not a boolean | /at: must be a string or a number"
+    assert told(either, r#"{"note":"long"}"#) == "/note: must have at most 3 characters, not 4"
+    let forms = r##"{"oneOf":[{"$ref":"#/$defs/file"},{"type":"object","properties":{"kind":{"const":"page"},"url":{"type":"string"}},"required":["kind","url"]}],"$defs":{"file":{"type":"object","properties":{"kind":{"const":"file"},"path":{"type":"string"}},"required":["kind","path"]}}}"##
+    assert told(forms, r#"{"kind":"page"}"#) == "/url: is missing"
+    assert told(forms, r#"{"kind":"x"}"#) == r#"The whole value must be an object with kind "file", path or an object with kind "page", url"#
+    assert told(r#"{"oneOf":[{"type":"number"},{"type":"integer"}]}"#, "1") == "The whole value fits more than one of the choices, but must fit exactly one"
+    assert told(r#"{"not":{"type":"string"}}"#, r#""a""#) == "The whole value must not be a string"
+    assert told(r#"{"if":{"type":"string"},"then":{"minLength":2}}"#, r#""a""#) == "The whole value must have at least 2 characters, not 1"
+}
+
+test "issues are few and repeat no values" {
+    let schema = r#"{"type":"array","items":{"type":"integer"}}"#
+    let many: Vec<str> = []
+    for _ in 0..100 { many.push(r#""a secret""#) }
+    let text = "[${std.text.join(many, ",")}]"
+    assert json_issues(schema, text)?.len() == 5 && json_issues(schema, text, 2)?.len() == 2 && json_issues(schema, text, 0)?.len() == 1
+    assert !told(schema, text).contains("secret")
+    let long = "n".clone()
+    for _ in 0..12 { long = "$long$long" }
+    assert told(r#"{"additionalProperties":false}"#, "{\"$long\":1}").len() < 200
+    assert (try json_issues(r#"{"type":"object","unknown":true}"#, "{}")).err() == .Some(Error.InvalidInput("schema"))
+}
+
+// Whatever validate_json refuses has at least one issue, and nothing else has any.
+test "issues and validate_json agree" {
+    let schemas = [
+        "true", "false", "{}", r#"{"type":["null","array"]}"#, r#"{"const":{"a":1}}"#, r#"{"enum":[1,"a",null]}"#,
+        r#"{"type":"object","required":["a"],"minProperties":2}"#, r#"{"properties":{"a":false}}"#, r#"{"type":"object","patternProperties":{"^a":{"type":"integer"}},"additionalProperties":{"type":"string"}}"#,
+        r#"{"propertyNames":{"maxLength":1}}"#, r#"{"dependentRequired":{"a":["b"]}}"#, r#"{"dependentSchemas":{"a":{"required":["b"]}}}"#, r#"{"dependentSchemas":{"a":{"maxProperties":1}}}"#,
+        r#"{"allOf":[{"type":"integer"},{"minimum":2}]}"#, r#"{"anyOf":[{"type":"integer","minimum":2},{"type":"string"}]}"#, r#"{"oneOf":[{"type":"integer"},{"minimum":2}]}"#,
+        r#"{"not":{"type":"object"}}"#, r#"{"if":{"type":"integer"},"then":{"multipleOf":2},"else":{"type":"array"}}"#,
+        r#"{"items":[{"type":"integer"}],"additionalItems":false}"#, r#"{"prefixItems":[{"type":"integer"},{"type":"string"}],"items":{"type":"integer"}}"#,
+        r#"{"contains":{"type":"string"}}"#, r#"{"contains":{"type":"integer"},"minContains":0,"maxContains":1}"#, r#"{"uniqueItems":true,"minItems":1}"#,
+        r#"{"exclusiveMinimum":1,"exclusiveMaximum":3}"#, r#"{"type":"string","pattern":"^a$","minLength":1}"#,
+        r##"{"$ref":"#/definitions/tree","definitions":{"tree":{"type":"object","properties":{"a":{"$ref":"#/definitions/tree"}}}}}"##,
+    ]
+    let values = ["null", "true", "1", "2", "2.5", r#""""#, r#""a""#, r#""ab""#, "[]", "[1]", "[1,1]", r#"["a","a"]"#, r#"[1,"a",2]"#, r#"[1,"a","b"]"#, "{}", r#"{"a":1}"#, r#"{"a":1,"b":2}"#, r#"{"a":"x","b":"y"}"#, r#"{"a":{"a":1}}"#, r#"{"a":{"a":{}}}"#, r#"{"ab":1}"#, r#"{"a":1,"a":1}"#, "{", "", "1e400"]
+    for schema in schemas {
+        for value in values {
+            let right = (try validate_json(schema, value)).is_ok()
+            let issues = json_issues(schema, value)?
+            std.test.assert_eq("$schema with $value", issues.is_empty(), right)
+            assert !issues.any({ one => one.message == "does not match the schema" })
+        }
+    }
+}

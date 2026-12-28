@@ -1,0 +1,326 @@
+namespace genai
+
+/// One reason why a value does not fit its schema.
+pub struct JsonIssue {
+    /// Where, as a JSON Pointer such as "/items/0/count", or "" for the whole value.
+    pub path: str,
+    /// What is wrong there, such as "must be at most 50" or "is missing".
+    pub message: str,
+}
+
+/// The place and the reason in one line: "/count: must be at most 50".
+pub fn JsonIssue.text(issue: JsonIssue) -> str {
+    if issue.path.is_empty() { "The whole value ${issue.message}" } else { "${issue.path}: ${issue.message}" }
+}
+
+/// Say what is wrong with a JSON text, for a model that has to correct it.
+/// The list is empty exactly if validate_json accepts the text, and holds `most`
+/// issues at most. It repeats names of fields, but no values of the text. For a
+/// choice between schemas it says what is allowed, not what fails in each one.
+pub fn json_issues(schema: str, text: str, most: u64 = 5) -> Vec<JsonIssue> fails { Error } {
+    let contract = parse_schema(schema)?
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return [JsonIssue { path: "", message: "is not valid JSON" }] }
+    if matches_schema(contract, value) { return [] }
+    let report = IssueReport { most: std.num.max(most, 1), left: SchemaWork { left: 200000 } }
+    // Too much work ends the search with what is known so far.
+    find_issues(contract, contract, value, "", 0, mut report) catch { _ => {} }
+    if report.found.is_empty() { report.found.push(JsonIssue { path: "", message: "does not match the schema" }) }
+    report.found
+}
+
+priv struct IssueReport {
+    found: Vec<JsonIssue> = [],
+    most: u64,
+    left: SchemaWork,
+}
+
+priv fn IssueReport.full(report: IssueReport) -> bool { report.found.len() >= report.most }
+
+priv fn IssueReport.add(mut report: IssueReport, path: str, message: str) {
+    if report.full() || report.found.any({ one => one.path == path && one.message == message }) { return }
+    report.found.push(JsonIssue { path: path.clone(), message: message.clone() })
+}
+
+priv fn short_text(text: str, most: u64) -> str {
+    if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}…" }
+}
+
+priv fn issue_path(path: str, name: str) -> str { "$path/${short_text(name.replace("~", "~0").replace("/", "~1"), 80)}" }
+
+priv fn type_words(name: str) -> str {
+    match name {
+        "object" => "an object", "array" => "a list", "string" => "a string", "boolean" => "true or false",
+        "integer" => "a whole number", "number" => "a number", _ => "null",
+    }
+}
+
+priv fn value_words(value: std.json.Value) -> str {
+    match value {
+        .Null => "null", .Bool(_) => "a boolean", .Number(_) => "a number", .Str(_) => "a string", .List(_) => "a list", .Object { .. } => "an object",
+    }
+}
+
+priv fn listed_words(words: Vec<str>) -> str {
+    let some: Vec<str> = []
+    for word in words { if !some.contains(word) { some.push(word.clone()) } }
+    if some.len() < 2 { return std.text.join(some, "") }
+    "${std.text.join(some.slice(0, some.len() - 1), ", ")} or ${some[some.len() - 1]}"
+}
+
+/// A few of the values that a schema allows, as JSON.
+priv fn allowed_values(values: std.json.Value) -> str {
+    let .List(items) = values else { return "" }
+    let some: Vec<str> = []
+    for i in 0..std.num.min(items.len(), 12) { some.push(short_text(items[i].encode(), 60)) }
+    if items.len() > 12 { "${std.text.join(some, ", ")} and ${items.len() - 12} more" } else { listed_words(some) }
+}
+
+/// What a schema allows, in a few words, or "" if that takes more.
+priv fn allowed_words(root: std.json.Value, schema: std.json.Value, depth: u64) -> str {
+    if depth > 8 { return "" }
+    if schema.get_view(r#"$ref"#) is .Some(name) {
+        let .Some(target) = schema_target(root, name.as_str() ?? "") else { return "" }
+        return allowed_words(root, target, depth + 1)
+    }
+    if schema.get_view("const") is .Some(value) { return short_text(value.encode(), 60) }
+    if schema.get_view("enum") is .Some(values) { return allowed_values(values) }
+    for key in ["anyOf", "oneOf"] { if schema.get_view(key) is .Some(parts) { return choice_words(root, parts, depth + 1) } }
+    let .Some(kind) = schema.get_view("type") else { return if schema.get_view("properties").is_some() { "an object" } else { "" } }
+    if kind is .List(names) {
+        let words: Vec<str> = []
+        for i in 0..names.len() { words.push(type_words(names[i].as_str() ?? "")) }
+        return listed_words(words)
+    }
+    let name = kind.as_str() ?? ""
+    if name == "object" && schema.get_view("required") is .Some(fields) && fields is .List(items) && items.len() > 0 {
+        let names: Vec<str> = []
+        for i in 0..std.num.min(items.len(), 6) {
+            let field = items[i].as_str() ?? ""
+            // A field with one value tells the choices apart.
+            let value: Option<str> = .None
+            if schema.get_view("properties") is .Some(all) && all.get_view(field) is .Some(child) && child.get_view("const") is .Some(only) { value = .Some(short_text(only.encode(), 40)) }
+            names.push(if value is .Some(only) { "$field $only" } else { field.clone() })
+        }
+        return "an object with ${std.text.join(names, ", ")}"
+    }
+    type_words(name)
+}
+
+priv fn choice_words(root: std.json.Value, parts: std.json.Value, depth: u64) -> str {
+    let words: Vec<str> = []
+    let .List(items) = parts else { return "" }
+    for i in 0..std.num.min(items.len(), 8) { let one = allowed_words(root, items[i], depth); if !one.is_empty() { words.push(one) } }
+    if items.len() > 8 { words.push("${items.len() - 8} more") }
+    listed_words(words)
+}
+
+/// Whether a value could be meant for this choice: it has the type, and no field that has another fixed value there.
+priv fn could_be(root: std.json.Value, schema: std.json.Value, value: std.json.Value, depth: u64) -> bool {
+    if depth > 8 { return true }
+    if schema.get_view(r#"$ref"#) is .Some(name) {
+        let .Some(target) = schema_target(root, name.as_str() ?? "") else { return false }
+        if !could_be(root, target, value, depth + 1) { return false }
+    }
+    if schema.get_view("type") is .Some(kind) {
+        let fits = false
+        if kind is .List(names) { for i in 0..names.len() { if has_schema_type(names[i].as_str() ?? "", value) { fits = true } } } else { fits = has_schema_type(kind.as_str() ?? "", value) }
+        if !fits { return false }
+    }
+    if schema.get_view("const") is .Some(only) && !is_deep_equal_data(value, only) { return false }
+    if value.is_object() && schema.get_view("properties") is .Some(all) && all is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].get_view("const") is .Some(only) && value.get_view(keys[i]) is .Some(given) && !is_deep_equal_data(given, only) { return false }
+        }
+    }
+    true
+}
+
+/// Follows schema_accepts, but goes on after the first thing that is wrong.
+priv fn find_issues(root: std.json.Value, schema: std.json.Value, value: std.json.Value, path: str, depth: u64, mut report: IssueReport) fails { Error } {
+    if report.full() { return }
+    if depth > 512 || report.left.left == 0 { fail .InvalidInput("schema") }
+    report.left.left -= 1
+    if schema.as_bool() is .Some(flag) {
+        if !flag { report.add(path, "is not allowed here") }
+        return
+    }
+    let next = depth + 1
+    if schema.get_view(r#"$ref"#) is .Some(name) {
+        let .Some(target) = schema_target(root, name.as_str() ?? "") else { fail .InvalidInput("schema") }
+        find_issues(root, target, value, path, next, mut report)?
+    }
+    if schema.get_view("type") is .Some(kind) {
+        let names: Vec<str> = []
+        if kind is .List(items) { for i in 0..items.len() { names.push(items[i].as_str() ?? "") } } else { names.push(kind.as_str() ?? "") }
+        if !names.any({ name => has_schema_type(name, value) }) {
+            // Half a number is a number, so its type says nothing.
+            let whole = names.contains("integer") && value.as_f64().is_some()
+            report.add(path, "must be ${listed_words(names.map { name => type_words(name) })}${if whole { "" } else { ", not ${value_words(value)}" }}")
+            return
+        }
+    }
+    if schema.get_view("const") is .Some(expected) && !is_deep_equal_data(value, expected) { report.add(path, "must be ${short_text(expected.encode(), 120)}"); return }
+    if schema.get_view("enum") is .Some(choices) && choices is .List(items) {
+        let found = false
+        for i in 0..items.len() { if is_deep_equal_data(items[i], value) { found = true } }
+        if !found { report.add(path, "must be ${allowed_values(choices)}"); return }
+    }
+    if schema.get_view("allOf") is .Some(parts) && parts is .List(items) {
+        for i in 0..items.len() { find_issues(root, items[i], value, path, next, mut report)? }
+    }
+    for key in ["anyOf", "oneOf"] {
+        let .Some(parts) = schema.get_view(key) else { continue }
+        let count = accepted_count(root, parts, value, next, mut report.left)?
+        if count == 0 { choice_issues(root, parts, value, path, next, mut report)? }
+        if count > 1 && key == "oneOf" { report.add(path, "fits more than one of the choices, but must fit exactly one") }
+    }
+    if schema.get_view("not") is .Some(part) && schema_accepts(root, part, value, next, mut report.left)? {
+        let words = allowed_words(root, part, 0)
+        report.add(path, if words.is_empty() { "is not allowed like this" } else { "must not be $words" })
+    }
+    if schema.get_view("if") is .Some(part) {
+        let branch = if schema_accepts(root, part, value, next, mut report.left)? { "then" } else { "else" }
+        if schema.get_view(branch) is .Some(rule) { find_issues(root, rule, value, path, next, mut report)? }
+    }
+    if value is .Str(text) { return text_issues(schema, text, path, mut report)? }
+    if value.as_f64() is .Some(n) { return number_issues(schema, n, path, mut report) }
+    if value.is_array() { return list_issues(root, schema, value, path, next, mut report)? }
+    if value.is_object() { return object_issues(root, schema, value, path, next, mut report)? }
+}
+
+/// Nothing of a choice fits. If only one can be meant, its own issues help more than a list of all.
+priv fn choice_issues(root: std.json.Value, parts: std.json.Value, value: std.json.Value, path: str, depth: u64, mut report: IssueReport) fails { Error } {
+    let .List(items) = parts else { return }
+    let meant: Vec<u64> = []
+    for i in 0..items.len() { if could_be(root, items[i], value, 0) { meant.push(i) } }
+    if meant.len() == 1 { return find_issues(root, items[meant[0]], value, path, depth, mut report)? }
+    let words = choice_words(root, parts, 0)
+    report.add(path, if words.is_empty() { "fits none of the ${items.len()} choices" } else { "must be $words" })
+}
+
+priv fn counted_words(what: str, n: u64) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+priv fn size_issues(schema: std.json.Value, size: u64, least: str, most: str, what: str, path: str, mut report: IssueReport) {
+    if schema.get_view(least) is .Some(min) && size < (min.as_u64() ?? 0) { report.add(path, "must have at least ${counted_words(what, min.as_u64() ?? 0)}, not $size") }
+    if schema.get_view(most) is .Some(max) && size > (max.as_u64() ?? 0) { report.add(path, "must have at most ${counted_words(what, max.as_u64() ?? 0)}, not $size") }
+}
+
+priv fn text_issues(schema: std.json.Value, text: str, path: str, mut report: IssueReport) fails { Error } {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    size_issues(schema, count, "minLength", "maxLength", "character", path, mut report)
+    if schema.get_view("pattern") is .Some(source) {
+        let .Some(pattern) = schema_pattern(source.as_str() ?? "") else { fail .InvalidInput("schema") }
+        if !pattern.test(text)? { report.add(path, "must match the pattern ${short_text(source.as_str() ?? "", 160)}") }
+    }
+}
+
+priv fn number_issues(schema: std.json.Value, n: f64, path: str, mut report: IssueReport) {
+    if schema.get_view("minimum") is .Some(min) && n < (min.as_f64() ?? 0.0) { report.add(path, "must be at least ${min.encode()}") }
+    if schema.get_view("maximum") is .Some(max) && n > (max.as_f64() ?? 0.0) { report.add(path, "must be at most ${max.encode()}") }
+    if schema.get_view("exclusiveMinimum") is .Some(min) && n <= (min.as_f64() ?? 0.0) { report.add(path, "must be more than ${min.encode()}") }
+    if schema.get_view("exclusiveMaximum") is .Some(max) && n >= (max.as_f64() ?? 0.0) { report.add(path, "must be less than ${max.encode()}") }
+    if schema.get_view("multipleOf") is .Some(step) && !number_passes(.Multiple(step.as_f64() ?? 1.0), n) { report.add(path, "must be a multiple of ${step.encode()}") }
+}
+
+priv fn list_issues(root: std.json.Value, schema: std.json.Value, value: std.json.Value, path: str, depth: u64, mut report: IssueReport) fails { Error } {
+    let .List(items) = value else { return }
+    size_issues(schema, items.len(), "minItems", "maxItems", "item", path, mut report)
+    let (leading, rest) = item_schemas(schema)
+    for i in 0..items.len() {
+        if report.full() { return }
+        if i < leading.len() { find_issues(root, leading.at(i) ?? .Null, items[i], "$path/$i", depth, mut report)? }
+        else if !rest.is_null() { find_issues(root, rest, items[i], "$path/$i", depth, mut report)? }
+    }
+    if schema.get_view("uniqueItems") is .Some(flag) && flag.as_bool() == .Some(true) {
+        for i in 0..items.len() {
+            for j in 0..i {
+                if report.left.left == 0 { fail .InvalidInput("schema") }
+                report.left.left -= 1
+                if is_deep_equal_data(items[i], items[j]) { report.add("$path/$i", "is the same as item $j, but every item must be different"); break }
+            }
+        }
+    }
+    if schema.get_view("contains") is .Some(child) {
+        let count: u64 = 0
+        for i in 0..items.len() { if schema_accepts(root, child, items[i], depth, mut report.left)? { count += 1 } }
+        let least: u64 = 1
+        if schema.get_view("minContains") is .Some(min) { least = min.as_u64() ?? 1 }
+        let words = allowed_words(root, child, 0)
+        let kind = if words.is_empty() { "of the wanted kind" } else { "that are $words" }
+        if count < least { report.add(path, "must have at least $least items $kind, not $count") }
+        if schema.get_view("maxContains") is .Some(max) && count > (max.as_u64() ?? 0) { report.add(path, "must have at most ${max.encode()} items $kind, not $count") }
+    }
+}
+
+/// The schemas of the first items, and the one of all others.
+priv fn item_schemas(schema: std.json.Value) -> (std.json.Value, std.json.Value) {
+    let leading: std.json.Value = .Null
+    let rest: std.json.Value = .Null
+    if schema.get_view("prefixItems") is .Some(rows) {
+        leading = rows.to_owned()
+        if schema.get_view("items") is .Some(child) { rest = child.to_owned() }
+    } else if schema.get_view("items") is .Some(child) {
+        if child.is_array() {
+            leading = child.to_owned()
+            if schema.get_view("additionalItems") is .Some(more) { rest = more.to_owned() }
+        } else { rest = child.to_owned() }
+    }
+    (leading, rest)
+}
+
+priv fn missing_issues(value: std.json.Value, fields: std.json.Value, why: str, path: str, mut report: IssueReport) {
+    let .List(names) = fields else { return }
+    for i in 0..names.len() {
+        let name = names[i].as_str() ?? ""
+        if value.get_view(name).is_none() { report.add(issue_path(path, name), "is missing$why") }
+    }
+}
+
+priv fn object_issues(root: std.json.Value, schema: std.json.Value, value: std.json.Value, path: str, depth: u64, mut report: IssueReport) fails { Error } {
+    let .Object { keys, values } = value else { return }
+    if schema.get_view("required") is .Some(fields) { missing_issues(value, fields, "", path, mut report) }
+    size_issues(schema, keys.len(), "minProperties", "maxProperties", "field", path, mut report)
+    let patterns: Vec<Pattern> = []
+    let ruled: Vec<std.json.Value> = []
+    if schema.get_view("patternProperties") is .Some(rules) && rules is .Object { keys: sources, values: children } {
+        for i in 0..sources.len() {
+            let .Some(pattern) = schema_pattern(sources[i]) else { fail .InvalidInput("schema") }
+            patterns.push(pattern)
+            ruled.push(children[i].clone())
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if report.full() { return }
+        let name = keys[i]
+        let place = issue_path(path, name)
+        if !seen.insert(name.clone()) { report.add(place, "is there twice"); continue }
+        let known = false
+        if schema.get_view("properties") is .Some(properties) && properties.get_view(name) is .Some(child) {
+            find_issues(root, child, values[i], place, depth, mut report)?
+            known = true
+        }
+        for j in 0..patterns.len() {
+            if !patterns[j].test(name)? { continue }
+            find_issues(root, ruled[j], values[i], place, depth, mut report)?
+            known = true
+        }
+        if !known && schema.get_view("additionalProperties") is .Some(child) {
+            if child.as_bool() == .Some(false) { report.add(place, "is not a known field${known_fields(schema)}") } else { find_issues(root, child, values[i], place, depth, mut report)? }
+        }
+        if schema.get_view("propertyNames") is .Some(child) && !schema_accepts(root, child, .Str(name.clone()), depth, mut report.left)? { report.add(place, "has a name that is not allowed") }
+        if schema.get_view("dependentRequired") is .Some(rules) && rules.get_view(name) is .Some(fields) { missing_issues(value, fields, ", because \"${short_text(name, 80)}\" is there", path, mut report) }
+        if schema.get_view("dependentSchemas") is .Some(rules) && rules.get_view(name) is .Some(child) { find_issues(root, child, value, path, depth, mut report)? }
+    }
+}
+
+/// The names that a wrong one can be corrected to.
+priv fn known_fields(schema: std.json.Value) -> str {
+    let .Some(properties) = schema.get_view("properties") else { return "" }
+    let .Object { keys, .. } = properties else { return "" }
+    if keys.len() == 0 { return "" }
+    let names: Vec<str> = []
+    for i in 0..std.num.min(keys.len(), 20) { names.push(short_text(keys[i], 80)) }
+    ". Known: ${std.text.join(names, ", ")}${if keys.len() > 20 { " and ${keys.len() - 20} more" } else { "" }}"
+}
