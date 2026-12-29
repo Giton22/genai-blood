@@ -274,3 +274,44 @@ test "a compatible server gets the thoughts back in the field that they came in"
         assert seen.bodies[1].contains(r#""content":"Let me look.","reasoning_content":"one 😀 two","tool_calls""#)
     }
 }
+
+/// The same for whole replies instead of streams.
+priv layer WholeTurns(bodies: view std.sync.Channel<str>, first: str, last: str): Transport {
+    fn post(request: Request) -> Response {
+        let again = request.body.contains("sunny")
+        steer_push(bodies, request.body)
+        Response { status: 200, body: if again { last.clone() } else { first.clone() } }
+    }
+}
+
+priv fn play_whole(model: Model, first: str, last: str) -> str needs { std.tasks.Tasks } fails { Error } {
+    let sent = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.release(move sent)
+    let run = provide { WholeTurns(sent, first, last), Lookup, DefaultMiddleware } {
+        run_agent(model, history(), AgentOptions { options: Options { tools: [lookup_tool()] } })?
+    }
+    assert run.failure.is_none() && run.steps.len() == 2 && run.steps[1].text == "Sunny."
+    assert run.steps[0].text == "Let me look." && run.steps[0].calls.len() == 1 && run.steps[0].reasoning == .Some("one")
+    steer_rows(sent)[1].clone()
+}
+
+test "whole replies keep their thoughts for the next request too" {
+    provide { std.tasks.PoolTasks } {
+        let claude = play_whole(Model { provider: .Anthropic, id: "claude-opus-5-6", api_key: "test" },
+            r#"{"id":"m","type":"message","role":"assistant","model":"c","content":[{"type":"thinking","thinking":"one","signature":"token"},{"type":"text","text":"Let me look."},{"type":"tool_use","id":"t","name":"lookup","input":{"city":"Rome"}}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}"#,
+            r#"{"id":"n","type":"message","role":"assistant","model":"c","content":[{"type":"text","text":"Sunny."}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#)?
+        assert claude.contains(r#"[{"type":"thinking","thinking":"one","signature":"token"},{"type":"text","text":"Let me look."}"#)
+        let responses = play_whole(Model { provider: .Responses, id: "gpt-6.3-astra", api_key: "test" },
+            r#"{"id":"r","status":"completed","output":[{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"one"}],"encrypted_content":"opaque"},{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"Let me look.","annotations":[]}]},{"type":"function_call","id":"f","call_id":"c","name":"lookup","arguments":"{\"city\":\"Rome\"}"}]}"#,
+            r#"{"id":"s","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sunny."}]}]}"#)?
+        assert responses.contains(r#""encrypted_content":"opaque""#)
+        let gemini = play_whole(Model { provider: .Gemini, id: "gemini-4-carbon", api_key: "test" },
+            r#"{"candidates":[{"content":{"parts":[{"text":"one","thought":true},{"text":"Let me look."},{"functionCall":{"name":"lookup","args":{"city":"Rome"}},"thoughtSignature":"c2ln"}]},"finishReason":"STOP"}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"Sunny."}]},"finishReason":"STOP"}]}"#)?
+        assert gemini.contains(r#""thoughtSignature":"c2ln""#) && gemini.contains(r#""thought":true"#)
+        let chat = play_whole(Model { provider: .Compatible("https://api.deepseek.com"), id: "deepseek-v4-pro", api_key: "test" },
+            r#"{"choices":[{"message":{"content":"Let me look.","reasoning_content":"one","tool_calls":[{"id":"c","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[{"message":{"content":"Sunny."},"finish_reason":"stop"}]}"#)?
+        assert chat.contains(r#""reasoning_content":"one""#)
+    }
+}

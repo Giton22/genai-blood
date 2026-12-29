@@ -5,20 +5,25 @@ namespace genai
 priv fn checked_text_body(provider: Provider, request: Request, mut response: Response)
     -> std.json.Value fails { Error, SDKError }
 {
-    let source = match provider {
+    let source = if !request.checks_fields { "" } else { match provider {
         .OpenAI => chat_response_schema(),
         .Responses => responses_response_schema(),
         .Compatible { .. } => compatible_response_schema(),
         .Anthropic => anthropic_response_schema(),
         .Gemini => gemini_response_schema(),
         .Custom { .. } | .Gateway { .. } => fail .InvalidResponse,
-    }
+    } }
     let body = parse_json(response.body) catch {
         issue => fail SDKError.api_call("Invalid JSON response",response_fields(request,response),.Sdk(issue.clone())),
     }
-    let schema = std.json.Value.parse(source) catch { _ => fail .InvalidResponse }
+    let schema: std.json.Value = if source.is_empty() { .Null } else { std.json.Value.parse(source) catch { _ => fail .InvalidResponse } }
     if invalid_wire(schema,body) is .Some(issue) {
         fail SDKError.api_call("Invalid JSON response",response_fields(request,response),.Sdk(issue.clone()))
+    }
+    // Some services answer with status 200 and put the error into the body.
+    if (provider is .OpenAI | .Compatible { .. }) && body.get_view("choices").is_none() && body.get_view("error") is .Some(error) && !error.is_null() {
+        let status = (error.get("code") ?? .Null).as_u64() ?? 400
+        fail http_failure(provider,request,Response { status: if status >= 400 && status < 600 { status } else { 400 }, headers: response.headers.clone(), body: response.body.clone() })
     }
     if (provider is .OpenAI | .Compatible { .. }) && (body.get("choices") ?? .Null).len() == 0 {
         fail SDKError.invalid_response_data(body,.Some("Response did not contain any choices."))
@@ -41,6 +46,6 @@ priv fn checked_text_body(provider: Provider, request: Request, mut response: Re
             fail SDKError.api_call(message,fields)
         }
     }
-    response.body = projected_wire(schema,schema.len()-1,body).encode()
+    if !schema.is_null() { response.body = projected_wire(schema,schema.len()-1,body).encode() }
     body
 }
