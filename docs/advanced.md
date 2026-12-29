@@ -1,6 +1,6 @@
 # Usage guide
 
-Start with the [native text example](../README.md). Code fragments below use its `model` and the [chat history](../README.md#chat-with-history). [AI SDK compatibility](parity.md) lists the versions and test evidence. Features are experimental.
+Start with the [native text example](../README.md). Code fragments below use its `model` and the [chat history](../README.md#chat-with-history). Features are experimental.
 
 - Text: [checked calls](#buffered-text-with-sdk-retry-defaults), [prompts and files](#model-message-prompts), [streaming and provider settings](#streaming-with-sdk-retry-defaults), [structured output](#structured-output), [low-memory runs](#low-memory-runs)
 - Agents: [tools and agents](#tools-and-agents), [approvals](#agent-approval-policy), [provider tools](#provider-tools), [background tools](#anthropic-background-tools), [tool search](#deferred-tools), [MCP](#mcp-tool-sessions)
@@ -110,7 +110,7 @@ When `stream_retries` is set, the observer's `fn retry_stream(issue: genai.SDKEr
 
 ### Agent UI during retries
 
-With `Options.sdk()`, `AgentUI` and the SSE mode of `UIObserver` stream tool input starts and argument deltas. Implement `UISink.retry_stream` to request a replay. A retry can leave partial text on screen, so each text part needs a unique ID across attempts and agent steps. The first occurrence keeps the provider ID. Blood gives collisions a stream-local serial ID by default. To use random IDs like the SDK, implement `UISink.new_part_id` with `std.sys.Random` as shown in the [agent test sink](../parity/runner/replay_agent.blood).
+With `Options.sdk()`, `AgentUI` and the SSE mode of `UIObserver` stream tool input starts and argument deltas. Implement `UISink.retry_stream` to request a replay. A retry can leave partial text on screen, so each text part needs a unique ID across attempts and agent steps. The first occurrence keeps the provider ID. Blood gives collisions a stream-local serial ID by default. To use random IDs like the SDK, implement `UISink.new_part_id` with `std.sys.Random`.
 
 Custom observers can opt into `model_parts()` and implement `on_model_part(part: std.json.Value)` to receive step starts, SDK text and tool input parts in place of text callbacks and `Delta` / `Arguments` events. Implement `on_model_start()` and `on_model_finish(generation, started_step)` for the outer boundaries. Existing observers retain their original callbacks by default.
 
@@ -178,7 +178,7 @@ The [incremental argument decoder](../providers/google/gemini_arguments.blood) h
 
 If the SDK stream fails before a step starts, `run.start_error` holds the failure. No assistant message or step is added for that request. Check for an empty `run.steps` before indexing it. Like awaiting the SDK steps promise, `run.completed_steps()?` returns earlier steps or raises `AI_NoOutputGeneratedError` when none were recorded.
 
-Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps. The [agent comparison](../parity/replay-agent.mjs) covers buffered and streamed Chat, compatible, Responses, Anthropic and Gemini calls.
+Use `step.sdk_usage(model.provider)?` for the SDK token breakdown and `run.sdk_total_usage(model.provider)?` for the final usage object. The latter requires a recorded step. A missing finish event after an earlier completed step leaves the SDK totals unset. The native `run.usage` ledger keeps the measurements from completed steps.
 
 ## Reranking results
 
@@ -282,7 +282,7 @@ provide { std.sys.Host, HttpBody, genai.UIObserver("reply-1", false), genai.Stre
 }
 ```
 
-The observer sends deltas, partial JSON data, completed tool inputs and the final reason. The caller handles failures. The live sink owns persistence. For manual replay, `UIStream` keeps chunks in memory and `workflow_headers(run_id)?` includes the workflow run ID. Use the client's `startIndex` as a chunk offset. Authenticate the owner, bound storage and expire logs in your server. The [loopback test](../parity/runner/ui.blood) serves one conversation and demonstrates a reconnect after six events.
+The observer sends deltas, partial JSON data, completed tool inputs and the final reason. The caller handles failures. The live sink owns persistence. For manual replay, `UIStream` keeps chunks in memory and `workflow_headers(run_id)?` includes the workflow run ID. Use the client's `startIndex` as a chunk offset. Authenticate the owner, bound storage and expire logs in your server.
 
 ### Direct chat with an in-process agent
 
@@ -358,7 +358,7 @@ For the SDK's raw `jsonSchema` behavior, use `Output.object_schema(schema)` or `
 
 `generate_text_checked` reports parsing and validation failures as `SDKError`. A buffered result with a tool-only turn or a JSON null raises `NoOutputGeneratedError` when read with `checked_output()`. The standalone parser and stream accept JSON null. Stream output failures remain available through `checked_output()` after the text and finish events. Use `Observer.on_event(.Partial(json))` for snapshots of the first text block. Use `Observer.on_element(value)` to consume validated array items and `on_element_error(issue)` to observe a maximum-length violation. A retry restarts the item count, so account for replay before using a preview to change external state.
 
-OpenAI requests default to strict schemas. Set `Options.strict_json_schema` to false to relax them. Set `Options.compatible_structured_outputs` to true for compatible servers with schema support. Anthropic and Gemini can use a provider-internal JSON tool. Its arguments become text for the output decoder. The [request comparisons](../parity/output-wire.mjs) cover the model IDs, fallback rules and schema conversions tested.
+OpenAI requests default to strict schemas. Set `Options.strict_json_schema` to false to relax them. Set `Options.compatible_structured_outputs` to true for compatible servers with schema support. Anthropic and Gemini can use a provider-internal JSON tool. Its arguments become text for the output decoder.
 
 ### Dedicated object APIs
 
@@ -542,7 +542,7 @@ SDK streams validate each complete JSON event against the selected provider’s 
 
 Checked text calls validate successful HTTP replies before returning text or tool calls. An invalid provider shape produces `AI_APICallError` with a nested `AI_TypeValidationError`. An empty Chat Completions choices array produces `AI_InvalidResponseDataError`. A Responses reply with no output field produces a non-retryable `AI_APICallError` even though its status is 500. `include.response_body` preserves the original JSON separately from the fields selected by the provider schema.
 
-The [stream](../stream/stream_schema_data.blood) and [buffered](../providers/response_schema_data.blood) validation tables ship with Blood and need no JavaScript at runtime. When updating a pinned provider, run `node parity/stream-schema.mjs --write` after installing the parity dependencies. Review the generated diff and run the differential suite.
+The [stream](../stream/stream_schema_data.blood) and [buffered](../providers/response_schema_data.blood) validation tables ship with Blood and need no JavaScript at runtime. They were taken from the AI SDK 7.1.20 and are now kept by hand.
 
 For OpenAI Responses, `response.in_progress` starts a 50 ms wait for the next SSE event. Each complete metadata event restarts the wait. A provider error during that wait can reject the request. Once the wait expires, queued parts become visible and subsequent errors arrive in the stream. `StreamCurl` handles this automatically. A custom transport can call `stream.advance_time(now_ns)` during idle reads to release pending events. `feed_at` also checks the deadline before consuming new bytes. Plain `feed` has no elapsed time information.
 
@@ -919,7 +919,7 @@ Use `get_text_from_data_url(url)` for Blood errors or `get_text_from_data_url_ch
 
 With no charset, each byte becomes a character with the same numeric value. An explicit charset selects a decoder, including UTF-8, UTF-16, legacy single-byte encodings and East Asian multibyte encodings. For example, `get_text_from_data_url("data:text/plain;charset=shift_jis;base64,gqA=")?` returns `"あ"`. Invalid byte sequences produce replacement characters. Unknown labels fail.
 
-The tables are compiled into the Blood library. To regenerate them from the repository root, run `node parity/generate-encodings.mjs` and `node parity/generate-cjk.mjs` with Node 24 and ICU 78.3.
+The tables are compiled into the Blood library. To regenerate them from the repository root, run `node unicode/generate/encodings.mjs` and `node unicode/generate/cjk.mjs` with Node 24 and ICU 78.3.
 
 ## Native model families
 

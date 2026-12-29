@@ -21,7 +21,7 @@ The option sets differ between these interfaces.
 | `groq` | Text |
 | `gateway` | Text, embeddings, reranking, images, speech, transcription, decision, evaluation, extraction, video generation/start/status and batch start/status/cancel/results |
 
-Call `endpoint.capabilities()?` to inspect the backend's operation names. Availability depends on the selected model and provider. See the [provider fixtures](../bridge/tests/native.mjs) for exact payloads, response projections and tested options. Tests use synthetic inputs with injected responses. No hosted account, model availability or quota was tested.
+Call `endpoint.capabilities()?` to inspect the backend's operation names. Availability depends on the selected model and provider. See the [native tests](../native) for exact payloads. Tests use synthetic inputs with injected responses. No hosted account, model availability or quota was tested.
 
 ### Checked functions
 
@@ -44,9 +44,9 @@ Each function needs the layer that makes its provider calls. Every service in th
 | `start_batch`, `list_batches`, `batch_status`, `read_batch_results`, `cancel_batch` | OpenAI, Anthropic, Google, xAI | A `BatchService` argument and a `Transport` |
 | `google_start_video`, `google_video_status`, `google_generate_video` | Google Veo | A `GoogleVideo` argument and a `Transport` |
 
-The [checked embedding API](advanced.md#embedding-results-and-batch-limits) adds response metadata, retry handling and provider-specific batch limits. The [adapter comparisons](../bridge/tests/embedding.mjs) cover OpenAI, Mistral, Google and Cohere, including Google and Cohere multimodal requests.
+The [checked embedding API](advanced.md#embedding-results-and-batch-limits) adds response metadata, retry handling and provider-specific batch limits. It covers OpenAI, Mistral, Google and Cohere, including Google and Cohere multimodal requests.
 
-The [checked reranking API](advanced.md#reranking-results) supports Cohere text and object documents, provider metadata, warnings and retries. The [Cohere comparisons](../bridge/tests/rerank.mjs) include relevant spans and raw response bodies.
+The [checked reranking API](advanced.md#reranking-results) supports Cohere text and object documents, provider metadata, warnings and retries.
 
 ### Text generation settings
 
@@ -183,13 +183,13 @@ let right = second.read()?
 
 `read` returns `.Chunk(value)`, `.Done` or `.Aborted`. Each stream retains its own queued events and extraction state. A read failure persists on that reader. Explicit cancellation forwards its reason and reports a rejected cancellation. Closing a reader early cancels its source and releases its lock. Register the deferred close immediately after opening each linear reader.
 
-The host's `pull` supplies parts in order. Implement `check` to surface an asynchronous source failure between reads and `aborted` to signal cancellation before a pull. The [comparison host](../parity/runner/model_reader.blood) shows interleaved calls and parallel workers. Each worker builds its own wrapper because callback-bearing models cannot be shared across Blood workers.
+The host's `pull` supplies parts in order. Implement `check` to surface an asynchronous source failure between reads and `aborted` to signal cancellation before a pull. Each worker builds its own wrapper because callback-bearing models cannot be shared across Blood workers.
 
 ### Custom event transforms
 
 Set `ModelHook.stream_transform` to a callback that returns `Result<ModelStreamOutput,ErrorCause>`. Each layer has its own `ModelStreamContext` with the inner model, the parameters seen by that layer and JSON state initialized to null. The callback receives `.Start`, then `.Part(value)` for each event and `.End` on normal completion. Return an empty `parts` vector to suppress a part, or return several parts to expand it. Set `state` on the output to carry a value to the next callback. Cancellation and failures skip the normal flush.
 
-See [the comparison callbacks](../parity/runner/model_stream.blood) for examples of collecting text and rejecting a file. A live transform error cancels the upstream source and propagates the cause. The buffered `model.call` API reports `Error.InvalidResponse` for stream callback failures.
+A live transform error cancels the upstream source and propagates the cause. The buffered `model.call` API reports `Error.InvalidResponse` for stream callback failures.
 
 ### Language model versions
 
@@ -289,7 +289,7 @@ let event = genai.verify_gateway_webhook(genai.GatewayWebhook { signature, body 
 - [Caller routes](../tools/tool_caller.blood) associate a target with direct access, a local caller, or provider-specific options. An explicit empty list hides a target. Local execution uses `Tools.execute_bound`. Validate and authorize nested calls using only the supplied targets. See the [agent example](../tools/tool_caller_tests.blood).
 - For signed approval requests, [verify the call and input](../agent/approval.blood) before applying the host's approval policy. Keep a single tool session to reject replayed IDs. The signing helper cannot decide whether a user approved an action.
 - Implement `Middleware.integrations` and `Middleware.telemetry` to receive the events of `registerTelemetry`. `ObjectHooks`, `EmbeddingModel`, `RerankingModel`, `MediaModel`, `MediaSink` and `AnswerModel` have the same two functions. `TelemetrySettings` chooses the integrations of a call and which inputs, outputs and context its events carry. Without integrations no event is built.
-- Implement `Middleware.trace` to receive lifecycle events on `AI_SDK_TELEMETRY_TRACING_CHANNEL`. The [agent trace](../parity/agent.mjs) compares the event order with Node diagnostics. No prompts, keys or arguments are included.
+- Implement `Middleware.trace` to receive lifecycle events on `AI_SDK_TELEMETRY_TRACING_CHANNEL`. No prompts, keys or arguments are included.
 - For a custom request loop, [RetryState.failed](../http/retry.blood) returns a delay or raises a diagnostic with the attempt history. The caller handles waiting and cancellation. Treat attached error data as sensitive. The default `chat` and `stream_text` retry policies remain unchanged.
 
 ## Client and streaming boundaries

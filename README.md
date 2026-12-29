@@ -46,7 +46,6 @@ Groq, xAI, Mistral and Cohere text is available through the smaller `Endpoint` i
 | [Choosing an API](docs/native.md) | Operations per provider, registries, middleware, uploads and the Gateway |
 | [Chat over HTTP](docs/chat-http.md) | Chat clients, resume and queued messages |
 | [Text middleware](docs/text-middleware.md) | JSON and reasoning extraction, event streams |
-| [AI SDK compatibility](docs/parity.md) | What is compared with `ai@7.1.20`, and the known differences |
 
 ## Try the example
 
@@ -233,9 +232,7 @@ All sources share the namespace `genai`, so a file can move between folders with
 | `http` | Requests, retries, WebSockets and webhooks |
 | `native` | Direct operations that need no Node |
 | `unicode` | Generated character tables |
-| `bridge`, `parity`, `examples`, `docs` | The Node worker, the SDK comparisons, examples and guides |
-
-See [AI SDK compatibility](docs/parity.md) for the tested scenarios and known differences, and the [runtime API inventory](docs/ai-sdk-7.1.20.csv) for the Blood counterpart of each export.
+| `bridge`, `check`, `examples`, `docs` | The Node worker, checks of whole programs, examples and guides |
 
 ```sh
 blood test
@@ -245,16 +242,12 @@ blood test --engine native
 blood build chat.main --release -o chat.exe
 ```
 
-The Blood tests need no credentials. The optional [cross-SDK tests](docs/parity.md) use Node (tested with 24.19.0), pinned reference packages and temporary loopback servers. Both suites build the same runner. Run them sequentially from the repository root.
+The Blood tests need no credentials. The tests of the optional Node worker use Node (tested with 24.19.0) and made-up models:
 
 ```sh
-npm ci --prefix parity --ignore-scripts
-npm test --prefix parity
 npm ci --prefix bridge --ignore-scripts
 npm test --prefix bridge
 ```
-
-`npm test --prefix parity` first builds six comparison programs one after another. [parity/programs.mjs](parity/programs.mjs) lists them and builds a single one: `node parity/programs.mjs runs`.
 
 ## Licence
 
