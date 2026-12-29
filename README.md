@@ -50,7 +50,7 @@ Groq, xAI, Mistral and Cohere text is available through the smaller `Endpoint` i
 
 ## Try the example
 
-Use Blood 0.0.23 with its native build tools and `curl` on PATH. The default transport runs one curl process per request. Run `blood pkg fetch` from the repository root to install the official Blood packages `jsonrpc` and `schedule` pinned in [package.lock](package.lock).
+Use Blood 0.0.26 with its native build tools and `curl` on PATH. The default transport runs one curl process per request. Run `blood pkg fetch` from the repository root to install the official Blood packages `jsonrpc` and `schedule` pinned in [package.lock](package.lock).
 
 Try [the calculator agent](examples/tools/main.blood) offline. It registers an `add` tool, validates arguments against its JSON Schema, runs a Blood function and sends the result back to a simulated model. It prints `17 + 25 = 42` without using an API key or making network requests.
 
@@ -96,7 +96,7 @@ Add the package as a Git dependency. `rev` is a full commit ID of this repositor
 Package {
     name: "app"
     entry: "app.main"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     deps: [
         Dep {
             name: "genai"
