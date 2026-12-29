@@ -241,8 +241,6 @@ pub struct Options {
     pub multipart_tool_content: bool = false,
     /// Default for streamed Anthropic function tools. Tool settings take precedence.
     pub anthropic_tool_streaming: Option<bool> = .None,
-    /// Preserve interrupted streams and report recoverable provider errors to the observer.
-    pub report_stream_errors: bool = false,
     /// Resume a Gemini response with the original prompt and a cumulative token budget.
     pub continuation_token: Option<str> = .None,
     pub transforms: Vec<OutputTransform> = [],
@@ -423,6 +421,8 @@ pub enum Error {
     Denied { id: str },
     Unsupported { feature: str },
     NoText { reason: Option<str> },
+    /// The call to the model failed. See Failure.
+    Failed { failure: Failure },
 }
 
 pub struct Request {
@@ -434,7 +434,6 @@ pub struct Request {
     pub holds_tool_calls: bool = false,
     /// Reports Claude's stream pings to observers of model parts.
     pub reports_pings: bool = false,
-    pub capture_headers: bool = false,
     pub capture_body: bool = false,
     pub attempt: u64 = 0,
     pub sdk_warnings: Vec<std.json.Value> = [],
@@ -476,38 +475,10 @@ pub fn generate_text(model: Model, prompt: str) -> Generation needs { Transport 
 }
 
 pub fn chat(model: Model, messages: Vec<Message>, options: Options) -> Generation needs { Transport } fails { Error } {
-    if options.sdk_defaults {
-        return chat_checked(model, messages, options) catch {
-            SDKError { name, details, .. } => fail generation_error_code(name, details),
-            _ => ?,
-        }
-    }
-    let request = prepare(model, messages, options)?
-    loop (attempt: u64 = 0) {
-        let outcome: Result<Generation, Error> = if model.provider is .Gemini {
-            try gemini_generate(request, options.allow_empty)
-        } else if model.provider is .Gateway(settings) {
-            try gateway_reply_or_code(settings, request)
-        } else {
-            let sent = try send_once(request)
-            match move sent {
-                .Ok(response) => .Ok(parse_result(model.provider, response, options.allow_empty)?),
-                .Err(err) => .Err(err),
-            }
-        }
-        match move outcome {
-            .Ok(result) => {
-                return finish_chat(move result, model, messages, request, options) catch {
-                    SDKError { .. } => fail .InvalidOutput,
-                    _ => ?,
-                }
-            },
-            .Err(err) => {
-                if attempt >= options.max_retries || !retryable(err) { fail err }
-                Transport.pause(backoff_ms(attempt))
-                continue(attempt + 1)
-            },
-        }
+    let end = call_deadline(options.timeouts)
+    provide { Deadline(end, std.sync.Atomic.new<u64>(0)) } { choice_checked(model, messages, options, false, false, options.sdk_defaults)? } catch {
+        SDKError { name, message, kind, details } => fail checked_error(model, name, message, kind, details),
+        err => fail if plain_failure(model, err) is .Some(failure) { Error.Failed(failure.clone()) } else { err },
     }
 }
 
@@ -528,15 +499,4 @@ priv fn retryable(err: Error) -> bool {
         .Timeout => true,
         _ => false,
     }
-}
-
-priv fn backoff_ms(attempt: u64) -> u64 {
-    let driver = schedule.Driver.new(schedule.exponential(250000000))
-    let delay: u64 = 0
-    for _ in 0..=attempt {
-        if driver.step(0, 0, .None) is .Continue { delay_ns, .. } {
-            delay = std.num.min(delay_ns / 1000000, 8000)
-        }
-    }
-    delay
 }

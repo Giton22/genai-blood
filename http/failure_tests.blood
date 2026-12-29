@@ -1,0 +1,183 @@
+namespace genai
+
+// Every way to call a model reports a failure in the same form.
+
+priv fn add_count(cell: std.sync.Atomic<u64>, more: u64) -> u64 {
+    let before = cell.load(.Acquire)
+    cell.store(before + more, .Release)
+    before
+}
+
+/// Answers with these replies in turn, and keeps the waits and the number of requests.
+priv layer Replies(replies: Vec<Response>, sent: view std.sync.Atomic<u64>, waited: view std.sync.Atomic<u64>): Transport {
+    fn post(_request: Request) -> Response fails { Error } {
+        let i = add_count(sent, 1)
+        if i >= replies.len() { fail .TransportFailed(.Some(7)) }
+        replies[i].clone()
+    }
+    fn pause(ms: u64) { let _ = add_count(waited, ms) }
+}
+
+/// Each attempt gets its own frames. A status other than 200 refuses it, and an empty text breaks the connection.
+priv layer Attempts(attempts: Vec<(u64, str, str)>, sent: view std.sync.Atomic<u64>, waited: view std.sync.Atomic<u64>): StreamTransport needs { Observer } {
+    fn send(_request: Request, mut stream: Stream) fails { Error } {
+        let i = add_count(sent, 1)
+        if i >= attempts.len() { fail .TransportFailed(.Some(7)) }
+        let (status, header, body) = attempts[i].clone()
+        let headers = if header.is_empty() { std.json.Value.Null } else { with_field(.Null, "retry-after", .Str(header)) }
+        stream.begin(Response { status, headers, body: body.clone() })?
+        let whole = !body.ends_with("CUT")
+        stream.feed(if whole { body } else { body[0..body.len()-3].clone() })?
+        if !whole { fail .TransportFailed(.Some(56)) }
+    }
+    fn pause(ms: u64) { let _ = add_count(waited, ms) }
+}
+
+priv fn router() -> Model { Model { provider: .Compatible("https://openrouter.ai/api/v1"), id: "z-ai/glm", api_key: "sk-secret-key" } }
+
+priv fn refused(status: u64, body: str, headers: str = "") -> Response {
+    Response { status, body: body.clone(), headers: std.json.Value.parse(headers) ?? .Null }
+}
+
+priv fn chat_failure(model: Model, reply: Response) -> Failure needs { std.tasks.Tasks } fails { Error } {
+    let sent = std.sync.Atomic.new<u64>(0)
+    let waited = std.sync.Atomic.new<u64>(0)
+    provide { Replies([reply.clone()], sent, waited) } {
+        match (try chat(model, history(), Options {})) {
+            .Err(.Failed(failure)) => failure.clone(),
+            .Err(err) => fail err.clone(),
+            .Ok(_) => fail .InvalidResponse,
+        }
+    }
+}
+
+priv const WORD: str = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Half an\"},\"finish_reason\":null}]}\n\n"
+priv const LAST: str = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" answer\"},\"finish_reason\":\"stop\"}]}\n\n"
+priv const CALL: str = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"Rome\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
+priv const CALLED: str = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+
+test "a refused call says why, how long to wait and which code the service gave" {
+    provide { std.tasks.PoolTasks } {
+        let busy = chat_failure(router(), refused(429, r#"{"error":{"message":"Too many requests for sk-secret-key","type":"rate_limit","code":"rate_limited"}}"#, r#"{"retry-after":"7"}"#))?
+        assert busy.kind == .Limit && busy.status == .Some(429) && busy.retry_after_ms == .Some(7000) && busy.code == "rate_limited"
+        assert busy.message == "Too many requests for [key]" && !busy.after_output
+        let dated = chat_failure(router(), refused(503, "", r#"{"date":"Tue, 29 Dec 2026 08:00:00 GMT","retry-after":"Tue, 29 Dec 2026 08:00:30 GMT"}"#))?
+        assert dated.kind == .Server && dated.retry_after_ms == .Some(30000) && !dated.message.is_empty()
+    }
+}
+
+test "the kinds of failure follow what the services really send" {
+    let cases: Vec<(u64, str, FailureKind, str)> = [
+        (401, r#"{"error":{"message":"No auth credentials found","code":401}}"#, .Login, "No auth credentials found"),
+        (402, r#"{"error":{"message":"Insufficient Balance","type":"unknown_error","param":null,"code":"invalid_request_error"}}"#, .Credit, "Insufficient Balance"),
+        (429, r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#, .Credit, "You exceeded your current quota"),
+        (400, r#"{"error":{"message":"This model's maximum context length is 131072 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#, .TooLong, "This model's maximum context length is 131072 tokens."),
+        (400, r#"{"error":"no model is loaded"}"#, .Request, "no model is loaded"),
+        (404, r#"{"detail":"Not Found"}"#, .Request, "Not Found"),
+        (502, "<html><body>Bad gateway</body></html>", .Server, "The service answered with status 502."),
+        (400, r#"{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"error\":{\"message\":\"messages: too short\"}}"}}}"#, .Request, "Provider returned error: messages: too short"),
+    ]
+    provide { std.tasks.PoolTasks } {
+        for case in cases {
+            let failure = chat_failure(router(), refused(case.0, case.1))?
+            assert failure.kind == case.2 && failure.status == .Some(case.0)
+            assert failure.message == case.3
+        }
+        let claude = chat_failure(Model { provider: .Anthropic, id: "claude-opus-5-6", api_key: "k" }, refused(529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#))?
+        assert claude.kind == .Server && claude.code == "overloaded_error" && claude.message == "Overloaded"
+        let gemini = chat_failure(Model { provider: .Gemini, id: "gemini-4-carbon", api_key: "k" }, refused(400, r#"[{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}]"#))?
+        assert gemini.kind == .Login && gemini.code == "INVALID_ARGUMENT"
+    }
+}
+
+test "calls wait as long as the service asks, and give up if that is long" {
+    let sent = std.sync.Atomic.new<u64>(0)
+    let waited = std.sync.Atomic.new<u64>(0)
+    let good = refused(200, r#"{"choices":[{"index":0,"message":{"content":"hi"},"finish_reason":"stop"}]}"#)
+    let options = Options { max_retries: 2 }
+    provide { Replies([refused(429, "", r#"{"retry-after":"7"}"#), good], sent, waited) } {
+        assert chat(router(), history(), options)?.text == "hi"
+    }
+    assert sent.load(.Acquire) == 2 && waited.load(.Acquire) == 7000
+    provide { Silent, Attempts([(429, "9", "{}"), (200, "", "$WORD${LAST}data: [DONE]\n\n")], std.sync.Atomic.new<u64>(0), waited) } {
+        assert stream_text(router(), history(), options)?.text == "Half an answer"
+    }
+    assert waited.load(.Acquire) == 16000
+    let tries = std.sync.Atomic.new<u64>(0)
+    provide { Silent, Attempts([(429, "3600", "{}"), (200, "", LAST.clone())], tries, waited) } {
+        let .Err(.Failed(failure)) = try stream_text(router(), history(), options) else { fail Error.InvalidResponse }
+        assert failure.kind == .Limit && failure.retry_after_ms == .Some(3600000)
+    }
+    assert tries.load(.Acquire) == 1 && waited.load(.Acquire) == 16000
+}
+
+test "a stream with a finish reason is whole without the DONE line" {
+    let none = std.sync.Atomic.new<u64>(0)
+    provide { Silent, Attempts([(200, "", "$WORD$LAST")], std.sync.Atomic.new<u64>(0), none) } {
+        let step = stream_text(router(), history(), Options {})?
+        assert step.text == "Half an answer" && step.finish == .Stop
+    }
+}
+
+test "a stream that breaks after output is not repeated and hands over what arrived" {
+    let sent = std.sync.Atomic.new<u64>(0)
+    let none = std.sync.Atomic.new<u64>(0)
+    let options = Options { max_retries: 3 }
+    for body in ["${WORD}CUT", WORD.clone(), "${WORD}data: {\"error\":{\"message\":\"Upstream idle timeout\",\"code\":502}}\n\n"] {
+        sent.store(0, .Release)
+        provide { Silent, Attempts([(200, "", body.clone()), (200, "", LAST.clone())], sent, none) } {
+            let .Err(.Failed(failure)) = try stream_text(router(), history(), options) else { fail Error.InvalidResponse }
+            assert failure.after_output && failure.text == "Half an" && failure.status.is_none()
+            assert failure.kind == (if body.contains("idle") { FailureKind.Server } else if body.ends_with("CUT") { .Network } else { .CutOff })
+        }
+        assert sent.load(.Acquire) == 1
+    }
+    // Before the first output a broken connection costs nothing.
+    sent.store(0, .Release)
+    provide { Silent, Attempts([(200, "", "CUT"), (200, "", LAST.clone())], sent, none) } {
+        assert stream_text(router(), history(), options)?.text == " answer"
+    }
+    assert sent.load(.Acquire) == 2
+}
+
+test "an agent keeps its complete steps when a later call fails" {
+    let sent = std.sync.Atomic.new<u64>(0)
+    let none = std.sync.Atomic.new<u64>(0)
+    let config = AgentOptions { options: Options { tools: [lookup_tool()] } }
+    provide { Silent, Lookup, DefaultMiddleware, std.tasks.PoolTasks } {
+        // Refused, broken in the middle of the text, and broken in the middle of a call.
+        for case in [(402u64, r#"{"error":{"message":"Insufficient credits","code":402}}"#), (200u64, "${WORD}CUT"), (200u64, "$WORD${CALL}CUT")] {
+            sent.store(0, .Release)
+            let run = provide { Attempts([(200, "", "$CALL$CALLED"), (case.0, "", case.1.clone())], sent, none) } { stream_agent(router(), history(), config)? }
+            let .Some(failure) = run.failure else { fail Error.InvalidResponse }
+            assert sent.load(.Acquire) == 2
+            assert failure.after_output == (case.0 == 200) && failure.text == (if case.0 == 200 { "Half an" } else { "" })
+            assert failure.kind == (if case.0 == 402 { FailureKind.Credit } else { .Network })
+            // The call and its result, but nothing of the broken answer.
+            assert run.history.len() == history().len() + 2 && run.history[run.history.len()-1].results.len() == 1
+            assert run.steps.len() == (if case.0 == 200 { 2 } else { 1 })
+            assert (try prepare(router(), run.history, config.options)).is_ok()
+        }
+    }
+    let first = refused(200, r#"{"choices":[{"index":0,"message":{"tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":"tool_calls"}]}"#)
+    provide { Replies([first, refused(500, "busy")], std.sync.Atomic.new<u64>(0), none), Lookup, DefaultMiddleware, std.tasks.PoolTasks } {
+        let run = run_agent(router(), history(), config)?
+        let .Some(failure) = run.failure else { fail Error.InvalidResponse }
+        assert failure.kind == .Server && failure.message == "busy" && run.steps.len() == 1 && run.history.len() == history().len() + 2
+    }
+}
+
+test "the calls of an answer that hit the length limit do not run" {
+    let none = std.sync.Atomic.new<u64>(0)
+    let config = AgentOptions { options: Options { tools: [lookup_tool()] } }
+    let body = "${CALL}data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
+    provide { Silent, Attempts([(200, "", body)], std.sync.Atomic.new<u64>(0), none), DefaultMiddleware, std.tasks.PoolTasks, NoTools } {
+        let run = stream_agent(router(), history(), config)?
+        assert run.failure.is_none() && run.steps.len() == 1 && run.steps[0].finish == .Length
+        assert run.history.len() == history().len()
+    }
+}
+
+priv layer NoTools: Tools {
+    fn execute(_call: ToolCall) -> str { assert false; "" }
+}

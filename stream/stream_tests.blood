@@ -7,14 +7,14 @@ priv layer Silent: Observer {
 priv layer Chunks: StreamTransport needs { Observer } {
     fn send(request: Request, mut stream: Stream) fails { Error } {
         assert request.body.contains(r#""stream":true"#)
-        let bytes = std.bytes.of_str(": keepalive\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"🌍\"}}]}\r\n\r\n")
+        let bytes = std.bytes.of_str(": keepalive\r\ndata: {\"choices\":\r\ndata: [{\"index\":0,\"delta\":{\"content\":\"🌍\"}}]}\r\n\r\n")
         for i in 0..bytes.len() {
             stream.feed(bytes.view_of()[i..i + 1])?
         }
         assert stream.emitted
         if stream.retain_text { assert stream.result.text == "🌍" }
         else { assert stream.saw_text && stream.result.text.is_empty() }
-        stream.feed("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")?
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")?
         stream.feed("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n")?
     }
 }
@@ -33,9 +33,9 @@ test "incremental SSE with split Unicode, CRLF and multiline JSON" {
 test "Responses delta is not repeated by the terminal snapshot" {
     provide { Silent } {
         let s = new_stream(.Responses)
-        s.feed("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")?
+        s.feed("data: {\"type\":\"response.created\",\"response\":{\"id\":\"abc\",\"model\":\"test\",\"created_at\":1}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")?
         s.feed("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"abc\",\"output\":[{\"content\":[{\"text\":\"hi\"}]}],\"usage\":{\"input_tokens\":12}}}\n\n")?
-        assert s.done
+        assert reply_ended(s)
         s.feed("data: [DONE]\n\n")?
         assert s.result.text == "hi"
         assert s.result.response_id == .Some("abc")
@@ -43,15 +43,15 @@ test "Responses delta is not repeated by the terminal snapshot" {
     }
 }
 
-test "Claude skips thinking and combines start and end usage" {
+test "Claude keeps thinking out of the text and combines start and end usage" {
     provide { Silent } {
         let s = new_stream(.Anthropic)
-        s.feed("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n")?
-        s.feed("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"private\"}}\n\n")?
-        s.feed("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n")?
+        s.feed("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":10}}}\n\n")?
+        s.feed("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"private\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")?
+        s.feed("data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")?
         s.feed("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")?
         s.feed("data: {\"type\":\"message_stop\"}\n\n")?
-        assert s.done
+        assert s.stopped.is_some()
         assert s.result.text == "hi"
         assert s.result.input_tokens == .Some(10)
         assert s.result.output_tokens == .Some(2)
@@ -67,7 +67,7 @@ test "Gemini uses the SSE endpoint and accumulates parts" {
         let s = new_stream(.Gemini)
         s.feed("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]}\n\n")?
         s.feed("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"b\"}]},\"finishReason\":\"STOP\"}]}\n\n")?
-        assert s.done
+        assert reply_ended(s)
         assert s.result.text == "ab"
     }
 }
@@ -79,7 +79,6 @@ priv layer CancelGrace: Observer {
 
 test "Responses waits for complete frames and checks cancellation before exposing metadata" {
     let s = new_stream(.Responses)
-    s.sdk = true
     s.check_early_error = true
     s.raw_chunks = true
     let progress = r#"{"type":"response.in_progress","response":{"id":"r","model":"test","created_at":123}}"#
@@ -104,7 +103,8 @@ test "Responses waits for complete frames and checks cancellation before exposin
 test "malformed SSE, upstream errors and invalid UTF-8 fail" {
     provide { Silent } {
         let s = new_stream(.Chat)
-        assert (try s.feed("data: {\n\n")).is_err()
+        s.feed("data: {\n\n")?
+        assert s.result.stream_error.is_some()
         assert (try s.feed("data: {\"error\":{}}\n\n")).err() == .Some(Error.StreamFailed)
         let invalid: Vec<u8> = [255, 10]
         assert (try s.feed(invalid)).is_err()
@@ -128,8 +128,6 @@ test "streaming requests and timeouts are independent from buffered calls" {
     assert retryable(.Http(503))
     assert !retryable(.Http(403))
     assert !retryable(.Cancelled)
-    assert backoff_ms(0) == 250
-    assert backoff_ms(9) == 8000
 }
 
 test "Responses supports image input, incomplete output and cached usage" {
@@ -140,7 +138,7 @@ test "Responses supports image input, incomplete output and cached usage" {
     assert req.body.contains(r#""stream":true"#)
     let answer = parse(.Responses, Response {
         status: 200,
-        body: r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"a"},{"type":"output_text","text":"b"}]}],"usage":{"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":8}}}"#,
+        body: r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning","id":"rs","summary":[]},{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"a"},{"type":"output_text","text":"b"}]}],"usage":{"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":8}}}"#,
     })?
     assert answer.text == "ab"
     assert answer.finish == .Length
@@ -198,11 +196,11 @@ test "schema enforcement failure suppresses unusable Claude text and tool calls"
 }
 
 test "interrupted output cannot authorize a partially streamed tool call" {
-    let chunks: Vec<str> = ["data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}\n\n"]
+    let chunks: Vec<str> = ["data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}\n\n"]
     let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
-    let opts = Options { tools: [lookup_tool()], report_stream_errors: true }
+    let opts = Options { tools: [lookup_tool()] }
     provide { Silent, MockStream(move chunks) } {
-        let reply = stream_text(model, history(), opts)?
+        let reply = stream_reply(model, history(), opts)?
         assert reply.interrupted && reply.calls.is_empty()
         assert reply.finish_reason_label() == "interrupted"
         let ui = UIStream.new("reply", false)
@@ -215,14 +213,14 @@ test "interrupted output cannot authorize a partially streamed tool call" {
 }
 
 test "recoverable malformed events preserve delivered text without exposing upstream data" {
-    let chunks: Vec<str> = ["data: {\"choices\":[{\"delta\":{\"content\":\"visible\"}}]}\n\n","data: invalid private payload\n\n"]
+    let chunks: Vec<str> = ["data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"visible\"}}]}\n\n","data: invalid private payload\n\n"]
     let model = Model { provider: .OpenAI, id: "demo", api_key: "test" }
     provide { Silent, MockStream(move chunks) } {
-        let reply = stream_text(model, history(), Options { report_stream_errors: true })?
+        let reply = stream_reply(model, history(), Options {})?
         assert reply.finish == .Error && reply.text == "visible"
         let .Some(issue) = reply.stream_error else { fail Error.InvalidResponse }
         assert issue.name == "AI_JSONParseError"
-        assert !issue.json().encode().contains("private")
+        assert !failure_of(model, issue, .Some(reply.clone())).message.contains("private")
     }
 }
 
@@ -254,8 +252,9 @@ test "Responses text references never discard edited history or bypass store set
     let item = ResponseText { text: "hello", phase: .Some("commentary"), item_id: "msg_1", after_calls: 0 }
     let message = Message { role: .Assistant, text: "hello", response_text: [item] }
     let options = Options.sdk()
+    options.provider_options = .OpenAI(true)
     assert prepare_stream(model, [message.clone()], options)?.body.contains(r#""type":"item_reference""#)
-    options.provider_options = .OpenAI(false)
+    options.provider_options = .None
     let request = prepare(model, [message.clone()], options)?
     assert !request.body.contains("item_reference") && request.body.contains(r#""phase":"commentary""#)
     options.provider_options = .OpenAI(true)

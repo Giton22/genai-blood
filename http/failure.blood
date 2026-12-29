@@ -1,0 +1,206 @@
+namespace genai
+
+/// What went wrong with a call to a model, in the terms of the person who has to act on it.
+@derive(Copy, Eq, Show)
+pub enum FailureKind {
+    /// The service refused the key, or the key may not use this model.
+    Login,
+    /// No money or quota is left.
+    Credit,
+    /// Too many requests. See Failure.retry_after_ms.
+    Limit,
+    /// The conversation is too long for the model.
+    TooLong,
+    /// The service refused the request for another reason.
+    Request,
+    /// The service has a problem or is too busy.
+    Server,
+    /// The service was not reached, or the connection failed.
+    Network,
+    /// The service took too long.
+    Timeout,
+    /// The answer stopped before its end.
+    CutOff,
+    /// The answer was not in the form that the protocol prescribes.
+    Unreadable,
+    Other,
+}
+
+/// A failed call to a model. chat and stream_text fail with it as Error.Failed. Agent runs return it in AgentRun.failure.
+@derive(Eq, Show)
+pub struct Failure {
+    pub kind: FailureKind,
+    /// The HTTP status, if the service refused the request. An error inside an answer has none.
+    pub status: Option<u64> = .None,
+    /// The service's own word for the error, such as insufficient_quota. Empty if it gave none.
+    pub code: str = "",
+    /// The service's own explanation, or a short one of this library. It never holds the key of the model.
+    pub message: str,
+    /// How long the service asked to wait.
+    pub retry_after_ms: Option<u64> = .None,
+    /// True if a part of the answer had already arrived. The library then never repeats the request by itself.
+    pub after_output: bool = false,
+    /// The text that had arrived.
+    pub text: str = "",
+}
+
+priv const FAILURE_TEXT: u64 = 600
+
+priv fn failure_of(model: Model, issue: SDKError, step: Option<Generation> = .None) -> Failure {
+    let fields = issue.details.get("lastError") ?? issue.details.clone()
+    if issue.name.starts_with("Gateway") && issue.details.get_view("cause") is .Some(cause) && cause.is_object() { fields = with_field(cause.to_owned(), "message", .Str(issue.message.clone())) }
+    let message = if issue.details.get_view("lastError").is_some() { json_text(fields, "message") } else { issue.message.clone() }
+    let inside = issue.kind == .Some(.StreamProvider) || json_text(fields, "name") == "AI_StreamProviderError"
+    let status = (fields.get("statusCode") ?? .Null).as_u64()
+    let error = failure_data(fields)
+    let code = failure_code(error)
+    let said = service_message(json_text(fields, "responseBody"))
+    if !said.is_empty() { message = said }
+    if message.is_empty() { message = if status is .Some(code) { "The service answered with status $code." } else { "The call failed." } }
+    let sort = failure_kind(issue, fields, status ?? 0, code, message)
+    // The details of such an error hold what the service sent, and that can be private.
+    if sort == .Unreadable && !issue.message.contains("Chat Completions") { message = UNREADABLE }
+    let text = if step is .Some(reply) { reply.text.clone() } else { "" }
+    Failure {
+        kind: sort,
+        status: if inside || status == .Some(200) { .None } else { status },
+        code: hide_key(code, model.api_key),
+        message: hide_key(shorten(message), model.api_key),
+        retry_after_ms: asked_wait(fields.get("responseHeaders") ?? .Null),
+        after_output: if step is .Some(reply) { shows_output(reply) } else { false },
+        text,
+    }
+}
+
+priv fn shows_output(step: Generation) -> bool {
+    !step.text.is_empty() || !step.calls.is_empty() || !step.response_text.is_empty() || !step.provider_results.is_empty() || step.reasoning.is_some()
+}
+
+priv fn cut_off() -> SDKError {
+    SDKError { kind: .Some(.InvalidResponseData), name: "AI_InvalidResponseDataError", message: "The answer stopped before its end." }
+}
+
+priv const TOO_LONG: str = "The service took too long."
+priv const UNREADABLE: str = "The service sent an answer that cannot be read."
+
+/// A stream that stayed silent. It can start again if nothing had arrived.
+priv fn stream_timeout(request: Request, silent: bool) -> SDKError {
+    SDKError { kind: .Some(.Timeout), name: "AI_APICallError", message: TOO_LONG, details: with_field(request_fields(request), "isRetryable", .Bool(silent)) }
+}
+
+/// The failure of a finished step, if it has one.
+priv fn step_failure(model: Model, step: Generation) -> Option<Failure> {
+    if step.stream_error is .Some(issue) && !step.stream_recovered { return .Some(failure_of(model, issue, .Some(step.clone()))) }
+    if step.interrupted {
+        let failure = failure_of(model, cut_off(), .Some(step.clone()))
+        failure.kind = .CutOff
+        return .Some(failure)
+    }
+    .None
+}
+
+/// An error of this library's own code as a failure. None for one that is not about the service, such as Cancelled.
+priv fn plain_failure(model: Model, err: Error) -> Option<Failure> {
+    let issue = match err {
+        .Failed(failure) => return .Some(failure.clone()),
+        .Timeout => SDKError { name: "TimeoutError", message: TOO_LONG },
+        .Http(status) => SDKError.api_call("", with_field(.Null, "statusCode", .Number(std.json.Number { text: "$status" }))),
+        .TransportFailed(_) => SDKError.api_call(NO_CONNECTION, .Null),
+        .InvalidResponse | .StreamFailed => return .Some(Failure { kind: .Unreadable, message: UNREADABLE }),
+        _ => return .None,
+    }
+    .Some(failure_of(model, issue))
+}
+
+/// The error with which a call fails, from its details.
+priv fn checked_error(model: Model, name: str, message: str, kind: Option<SDKErrorKind>, details: std.json.Value) -> Error {
+    match generation_error_code(name, details) {
+        .InvalidResponse if name == "Error" => .Failed(Failure { kind: .Unreadable, message: UNREADABLE }),
+        .Http(_) | .TransportFailed(_) | .InvalidResponse | .Timeout => .Failed(failure_of(model, SDKError { name: name.clone(), message: message.clone(), kind, details: details.clone() })),
+        code => code,
+    }
+}
+
+priv const NO_CONNECTION: str = "Cannot connect to API: transport failed"
+
+priv fn failure_kind(issue: SDKError, fields: std.json.Value, status: u64, code: str, message: str) -> FailureKind {
+    if issue.kind == .Some(.Timeout) || issue.name == "TimeoutError" || json_text(fields, "name") == "TimeoutError" { return .Timeout }
+    let words = std.text.ascii_lower_str("$code $message")
+    if status == 402 || holds_any(words, ["insufficient_quota", "insufficient balance", "insufficient credit", "credit balance is too low", "billing_error", "out of credits"]) { return .Credit }
+    if status == 401 || status == 403 { return .Login }
+    if status == 429 { return .Limit }
+    if holds_any(words, ["context_length", "context length", "context window", "maximum context", "prompt is too long", "too many tokens", "input token count", "exceeds the available context"]) { return .TooLong }
+    if status == 408 || status == 504 { return .Timeout }
+    if status >= 500 { return .Server }
+    if status >= 400 {
+        // Gemini and some others do not use 401 for a wrong key.
+        if holds_any(words, ["api key not valid", "invalid api key", "incorrect api key", "api_key_invalid"]) { return .Login }
+        return .Request
+    }
+    if status >= 200 || issue.kind is .Some(.JsonParse | .TypeValidation) { return .Unreadable }
+    if issue.kind is .Some(.InvalidResponseData | .NoOutputGenerated) { return .CutOff }
+    if message == NO_CONNECTION { return .Network }
+    if issue.kind == .Some(.StreamProvider) { return .Server }
+    .Other
+}
+
+priv fn holds_any(text: str, words: Vec<str>) -> bool { words.any { word => text.contains(word) } }
+
+priv fn shorten(text: str) -> str {
+    let clean = text.trim()
+    if clean.len() <= FAILURE_TEXT { return clean.clone() }
+    "${clean[0..clean.floor_char_boundary(FAILURE_TEXT)]}…"
+}
+
+priv fn hide_key(text: str, key: str) -> str {
+    if key.len() < 6 || !text.contains(key) { return text.clone() }
+    text.replace(key, "[key]")
+}
+
+// The error object that the service sent, wherever it is.
+priv fn failure_data(fields: std.json.Value) -> std.json.Value {
+    let body = std.json.Value.parse(json_text(fields, "responseBody")) ?? .Null
+    // Gemini can wrap its error into a list.
+    if body.is_array() { body = body.at(0) ?? .Null }
+    let data = if body.is_object() { body } else { fields.get("data") ?? .Null }
+    if data.get_view("response") is .Some(response) && response.is_object() { data = response.to_owned() }
+    let error = data.get("error") ?? data.clone()
+    if error.is_object() { error } else { data }
+}
+
+priv fn failure_code(error: std.json.Value) -> str {
+    for field in ["code", "status", "type"] {
+        let value = error.get(field) ?? .Null
+        if value.as_str() is .Some(word) && !word.is_empty() && word != "error" { return word.clone() }
+    }
+    ""
+}
+
+// Services wrap their explanation in different ways. A web page of a proxy explains nothing.
+priv fn service_message(body: str) -> str {
+    let clean = body.trim()
+    if clean.is_empty() || clean.starts_with("<") { return "" }
+    let value = std.json.Value.parse(clean) catch { _ => return clean.clone() }
+    if value.is_array() { value = value.at(0) ?? .Null }
+    for field in ["error", "message", "detail"] {
+        let found = value.get(field) ?? .Null
+        let text = found.as_str() ?? json_text(found, "message")
+        if text.is_empty() { continue }
+        // OpenRouter puts the explanation of the provider behind it into the details.
+        let inner = service_message(json_text(found.get("metadata") ?? .Null, "raw"))
+        return if inner.is_empty() || inner == text { text } else { "$text: $inner" }
+    }
+    ""
+}
+
+/// The wait that the service asked for. A date counts from the date of the answer, so that a wrong clock here does not matter.
+priv fn asked_wait(headers: std.json.Value) -> Option<u64> {
+    let sent = ""
+    if headers is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i].lower() == "date" { sent = values[i].as_str() ?? "" } }
+    }
+    let now = retry_date(sent, 0) ?? 0
+    let .Some(wait) = wanted_delay(headers, now, 0) else { return .None }
+    if wait < 0.0 || wait > 31536000000.0 { return .None }
+    .Some(wait.to_u64())
+}

@@ -169,7 +169,6 @@ pub struct Stream {
     priv events: EventDecoder,
     priv done: bool = false,
     priv emitted: bool = false,
-    priv sdk: bool = false,
     priv replayable: bool = false,
     /// Parts after a tool input wait for the end of an attempt that can be replaced. Withheld inputs hold nothing back.
     priv defers: bool = false,
@@ -226,7 +225,6 @@ pub struct Stream {
     priv holds_calls: bool = false,
     priv reports_pings: bool = false,
     priv ping: bool = false,
-    priv report_errors: bool = false,
     priv retain_text: bool = true,
     priv saw_text: bool = false,
     priv saw_output: bool = false,
@@ -285,10 +283,27 @@ priv fn new_stream(format: Wire) -> Stream {
 pub fn stream_text(model: Model, messages: Vec<Message>, options: Options) -> Generation
     needs { StreamTransport, Observer } fails { Error }
 {
+    whole_reply(model, try stream_reply(model, messages, options))?
+}
+
+/// As stream_text, but an answer that failed or broke off comes back with its error.
+priv fn stream_reply(model: Model, messages: Vec<Message>, options: Options) -> Generation
+    needs { StreamTransport, Observer } fails { Error }
+{
     let ids: Set<str> = Set.new()
     let previews = InputPreviews {}
     if options.sdk_defaults { return stream_choice(model, messages, options, mut ids, mut previews)? }
     stream_call(model, messages, options, true, mut ids, mut previews)?
+}
+
+priv fn whole_reply(model: Model, move outcome: Result<Generation, Error>) -> Generation fails { Error } {
+    match move outcome {
+        .Ok(step) => {
+            if step_failure(model, step) is .Some(failure) { fail .Failed(failure.clone()) }
+            step
+        },
+        .Err(err) => fail if plain_failure(model, err) is .Some(failure) { Error.Failed(failure.clone()) } else { err },
+    }
 }
 
 /// Deltas are consumed exactly once. Plain output has no retained text in
@@ -300,7 +315,7 @@ pub fn stream_text_low_memory(model: Model, messages: Vec<Message>, options: Opt
         !options.transforms.is_empty() || !(options.tool_choice is .Auto)
     let ids: Set<str> = Set.new()
     let previews = InputPreviews {}
-    stream_call(model, messages, options, collect, mut ids, mut previews)?
+    whole_reply(model, try stream_call(model, messages, options, collect, mut ids, mut previews))?
 }
 
 priv fn stream_call(model: Model, messages: Vec<Message>, options: Options, collect: bool, mut ids: Set<str>,
@@ -315,7 +330,6 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
     mut previews: InputPreviews, steering: Vec<SteeringMessage>, move request: Request, object_api: bool)
     -> Generation needs { StreamTransport, Observer } fails { Error }
 {
-    request.capture_headers = previews.agent_parts || options.sdk_defaults || options.stream_retries.is_some() || options.output.is_some()
     let metadata: std.json.Value = if !object_api && (options.sdk_defaults || previews.agent_parts) {
         text_request(request,model.provider,messages,options)?
     } else { .Null }
@@ -323,7 +337,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
     let retry = StreamRetries { call: RetryState.new(options.max_retries) }
     let format = wire(model.provider)?
     if Observer.cancelled() { fail .Cancelled }
-    let parts = !object_api && request.capture_headers && (previews.agent_parts || Observer.model_parts())
+    let parts = !object_api && (previews.agent_parts || Observer.model_parts())
     let withheld = previews.choice is .Some(given) && given.choice is .None
     if !previews.agent && !withheld && !(options.tool_choice is .None) && Observer.input_previews() {
         previews.allowed = filter_active_tools(options.tools, options.active_tools)
@@ -354,17 +368,15 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let stream = new_stream(format)
         stream.steering = std.mem.take(mut waiting)
         stream.retain_text = collect
-        stream.sdk = request.capture_headers
-        if stream.sdk && format == .Anthropic {
+        if format == .Anthropic {
             stream.anthropic_documents = anthropic_citation_documents(messages)
         }
-        if stream.sdk {
-            stream.event_schema = stream_schema(model.provider)?
-            if !stream.event_schema.is_null() { stream.event_provider = .Some(model.provider.clone()) }
-            if model.provider is .Responses {
-                stream.response_url = request.url.clone()
-                stream.response_body = request.body.clone()
-            }
+        if !(model.provider is .Custom { .. }) { stream.event_provider = .Some(model.provider.clone()) }
+        // Services that speak the protocol of another one leave fields out, so only the SDK's functions check every field.
+        if options.sdk_defaults { stream.event_schema = stream_schema(model.provider)? }
+        if model.provider is .Responses {
+            stream.response_url = request.url.clone()
+            stream.response_body = request.body.clone()
         }
         stream.summary.stored = openai_store(options) == .Some(true)
         stream.keeps_logprobs = model.provider is .Responses && wants_logprobs(options)
@@ -391,13 +403,13 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             stream.previews.allowed = previews.allowed.clone()
             stream.previews.contexts = previews.contexts.clone()
         }
-        if stream.sdk && format == .Chat {
+        if format == .Chat {
             stream.chat_tools.provider = compatible_metadata_name(options)
             for message in messages {
                 for call in message.calls { let _ = stream.chat_tools.history.insert(call.id.clone()) }
             }
         }
-        if stream.sdk && format == .Gemini {
+        if format == .Gemini {
             for message in messages {
                 for call in message.calls { let _ = stream.google.ids.insert(call.id.clone()) }
             }
@@ -413,14 +425,13 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         stream.automatic_left = retry.automatic < (options.stream_retries ?? 0)
         stream.request_left = !retry.callback_used
         stream.automatic_retry = retry.call.errors.len() < retry.call.max_retries
-        stream.report_errors = options.report_stream_errors || stream.sdk
         request.attempt = attempt
         stream.pipeline = text_pipeline(options.transforms)?
         stream.buffer_transform = !options.transforms.is_empty() && stream.pipeline.stages.is_empty()
         stream.structured = !options.output_schema.is_empty()
         stream.output_tool = request.output_tool.clone()
         stream.names = request.hosted_names.clone()
-        stream.holds_calls = stream.sdk && request.holds_tool_calls
+        stream.holds_calls = request.holds_tool_calls
         stream.reports_pings = parts && request.reports_pings
         // The transforms of a run see the text before its output is read.
         if previews.routed {
@@ -444,23 +455,17 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         if stream.accepted && !stream.check_early_error { stream.emit_steering()? }
         previews.elements_ended = stream.output_progress.overflow
         if reply_ended(stream) { stream.done = true }
-        let complete = settle_stopped(mut stream) || (stream.sdk && format != .Anthropic && stream.done)
+        let complete = settle_stopped(mut stream) || (format != .Anthropic && stream.done)
         // A server that keeps the connection open does not undo a complete message.
-        if complete && outcome is .Err(.Timeout) { outcome = .Ok(()) }
+        if complete && outcome is .Err(.Timeout | .TransportFailed(_)) { outcome = .Ok(()) }
         if outcome.is_ok() { stream.release_frames()? }
         if Observer.cancelled() { fail .Cancelled }
         if outcome.is_ok() { outcome = try flush_chat_calls(mut stream) }
         if stream.chat_tools.indexed && stream.chat_tools.labels.len() > 1 { stream.pending.sort_by(compare_chat_calls) }
-        let missing_finish = outcome.is_ok() && stream.report_errors && stream.result.stream_error.is_none() &&
+        let missing_finish = outcome.is_ok() && stream.result.stream_error.is_none() &&
             format == .Chat && stream.result.finish_reason.is_none() && model.provider is .Compatible { .. }
         let failure: Option<SDKError> = .None
         if outcome is .Err(err) {
-            if !stream.sdk {
-                if stream.emitted || stream.continued || attempt >= options.max_retries || !retryable(err) { fail err.clone() }
-                Observer.on_event(.Retry(attempt + 1))?
-                StreamTransport.pause(backoff_ms(attempt))
-                continue(attempt + 1)
-            }
             failure = stream_failure(model.provider, request, stream, err)
             if failure.is_none() {
                 if err == .InvalidResponse { stream.report_broken()? }
@@ -474,30 +479,28 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             if terminal.kind == .Some(.StreamProvider) || stream.invalid_frame || missing_finish {
                 stream.begin_step()?
             }
-            if stream.sdk {
-                if next_stream_delay(mut retry, mut terminal, stream, options)? is .Some(ms) {
-                    leave_covered(mut stream)
-                    // Retries synthesize an end boundary without provider metadata.
-                    if stream.parts && format == .Responses && stream.text_open && stream.pipeline.stages.is_empty() {
-                        stream.text_open = false
-                        stream.remember_text()
-                        stream.flush_structured_text()?
-                        stream.emit_part(v4_boundary("text-end",stream.text_id))?
-                    } else { stream.close_text()? }
-                    stream.close_sides(false)?
-                    stream.reason_end(.Null)?
-                    stream.close_sides(true)?
-                    started_step = stream.started_step
-                    if stream.parts {
-                        ids = std.mem.replace(mut stream.used_ids,Set<str>.new())
-                    }
-                    if Observer.cancelled() { fail .Cancelled }
-                    Observer.on_event(.Retry(attempt + 1))?
-                    waiting = std.mem.take(mut stream.steering)
-                    if stream.parts && stream.started_step && attempt_began(stream,true) { replaced = .Some(move stream) }
-                    StreamTransport.pause(ms)
-                    continue(attempt + 1)
+            if next_stream_delay(mut retry, mut terminal, stream, options)? is .Some(ms) {
+                leave_covered(mut stream)
+                // Retries synthesize an end boundary without provider metadata.
+                if stream.parts && format == .Responses && stream.text_open && stream.pipeline.stages.is_empty() {
+                    stream.text_open = false
+                    stream.remember_text()
+                    stream.flush_structured_text()?
+                    stream.emit_part(v4_boundary("text-end",stream.text_id))?
+                } else { stream.close_text()? }
+                stream.close_sides(false)?
+                stream.reason_end(.Null)?
+                stream.close_sides(true)?
+                started_step = stream.started_step
+                if stream.parts {
+                    ids = std.mem.replace(mut stream.used_ids,Set<str>.new())
                 }
+                if Observer.cancelled() { fail .Cancelled }
+                Observer.on_event(.Retry(attempt + 1))?
+                waiting = std.mem.take(mut stream.steering)
+                if stream.parts && stream.started_step && attempt_began(stream,true) { replaced = .Some(move stream) }
+                StreamTransport.pause(ms)
+                continue(attempt + 1)
             }
             // The step keeps what it had when the request for a new attempt fails.
             if !attempt_began(stream,true) {
@@ -517,7 +520,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.flush_deferred()?
                 // The compatible adapter closes pending calls before its
                 // missing-finish error. Provider error frames arrive earlier.
-                if previews.agent_parts || (stream.sdk && Observer.ordered_errors()) { while stream.closed_inputs < stream.pending.len() { close_input(mut stream) } }
+                if previews.agent_parts || Observer.ordered_errors() { while stream.closed_inputs < stream.pending.len() { close_input(mut stream) } }
             }
             report_error_in_order(mut stream,terminal,missing_finish || format != .Chat)?
             // The error of a refused request comes before the messages it held.
@@ -538,7 +541,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.flush_deferred()?
             }
             // A reported error already ends the model call.
-            if (stream.parts || (stream.sdk && !object_api)) && reads_parts(format) && !stream.done && stream.result.stream_error.is_none() &&
+            if (stream.parts || !object_api) && reads_parts(format) && !stream.done && stream.result.stream_error.is_none() &&
                 ((!stream.message_started && !stream.emitted) || !(stream.saw_output || stream.made_output)) {
                 if !stream.raw_prefix.is_empty() || stream.gateway.started { stream.begin_step()? }
                 let issue = SDKError.no_output_generated(.Some("No output generated. The model stream ended without a finish chunk."))
@@ -560,8 +563,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             // Claude's stop reason only counts once the message has stopped.
             if format == .Anthropic && !stream.done && stream.result.stream_error.is_some() { stream.result.finish_reason = .None }
         }
-        if !stream.done && !stream.report_errors { fail .InvalidResponse }
-        if stream.report_errors && stream.result.stream_error.is_none() {
+        if stream.result.stream_error.is_none() {
             if format == .Chat && stream.result.finish_reason.is_none() {
                 stream.result.interrupted = true
             } else if !stream.done && format != .Chat {
@@ -571,25 +573,25 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 if format == .Anthropic {
                     stream.result.finish_reason = .None
                     // Claude's adapter ends a broken reply itself only if the server sent output.
-                    stream.result.unfinished = stream.sdk && stream.stopped.is_none() && !stream.saw_output
+                    stream.result.unfinished = stream.stopped.is_none() && !stream.saw_output
                 }
             }
         }
-        if stream.sdk { stream.result.step_started = stream.started_step }
+        stream.result.step_started = stream.started_step
         if format == .Gateway { stream.result.unfinished = stream.gateway.finish.is_none() }
         // Responses treat any unreadable event as a failed response. Chat needs a later finish reason.
-        stream.result.stream_recovered = stream.sdk && failure.is_none() && stream.invalid_frame && format != .Responses &&
+        stream.result.stream_recovered = failure.is_none() && stream.invalid_frame && format != .Responses &&
             (if format == .Chat { stream.result.finish_reason.is_some() } else { stream.done })
         let incomplete = stream.result.interrupted || stream.response_failed ||
             (stream.result.stream_error.is_some() && !stream.result.stream_recovered)
         // A terminal error or EOF can follow completed tool inputs. Expose
         // proposals to agent observers without authorizing execution.
-        let proposals = (previews.agent_parts || (previews.agent && stream.sdk)) && (stream.result.interrupted || missing_finish ||
+        let proposals = (previews.agent_parts || previews.agent) && (stream.result.interrupted || missing_finish ||
             (stream.invalid_frame && failure.is_none()) ||
             (stream.result.stream_error is .Some(issue) && (issue.kind == .Some(.StreamProvider) ||
                 (format == .Anthropic && issue.kind == .Some(.InvalidResponseData)))))
         if incomplete && !proposals { stream.pending.clear() }
-        if stream.sdk && format == .Responses {
+        if format == .Responses {
             // Only output_item.done identifies a completed client function.
             stream.pending.clear()
             if incomplete && !proposals {
@@ -601,7 +603,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             }
         }
         for pending in stream.pending {
-            if stream.sdk && format == .Anthropic && (!pending.closed || pending.held) { continue }
+            if format == .Anthropic && (!pending.closed || pending.held) { continue }
             if incomplete && format != .Chat && stream.result.calls.len() >= stream.closed_inputs { break }
             if pending.call.name.is_empty() || pending.call.id.is_empty() {
                 if incomplete { continue }
@@ -632,19 +634,18 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
                 stream.result.performance = response_performance(mut stream.timing,stream.result,model.provider,finished)?
             }
         }
-        if format == .Gemini && !stream.sdk { assign_google_ids(mut stream.result, messages) }
         // Chat and Google close open text on provider failure. Anthropic
         // and Responses only close it on the provider's end frame or replay.
-        let close = !stream.sdk || format == .Chat || format == .Gemini ||
+        let close = format == .Chat || format == .Gemini ||
             (!stream.response_failed && stream.result.stream_error.is_none() &&
                 !(stream.parts && stream.result.interrupted) &&
-                !((format == .Responses || (stream.sdk && reads_parts(format))) && stream.text_open))
+                !((format == .Responses || reads_parts(format)) && stream.text_open))
         let compatible = stream.event_provider is .Some(.Compatible { .. })
-        if close && (!stream.pipeline.stages.is_empty() || (stream.sdk && format == .Gemini) || compatible) { stream.close_text()? }
+        if close && (!stream.pipeline.stages.is_empty() || format == .Gemini || compatible) { stream.close_text()? }
         if !close && stream.text_open && previews.agent {
             stream.remember_text()
-            if stream.sdk && reads_parts(format) { stream.flush_structured_text()? }
-            if stream.sdk && format == .Responses { keep_late_text(mut stream) }
+            if reads_parts(format) { stream.flush_structured_text()? }
+            if format == .Responses { keep_late_text(mut stream) }
         }
         if close && (format == .Gemini || compatible) { stream.reason_end(.Null)? }
         // A failed step keeps reasoning that never received its end frame.
@@ -663,7 +664,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
         let result = finalize(stream.result.clone(), options.allow_empty || stream.saw_text || incomplete)?
         // A visible proposal cannot turn a failed step into a tool finish.
         if proposals && !result.calls.is_empty() && result.stream_error.is_some() { result.finish = .Error }
-        if stream.sdk && !incomplete { result = sdk_finish(model.provider, move result) }
+        if !incomplete { result = sdk_finish(model.provider, move result) }
         if stream.gateway.finish is .Some(reason) { result.finish = reason }
         else if result.unfinished && result.stream_error.is_none() { result.finish = .Other }
         if stream.ended && format != .Chat && !stream.ended_calls && result.finish == .ToolCalls { result.finish = .Stop }
@@ -684,7 +685,7 @@ priv fn prepared_stream(model: Model, messages: Vec<Message>, options: Options, 
             verify_generation(mut result, options)?
         }
         // The SDK also reads the output of a reply that ended too early or with an error.
-        if !object_api && (!incomplete || stream.sdk) { resolve_stream_output(mut result, model, options)? }
+        if !object_api { resolve_stream_output(mut result, model, options)? }
         if stream.buffer_transform && !result.text.is_empty() {
             stream.start_output()?
             stream.note_text(result.text)
@@ -814,7 +815,7 @@ priv fn Stream.end_replay(mut stream: Stream) needs { Observer } fails { Error }
 }
 
 priv fn Stream.invalid_event(mut stream: Stream, move issue: SDKError) needs { Observer } fails { Error } {
-    if stream.sdk && stream.format == .Anthropic && !stream.emitted && !stream.message_started {
+    if stream.format == .Anthropic && !stream.emitted && !stream.message_started {
         stream.result.stream_error = .Some(SDKError { name: "Error", message: "Expected a normalized Anthropic stream error" })
         fail .StreamFailed
     }
@@ -834,7 +835,7 @@ priv fn Stream.invalid_event(mut stream: Stream, move issue: SDKError) needs { O
     report_stream_error(mut stream,issue)?
     stream.result.stream_error = .Some(issue)
     if !keeps { stream.result.finish = .Error }
-    if stream.sdk && (stream.format == .Chat || unread || (stream.format == .Gemini && !keeps)) { stream.result.finish_reason = .None }
+    if stream.format == .Chat || unread || (stream.format == .Gemini && !keeps) { stream.result.finish_reason = .None }
     stream.emitted = true
 }
 
@@ -876,7 +877,7 @@ priv fn Stream.report_broken(mut stream: Stream) needs { Observer } fails { Erro
 // The SDK's compatible and Google providers send the metadata of their reply
 // at once. OpenAI's Chat provider does so when it stops waiting for output.
 priv fn tells_reply(stream: Stream, value: std.json.Value) -> bool {
-    if !stream.sdk || !stream.parts || stream.started_step { return false }
+    if !stream.parts || stream.started_step { return false }
     match stream.event_provider {
         .Some(.Compatible { .. }) => json_truthy_field(value,"id") || json_truthy_field(value,"model") || json_truthy_field(value,"created"),
         .Some(.Gateway { .. }) => json_text(value, "type") == "response-metadata" || json_text(value, "type") == "finish",
@@ -926,9 +927,9 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             stream.result.ms_to_first_chunk = .Some(after-before)
         }
     }
-    if data == "[DONE]" && (stream.format == .Chat || stream.sdk) {
+    if data == "[DONE]" {
         // The SDK skips this event and reads on, for example to usage that a server sends later.
-        if stream.sdk { if stream.format == .Chat { stream.ended = true } } else { stream.done = true }
+        if stream.format == .Chat { stream.ended = true }
         return
     }
     let parsed: Result<std.json.Value,SDKError> = if stream.event_provider.is_some() || stream.raw_chunks {
@@ -959,7 +960,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
                 }
                 if stream.keeps_chunks { stream.chunks.push(value.clone()) }
                 error_field = wire_error_field(provider,stream.event_schema,value)
-                if provider is .OpenAI && !error_field &&
+                if provider is .OpenAI && !error_field && !stream.event_schema.is_null() &&
                     (value.get_view("usage").is_some() || chat_has_logprobs(value)) {
                     let projected = projected_wire(stream.event_schema,stream.event_schema.len()-1,value)
                     normalized = .Some(projected.encode())
@@ -973,7 +974,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     stream.boundary = .None
     let delta: str = try { decode_event(mut stream, normalized ?? data,error_field)? } catch {
         Error.StreamFailed => {
-            if stream.sdk { stream.error_frame = std.json.Value.parse(data) ?? .Null }
+            stream.error_frame = std.json.Value.parse(data) ?? .Null
             // In-band errors do not close the response. A replay decision
             // still belongs to the outer loop before any remaining frames.
             let responses = stream.format == .Responses && (stream.emitted || stream.response_released)
@@ -999,14 +1000,9 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
             fail .InvalidResponse
         },
         std.json.Bad { .. } => {
-            if !stream.report_errors { fail .InvalidResponse }
             let issue = match (try parse_json(data)) {
                 .Err(error) => error.clone(),
                 .Ok(value) => SDKError.invalid_response_data(value, .Some("Unexpected stream response.")),
-            }
-            if !stream.sdk {
-                issue.details = .Null
-                issue.message = if issue.kind == .Some(.JsonParse) { "Malformed JSON in stream." } else { "Unexpected stream response." }
             }
             return stream.invalid_event(move issue)?
         },
@@ -1022,7 +1018,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     if std.mem.take(mut stream.ping) {
         return stream.transport_part(with_field(.Null,"type",.Str("ping")),false)?
     }
-    if stream.sdk && stream.format != .Gateway {
+    if stream.format != .Gateway {
         for i in first_source..stream.result.sources.len() {
             let id = Observer.new_source_id(stream.used_ids.len())?
             identify_source(mut stream.result.sources[i],mut stream.used_ids,id,i)
@@ -1045,10 +1041,10 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         for _ in 0..count { record_output(mut stream.timing) }
         if count > 0 { output_arrived(mut stream) }
     } else if !stream.limits.timeout.is_null() && output_count(stream,delta,deferred_before) > 0 { output_arrived(mut stream) }
-    if stream.sdk && stream.format == .Anthropic && !message_open && stream.message_started {
+    if stream.format == .Anthropic && !message_open && stream.message_started {
         stream.begin_step()?
         let start = anthropic_message_start(stream.result)
-        if stream.sdk && stream.retain_text {
+        if stream.retain_text {
             let custom = project_fields(start,["type","kind"])
             stream.result.custom_content.push(message_options(move custom,start.get("providerMetadata") ?? .Null))
         }
@@ -1059,8 +1055,8 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     }
     if stream.format == .Gateway { fetch_ready_files(mut stream)? }
     let heard = std.mem.take(mut stream.blocks.heard)
-    if stream.sdk && (heard || !stream.ready.is_empty() ||
-        (stream.format == .Gemini && (!stream.pending.is_empty() || !stream.google.active.is_empty()))) {
+    if heard || !stream.ready.is_empty() ||
+        (stream.format == .Gemini && (!stream.pending.is_empty() || !stream.google.active.is_empty())) {
         stream.emitted = true
         if opens_step(stream) { stream.begin_step()? }
         let ready = move stream.ready
@@ -1072,14 +1068,14 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     if !delta.is_empty() || stream.boundary != .None || !stream.fragments.is_empty() || stream.result.sources.len() > first_source {
         stream.begin_step()?
     }
-    if stream.sdk && !stream.pending.is_empty() { stream.emitted = true }
+    if !stream.pending.is_empty() { stream.emitted = true }
     let defer_parts = stream.defers && !stream.pending.is_empty()
     if stream.input_closed {
         stream.input_closed = false
         if defer_parts { stream.deferred.push(.InputEnd) }
         else { close_input(mut stream) }
     }
-    if stream.sdk && stream.boundary != .None {
+    if stream.boundary != .None {
         let annotations: Vec<std.json.Value> = if stream.boundary == .End {
             stream.end_annotations.clone()
         } else { [] }
@@ -1089,12 +1085,6 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
         } else {
             if stream.boundary == .Start { stream.text_metadata = stream.next_metadata.clone() }
             stream.text_boundary(stream.boundary)?
-        }
-    }
-    if !stream.sdk {
-        for i in first_source..stream.result.sources.len() {
-            stream.emitted = true
-            Observer.on_source(stream.result.sources[i])?
         }
     }
     for fragment in stream.fragments {
@@ -1109,7 +1099,7 @@ priv fn Stream.accept_data(mut stream: Stream, data: str) needs { Observer } fai
     stream.fragments.clear()
     // Chat citations follow any tool inputs from the same frame.
     let queued = std.mem.take(mut stream.sources_queued)
-    if stream.sdk && stream.format != .Gemini && !queued {
+    if stream.format != .Gemini && !queued {
         for i in first_source..stream.result.sources.len() {
             stream.emitted = true
             if defer_parts { stream.deferred.push(.Source(i)) }
@@ -1165,7 +1155,7 @@ priv fn Stream.flush_deferred(mut stream: Stream) needs { Observer } fails { Err
 }
 
 priv fn Stream.flush_responses_sources(mut stream: Stream) needs { Observer } fails { Error } {
-    if stream.format != .Responses || !stream.sdk || stream.fallback_sources.is_empty() { return }
+    if stream.format != .Responses || stream.fallback_sources.is_empty() { return }
     let held = std.mem.take(mut stream.fallback_sources)
     let first = stream.result.sources.len()
     for annotation in move held {
@@ -1506,7 +1496,7 @@ priv fn Stream.remember_text(mut stream: Stream) {
         stream.result.response_text.push(ResponseText { after_calls:0,
             text:stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
     }
-    if stream.sdk && stream.format == .Responses && stream.retain_text &&
+    if stream.format == .Responses && stream.retain_text &&
         stream.pipeline.stages.is_empty() {
         let metadata = responses_text_metadata(stream.provider_id, stream.response_phase, stream.end_annotations)
         let citations = responses_citations(stream.end_annotations)
@@ -1515,7 +1505,7 @@ priv fn Stream.remember_text(mut stream: Stream) {
             provider_metadata: metadata, citations,
             text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
     }
-    if stream.sdk && stream.format == .Gemini && stream.retain_text && stream.pipeline.stages.is_empty() &&
+    if stream.format == .Gemini && stream.retain_text && stream.pipeline.stages.is_empty() &&
         (stream.text_offset < stream.result.text.len() || stream.google.signature.is_some()) {
         place_response_text(mut stream.result, ResponseText { thought_signature: stream.google.signature.clone(),
             after_calls: stream.text_after, after_results: .Some(stream.text_results), text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
@@ -1524,7 +1514,7 @@ priv fn Stream.remember_text(mut stream: Stream) {
         place_response_text(mut stream.result, ResponseText { after_calls: stream.text_after, after_results: .Some(stream.text_results),
             provider_metadata: stream.text_metadata.clone(), text: stream.result.text[stream.text_offset..stream.result.text.len()].clone() })
     }
-    if stream.sdk && stream.format == .Anthropic && stream.retain_text && stream.pipeline.stages.is_empty() {
+    if stream.format == .Anthropic && stream.retain_text && stream.pipeline.stages.is_empty() {
         let size = stream.result.text.len()
         let ends = stream.result.text_block_ends.len()
         let fresh = size > 0 && (ends == 0 || stream.result.text_block_ends[ends-1] < size)
@@ -1693,7 +1683,7 @@ priv fn report_error_in_order(mut stream: Stream, issue: SDKError, after_inputs:
     stream.awaits_output = false
     pause_limits(mut stream.limits)
     if stream.keeps_parts && stream.end_plan.calls_back && !stream.call_stop.is_null() && between_messages(stream) { return stream.late_errors.push(issue.clone()) }
-    let deferred = after_inputs && stream.closed_inputs > 0 && !stream.withholds && Observer.ordered_errors() && stream.sdk
+    let deferred = after_inputs && stream.closed_inputs > 0 && !stream.withholds && Observer.ordered_errors()
     if !deferred { report_open_error(mut stream,issue)? }
     if stream.agent_start.is_some() || deferred {
         if Observer.cancelled() { fail .Cancelled }

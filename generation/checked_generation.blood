@@ -9,14 +9,14 @@ pub fn Options.sdk() -> Options {
 priv fn finish_chat(move result: Generation, model: Model, messages: Vec<Message>, request: Request, options: Options,
     defer_output: bool = false) -> Generation needs { Transport } fails { Error, SDKError }
 {
-    if options.sdk_defaults && (model.provider is .OpenAI | .Compatible { .. }) && !result.calls.is_empty() {
+    if (model.provider is .OpenAI | .Compatible { .. }) && !result.calls.is_empty() {
         complete_chat_calls(mut result,messages,compatible_metadata_name(options))?
     }
     let from_tool = unwrap_output_tool(mut result, model.provider, request.output_tool)
-    if options.sdk_defaults { result = sdk_finish(model.provider, move result) }
+    result = sdk_finish(model.provider, move result)
     if from_tool && result.finish == .ToolCalls && (model.provider is .Anthropic || result.calls.is_empty()) { result.finish = .Stop }
     if model.provider is .Gemini { assign_google_ids(mut result, messages) }
-    if options.sdk_defaults && !result.sources.is_empty() && !(model.provider is .Custom { .. } | .Gateway { .. }) {
+    if !result.sources.is_empty() && !(model.provider is .Custom { .. } | .Gateway { .. }) {
         let ids: Set<str> = Set.new()
         for i in 0..result.sources.len() {
             let id = Transport.new_source_id(i)?
@@ -62,7 +62,7 @@ priv fn violation_code(details: std.json.Value) -> Error {
     .InvalidOutput
 }
 
-pub fn generate_text_checked(model: Model, prompt: str, options: Options = Options.sdk())
+priv fn generate_text_checked(model: Model, prompt: str, options: Options = Options.sdk())
     -> Generation needs { Transport } fails { Error, SDKError }
 {
     chat_checked(model, [Message { role: .User, text: prompt.clone() }], options)?
@@ -70,7 +70,7 @@ pub fn generate_text_checked(model: Model, prompt: str, options: Options = Optio
 
 /// One logical generation can span multiple HTTP exchanges for Gemini. A
 /// retry starts the original model call again, including its initial prompt.
-pub fn chat_checked(model: Model, messages: Vec<Message>, options: Options = Options.sdk())
+priv fn chat_checked(model: Model, messages: Vec<Message>, options: Options = Options.sdk())
     -> Generation needs { Transport } fails { Error, SDKError }
 {
     let config = options.clone()
@@ -86,7 +86,6 @@ pub fn chat_checked(model: Model, messages: Vec<Message>, options: Options = Opt
 priv fn run_checked_request(model: Model, messages: Vec<Message>, config: Options, move request: Request,
     defer_output: bool) -> Generation needs { Transport } fails { Error, SDKError }
 {
-    request.capture_headers = true
     // Two adapters read provider metadata from the raw body.
     let keep = config.include.response_body || request.capture_body
     let custom_metadata = model.provider is .Compatible { .. } && config.compatible_hooks.metadata.is_some()
@@ -127,7 +126,7 @@ priv fn checked_attempt(provider: Provider, request: Request, allow_empty: bool,
     -> Result<Generation,SDKError> needs { Transport } fails { Error }
 {
     let result = try {
-        if provider is .Gemini { gemini_attempt(request, allow_empty, true)? }
+        if provider is .Gemini { gemini_attempt(request, allow_empty)? }
         else if provider is .Gateway(settings) { gateway_generation(settings, request)? }
         else { checked_generation(provider, request, allow_empty, documents)? }
     } catch {
@@ -144,12 +143,12 @@ priv fn checked_generation(provider: Provider, request: Request, allow_empty: bo
     if Transport.cancelled() { fail SDKError.abort() }
     let response = Transport.post(request) catch {
         Error.Cancelled => fail SDKError.abort(),
-        Error.Timeout => fail SDKError { name: "TimeoutError", message: "The operation timed out." },
+        Error.Timeout => fail SDKError { name: "TimeoutError", message: TOO_LONG },
         Error.Http(status) => fail http_failure(provider, request, Response { status, body: "" }),
         Error.TransportFailed(code) => {
             let retry = retryable(Error.TransportFailed(code))
             let fields = with_field(request_fields(request), "isRetryable", .Bool(retry))
-            fail SDKError.api_call("Cannot connect to API: transport failed", fields)
+            fail SDKError.api_call(NO_CONNECTION, fields)
         },
         _ => ?,
     }
@@ -157,7 +156,7 @@ priv fn checked_generation(provider: Provider, request: Request, allow_empty: bo
     let body = if provider is .Custom { .. } { std.json.Value.Null }
         else { checked_text_body(provider,request,mut response)? }
     let adapter = if provider is .Gemini { "google" } else { "" }
-    let result = parse_adapter_result(provider, response, allow_empty, adapter, true, documents, request.output_tool,
+    let result = parse_adapter_result(provider, response, allow_empty, adapter, documents, request.output_tool,
         request.hosted_names) catch {
         Error.InvalidResponse => {
             if !(provider is .Custom { .. }) { response.body = body.encode() }

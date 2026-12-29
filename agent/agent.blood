@@ -48,6 +48,9 @@ pub fn AgentOptions.set_tool_call_concurrency(mut options: AgentOptions, value: 
 }
 
 pub struct AgentRun {
+    /// Why the run ended too early. The run still has all its complete steps, and history holds only
+    /// messages that can be sent again. The last of the steps can be the broken one.
+    pub failure: Option<Failure> = .None,
     /// An SDK streaming request failed before it could contribute a step.
     pub start_error: Option<SDKError> = .None,
     pub pending: Vec<ToolApproval> = [],
@@ -223,7 +226,7 @@ pub fn run_agent(model: Model, history: Vec<Message>, config: AgentOptions) -> A
     needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     let run_end = deadline_after(config.options.timeouts.run_ms)
-    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), BufferedDriver(config.options.sdk_defaults,config.options.output.clone()), RunDeadline(config.options.timeouts.step_ms,run_end,no_deadline()) } { agent_loop(model, history, config)? }
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), BufferedDriver(config.options.sdk_defaults,config.options.output.clone(),true), RunDeadline(config.options.timeouts.step_ms,run_end,no_deadline()) } { agent_loop(model, history, config)? }
 }
 
 /// As run_agent, with a steering object that the caller keeps. It serves one run only.
@@ -231,7 +234,7 @@ pub fn run_agent_steered(model: Model, history: Vec<Message>, config: AgentOptio
     needs { Transport, Tools, Middleware, std.tasks.Tasks } fails { Error }
 {
     let run_end = deadline_after(config.options.timeouts.run_ms)
-    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), BufferedDriver(config.options.sdk_defaults,config.options.output.clone()), RunDeadline(config.options.timeouts.step_ms,run_end,no_deadline()) } {
+    provide { RunTrace(config.call_id.clone(), run_telemetry(config.options), .Null), BufferedDriver(config.options.sdk_defaults,config.options.output.clone(),true), RunDeadline(config.options.timeouts.step_ms,run_end,no_deadline()) } {
         steered_loop(model, history, config, mut steering)?
     }
 }
@@ -240,6 +243,8 @@ priv service AgentDriver {
     /// True when the last failed call produced no output that a consumer could see.
     fn silent() -> bool { true }
     fn operation() -> str { "generateText" }
+    /// True when a failed call to the model ends the run with AgentRun.failure instead of an error.
+    fn keeps_run() -> bool { false }
     /// True when an abort does not end tools that can already run, and the step still ends.
     fn settles() -> bool { false }
     fn clock_ns() -> Option<u64> { .None }
@@ -286,8 +291,9 @@ priv service AgentDriver {
     fn overdue() -> bool { false }
 }
 
-priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentDriver needs { Transport, Middleware } {
+priv layer BufferedDriver(move timed: bool, move output: Option<Output>, keeps: bool): AgentDriver needs { Transport, Middleware } {
     fn settles() -> bool { timed }
+    fn keeps_run() -> bool { keeps }
     fn clock_ns() -> Option<u64> {
         if timed { .Some(Transport.monotonic_ns()) } else { .None }
     }
@@ -310,9 +316,10 @@ priv layer BufferedDriver(move timed: bool, move output: Option<Output>): AgentD
     // Only the last step holds the answer. Text of earlier steps need not parse.
     fn finish_run(mut run: AgentRun, model: Model) fails { Error } {
         if run.start_error is .Some(issue) {
+            if keeps { return }
             fail if issue.kind == .Some(.ToolChoiceViolation) { Error.InvalidOutput } else { generation_error_code(issue.name,issue.details) }
         }
-        if !timed || run.steps.is_empty() { return }
+        if run.steps.is_empty() || run.steps[run.steps.len() - 1].stream_error.is_some() { return }
         let last = run.steps.len() - 1
         resolve_output(mut run.steps[last], model, Options { output: output.clone() }) catch {
             SDKError { name, message, details, kind } => {
@@ -330,7 +337,6 @@ priv fn missing_results(history: Vec<Message>, options: Options) -> Vec<str> { i
 priv fn buffered_step(model: Model, history: Vec<Message>, options: Options, output: Option<Output>, mut ids: Set<str>)
     -> Generation needs { Transport, Middleware } fails { Error }
 {
-    if !options.sdk_defaults { return chat(model,history,options)? }
     // An output that Middleware.prepare adds applies to its own step.
     let broken: Option<SDKError> = .None
     let step = checked_answer(model,history,options,output.is_some(),true,true,mut broken) catch {
@@ -348,11 +354,11 @@ priv fn buffered_step(model: Model, history: Vec<Message>, options: Options, out
         for source in mut step.sources { identify_source(mut source,mut ids,.None,ids.len()) }
     }
     if model.provider is .Gemini { step.model_id = .None }
-    if step.response_id.is_none() {
+    if options.sdk_defaults && step.response_id.is_none() {
         let fresh = Transport.new_response_id(ids.len())?
         set_response_id(mut step,mut ids,move fresh)?
     }
-    if step.response_timestamp.is_none() { step.response_timestamp = .Some(image_response_date(Transport.wall_ms())) }
+    if options.sdk_defaults && step.response_timestamp.is_none() { step.response_timestamp = .Some(image_response_date(Transport.wall_ms())) }
     if step.model_id.is_none() { step.model_id = .Some(model.id.clone()) }
     if broken is .Some(issue) {
         step.step_started = false
@@ -417,6 +423,10 @@ priv fn spanned_loop(model: Model, history: Vec<Message>, config: AgentOptions, 
             // A transform can change the end until the last part of the stream left it.
             let streamed = AgentDriver.operation() == "streamText"
             let unsent: Option<Error> = if streamed { (try AgentDriver.finish_run(mut run, model)).err() } else { .None }
+            if run.failure.is_none() {
+                run.failure = if run.start_error is .Some(issue) { .Some(failure_of(model, issue)) }
+                    else if run.steps.is_empty() { .None } else { step_failure(model, run.steps[run.steps.len() - 1]) }
+            }
             let last = if run.start_error.is_some() || run.steps.is_empty() { Finish.Error } else { run.steps[run.steps.len() - 1].finish }
             run.deliveries = steering_end(mut steering, if run.unanswered { "waiting-for-tool-results" } else if run.stop != .Complete { "stop-condition" } else if last == .Error { "error" } else { "finished" })
             if run.start_error is .Some(issue) {
@@ -630,6 +640,11 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
                 match (try AgentDriver.generate(model, run.history, options, mut text_ids, delivered, mut previews)) {
                     .Ok(result) => break result,
                     .Err(err) => {
+                        if AgentDriver.keeps_run() && plain_failure(model, err) is .Some(failure) {
+                            run.failure = .Some(failure.clone())
+                            run.start_error = .Some(SDKError { name: "Error", message: failure.message.clone() })
+                            return run
+                        }
                         if redo.is_none() || err != .Cancelled || !AgentDriver.silent() || !steering_interrupted(i, mut steering) { fail err }
                     },
                 }
@@ -686,10 +701,15 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
         let parsed = if AgentDriver.operation() == "generateText" && config.recover_invalid_tools {
             parse_together(tools.authorized, step.calls, run.history, tools.declared)
         } else { [] }
-        let batch = agent_batch(mut session, tools.authorized, step.calls, run.history, config.approvals,
+        let rejected = !(step.finish is .ToolCalls | .Stop)
+        let failed = step.stream_error.is_some() && !step.stream_recovered
+        // Nobody has to approve or check the calls of a broken answer, because they never run.
+        let dead = AgentDriver.keeps_run() && step.call_stages.is_empty() && (failed || step.interrupted || rejected)
+        let batch = agent_batch(mut session, tools.authorized, if dead { [] } else { step.calls.clone() }, run.history, config.approvals,
             config.recover_invalid_tools, if options.sdk_tool_choice { .Auto } else { options.tool_choice.clone() },
             AgentDriver.operation() == "streamText", held_inputs(step), context, previews.bindings, tools.declared,
             provider_approvals(step), config.redact_tool_errors, if options.sdk_tool_choice && !step.interrupted { options.tool_choice.clone() } else { .Auto }, parsed)?
+        if dead { batch.calls = step.calls.clone() }
         step.following_previews.clear()
         let answered = told_step.clone()
         if AgentDriver.operation() == "streamText" && told_step.response_id is .Some(id) && text_ids.contains("response/$id") {
@@ -723,11 +743,9 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
             calls: listed.map { item => history_call(item) } }
         for item in step.following_inputs { AgentDriver.input_after(item.part, last_calls)? }
         step.following_inputs.clear()
-        let rejected = (options.sdk_defaults || options.stream_retries.is_some()) && !(step.finish is .ToolCalls | .Stop)
         // A proposed input is visible, but a truncated or rejected model call
         // cannot authorize an execution. Invalid and denied calls still have
         // answers, and the run continues once every local call has one.
-        let failed = step.stream_error.is_some() && !step.stream_recovered
         let refused = staged.broken.is_some() || staged.unrun || !last_calls.is_empty() && (failed || step.interrupted || rejected)
         if refused {
             batch.execute.clear()
@@ -831,6 +849,14 @@ priv fn step_loop(given: Model, history: Vec<Message>, config: AgentOptions, mut
         run.steps.push(move step)
         // A message that arrives here has an outcome also when the run ends with this step.
         Middleware.steer(info, mut steering)
+        if AgentDriver.keeps_run() {
+            run.failure = step_failure(model, run.steps[run.steps.len() - 1])
+            // A broken answer, or calls that never ran, would make the next request fail.
+            if (run.failure.is_some() || (refused && !answered)) && !staged.ran {
+                while run.history.len() > reply_at { let _ = try run.history.pop() }
+            }
+            if run.failure.is_some() { return run }
+        }
         // As in the SDK, an abort drops the messages that wait, so they start no further step.
         if streaming && !AgentDriver.halts() && (Middleware.cancelled() || AgentDriver.cancelled()) {
             if !options.sdk_defaults { fail .Cancelled }
