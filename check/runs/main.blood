@@ -1,0 +1,90 @@
+/// Runs an agent against the pretended service of check/runs/service.py, and prints one line of JSON for each run.
+/// check/runs/run.py starts both and looks at the lines and at the requests.
+namespace whole_runs
+
+@derive(std.Json)
+struct Told {
+    case: str,
+    /// Cancelled, or another error that is not a failure of the service.
+    error: str = "",
+    kind: str = "",
+    status: Option<u64> = .None,
+    message: str = "",
+    after_output: bool = false,
+    kept: str = "",
+    steps: u64 = 0,
+    text: str = "",
+    cached: Option<u64> = .None,
+    ms: u64 = 0,
+}
+
+layer Look: genai.Tools {
+    fn execute(_call: genai.ToolCall) -> str fails { genai.Error } { r#"{"ok":true}"# }
+}
+
+/// Stops the run at this time. 0 never stops it.
+layer Until(ns: u64): genai.Observer needs { std.sys.Clock } {
+    fn on_event(_event: genai.Event) {}
+    fn cancelled() -> bool { ns > 0 && std.sys.Clock.now() > ns }
+}
+
+fn tell(told: Told) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${std.json.encode(told)}\n") catch { std.sys.IoError { .. } => {} } }
+
+fn note(mut told: Told, failure: genai.Failure) {
+    told.kind = "${failure.kind}"
+    told.status = failure.status
+    told.message = failure.message.clone()
+    told.after_output = failure.after_output
+    told.kept = failure.text.clone()
+}
+
+fn looks() -> genai.Options {
+    genai.Options { tools: [genai.Tool { name: "look", description: "Looks.", schema: r#"{"type":"object","properties":{}}"# }], max_retries: 2 }
+}
+
+fn stream(case: str, model: genai.Model, prompt: str = "hi", stop_ms: u64 = 0) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let told = Told { case: case.clone() }
+    let begin = std.sys.Clock.now()
+    provide { Until(if stop_ms > 0 { begin + stop_ms * 1000000 } else { 0 }) } { provide { genai.StreamCurl, Look, genai.DefaultMiddleware } {
+        try {
+            let run = genai.stream_agent(model, [genai.Message { role: .User, text: prompt.clone() }], genai.AgentOptions { max_steps: 4, options: looks() })?
+            told.steps = run.steps.len()
+            if told.steps > 0 { told.text = run.steps[told.steps - 1].text.clone(); told.cached = run.steps[0].cached_tokens }
+            if run.failure is .Some(failure) { note(mut told, failure) }
+        } catch { genai.Error.Failed(failure) => note(mut told, failure), err => told.error = "$err" }
+    } }
+    told.ms = (std.sys.Clock.now() - begin) / 1000000
+    tell(told)
+}
+
+fn whole(case: str, model: genai.Model, prompt: str) needs { std.sys.Stdio, genai.Transport } {
+    let told = Told { case: case.clone() }
+    try { told.text = genai.chat(model, [genai.Message { role: .User, text: prompt.clone() }], genai.Options {})?.text.clone() } catch {
+        genai.Error.Failed(failure) => note(mut told, failure),
+        err => told.error = "$err",
+    }
+    tell(told)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() { return 2 }
+        for case in ["think", "usage", "long", "busy", "cut", "length", "undone", "open"] { stream(case, at(args[0], case, .Chat)) }
+        let router = at(args[0], "router", .Chat)
+        router.service.thoughts = .ReasoningDetails
+        stream("router", router)
+        stream("claude", at(args[0], "claude", .Messages))
+        stream("responses", at(args[0], "responses", .Responses))
+        stream("gemini", at(args[0], "gemini", .Gemini))
+        stream("silent", at(args[0], "silent", .Chat), "hi", 1000)
+        stream("nowhere", genai.Service.at("http://127.0.0.1:9/v1").model("m"))
+        let big = "0123456789abcde\n"
+        while big.len() < 12000000 { big = "$big$big" }
+        stream("big", at(args[0], "big", .Chat), big)
+        provide { genai.Curl } { whole("whole", at(args[0], "whole", .Chat), big) }
+    }
+    0
+}
+
+fn at(base: str, case: str, speaks: genai.Protocol) -> genai.Model { genai.Service.at("$base/$case/v1", speaks).model("m", "KEY-OF-THE-OWNER") }

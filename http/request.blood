@@ -7,30 +7,13 @@ priv fn is_visible(value: str) -> bool {
     true
 }
 
-priv fn compatible_url(base: str) -> str fails { Error } {
-    if !is_visible(base) || base.contains("@") || base.contains("?") || base.contains("#") || base.contains("\\") {
-        fail .InvalidInput("base_url")
-    }
-    let parts = base.split("/")
-    if parts.len() < 3 || parts[2].is_empty() { fail .InvalidInput("base_url") }
-    if !base.starts_with("https://") {
-        let host = parts[2].split(":")
-        if !base.starts_with("http://") || (host[0] != "localhost" && host[0] != "127.0.0.1") {
-            fail .InvalidInput("base_url")
-        }
-    }
-    if base.ends_with("/") { return "${base}chat/completions" }
-    "$base/chat/completions"
-}
-
 priv fn endpoint(model: Model) -> str fails { Error } {
     match model.provider {
         .Custom { .. } => fail .InvalidInput("provider"),
         .Gateway(settings) => "${gateway_base_url(settings)?}/language-model",
-        .Responses => "https://api.openai.com/v1/responses",
-        .OpenAI => "https://api.openai.com/v1/chat/completions",
-        .Anthropic => "https://api.anthropic.com/v1/messages",
-        .Compatible(base) => compatible_url(base)?,
+        .Responses => "${service_base(model)?}/responses",
+        .OpenAI | .Compatible { .. } => "${service_base(model)?}/chat/completions",
+        .Anthropic => "${service_base(model)?}/messages",
         .Gemini => {
             // The ID becomes part of the URL here, unlike the other protocols.
             for c in model.id.chars() {
@@ -41,7 +24,7 @@ priv fn endpoint(model: Model) -> str fails { Error } {
             }
             for part in model.id.split("/") { if part.is_empty() || part == "." || part == ".." { fail .InvalidInput("id") } }
             let path = if model.id.contains("/") { model.id.clone() } else { "models/${model.id}" }
-            "https://generativelanguage.googleapis.com/v1beta/$path:generateContent"
+            "${service_base(model)?}/$path:generateContent"
         },
     }
 }
@@ -61,7 +44,7 @@ priv fn build_request(model: Model, messages: Vec<Message>, options: Options, st
         if ms == 0 || ms > 86400000 { fail .InvalidInput("timeouts") }
     }
     if model.id.is_empty() || !is_visible(model.id) { fail .InvalidInput("id") }
-    if !is_visible(model.api_key) || (model.api_key.is_empty() && !(model.provider is .Compatible { .. } | .Custom { .. } | .Gateway { .. })) {
+    if !is_visible(model.api_key) || (model.api_key.is_empty() && !has_service(model) && !(model.provider is .Compatible { .. } | .Custom { .. } | .Gateway { .. })) {
         fail .InvalidInput("api_key")
     }
     let instructed = options.sdk_defaults && (!options.system.is_empty() || !options.system_blocks.is_empty())
@@ -114,7 +97,8 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
     if !options.provider_settings.is_null() && !options.provider_settings.is_object() { fail .InvalidInput("providerOptions") }
     check_contract(options)?
     check_async_tools(model, messages, options)?
-    if model.provider is .Custom(adapter) {
+    if model.provider is .Custom { .. } {
+        let .Some(adapter) = options.adapter else { fail .InvalidInput("adapter") }
         let encode = adapter.encode
         return match move encode(model.id, model.api_key, messages, options, streaming) {
             .Ok(request) => Request { timeouts: t, ..request.clone() },
@@ -135,17 +119,7 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
     if streaming && (model.provider is .Gemini) {
         url = url.replace(":generateContent", ":streamGenerateContent?alt=sse")
     }
-    let headers: Vec<str> = ["Content-Type: application/json"]
-    match model.provider {
-        .Gemini => headers.push("x-goog-api-key: ${model.api_key}"),
-        .Anthropic => {
-            headers.push("x-api-key: ${model.api_key}")
-            headers.push("anthropic-version: 2023-06-01")
-        },
-        _ => {
-            if !model.api_key.is_empty() { headers.push("Authorization: Bearer ${model.api_key}") }
-        },
-    }
+    let headers = model_headers(model)?
     let inline: Vec<Tool> = []
     let claude: Option<ClaudeCall> = .None
     let sent_headers = request_headers(options, streaming)?
@@ -167,7 +141,7 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
     let streams_tools = options.anthropic_tool_streaming
     if claude is .Some(call) && call.settings.get_view("toolStreaming") is .Some(value) { streams_tools = value.as_bool() }
     let state = ToolEncoding {
-        output_tool: json_tool,
+        output_tool: json_tool, thoughts: model.service.thoughts,
         compatible: compatible_name(options), metadata_name: compatible_metadata_name(options), multipart: options.multipart_tool_content,
         eager_input: streaming && (streams_tools ?? options.sdk_defaults),
     }
@@ -219,7 +193,7 @@ priv fn encode_request(model: Model, messages: Vec<Message>, options: Options, s
     if !state.betas.is_empty() { headers.push("anthropic-beta: ${std.text.join(state.betas, ",")}") }
     if streaming && !(model.provider is .Gemini) {
         w.field_bool("stream", true)
-        if model.provider is .OpenAI || (model.provider is .Compatible { .. } && options.compatible_include_usage) {
+        if model.provider is .OpenAI || (model.provider is .Compatible { .. } && options.compatible_include_usage && model.service.asks_usage) {
             w.key("stream_options")
             w.begin_object()
             w.field_bool("include_usage", true)

@@ -1,12 +1,73 @@
 namespace genai
 
-priv fn write_compatible_reasoning(mut w: std.json.Writer, message: Message) {
-    if message.role != .Assistant || message.response_text.is_empty() || !current_response_items(message) { return }
+/// A service that speaks Chat gets the thoughts of its model back, in the form that it expects.
+priv fn write_compatible_reasoning(mut w: std.json.Writer, message: Message, thoughts: Thoughts) {
+    if thoughts == .None || message.role != .Assistant || message.response_text.is_empty() || !current_response_items(message) { return }
     let reasoning = ""
+    let field = "reasoning_content"
+    let details: std.json.Value = .Null
     for item in message.response_text {
-        if item.reasoning_provider == .Some("compatible") { reasoning.push(item.text) }
+        if item.reasoning_provider != .Some("compatible") { continue }
+        reasoning.push(item.text)
+        let origin = item.provider_metadata.get("compatible") ?? .Null
+        let name = json_text(origin, "field")
+        if !name.is_empty() { field = move name }
+        if origin.get_view("details") is .Some(list) { details = list.to_owned() }
     }
-    if !reasoning.is_empty() { w.field_str("reasoning_content",reasoning) }
+    if thoughts == .Reasoning || thoughts == .ReasoningDetails { field = "reasoning" }
+    if thoughts == .ReasoningContent { field = "reasoning_content" }
+    if !details.is_null() && thoughts is .ReasoningDetails | .AsReceived { w.field("reasoning_details", details) }
+    else if !reasoning.is_empty() { w.field_str(field, reasoning) }
+}
+
+/// What the thoughts of a reply need on their way back: the field they came in, and OpenRouter's list.
+priv struct ThoughtOrigin {
+    field: str = "",
+    details: Vec<std.json.Value> = [],
+}
+
+priv fn note_origin(mut origin: ThoughtOrigin, message: std.json.Value) {
+    for field in ["reasoning_content", "reasoning"] {
+        if origin.field.is_empty() && !json_text(message, field).is_empty() { origin.field = field.clone() }
+    }
+    for detail in json_items(message.get("reasoning_details") ?? .Null) {
+        if detail.is_object() { join_detail(mut origin.details, detail) }
+    }
+}
+
+// A stream sends one thought in many pieces. Encrypted ones arrive whole.
+priv fn join_detail(mut details: Vec<std.json.Value>, next: std.json.Value) {
+    let key = match json_text(next, "type") { "reasoning.text" => "text", "reasoning.summary" => "summary", _ => "" }
+    let last = details.len()
+    if key.is_empty() || last == 0 { return details.push(next.clone()) }
+    let held = details[last - 1].clone()
+    for field in ["type", "index", "id"] {
+        let (old, new) = (held.get(field) ?? .Null, next.get(field) ?? .Null)
+        if old != new && (field != "id" || (!old.is_null() && !new.is_null())) { return details.push(next.clone()) }
+    }
+    // A signature ends its thought.
+    if !(held.get("signature") ?? .Null).is_null() && !json_text(next, key).is_empty() { return details.push(next.clone()) }
+    let text = "${json_text(held, key)}${json_text(next, key)}"
+    if next is .Object { keys, values } {
+        for i in 0..keys.len() { if !values[i].is_null() || held.get_view(keys[i]).is_none() { held = with_field(held, keys[i], values[i]) } }
+    }
+    details[last - 1] = with_field(held, key, .Str(text))
+}
+
+/// Keeps the origin with the first thought of the reply. An encrypted thought has no text of its own.
+priv fn attach_origin(mut result: Generation, origin: ThoughtOrigin) {
+    if origin.details.is_empty() && (origin.field.is_empty() || origin.field == "reasoning_content") { return }
+    let fields = if origin.field.is_empty() { std.json.Value.Null } else { with_field(.Null, "field", .Str(origin.field.clone())) }
+    if !origin.details.is_empty() { fields = with_field(fields, "details", .List(origin.details.clone().items)) }
+    let first: Option<u64> = .None
+    for i in 0..result.response_text.len() { if first.is_none() && result.response_text[i].reasoning_provider.is_some() { first = .Some(i) } }
+    if first.is_none() {
+        let items: Vec<ResponseText> = [ResponseText { text: "", after_calls: 0, after_results: .Some(0), reasoning_provider: .Some("compatible") }]
+        for item in result.response_text { items.push(item.clone()) }
+        result.response_text = move items
+    }
+    let at = first ?? 0
+    result.response_text[at].provider_metadata = with_field(result.response_text[at].provider_metadata, "compatible", fields)
 }
 
 // Reserve all supplied IDs before generating any. Keep the provider's raw

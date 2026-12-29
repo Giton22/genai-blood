@@ -1,0 +1,206 @@
+namespace genai
+
+/// How a service speaks. Almost every service offers one of these four.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Protocol {
+    /// OpenAI's Chat Completions, which most other services copy.
+    Chat,
+    /// OpenAI's Responses.
+    Responses,
+    /// Anthropic's Messages.
+    Messages,
+    /// Google's generateContent.
+    Gemini,
+}
+
+/// Where a request carries the key.
+@derive(Eq, std.Json)
+pub enum Auth {
+    /// The header that the maker of the protocol uses: Authorization, x-api-key or x-goog-api-key.
+    Usual,
+    /// Authorization: Bearer, whatever the protocol.
+    Bearer,
+    Header { name: str },
+    /// Never sends a key.
+    None,
+}
+
+/// How a later request gives the thoughts of a model back to a service that speaks Chat. The other three protocols
+/// prescribe this themselves.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Thoughts {
+    /// In the field that they came in.
+    AsReceived,
+    ReasoningContent,
+    Reasoning,
+    /// The whole list, unchanged. OpenRouter uses it for encrypted and signed thoughts. Falls back to Reasoning.
+    ReasoningDetails,
+    /// Leaves them out, for a service that refuses them.
+    None,
+}
+
+/// Where a service is and how it speaks. Plain data, so it can come from a file and cross threads.
+@derive(Eq, std.Json)
+pub struct Service {
+    /// For people. Empty for a Model that goes to the maker of its protocol.
+    pub name: str = "",
+    pub speaks: Protocol = .Chat,
+    /// The address before /chat/completions, /responses, /messages or /models. Mostly it ends with /v1.
+    pub base_url: str = "",
+    pub auth: Auth = .Usual,
+    /// More headers for each request, as "Name: value". Options.headers can replace them.
+    pub headers: Vec<str> = [],
+    pub thoughts: Thoughts = .AsReceived,
+    /// Asks a stream that speaks Chat for its token counts.
+    pub asks_usage: bool = true,
+    /// Allows http without encryption to an address in a home network, such as http://192.168.1.5:11434/v1. Anyone in that
+    /// network can read the key and the conversation. A public address always needs https, and this computer never does.
+    pub private_http: bool = false,
+}
+
+/// A service at your own address.
+pub fn Service.at(base_url: str, speaks: Protocol = .Chat) -> Service {
+    Service { name: service_host(base_url), speaks, base_url: base_url.clone() }
+}
+
+/// A model of this service. The key is empty for a service without one.
+pub fn Service.model(service: Service, id: str, api_key: str = "") -> Model {
+    let provider: Provider = match service.speaks {
+        .Chat => .Compatible(service.base_url.clone()),
+        .Responses => .Responses,
+        .Messages => .Anthropic,
+        .Gemini => .Gemini,
+    }
+    Model { provider, id: id.clone(), api_key: api_key.clone(), service: service.clone() }
+}
+
+/// False for a model of the maker of its protocol.
+priv fn has_service(model: Model) -> bool { !model.service.base_url.is_empty() }
+
+priv fn service_fits(model: Model) -> bool {
+    match model.provider {
+        .Compatible(base) => model.service.speaks == .Chat && base == model.service.base_url,
+        .Responses => model.service.speaks == .Responses,
+        .Anthropic => model.service.speaks == .Messages,
+        .Gemini => model.service.speaks == .Gemini,
+        _ => false,
+    }
+}
+
+/// The address that a path goes behind, without a slash at its end.
+priv fn service_base(model: Model) -> str fails { Error } {
+    if has_service(model) {
+        if !service_fits(model) { fail .InvalidInput("service") }
+        return checked_address(model.service.base_url, model.service.private_http)?
+    }
+    match model.provider {
+        .Compatible(base) => checked_address(base, false)?,
+        .Anthropic => "https://api.anthropic.com/v1",
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        _ => "https://api.openai.com/v1",
+    }
+}
+
+priv fn checked_address(base: str, private_http: bool) -> str fails { Error } {
+    if !is_visible(base) || base.contains("@") || base.contains("?") || base.contains("#") || base.contains("\\") {
+        fail .InvalidInput("base_url")
+    }
+    let host = service_host(base)
+    if host.is_empty() { fail .InvalidInput("base_url") }
+    if !base.starts_with("https://") && !(base.starts_with("http://") && (is_this_computer(host) || (private_http && is_home_address(host)))) {
+        fail .InvalidInput("base_url")
+    }
+    if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+}
+
+/// The name or the number of the host, without its port.
+priv fn service_host(base: str) -> str {
+    let parts = base.split("/")
+    if parts.len() < 3 || !parts[1].is_empty() || !(parts[0] == "https:" || parts[0] == "http:") { return "" }
+    let host = parts[2].lower()
+    if host.starts_with("[") {
+        let end = host.find("]") catch { _ => return "" }
+        return host[0..end + 1].clone()
+    }
+    host.split(":")[0].clone()
+}
+
+priv fn is_this_computer(host: str) -> bool { host == "localhost" || host == "127.0.0.1" || host == "[::1]" }
+
+/// Whether a host can only be in a private network. A plain name such as "nas" can lead anywhere, so it does not count.
+priv fn is_home_address(host: str) -> bool {
+    if host.starts_with("[") {
+        // Unique local addresses, and those of one cable.
+        return host.starts_with("[fc") || host.starts_with("[fd") || host.starts_with("[fe80:")
+    }
+    for ending in [".local", ".home.arpa", ".internal"] { if host.len() > ending.len() && host.ends_with(ending) { return true } }
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    let numbers: Vec<u64> = []
+    for part in parts {
+        // curl reads a number with a leading zero as octal.
+        if !digits_only(part) || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { return false }
+        numbers.push(std.num.parse_u64(part) ?? 256)
+    }
+    if numbers.any({ number => number > 255 }) { return false }
+    let (first, second) = (numbers[0], numbers[1])
+    // The last two are for devices without a router, and for private networks over the internet such as Tailscale.
+    first == 10 || (first == 172 && second >= 16 && second <= 31) || (first == 192 && second == 168) ||
+        (first == 169 && second == 254) || (first == 100 && second >= 64 && second <= 127)
+}
+
+/// The header lines that every request of this model starts with.
+priv fn model_headers(model: Model) -> Vec<str> fails { Error } {
+    let headers: Vec<str> = ["Content-Type: application/json"]
+    if model.provider is .Anthropic { headers.push("anthropic-version: 2023-06-01") }
+    let auth = match model.service.auth {
+        .Usual => match model.provider {
+            .Gemini => "x-goog-api-key: ",
+            .Anthropic => "x-api-key: ",
+            _ => "Authorization: Bearer ",
+        },
+        .Bearer => "Authorization: Bearer ",
+        .Header(name) => {
+            if !is_header_name(name) { fail .InvalidInput("service") }
+            "$name: "
+        },
+        .None => "",
+    }
+    if !auth.is_empty() && !model.api_key.is_empty() { headers.push("$auth${model.api_key}") }
+    for line in model.service.headers {
+        let name = line.split(":")[0].lower()
+        if !is_header_name(name) || !line.contains(":") || line.contains("\n") || line.contains("\r") { fail .InvalidInput("service") }
+        headers = headers.filter { other => other.split(":")[0].lower() != name }
+        headers.push(line.clone())
+    }
+    headers
+}
+
+priv fn is_header_name(name: str) -> bool {
+    if name.is_empty() || !is_visible(name) { return false }
+    for i in 0..name.len() { if "()<>@,;:\\\"/[]?={}".contains(name[i..i + 1]) { return false } }
+    true
+}
+
+/// Takes the key, and headers that hold one, out of a text that others may see.
+priv fn hide_keys(text: str, model: Model) -> str {
+    let clean = hide_key(text, model.api_key)
+    for line in model.service.headers { clean = hide_header(clean, line) }
+    clean
+}
+
+priv fn hide_header(text: str, line: str) -> str {
+    let end = line.find(":") catch { _ => return text.clone() }
+    let name = line[0..end].lower()
+    if !holds_any(name, ["auth", "key", "token", "secret", "cookie"]) { return text.clone() }
+    let value = line[end + 1..line.len()].trim().clone()
+    if value.lower().starts_with("bearer ") { value = value[7..value.len()].trim().clone() }
+    hide_key(text, value)
+}
+
+/// The same for a request that is already made.
+priv fn hide_sent_keys(text: str, request: Request) -> str {
+    let clean = text.clone()
+    for line in request.headers { clean = hide_header(clean, line) }
+    clean
+}

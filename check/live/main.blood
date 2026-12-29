@@ -1,0 +1,103 @@
+/// Asks real services with your own keys. Start it by hand only, because each service costs about one cent, and a few at most:
+///
+///     blood run live_check.main -- deepseek openrouter
+///
+/// Without a name it lists the services and asks nothing. Each gets three requests: an answer that calls a tool, the answer
+/// after the tool, and one with a model that does not exist. The keys come from environment variables and are never shown.
+namespace live_check
+
+struct Target {
+    name: str,
+    /// Holds the key. Empty for a service without one.
+    variable: str,
+    service: genai.Service,
+    model: str,
+}
+
+fn targets() -> Vec<Target> {
+    [
+        Target { name: "deepseek", variable: "DEEPSEEK_API_KEY", service: genai.deepseek(), model: "deepseek-v4.1-flash" },
+        Target { name: "openrouter", variable: "OPENROUTER_API_KEY", service: genai.openrouter(), model: "anthropic/claude-haiku-5.5" },
+        Target { name: "xai", variable: "XAI_API_KEY", service: genai.xai(), model: "grok-4.7" },
+        opencode("opencode-chat", "glm-5.3-flash"),
+        opencode("opencode-messages", "claude-haiku-5-5"),
+        opencode("opencode-responses", "gpt-6-luna"),
+        opencode("opencode-gemini", "gemini-4-argon"),
+        Target { name: "openai", variable: "OPENAI_API_KEY", service: genai.Service { speaks: .Responses }, model: "gpt-6-luna" },
+        Target { name: "anthropic", variable: "ANTHROPIC_API_KEY", service: genai.Service { speaks: .Messages }, model: "claude-haiku-5-5" },
+        Target { name: "gemini", variable: "GEMINI_API_KEY", service: genai.Service { speaks: .Gemini }, model: "gemini-3.8-flash" },
+        Target { name: "ollama", variable: "", service: genai.ollama(), model: "" },
+        Target { name: "lm-studio", variable: "", service: genai.lm_studio(), model: "" },
+    ]
+}
+
+fn opencode(name: str, model: str) -> Target {
+    Target { name: name.clone(), variable: "OPENCODE_API_KEY", service: genai.opencode(.Go, model), model: model.clone() }
+}
+
+layer Weather: genai.Tools {
+    fn execute(_call: genai.ToolCall) -> str fails { genai.Error } { r#"{"sky":"clear","degrees":21}"# }
+}
+
+layer Quiet: genai.Observer { fn on_event(_event: genai.Event) {} }
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => {} } }
+
+fn count(number: Option<u64>) -> str { if number is .Some(n) { "$n" } else { "not told" } }
+
+fn explained(failure: genai.Failure) -> str {
+    "${failure.kind}, status ${count(failure.status)}, code \"${failure.code}\": ${failure.message}"
+}
+
+/// True if both parts went as they should.
+fn ask(target: Target, model: genai.Model) -> bool needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    say("${target.name}, ${model.id}")
+    let options = genai.Options { max_tokens: 2000, max_retries: 0, reasoning: .Some("low"), tools: [genai.Tool { name: "weather", description: "Tells the weather of a city now.",
+        schema: r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"# }] }
+    let prompt: Vec<genai.Message> = [genai.Message { role: .User, text: "Use the weather tool for Rome. Then tell me in one short sentence whether I need an umbrella." }]
+    let fine = false
+    provide { Quiet } { provide { genai.StreamCurl, Weather, genai.DefaultMiddleware } {
+        try {
+            let run = genai.stream_agent(model, prompt, genai.AgentOptions { max_steps: 3, options })?
+            for step in run.steps {
+                say("  ${step.calls.len()} calls, thoughts ${if step.reasoning.is_some() { "shown" } else { "not shown" }}, tokens in ${count(step.input_tokens)}, from the cache ${count(step.cached_tokens)}, out ${count(step.output_tokens)}: ${step.text.trim()}")
+            }
+            fine = run.failure.is_none() && run.steps.len() >= 2 && !run.steps[0].calls.is_empty() && !run.steps[run.steps.len() - 1].text.is_empty()
+            if run.failure is .Some(failure) { say("  ${explained(failure)}") }
+        } catch { genai.Error.Failed(failure) => say("  ${explained(failure)}"), err => say("  $err") }
+        let wrong = genai.Model { id: "no-such-model-1", ..model.clone() }
+        try {
+            let _ = genai.stream_text(wrong, prompt, genai.Options { max_tokens: 100, max_retries: 0 })?
+            say("  A model that does not exist got an answer.")
+        } catch { genai.Error.Failed(failure) => say("  A wrong model name: ${explained(failure)}"), err => { say("  A wrong model name: $err"); fine = false } }
+    } }
+    say(if fine { "  fine" } else { "  NOT as expected" })
+    fine
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let names = std.os.args()
+        if names.is_empty() {
+            say("Name the services to ask. Each costs about one cent, and a few at most.")
+            for target in targets() { say("  ${target.name}${if target.variable.is_empty() { ", with LIVE_MODEL" } else { " with ${target.variable}, asks ${target.model}" }}") }
+            say("  own, with LIVE_ADDRESS, LIVE_MODEL, and if needed LIVE_KEY and LIVE_PROTOCOL (Chat, Responses, Messages or Gemini)")
+            return 0
+        }
+        let bad = false
+        for name in names {
+            let found: Option<Target> = .None
+            for target in targets() { if target.name == name { found = .Some(target.clone()) } }
+            if name == "own" {
+                let speaks: genai.Protocol = match std.sys.Env.var("LIVE_PROTOCOL") ?? "" { "Responses" => .Responses, "Messages" => .Messages, "Gemini" => .Gemini, _ => .Chat }
+                found = .Some(Target { name: "own", variable: "LIVE_KEY", service: genai.Service.at(std.sys.Env.var("LIVE_ADDRESS") ?? "", speaks), model: "" })
+            }
+            let .Some(target) = found else { say("$name is not known."); bad = true; continue }
+            let key = if target.variable.is_empty() { "" } else { std.sys.Env.var(target.variable) ?? "" }
+            let id = if target.model.is_empty() { std.sys.Env.var("LIVE_MODEL") ?? "" } else { target.model.clone() }
+            if id.is_empty() || (key.is_empty() && !target.variable.is_empty() && name != "own") { say("$name needs ${if id.is_empty() { "LIVE_MODEL" } else { target.variable.clone() }}."); bad = true; continue }
+            if !ask(target, target.service.model(id, key)) { bad = true }
+        }
+        return if bad { 1 } else { 0 }
+    }
+}

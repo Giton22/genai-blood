@@ -315,3 +315,85 @@ test "whole replies keep their thoughts for the next request too" {
         assert chat.contains(r#""reasoning_content":"one""#)
     }
 }
+
+// OpenRouter tells the same thought twice: as text, and as a list that a later request has to hold unchanged. The pieces of
+// one thought share an index. The signature comes last, and an encrypted thought comes whole.
+priv const ROUTER_TURN: str = r#"data: {"id":"o1","model":"anthropic/claude-opus-5.6","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"one ","reasoning_details":[{"type":"reasoning.text","text":"one ","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+: OPENROUTER PROCESSING
+
+data: {"id":"o1","model":"anthropic/claude-opus-5.6","choices":[{"index":0,"delta":{"content":"","reasoning":"😀 two","reasoning_details":[{"type":"reasoning.text","text":"😀 two","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"o1","model":"anthropic/claude-opus-5.6","choices":[{"index":0,"delta":{"content":"","reasoning":null,"reasoning_details":[{"type":"reasoning.text","signature":"token","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"o1","model":"anthropic/claude-opus-5.6","choices":[{"index":0,"delta":{"content":"Let me look."},"finish_reason":null}]}
+
+data: {"id":"o1","model":"anthropic/claude-opus-5.6","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Rome\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"o1","model":"anthropic/claude-opus-5.6","choices":[{"index":0,"delta":{"content":"","reasoning_details":[{"type":"reasoning.encrypted","data":"opaque","id":"rs_1","format":"openai-responses-v1","index":1}]},"finish_reason":"tool_calls"}]}
+
+data: {"id":"o1","model":"anthropic/claude-opus-5.6","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"prompt_tokens_details":{"cached_tokens":90},"completion_tokens_details":{"reasoning_tokens":12}}}
+
+data: [DONE]
+
+"#
+
+priv const ROUTER_DETAILS: str = r#""reasoning_details":[{"type":"reasoning.text","text":"one 😀 two","format":"anthropic-claude-v1","index":0,"signature":"token"},{"type":"reasoning.encrypted","data":"opaque","id":"rs_1","format":"openai-responses-v1","index":1}]"#
+
+test "OpenRouter gets its list of thoughts back unchanged" {
+    provide { std.tasks.PoolTasks } {
+        let seen = play_turn(openrouter().model("anthropic/claude-opus-5.6", "test"), ROUTER_TURN, CHAT_END)?
+        turn_was_whole(seen)
+        assert seen.run.steps[0].reasoning == .Some("one 😀 two")
+        assert seen.bodies[1].contains(ROUTER_DETAILS) && !seen.bodies[1].contains(r#""reasoning":"#) && !seen.bodies[1].contains("reasoning_content")
+        // Another service gets the same thoughts in the field that it knows, and nothing that it does not know.
+        let cases: Vec<(Service, str)> = [(deepseek(), r#""reasoning_content":"one 😀 two""#), (ollama(), r#""reasoning":"one 😀 two""#),
+            (Service.at("https://ai.example.com/v1"), ROUTER_DETAILS.clone()), (Service { thoughts: .None, ..deepseek() }, "")]
+        for (service, held) in cases {
+            let body = prepare(service.model("m", "k"), seen.run.history, Options {})?.body
+            assert held.is_empty() || body.contains(held)
+            assert body.contains("reasoning_details") == held.contains("reasoning_details")
+            if held.is_empty() { assert !body.contains("one 😀") }
+        }
+    }
+}
+
+test "a whole reply keeps a thought that is only encrypted" {
+    let reply = parse(.Compatible("https://openrouter.ai/api/v1"), Response { status: 200,
+        body: r#"{"choices":[{"message":{"content":"Hi","reasoning_details":[{"type":"reasoning.encrypted","data":"opaque","id":null,"index":0}]},"finish_reason":"stop"}]}"# })?
+    assert reply.text == "Hi" && reply.reasoning.is_none()
+    let next = prepare(openrouter().model("m", "k"), [Message { role: .User, text: "a" }, Message { role: .Assistant, text: reply.text.clone(), response_text: reply.response_text.clone() }, Message { role: .User, text: "b" }], Options {})?
+    assert next.body.contains(r#""reasoning_details":[{"type":"reasoning.encrypted","data":"opaque","id":null,"index":0}]"#)
+}
+
+test "a conversation goes on from a file with all its thoughts" {
+    let compatible = deepseek().model("deepseek-v4-pro", "test")
+    let cases: Vec<(Model, str, str)> = [
+        (Model { provider: .Anthropic, id: "claude-opus-5-6", api_key: "test" }, CLAUDE_TURN.clone(), CLAUDE_END.clone()),
+        (Model { provider: .Responses, id: "gpt-6.3-astra", api_key: "test" }, RESPONSES_TURN.clone(), RESPONSES_END.clone()),
+        (Model { provider: .Gemini, id: "gemini-4-carbon", api_key: "test" }, GEMINI_TURN.clone(), GEMINI_END.clone()),
+        (compatible, CHAT_TURN.clone(), CHAT_END.clone()),
+        (openrouter().model("m", "test"), ROUTER_TURN.clone(), CHAT_END.clone()),
+    ]
+    provide { std.tasks.PoolTasks } {
+        for (model, first, last) in cases {
+            let seen = play_turn(model, first, last)?
+            let text = messages_json(seen.run.history)
+            let loaded = read_messages(text)?
+            assert loaded.len() == seen.run.history.len() && messages_json(loaded) == text
+            assert prepare(model, loaded, Options {})?.body == prepare(model, seen.run.history, Options {})?.body
+        }
+    }
+}
+
+test "saved messages keep pictures and leave private fields out" {
+    let call = ToolCall { id: "c", name: "lookup", arguments: "{}", context: .Some(.Str("secret")), generated_id: true }
+    let messages: Vec<Message> = [Message { role: .User, parts: [.Text("look"), .Image { media_type: "image/png", data: [0, 255, 7] }] },
+        Message { role: .Assistant, calls: [call] }, Message { role: .User, results: [ToolResult { id: "c", name: "lookup", json: "1", kind: .Text }] }]
+    let text = messages_json(messages)
+    assert !text.contains("secret") && text.contains("AP8H")
+    let loaded = read_messages(text)?
+    let .Image { data, .. } = loaded[0].parts[1] else { fail Error.InvalidOutput }
+    assert data == [0, 255, 7] && loaded[1].calls[0].generated_id && loaded[2].results[0].kind == .Text
+    assert read_messages("[]")?.is_empty() && (try read_messages("[{}]")).is_err() && (try read_messages("no")).is_err()
+}

@@ -1,0 +1,148 @@
+namespace genai
+
+priv fn asks(service: Service, id: str, options: Options = Options {}, streaming: bool = false) -> Request fails { Error } {
+    let model = service.model(id, "sk-secret-key")
+    if streaming { prepare_stream(model, history(), options)? } else { prepare(model, history(), options)? }
+}
+
+test "a service gives each of the four protocols its own address and key" {
+    let cases: Vec<(Protocol, str, str)> = [
+        (.Chat, "https://ai.example.com/v1/chat/completions", "Authorization: Bearer sk-secret-key"),
+        (.Responses, "https://ai.example.com/v1/responses", "Authorization: Bearer sk-secret-key"),
+        (.Messages, "https://ai.example.com/v1/messages", "x-api-key: sk-secret-key"),
+        (.Gemini, "https://ai.example.com/v1/models/some-model:generateContent", "x-goog-api-key: sk-secret-key"),
+    ]
+    for (speaks, url, header) in cases {
+        for base in ["https://ai.example.com/v1", "https://ai.example.com/v1/"] {
+            let request = asks(Service.at(base, speaks), "some-model")?
+            assert request.url == url && request.headers.contains(header)
+        }
+    }
+    let streamed = asks(Service.at("https://ai.example.com/v1", .Gemini), "some-model", Options {}, true)?
+    assert streamed.url == "https://ai.example.com/v1/models/some-model:streamGenerateContent?alt=sse"
+}
+
+test "a service says where the key goes and which headers go along" {
+    let service = Service.at("https://ai.example.com/v1", .Messages)
+    service.headers = ["X-Title: Demo", "anthropic-version: 2024-01-01"]
+    service.auth = .Bearer
+    let request = asks(service, "m")?
+    assert request.headers.contains("Authorization: Bearer sk-secret-key") && request.headers.contains("X-Title: Demo")
+    assert request.headers.contains("anthropic-version: 2024-01-01") && !request.headers.contains("anthropic-version: 2023-06-01")
+    service.auth = .Header("api-key")
+    assert asks(service, "m")?.headers.contains("api-key: sk-secret-key")
+    service.auth = .None
+    assert !std.text.join(asks(service, "m")?.headers, "\n").contains("sk-secret")
+    assert asks(service, "m", Options { headers: std.json.Value.parse(r#"{"x-title":"Other"}"#)? })?.headers.contains("x-title: Other")
+    for (name, line) in [("bad name", ""), ("a\nb", ""), ("ok", "no colon"), ("ok", "X: a\nY: b")] {
+        service.auth = .Header(name.clone())
+        service.headers = if line.is_empty() { [] } else { [line.clone()] }
+        assert (try asks(service, "m")).err() == .Some(Error.InvalidInput("service"))
+    }
+    // A service without a key works, and one that contradicts its model does not.
+    assert prepare(Service.at("https://ai.example.com/v1", .Messages).model("m"), history(), Options {})?.url.ends_with("/messages")
+    let mixed = Service.at("https://ai.example.com/v1", .Messages).model("m")
+    mixed.provider = .Responses
+    assert (try prepare(mixed, history(), Options {})).err() == .Some(Error.InvalidInput("service"))
+}
+
+test "http without encryption stays on this computer unless a home network is allowed" {
+    let home = ["http://192.168.1.5:11434/v1", "http://10.0.0.2/v1", "http://172.16.0.1/v1", "http://172.31.255.254/v1", "http://169.254.7.7/v1",
+        "http://100.64.0.1/v1", "http://100.127.1.1/v1", "http://nas.local:1234/v1", "http://box.home.arpa/v1", "http://[fd12:3456::1]:80/v1"]
+    let public_ones = ["http://8.8.8.8/v1", "http://192.169.1.5/v1", "http://172.32.0.1/v1", "http://172.15.0.1/v1", "http://100.128.0.1/v1", "http://11.0.0.1/v1",
+        "http://192.168.1.5.example.com/v1", "http://010.0.0.1/v1", "http://192.168.1/v1", "http://192.168.1.256/v1", "http://0xc0.168.1.5/v1", "http://nas/v1",
+        "http://example.com/v1", "http://local/v1", "http://.local/v1", "http://localhost.example.com/v1", "http://[2001:4860::1]/v1", "http://192.168.1.5@example.com/v1",
+        "ftp://192.168.1.5/v1", "http:/192.168.1.5/v1", "//192.168.1.5/v1", ""]
+    for address in home {
+        let service = Service.at(address)
+        assert (try asks(service, "m")).err() == .Some(Error.InvalidInput("base_url"))
+        service.private_http = true
+        assert asks(service, "m")?.url == "$address/chat/completions"
+    }
+    for address in public_ones {
+        let service = Service { base_url: address.clone(), private_http: true, speaks: .Responses }
+        // An empty address means the maker of the protocol.
+        if address.is_empty() { assert asks(service, "gpt-6-luna")?.url == "https://api.openai.com/v1/responses"; continue }
+        assert (try asks(service, "m")).err() == .Some(Error.InvalidInput("base_url"))
+    }
+    for address in ["http://localhost:1234/v1", "http://127.0.0.1:1234/v1", "http://[::1]:1234/v1"] { assert asks(Service.at(address), "m")?.url.starts_with(address) }
+}
+
+priv layer Echo: Transport {
+    fn post(request: Request) -> Response { Response { status: 200, body: "{\"choices\":[{\"message\":{\"content\":\"${request.url}\"},\"finish_reason\":\"stop\"}]}" } }
+}
+
+test "a model crosses threads" {
+    let model = Service.at("https://ai.example.com/v1").model("m", "k")
+    provide { std.tasks.PoolTasks, Echo } {
+        scope {
+            let asked = fork { chat(model, [Message { role: .User, text: "hi" }], Options {})? }
+            assert std.tasks.Task.join(move asked)?.text == "https://ai.example.com/v1/chat/completions"
+        }
+    }
+}
+
+test "the known services speak their own protocol at their own address" {
+    let cases: Vec<(Service, str)> = [
+        (deepseek(), "https://api.deepseek.com/chat/completions"),
+        (openrouter(), "https://openrouter.ai/api/v1/chat/completions"),
+        (xai(), "https://api.grok.com/v1/responses"),
+        (ollama(), "http://localhost:11434/v1/chat/completions"),
+        (lm_studio(), "http://localhost:1234/v1/chat/completions"),
+        (opencode(.Go, "glm-5.3"), "https://opencode.ai/inference/go/openai/v1/chat/completions"),
+        (opencode(.Zen, "grok-4.7"), "https://opencode.ai/inference/openai/v1/responses"),
+        (opencode(.Go, "claude-haiku-5-5"), "https://opencode.ai/inference/go/anthropic/v1/messages"),
+        (opencode(.Go, "qwen4-max"), "https://opencode.ai/inference/go/anthropic/v1/messages"),
+        (opencode(.Zen, "gemini-4-argon"), "https://opencode.ai/inference/google/v1beta/models/some-model:generateContent"),
+    ]
+    for (service, url) in cases { assert !service.name.is_empty() && asks(service, "some-model")?.url == url }
+}
+
+test "OpenCode's own list decides the protocol, but never another address" {
+    let row = std.json.Value.parse(r#"{"id":"minimax-m4","api":{"systemone":{"base_url":"https://opencode.ai/x"},"messages":{"base_url":"https://opencode.ai/inference/go/anthropic/v1"}}}"#)?
+    let .Some(service) = opencode_listed(.Go, row) else { fail Error.InvalidResponse }
+    assert service.speaks == .Messages && service.base_url == "https://opencode.ai/inference/go/anthropic/v1"
+    let details = std.json.Value.parse(r#"{"id":"iceman","api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1","compatibility":{"reasoning_field":"reasoning_details"}}}}"#)?
+    assert opencode_listed(.Go, details) is .Some(found) && found.thoughts == .ReasoningDetails && found.speaks == .Chat
+    for raw in [r#"{"id":"e","api":{"embeddings":{"base_url":"https://opencode.ai/inference/openai/v1"}}}"#, r#"{"id":"e"}"#,
+        r#"{"id":"e","api":{"responses":{"base_url":"https://opencode.ai.example.com/inference/v1"}}}"#, r#"{"id":"e","api":{"responses":{}}}"#] {
+        assert opencode_listed(.Zen, std.json.Value.parse(raw)?).is_none()
+    }
+}
+
+test "models of other makers get their effort and give their encrypted thoughts" {
+    let body = std.json.Value.parse(asks(xai(), "grok-4.7", Options { reasoning: .Some("high"), temperature: .Some(0.5) })?.body)?
+    assert json_text(body.get("reasoning")?, "effort") == "high" && body.get("include")?.encode() == r#"["reasoning.encrypted_content"]"#
+    assert body.get("store")? == .Bool(false) && body.get("temperature")?.as_f64() == .Some(0.5)
+    assert asks(xai(), "grok-4.7")?.body.contains(r#""include":["reasoning.encrypted_content"]"#)
+    let routed = Service { speaks: .Responses, ..openrouter() }
+    assert !asks(routed, "openai/gpt-6.3-astra", Options { temperature: .Some(0.5) })?.body.contains("temperature")
+}
+
+test "models that are not Claude can speak its protocol, and new Claude models get the newest rules" {
+    let options = Options { temperature: .Some(0.5), max_tokens: 100 }
+    assert asks(opencode(.Go, "qwen4-max"), "qwen4-max", options)?.body.contains(r#""temperature":0.5"#)
+    for id in ["claude-opus-6", "claude-opus-5-6", "anthropic/claude-sonnet-5-5"] {
+        assert !asks(opencode(.Go, "claude"), id, options)?.body.contains("temperature")
+    }
+}
+
+test "a description survives a file" {
+    let service = Service { headers: ["X: y"], auth: .Header("api-key"), private_http: true, ..openrouter() }
+    assert std.json.decode<Service>(std.json.encode(service))? == service
+    let short = std.json.decode<Service>(r#"{"name":"Work","speaks":"Messages","base_url":"https://ai.example.com/v1"}"#)?
+    assert short.speaks == .Messages && short.asks_usage && !short.private_http && short.auth == .Usual
+}
+
+test "an error never repeats a key that the service sent back" {
+    let service = Service.at("https://ai.example.com/v1")
+    service.headers = ["X-Auth-Token: hidden-token", "X-Title: Visible name"]
+    let model = service.model("m", "sk-secret-key")
+    let body = r#"{"error":{"message":"Bad key sk-secret-key and hidden-token for Visible name"}}"#
+    provide { MockTransport(Response { status: 401, body: body.clone() }) } {
+        let .Err(.Failed(failure)) = try chat(model, history(), Options {}) else { fail Error.InvalidResponse }
+        assert failure.kind == .Login && failure.message == "Bad key [key] and [key] for Visible name"
+        let request = prepare(model, history(), Options {})?
+        assert !http_failure(model.provider, request, Response { status: 401, body }).json().encode().contains("secret")
+    }
+}
