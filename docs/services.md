@@ -64,6 +64,8 @@ To continue after a restart, save the messages with `genai.messages_json(message
 
 Thoughts belong to the model that wrote them. Do not send them to another one.
 
+Newer Claude models tie a thought to everything before it. If the tools, the system prompt or an earlier message change in the middle of a conversation, the older thoughts no longer fit. The library then asks Claude to leave them out instead of refusing the request. Claude works without them, and its cache has to be filled again, so change as little as you can. To get an error instead, set `provider_settings` to `{"anthropic":{"thinking":{"type":"adaptive","blockBinding":{"prefixMismatchBehavior":"error"}}}}`.
+
 ## Failures
 
 A call that fails gives `genai.Error.Failed(failure)`. An agent run gives back its finished steps, with the failure in `run.failure`.
