@@ -2,14 +2,14 @@
 
 Start with the [native text example](../README.md). Code fragments below use its `model` and the [chat history](../README.md#chat-with-history). Features are experimental.
 
-- Text: [checked calls](#buffered-text-with-sdk-retry-defaults), [prompts and files](#model-message-prompts), [streaming and provider settings](#streaming-with-sdk-retry-defaults), [structured output](#structured-output), [low-memory runs](#low-memory-runs)
+- Text: [checked calls](#buffered-text-with-the-defaults-of-the-ai-sdk), [prompts and files](#model-message-prompts), [streaming and provider settings](#streaming-with-the-defaults-of-the-ai-sdk), [structured output](#structured-output), [low-memory runs](#low-memory-runs)
 - Agents: [tools and agents](#tools-and-agents), [approvals](#agent-approval-policy), [provider tools](#provider-tools), [background tools](#anthropic-background-tools), [tool search](#deferred-tools), [MCP](#mcp-tool-sessions)
 - Clients: [UI streams](#ui-streams), [direct chat](#direct-chat-with-an-in-process-agent), [HTTP piping](#piping-to-an-http-server)
 - Other models: [reranking](#reranking-results), [embeddings](#embedding-results-and-batch-limits), [native families](#native-model-families), [worker, media and batches](#optional-sdk-worker), [Gateway](native.md#vercel-ai-gateway)
 
-## Buffered text with SDK retry defaults
+## Buffered text with the defaults of the AI SDK
 
-Use [generate_text_checked or chat_checked](../generation/checked_generation.blood) with the same model and transport as the native example. Both can raise `genai.Error` for local problems and `genai.SDKError` for provider failures. Omitting options selects `Options.sdk()`. It allows empty text, uses the SDK tool choice rules and defaults to two retries. The request omits the output token limit unless required by the provider. To override one setting, start with the SDK defaults.
+Use [generate_text_checked](../generation/checked_generation.blood) with the same model and transport as the native example. It can raise `genai.Error` for local problems and `genai.SDKError` for provider failures. Omitting options selects `Options.sdk()`. It allows empty text, uses the SDK tool choice rules and defaults to two retries. The request omits the output token limit unless required by the provider. To override one setting, start with the SDK defaults.
 
 ```blood
 let options = genai.Options.sdk()
@@ -17,9 +17,9 @@ options.max_tokens = 2048
 let result = genai.generate_text_checked(model, "Explain this code.", options)?
 ```
 
-The original `generate_text` and `Options {}` retain their 1024-token limit and zero retries. Passing `Options.sdk()` to `chat` enables the new request and retry policy while keeping its existing error type.
+`generate_text` with `Options {}` has a limit of 1024 tokens and no retries. Passing `Options.sdk()` to `chat` uses the request and retry rules of the SDK and still reports a failure as `genai.Error.Failed`. See [what each option does](options.md).
 
-`Curl` captures the final response headers for checked calls. Custom transports should supply `Response.headers` with lowercase names, `status_text`, `wall_ms()` in Unix milliseconds, `offset_seconds()` east of UTC and `pause(ms)`. Implement `cancelled()` and interrupt pending requests and waits in your transport to support cancellation. A model call starts at `Request.attempt == 0`.
+`Curl` captures the final response headers. Custom transports should supply `Response.headers` with lowercase names, `status_text`, `wall_ms()` in Unix milliseconds, `offset_seconds()` east of UTC and `pause(ms)`. Implement `cancelled()` and interrupt pending requests and waits in your transport to support cancellation. A model call starts at `Request.attempt == 0`.
 
 The first retry waits two seconds and the next waits four unless a usable retry header overrides the delay. `Retry-After-Ms` takes precedence over `Retry-After`. The latter accepts seconds or an HTTP date. Inspect `SDKError.fields()` for the serialized error or `SDKError.json()` for detailed attempt messages. The error can include prompts, tool data, response headers, URLs and response bodies. Review or redact it before logging.
 
@@ -90,9 +90,9 @@ let reply = genai.generate_text_prompt(model,input,options)?
 
 Use the same model, input and trust setting for planning and generation. For a custom resolver, call `model.prompt_downloads(input)?` and return one optional `Downloaded` per entry to `genai.PromptAssets.from_results(plan,results)?`. Entries include user files and tool result files in order, including repeated URLs. The last nonempty result for a URL applies to every occurrence. Keep assets scoped to a single prompt. Without assets the adapter receives the original URL and may reject it.
 
-## Streaming with SDK retry defaults
+## Streaming with the defaults of the AI SDK
 
-Pass `Options.sdk()` to `stream_text` or `stream_text_low_memory` to share one retry limit across HTTP failures and retryable provider errors before output. With the default limit, an HTTP 429 followed by a retryable Gemini error leaves one final attempt. Once the stream starts delivering text or tool input, automatic retries stop. Inspect `Generation.stream_error` before using the result. The observer receives terminal provider errors via `on_stream_error`. Cancellation and local failures can still raise `genai.Error`.
+Pass `Options.sdk()` to `stream_text` or `stream_text_low_memory` to share one retry limit across HTTP failures and retryable provider errors before output. With the default limit, an HTTP 429 followed by a retryable Gemini error leaves one final attempt. Once the stream starts delivering text or tool input, automatic retries stop. If the stream breaks, the call fails with `Error.Failed`, and [the failure](services.md#failures) holds the text so far. The observer also receives terminal provider errors via `on_stream_error`.
 
 `StreamCurl` reads response headers and rejected response bodies. A custom `StreamTransport` can call `stream.begin(response)?` before `stream.feed(bytes)?`. Supply the body on non-2xx responses, and implement the same clock and pause methods as for buffered requests. The synchronous observer reports retries via `Event.Retry`. SDK error diagnostics may include the raw provider frame, including malformed JSON. Redact them before logging.
 
@@ -116,9 +116,9 @@ Custom observers can opt into `model_parts()` and implement `on_model_part(part:
 
 ### Provider reasoning summaries
 
-With `Options.sdk()`, OpenAI Responses, Anthropic and Gemini summaries are available in `step.reasoning`. The answer in `step.text` excludes these summaries. Use `step.sdk_reasoning()` for SDK parts with provider options, including signatures and opaque redacted blocks. Agent history preserves their positions across tool calls. Keep the complete history on the server and treat provider metadata as sensitive.
+Thoughts and summaries from every protocol are available in `step.reasoning`. The answer in `step.text` excludes these summaries. Use `step.sdk_reasoning()` for SDK parts with provider options, including signatures and opaque redacted blocks. Agent history preserves their positions across tool calls. Keep the complete history on the server and treat provider metadata as sensitive.
 
-OpenAI Responses uses stored item references by default. With `options.provider_options = .OpenAI(false)`, Blood groups summaries by item ID, includes the encrypted content in the next request and skips items missing that content. When streaming, an explicit `.OpenAI(true)` closes each summary immediately. Other settings keep the last summary open until the item finishes so it can receive encrypted content. Use the same storage setting throughout a conversation.
+By default Blood asks OpenAI Responses not to store the conversation. It groups summaries by item ID, includes the encrypted content in the next request and skips items missing that content. With `options.provider_options = .OpenAI(true)` OpenAI stores the conversation, and Blood sends references to the stored items. When streaming, `.OpenAI(true)` closes each summary immediately. Other settings keep the last summary open until the item finishes so it can receive encrypted content. Use the same storage setting throughout a conversation.
 
 The UI sends reasoning events by default. Implement `fn send_reasoning() -> bool { false }` in your `UISink` to omit them while retaining the model history. A custom observer can receive the incremental V4 events via `on_reasoning`. An observer with `model_parts()` enabled receives them via `on_model_part`. The plain low-memory stream forwards the events without collecting the summaries.
 
@@ -132,7 +132,7 @@ options.reasoning = .Some("high")
 options.provider_settings = std.json.Value.parse(r#"{"anthropic":{"serviceTier":"standard_only"}}"#)?
 ```
 
-OpenAI Chat and Responses read the `openai` key, and Gemini reads `google`. A compatible model reads `openaiCompatible` and its `Options.compatible_name`, in camel case; options the SDK does not know under that name go into the request body unchanged. Set `Options.compatible_include_usage` to ask a compatible server for token usage in streams. Blood applies the SDK's rules for the chosen model. It checks option values before sending, picks the thinking mode or effort and the token limit, and adds Claude's beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
+OpenAI Chat and Responses read the `openai` key, and Gemini reads `google`. A compatible model reads `openaiCompatible` and its `Options.compatible_name`, in camel case; options the SDK does not know under that name go into the request body unchanged. Streams ask a compatible server for token usage unless `Options.compatible_include_usage` is false. Blood applies the SDK's rules for the chosen model. It checks option values before sending, picks the thinking mode or effort and the token limit, and adds Claude's beta headers. A setting the model does not accept is changed or dropped, and `Request.sdk_warnings` says so. Explicit `thinking` and `effort` options take precedence over `reasoning`.
 
 `Options.compatible_hooks` adapts an OpenAI-compatible server. `transform_body` changes the request body and can add warnings, like `transformRequestBody`. `metadata` and `stream_metadata` read provider metadata from a response body or from the chunks of a stream, like `metadataExtractor`. `convert_usage` replaces the token counts, like `convertUsage`. `Options.compatible_query` adds URL query parameters to every text request, like `queryParams`. To send a file URL that such a server supports, set `supported_by_model` on the entries of `Model.prompt_downloads` before you download the rest.
 
