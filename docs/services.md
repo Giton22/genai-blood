@@ -47,7 +47,7 @@ A `Service` is plain data. You can compare it and save it with `std.json.encode`
 let service = genai.Service { base_url: "http://192.168.1.5:11434/v1", private_http: true, ..genai.ollama() }
 ```
 
-Anyone in that network can then read the key and the conversation. The switch covers addresses such as `192.168.x.x` and `10.x.x.x`, and names that end with `.local`, `.home.arpa` or `.internal`. A plain name such as `nas` is refused, and a public address is always refused.
+Anyone in that network can then read the key and the conversation. The switch covers addresses such as `192.168.x.x` and `10.x.x.x`, plain names such as `nas`, and names that end with `.local`, `.lan`, `.home`, `.home.arpa` or `.internal`. A public address is always refused.
 
 ## OpenCode
 
@@ -78,7 +78,7 @@ if run.failure is .Some(failure) {
 | Field | What it holds |
 | --- | --- |
 | `kind` | `.Login`, `.Credit`, `.Limit`, `.TooLong`, `.Request`, `.Server`, `.Network`, `.Timeout`, `.CutOff`, `.Unreadable` or `.Other` |
-| `status`, `code`, `message` | What the service said. Your key is removed from it. |
+| `status`, `code`, `message` | What the service said. Your key is removed from it. If `said_by_service` is false, the message is one of this library. |
 | `retry_after_ms` | How long the service asked to wait |
 | `after_output`, `text` | Whether a part of the answer had arrived, and that part |
 
